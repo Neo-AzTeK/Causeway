@@ -94,8 +94,15 @@ Each item names its problem in the ranked table below.
       lives where its users are; assets stream from disk to video memory,
       GPU-only memory lives only there, the title's pages for both stay
       unbacked and guarded, and textures are made when read and evicted
-      when not. Next: step 0, one run measuring memory by class and owner,
-      CPU reads of loaded data, and GPU bytes per frame. Built: sections
+      when not. Built 2026-11-28, not yet run: the texture store (textures
+      detiled once and kept on disk, `victory textures` makes them
+      offline; design section "Textures detiled once"). Next: a run to fill
+      its `wanted` list, `victory textures`, a run counting store uploads;
+      then idle host textures give up their video memory (reserved
+      resources, unmapped when idle, tiled resources tier 2+), then the
+      optional lossy BC7 entries. Also: after a crashed run ~45 GB of
+      commit stayed held with no process owning it (reboot clears it).
+      Built before: sections
       used in place (median frame 500 ms against ~880-980, but 6.1 GB
       committed up front, to decide after step 0). Remaining hypotheses in
       `docs/frame-cost.md`, one at a time, writing each result there. Order
