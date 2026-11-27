@@ -451,6 +451,47 @@ pub fn title_memory_freed(at: usize) {
     }
 }
 
+/// [`lazy_span`]'s answer.
+pub(crate) struct LazySpan {
+    pub(crate) load: Arc<crate::lazy::Load>,
+    /// Where the range starts in the load's decoded bytes.
+    pub(crate) start: usize,
+    /// Ranges (from the range's start) held in memory.
+    pub(crate) edges: Vec<(usize, usize)>,
+}
+
+/// Title memory `[at, at + len)` as the bytes of one disk load
+/// (`crate::store`'s recipes): the load and where in it `at` falls, if
+/// every page of the range is still left without bytes by that load, in
+/// order, except the range's first and last pages, which loads write when
+/// they cover them only in part. Those come back as ranges (from `at`) the
+/// caller takes from memory. `None` if no page is left so.
+pub(crate) fn lazy_span(at: usize, len: usize) -> Option<LazySpan> {
+    let (first, last) = (at / PAGE, at.checked_add(len)?.div_ceil(PAGE));
+    let g = guards();
+    let mut found: Option<(Arc<crate::lazy::Load>, usize)> = None;
+    let mut edges = Vec::new();
+    for page in first..last {
+        let Some((load, offset)) = g.lazy.get(&page) else {
+            if page != first && page != last - 1 {
+                return None;
+            }
+            let (a, b) = ((page * PAGE).max(at), ((page + 1) * PAGE).min(at + len));
+            edges.push((a - at, b - at));
+            continue;
+        };
+        // Where `at` falls in the load, as this page tells it.
+        let start = offset.checked_add(at)?.checked_sub(page * PAGE)?;
+        match &found {
+            Some((l, s)) if !Arc::ptr_eq(l, load) || *s != start => return None,
+            Some(_) => {}
+            None => found = Some((load.clone(), start)),
+        }
+    }
+    let (load, start) = found?;
+    (start.checked_add(len)? <= load.size()).then_some(LazySpan { load, start, edges })
+}
+
 /// Reads title memory `[src, src + len)` into `dst` where disk loads left
 /// pages without bytes, taking those from their loads and the rest from
 /// memory: what a kernel read that stopped at such a page reads. False if
@@ -1227,6 +1268,50 @@ pub(crate) mod tests {
         title_memory_remapped(p, PAGE);
         assert!(a.changed(p / PAGE) && !a.changed(p / PAGE + 1));
         drop((a, b));
+        free(p);
+    }
+
+    /// A range is one load's bytes while its inner pages are that load's,
+    /// in order; its first and last pages may be in memory (edges), and
+    /// a page filled or of another load ends it.
+    #[test]
+    fn a_span_of_lazy_pages_names_its_load_and_edges() {
+        struct Sized(usize);
+        impl crate::lazy::Source for Sized {
+            fn size(&self) -> usize {
+                self.0
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, _: usize, out: &mut [u8]) -> bool {
+                out.fill(3);
+                true
+            }
+        }
+        let p = pool(4);
+        let load = crate::lazy::Load::new(Box::new(Sized(8 * PAGE)));
+        // Pages 1 and 2 are the load's bytes from 5 pages in; 0 and 3 are
+        // in memory.
+        assert!(title_memory_lazy(&load, p + PAGE, 5 * PAGE));
+        assert!(title_memory_lazy(&load, p + 2 * PAGE, 6 * PAGE));
+        let span = lazy_span(p + 100, 3 * PAGE).expect("inner pages are the load's");
+        assert!(Arc::ptr_eq(&span.load, &load));
+        assert_eq!(span.start, 4 * PAGE + 100);
+        assert_eq!(span.edges, [(0, PAGE - 100), (3 * PAGE - 100, 3 * PAGE)]);
+        let inner = lazy_span(p + PAGE, 2 * PAGE).expect("whole lazy pages");
+        assert!(inner.edges.is_empty() && inner.start == 5 * PAGE);
+        assert!(lazy_span(p, 4 * PAGE + 1).is_none(), "an inner page in memory");
+        assert!(lazy_span(p + PAGE, 4 * PAGE).is_none(), "past the pool's pages, nothing lazy");
+        // Out of order: page 2 loaded again from elsewhere in the load.
+        assert!(title_memory_lazy(&load, p + 2 * PAGE, PAGE));
+        assert!(lazy_span(p + PAGE, 2 * PAGE).is_none());
+        // Past the load's end.
+        let short = crate::lazy::Load::new(Box::new(Sized(PAGE)));
+        assert!(title_memory_lazy(&short, p + PAGE, 0));
+        assert!(title_memory_lazy(&short, p + 2 * PAGE, PAGE));
+        assert!(lazy_span(p + PAGE, 2 * PAGE).is_none(), "the load is one page long");
+        title_memory_freed(p);
         free(p);
     }
 

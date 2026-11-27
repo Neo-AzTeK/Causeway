@@ -57,18 +57,41 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.put(&key, &output)?;
+        Ok(path)
+    }
+
+    /// The output kept under `key`, if any.
+    pub fn get(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        std::fs::read(self.path_for(key)).ok()
+    }
+
+    /// Whether an output is kept under `key`.
+    pub fn has(&self, key: &CacheKey) -> bool {
+        self.path_for(key).is_file()
+    }
+
+    /// Keeps `output` under `key`, for a result made elsewhere than by a
+    /// [`Converter`] (from bytes a running title holds).
+    pub fn put(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
+        let path = self.path_for(key);
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         published?;
-        Ok(path)
+        Ok(())
+    }
+
+    /// The folder it keeps outputs in.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 }
 

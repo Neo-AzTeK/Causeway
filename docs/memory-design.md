@@ -95,6 +95,38 @@ the next frame from its source; a texture no shader read for a while is
 evicted and its slot made empty again. Over budget, textures go to system
 memory instead of being left out.
 
+### Textures detiled once, kept on disk
+
+A texture's host bytes depend only on where its tiled bytes come from and
+how they are laid out, so they are made once and kept (`store.rs`, under
+the cache folder's `textures`, never in the repository):
+
+- **Recipe.** A texture whose memory is still, page for page, the
+  untouched bytes of one disk load (`watch`'s lazy pages) has a recipe:
+  the load's source (file path, size and time, offset, compression, which
+  `dstorage` gives as the load's key), where in the load the texture
+  starts, the console layout (`victory_formats::texture::Desc`) and the
+  host's footprints. Its hash names the entry, so a changed file, layout,
+  host GPU or store format never serves an old entry.
+- **Entry.** The host's bytes in the footprints' layout, as an upload
+  copies them, compressed losslessly (deflate). The GPU can only sample
+  block formats, so this saves disk and reads, not video memory.
+- **At run time** a texture with a recipe is uploaded from its entry: no
+  decode of the load, no detiling, no read of title memory. Without an
+  entry it goes the old way, and its recipe is added to the store's
+  `wanted` list. Memory the title wrote is never served from the store
+  (its pages are no longer lazy).
+- **Before run time** `victory textures` makes the entries the `wanted`
+  list names, from the game's files, in parallel, with no title running.
+- **Lossy, optional** (`victory textures --lossy`): uncompressed 8-bit
+  colour textures encoded to BC7, a quarter of the bytes in video memory
+  too. It changes the picture, so it is off by default, and the entry
+  says so: the host texture is then made in BC7.
+
+What this makes possible: a texture that can be made again cheaply can
+have its video memory given up when idle, not only lowered in priority
+(next step below).
+
 ### CPU-written memory stays in RAM
 
 The ~3% the title's CPU writes keeps today's path: the GPU uses it in place

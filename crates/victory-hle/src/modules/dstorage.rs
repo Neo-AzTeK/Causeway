@@ -932,6 +932,68 @@ impl victory_gpu::lazy::Source for Disk {
         out.copy_from_slice(&whole[at..at + out.len()]);
         true
     }
+
+    /// [`KEY_TAG`], then the file's path, size and last write (so a game
+    /// update names other bytes), then the request's range and encoding.
+    fn key(&self) -> Option<Vec<u8>> {
+        let path = final_path(&self.file)?;
+        let meta = self.file.metadata().ok()?;
+        let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+        let mut key = KEY_TAG.to_vec();
+        key.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        key.extend_from_slice(path.as_bytes());
+        for n in [meta.len(), written, self.offset, self.source_size as u64, self.len as u64, self.options, self.intermediate as u64] {
+            key.extend_from_slice(&n.to_le_bytes());
+        }
+        Some(key)
+    }
+}
+
+/// Starts a [`Disk`] load's key; a new encoding takes a new tag.
+const KEY_TAG: &[u8] = b"dstorage-file-1\0";
+
+/// The full path of an open file.
+fn final_path(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    let mut name = vec![0u16; 1024];
+    // SAFETY: a live handle and a buffer of the length given.
+    let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, FILE_NAME_NORMALIZED) };
+    if n == 0 || n as usize >= name.len() {
+        return None;
+    }
+    String::from_utf16(&name[..n as usize]).ok()
+}
+
+/// A load's decoded bytes read again from its key ([`Disk`]'s
+/// `Source::key`), with no title running (`victory textures`): `None` if
+/// the key is not one of ours, or the file changed since or does not read.
+pub fn read_again(key: &[u8]) -> Option<Vec<u8>> {
+    let rest = key.strip_prefix(KEY_TAG)?;
+    let (len, rest) = rest.split_first_chunk::<4>()?;
+    let (path, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    let path = std::str::from_utf8(path).ok()?;
+    let mut numbers = rest.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c));
+    let [size, written, offset, source_size, len, options, intermediate] = std::array::from_fn(|_| numbers.next().unwrap_or(u64::MAX));
+    if rest.len() != 7 * 8 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let now = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    if meta.len() != size || now != written {
+        return None;
+    }
+    let disk = Disk {
+        file: Arc::new(file),
+        offset,
+        source_size: usize::try_from(source_size).ok()?,
+        len: usize::try_from(len).ok()?,
+        options,
+        intermediate: usize::try_from(intermediate).ok()?,
+    };
+    let mut out = vec![0; disk.len];
+    victory_gpu::lazy::Source::read(&disk, 0, &mut out).then_some(out)
 }
 
 /// The first loads that could leave pages without bytes but left none:

@@ -2818,10 +2818,12 @@ impl Meter {
             }
             let (textures, bytes, used, shared, saved, replaced) = crate::resource::texture_counts();
             let (resident, resident_ms) = crate::resource::resident_counts();
+            let (stored, unstored) = crate::store::counts();
             tracing::info!(
                 "host textures: {textures} ({:.0} MB, {:.0} MB of them used by lists, {:.0} MB resident, {:.1} ms/frame making them so), \
                  title textures sharing one {shared} (saving {:.0} MB), replacing one {replaced}; \
-                 copies between textures of one memory {:.1}/frame, depth twin copies {:.1}/frame",
+                 copies between textures of one memory {:.1}/frame, depth twin copies {:.1}/frame; \
+                 from the texture store {stored} uploads, {unstored} without an entry since the start",
                 bytes as f64 / 1e6,
                 used as f64 / 1e6,
                 resident as f64 / 1e6,

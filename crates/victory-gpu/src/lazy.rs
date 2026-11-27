@@ -27,6 +27,11 @@ pub trait Source: Send + Sync {
     /// Fills `out` with decoded bytes `[at, at + out.len())`; false if the
     /// file cannot be read or decoded.
     fn read(&self, at: usize, out: &mut [u8]) -> bool;
+    /// What names these bytes across runs (the file, where in it, how
+    /// encoded: [`crate::store`]'s recipes), `None` if nothing does.
+    fn key(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// One load: its source, named by a number for the decode cache.
@@ -39,6 +44,16 @@ impl Load {
     pub fn new(source: Box<dyn Source>) -> Arc<Load> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Load { id: NEXT.fetch_add(1, Relaxed), source })
+    }
+
+    /// Decoded bytes of the load.
+    pub fn size(&self) -> usize {
+        self.source.size()
+    }
+
+    /// What names its bytes across runs ([`Source::key`]).
+    pub fn key(&self) -> Option<Vec<u8>> {
+        self.source.key()
     }
 
     /// Decoded bytes `[at, at + out.len())`.

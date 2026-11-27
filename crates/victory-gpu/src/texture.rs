@@ -50,6 +50,8 @@ pub(crate) struct Staging {
     /// Mips per array slice.
     mips: u32,
     memory: *const u8,
+    /// The host texture's format (`DXGI_FORMAT`), for store recipes.
+    format: u32,
     /// The memory's pages changed since detiled (none: not the runtime's
     /// memory, hashed instead).
     tracked: Option<crate::watch::Tracked>,
@@ -78,6 +80,9 @@ enum Changed<'a> {
     Mapped(*const u8, Option<Vec<(usize, usize)>>),
     /// Committed memory.
     Bytes(&'a [u8]),
+    /// The host's bytes in the footprints' layout, from the store
+    /// (`crate::store`): the memory is still one load's bytes.
+    Stored(Vec<u8>),
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -379,25 +384,37 @@ fn record(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &S
                 (gpu + footprint.Offset, len),
             );
         }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: i as u32,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
-            },
-        };
-        // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        copy_region(list, texture, buffer, i, footprint);
     }
+}
+
+/// Records the copy of subresource `i` from `buffer`, laid out as
+/// `footprint` says, into `texture` (in the copy destination state).
+pub(crate) fn copy_region(
+    list: &HostList,
+    texture: &ID3D12Resource,
+    buffer: &ID3D12Resource,
+    i: usize,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: i as u32,
+        },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: *footprint,
+        },
+    };
+    // SAFETY: an open list; both locations name live resources.
+    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
 }
 
 impl Staging {
@@ -416,6 +433,14 @@ impl Staging {
                         self.detile(read);
                     }
                     Changed::Bytes(tiled) => self.detile(tiled),
+                    Changed::Stored(bytes) => {
+                        let Way::Cpu { data, .. } = self.way else {
+                            return false;
+                        };
+                        // SAFETY: the mapped staging buffer is `self.size`
+                        // long, which the store checked the entry is.
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len().min(self.size as usize)) };
+                    }
                 }
                 true
             })
@@ -436,6 +461,9 @@ impl Staging {
                 let dirty = match &changed {
                     Changed::Mapped(_, dirty) => dirty.as_deref(),
                     Changed::Bytes(_) => None,
+                    Changed::Stored(bytes) => {
+                        return crate::detile::Plan::upload_linear(list, resource, texture, &self.footprints, bytes);
+                    }
                 };
                 plan.record(list, resource, texture, &self.footprints, dirty, |to, ranges| {
                     for &(a, b) in ranges {
@@ -450,6 +478,8 @@ impl Staging {
                             Changed::Bytes(tiled) => unsafe {
                                 std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), to, b - a);
                             },
+                            // Uploaded as it is, above.
+                            Changed::Stored(_) => {}
                         }
                     }
                 })
@@ -481,6 +511,11 @@ impl Staging {
             let changed = t.take(start, start + size);
             if changed.is_empty() && !last.retry {
                 return (0, false);
+            }
+            if let Some(bytes) = self.stored() {
+                let taken = use_it(Changed::Stored(bytes), &mut last.read);
+                last.retry = !taken;
+                return (0, taken);
             }
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
@@ -514,6 +549,38 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         (size, taken)
+    }
+
+    /// The host's bytes from the store (`crate::store`), if the memory is
+    /// still one disk load's bytes and the store has their entry; a recipe
+    /// without one goes to the store's `wanted` list.
+    fn stored(&self) -> Option<Vec<u8>> {
+        crate::store::store()?;
+        let size = self.layout.size as usize;
+        let span = crate::watch::lazy_span(self.memory as usize, size)?;
+        let source = span.load.key()?;
+        // The edges are in memory: what a build from the file must match.
+        let edges = span
+            .edges
+            .iter()
+            .map(|&(a, b)| {
+                let mut held = vec![0u8; b - a];
+                crate::host::copy_mapped(held.as_mut_ptr(), self.memory.wrapping_add(a), b - a, false);
+                (a as u64, b as u64, *blake3::hash(&held).as_bytes())
+            })
+            .collect();
+        let recipe = crate::store::Recipe {
+            source,
+            at: span.start as u64,
+            edges,
+            desc: self.layout.desc,
+            format: self.format,
+            mips: self.mips,
+            total: self.size,
+            footprints: self.footprints.iter().map(crate::store::Footprint::of).collect(),
+            rows: self.rows.clone(),
+        };
+        crate::store::fetch(&recipe)
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
@@ -555,7 +622,7 @@ impl Staging {
 /// D3D12's `GetCopyableFootprints` omits trailing row-pitch padding on the
 /// final row of the final subresource, so `pitch * rows * depth` can exceed
 /// `total - offset`.
-fn subresource_len(offset: u64, pitch: usize, rows: u32, depth: u32, total: u64) -> usize {
+pub(crate) fn subresource_len(offset: u64, pitch: usize, rows: u32, depth: u32, total: u64) -> usize {
     let padded = pitch
         .saturating_mul(rows as usize)
         .saturating_mul(depth as usize);
@@ -664,6 +731,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         layout,
         mips,
         memory,
+        format: d.Format.0 as u32,
         tracked: crate::watch::track(memory as usize, layout_size, true),
         last: Mutex::default(),
     });
