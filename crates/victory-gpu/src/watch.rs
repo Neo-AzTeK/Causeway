@@ -119,6 +119,10 @@ struct Guards {
     /// access, and where in their load each starts. Each is in
     /// `protected` too.
     lazy: BTreeMap<usize, (Arc<crate::lazy::Load>, usize)>,
+    /// Pages filled from their load and written by nothing since, with
+    /// where in it each starts: still that load's bytes (`crate::store`).
+    /// Each stays guarded (read-only), so a write is seen and ends it.
+    filled: BTreeMap<usize, (Arc<crate::lazy::Load>, usize)>,
     /// Tracked pages written this frame and the frame before (diagnostics).
     #[cfg(feature = "diagnostics")]
     written: BTreeSet<usize>,
@@ -135,6 +139,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
     lazy: BTreeMap::new(),
+    filled: BTreeMap::new(),
     #[cfg(feature = "diagnostics")]
     written: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
@@ -304,6 +309,8 @@ fn open(g: &mut Guards, page: usize) -> bool {
     if let Some(entry) = g.lazy.remove(&page) {
         fill(g, page, entry);
     }
+    // Written now: no longer the load's bytes.
+    g.filled.remove(&page);
     if !g.protected.remove(&page) {
         return false;
     }
@@ -356,12 +363,17 @@ fn fill_from(g: &mut Guards, page: usize, (load, at): (Arc<crate::lazy::Load>, u
     if !ok {
         tracing::warn!(page = format_args!("{:#x}", page * PAGE), "a disk load's bytes could not be read again: zeros");
         out.fill(0);
+    } else {
+        g.filled.insert(page, (load.clone(), at));
     }
     let others = g.alias_of.get(&page).cloned().unwrap_or_default();
     for other in others {
         if g.lazy.get(&other).is_some_and(|(l, a)| Arc::ptr_eq(l, &load) && *a == at) {
             g.lazy.remove(&other);
             add(Owner::LazyPages, -(PAGE as i64));
+            if ok {
+                g.filled.insert(other, (load.clone(), at));
+            }
             settle(g, other);
         }
     }
@@ -371,7 +383,7 @@ fn fill_from(g: &mut Guards, page: usize, (load, at): (Arc<crate::lazy::Load>, u
 /// (read-only), others become plain read-write memory.
 fn settle(g: &mut Guards, page: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
-    if g.holders.contains_key(&page) {
+    if g.holders.contains_key(&page) || g.filled.contains_key(&page) {
         set_protection(page, PAGE_READONLY);
     } else {
         g.protected.remove(&page);
@@ -449,6 +461,13 @@ pub fn title_memory_freed(at: usize) {
         g.protected.remove(&page);
         crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
     }
+    let filled: Vec<usize> = g.filled.range(at / PAGE..end.div_ceil(PAGE)).map(|(&p, _)| p).collect();
+    for page in filled {
+        g.filled.remove(&page);
+        if !g.holders.contains_key(&page) {
+            g.protected.remove(&page);
+        }
+    }
 }
 
 /// [`lazy_span`]'s answer.
@@ -472,7 +491,7 @@ pub(crate) fn lazy_span(at: usize, len: usize) -> Option<LazySpan> {
     let mut found: Option<(Arc<crate::lazy::Load>, usize)> = None;
     let mut edges = Vec::new();
     for page in first..last {
-        let Some((load, offset)) = g.lazy.get(&page) else {
+        let Some((load, offset)) = g.lazy.get(&page).or_else(|| g.filled.get(&page)) else {
             if page != first && page != last - 1 {
                 return None;
             }
@@ -531,6 +550,16 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
 /// Fills the pages of `[at, at + len)` disk loads left without bytes: the
 /// GPU is about to read that memory where it lies (copies used in place,
 /// `crate::inplace`).
+/// The GPU writes `[at, at + len)` in place (past the guard): those
+/// pages are no longer their load's bytes (`Guards::filled`).
+pub(crate) fn gpu_writes(at: usize, len: usize) {
+    let mut g = guards();
+    let pages: Vec<usize> = g.filled.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, _)| p).collect();
+    for page in pages {
+        g.filled.remove(&page);
+    }
+}
+
 pub(crate) fn fill_lazy(at: usize, len: usize) {
     if crate::ledger::bytes(crate::ledger::Owner::LazyPages) <= 0 {
         return;
@@ -879,6 +908,10 @@ fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
 /// [`changed`] of `[first, last)` alone. With `save`, before the write
 /// lands: trackers armed for a page they had taken keep its bytes.
 fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
+    let filled: Vec<usize> = g.filled.range(first..last).map(|(&p, _)| p).collect();
+    for page in filled {
+        g.filled.remove(&page);
+    }
     let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
     for &page in &guarded {
         open(g, page);
@@ -1303,6 +1336,27 @@ pub(crate) mod tests {
         assert!(inner.edges.is_empty() && inner.start == 5 * PAGE);
         assert!(lazy_span(p, 4 * PAGE + 1).is_none(), "an inner page in memory");
         assert!(lazy_span(p + PAGE, 4 * PAGE).is_none(), "past the pool's pages, nothing lazy");
+        // A title read fills page 1: still the load's bytes until written.
+        // SAFETY: a committed page of ours without access: the handler
+        // fills it.
+        assert_eq!(unsafe { ((p + PAGE + 9) as *const u8).read_volatile() }, 3);
+        assert!(!guards().lazy.contains_key(&(p / PAGE + 1)));
+        let filled = lazy_span(p + PAGE, 2 * PAGE).expect("a filled page is still the load's");
+        assert!(filled.edges.is_empty() && filled.start == 5 * PAGE);
+        // SAFETY: filled and guarded read-only: the handler opens it.
+        unsafe { ((p + PAGE + 9) as *mut u8).write_volatile(4) };
+        let edge = |at: usize, len: usize| lazy_span(at, len).map(|s| s.edges);
+        assert_eq!(edge(p + PAGE, 2 * PAGE), Some(vec![(0, PAGE)]), "a written page is an edge, taken from memory");
+        assert!(lazy_span(p, 3 * PAGE).is_none(), "an inner written page ends it");
+        assert!(title_memory_lazy(&load, p + PAGE, 5 * PAGE));
+        assert_eq!(edge(p + PAGE, 2 * PAGE), Some(vec![]));
+        // The GPU writing in place ends it too.
+        // SAFETY: as above: the handler fills it.
+        let _ = unsafe { ((p + PAGE + 9) as *const u8).read_volatile() };
+        gpu_writes(p + PAGE, 10);
+        assert_eq!(edge(p + PAGE, 2 * PAGE), Some(vec![(0, PAGE)]));
+        assert!(lazy_span(p, 3 * PAGE).is_none());
+        assert!(title_memory_lazy(&load, p + PAGE, 5 * PAGE));
         // Out of order: page 2 loaded again from elsewhere in the load.
         assert!(title_memory_lazy(&load, p + 2 * PAGE, PAGE));
         assert!(lazy_span(p + PAGE, 2 * PAGE).is_none());

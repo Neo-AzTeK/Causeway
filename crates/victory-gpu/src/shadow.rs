@@ -243,7 +243,8 @@ impl Shadow {
             // The GPU reads it where it lies: pages of this range disk
             // loads left without bytes take them first (the rest of the
             // view, textures read through `host::read`, stays without).
-            crate::watch::fill_lazy(address as usize, len.min(self.left(address)) as usize);
+            let len = len.min(self.left(address)) as usize;
+            crate::watch::fill_lazy(address as usize, len);
             list.keep_in_place(self);
             return;
         }
@@ -357,7 +358,10 @@ impl Shadow {
         if self.in_place.is_some() {
             // A GPU write lands past the guard: the load's bytes go in
             // first, or a later fill would cover what the GPU wrote.
-            crate::watch::fill_lazy(address as usize, len.min(self.left(address)) as usize);
+            let len = len.min(self.left(address)) as usize;
+            crate::watch::fill_lazy(address as usize, len);
+            // Nor are they the load's bytes after (`crate::store`).
+            crate::watch::gpu_writes(address as usize, len);
             list.keep_in_place(self);
             return;
         }
