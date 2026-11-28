@@ -439,6 +439,15 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn gpu_time_is_keyed_by_pipeline() {
+        let key = super::pipeline_key;
+        assert_eq!(key("dispatch 1x1x1 [compute 4ddd] | 4ddd: u16=0x1 [heap 1: null]"), "dispatch [compute 4ddd]");
+        assert_eq!(key("draw 36 [graphics ab12] | ab12: u0=0x2"), "draw [graphics ab12]");
+        assert_eq!(key("indirect kind max at 0xd72"), "indirect kind max at 0xd72");
+    }
+
     #[test]
     fn the_switch_echo_lists_only_ours_sorted_upper_case_and_cut() {
         let vars = [
@@ -796,11 +805,18 @@ static GPU_BY_PIPELINE: Mutex<std::collections::BTreeMap<String, (f64, u32)>> = 
 
 /// What a noted command's time is added under: its words up to the
 /// values it was given (`u0=..`, `[heap ..]`), without its sizes
-/// (`8x8x1`, counts): a dispatch or draw of one pipeline.
+/// (`8x8x1`, counts), and the pipeline's name (`[compute 4ddd..]`, before
+/// the first `|`): a dispatch or draw of one pipeline.
 #[cfg(feature = "diagnostics")]
 fn pipeline_key(text: &str) -> String {
-    let words = text.split_whitespace().take_while(|w| !w.starts_with('[') && !(w.starts_with('u') && w.contains('=')));
-    let words: Vec<&str> = words.filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == 'x' || c == ',')).collect();
+    let head = text.split(" | ").next().unwrap_or(text);
+    let words = head.split_whitespace().take_while(|w| !w.starts_with('[') && !(w.starts_with('u') && w.contains('=')));
+    let mut words: Vec<&str> = words.filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == 'x' || c == ',')).collect();
+    if let Some(a) = head.find('[')
+        && let Some(b) = head[a..].find(']')
+    {
+        words.push(&head[a..=a + b]);
+    }
     words.join(" ")
 }
 

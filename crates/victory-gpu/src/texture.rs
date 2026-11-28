@@ -351,6 +351,9 @@ pub(crate) fn upload_changed(list: &HostList, resource: This, texture: &ID3D12Re
     let Some(staging) = staging(resource, texture) else {
         return false;
     };
+    if crate::switch::kept("a2") && staging.quiet() {
+        return false;
+    }
     if staging.on_gpu() {
         return staging.convert(list, resource, texture);
     }
@@ -462,6 +465,19 @@ impl Staging {
                 true
             })
         })
+    }
+
+    /// Whether [`Staging::take`] would find nothing: tracked memory with no
+    /// page changed since it was taken, and no change left to retry. Asked
+    /// first at every submission for every texture a heap views, without
+    /// the timers and locks of the full path.
+    fn quiet(&self) -> bool {
+        let Some(t) = &self.tracked else {
+            return false;
+        };
+        let start = self.memory as usize;
+        !t.any_changed(start, start + self.layout.size as usize)
+            && !self.last.lock().unwrap_or_else(|e| e.into_inner()).retry
     }
 
     pub(crate) fn on_gpu(&self) -> bool {

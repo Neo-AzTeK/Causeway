@@ -607,9 +607,13 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let watching = crate::watch::Timed::new(crate::copystat::C::BackWatchUs);
         // Our own write below must not save the page for this copy again.
         t.unarm(page / PAGE);
         let saved = t.saved(page / PAGE);
+        #[cfg(feature = "diagnostics")]
+        drop(watching);
         if saved.is_none() && t.changed(page / PAGE) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::MarkedKept, 1);
@@ -618,10 +622,23 @@ impl Shadow {
         let n = to - from;
         // SAFETY: inside the mapping; only the submitting thread writes it.
         let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
-        let mut title = vec![0u8; n];
-        if !crate::host::read_into(from as *const u8, &mut title) {
+        // A page at a time on each pool thread: kept, not allocated per page.
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut title = TITLE.take();
+        title.resize(n, 0);
+        #[cfg(feature = "diagnostics")]
+        let reading = crate::watch::Timed::new(crate::copystat::C::BackReadUs);
+        let read = crate::host::read_into(from as *const u8, &mut title);
+        #[cfg(feature = "diagnostics")]
+        drop(reading);
+        if !read {
+            TITLE.set(title);
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let comparing = crate::watch::Timed::new(crate::copystat::C::BackCompareUs);
         // What title memory is to hold: the copy, or with `saved` the
         // title's bytes with the shaders' put in (the copy takes the same).
         let mut merged = None;
@@ -644,8 +661,12 @@ impl Shadow {
                 changed
             }
         };
+        #[cfg(feature = "diagnostics")]
+        drop(comparing);
         if written {
             let now: &[u8] = merged.as_deref().unwrap_or(&*host);
+            #[cfg(feature = "diagnostics")]
+            let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
             let _writing = crate::watch::gpu_writing(from, n);
             if crate::safecopy::on() {
                 // Only the dwords that differ from what was read: the
@@ -674,6 +695,7 @@ impl Shadow {
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
+        TITLE.set(title);
         if written { n } else { 0 }
     }
 

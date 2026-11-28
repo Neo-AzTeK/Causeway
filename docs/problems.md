@@ -150,6 +150,23 @@ Each item names its problem in the ranked table below.
       snapshots 38, heaps synced 30-45 (slots made ~20, checked ~10),
       heap texture uploads 18-36 (1198 textures checked per submission),
       heap step 25, last batch 17-40, refresh batches ~50.
+      Tried next, A/B on one build (smoke-cutsoff1 against smoke-cutsA4,
+      within noise): heap textures with nothing changed skipped before their
+      lookups (kept, `VICTORY_OFF=a2`); copy-back's page buffer kept per
+      thread (kept). Dropped: heaps' ranges added once per batch (not
+      exactly the old path where a later range of the same copy replaced the
+      current one; the two runs with it crashed, +0x4da6315 int3 new and
+      +0x27c195d read -1), copy lookups cached per thread (87% hits, no
+      gain: ~230k lookups a frame at ~0.5 µs, mostly on title threads, not
+      the lock), snapshots before GPU writes (only ~8 ms of the 38 ms step;
+      the rest is the refresh flush the step runs first). GPU, timed per
+      command (smoke-gputime2): 420 of 504 ms in dispatches, our texture
+      uploads ~10 ms, so the GPU cost is shaders; one 1x1x1 dispatch took
+      120 ms reading a null heap slot. Preparing while the GPU runs without
+      more memory gains at most the title's own time between submissions,
+      ~37 ms a frame; the rest needs two versions of the busiest copies.
+      A run ending itself ("did not finish suspending in time") shows in
+      5 runs since smoke-noparts1, with and without these changes.
       Its docs and history name the
       title: never copy them.
       xcl-dev/xcl (GPL-2.0-only, ideas only), 1729 commits since the last
