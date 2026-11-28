@@ -52,8 +52,8 @@ pub fn counts() -> (u64, u64) {
 /// What a translation depends on besides its container: the translator
 /// (`victory_shader::SOURCE_HASH`: its sources, manifest, the lock file and
 /// the compiler), the entry's encoding (this file's text) and the
-/// translation settings (the loop limit and read marks, which a
-/// diagnostics build can change at run time).
+/// translation settings (the loop limit, read marks and the plain
+/// sub-dword store probe, which a diagnostics build can change at run time).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -64,19 +64,20 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, read_marks())
+        key(victory_shader::SOURCE_HASH, ENCODING, limit, [read_marks(), victory_shader::emit::plain_substores()])
     })
 }
 
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
-fn key(translator: &str, encoding: &[u8], limit: u32, reads: bool) -> [u8; 32] {
+/// `switches`: read marks, the plain sub-dword store probe.
+fn key(translator: &str, encoding: &[u8], limit: u32, switches: [bool; 2]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
     h.update(blake3::hash(encoding).as_bytes());
     h.update(&limit.to_le_bytes());
-    h.update(&[u8::from(reads)]);
+    h.update(&switches.map(u8::from));
     *h.finalize().as_bytes()
 }
 
@@ -573,19 +574,21 @@ mod tests {
     /// written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let k = key("0123456789abcdef", b"encoding", 1 << 20, true);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, true));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, false));
+        let on = [true, false];
+        let k = key("0123456789abcdef", b"encoding", 1 << 20, on);
+        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, on));
+        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, on));
+        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, on));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, on));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [false, false]));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [true, true]));
         assert_eq!(
             *build(),
             key(
                 victory_shader::SOURCE_HASH,
                 ENCODING,
                 victory_shader::emit::loop_limit(),
-                read_marks()
+                [read_marks(), victory_shader::emit::plain_substores()]
             )
         );
         // The encoding part is this file as built.
