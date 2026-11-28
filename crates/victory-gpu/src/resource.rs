@@ -943,6 +943,41 @@ fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable
     }
 }
 
+/// Makes `textures` resident now, those raised since the last submission
+/// from not resident ([`HostTexture::raise`]): for a heap slot about to be
+/// written with a view of one while the GPU may run a submission that reads
+/// that slot (`descriptor::host`'s texture queue). The next submission
+/// leaves them out of what it makes resident, and still sets their
+/// priorities.
+#[cfg(windows)]
+pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    if textures.is_empty() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let keys: std::collections::HashSet<usize> =
+        textures.iter().filter_map(|t| t.texture.cast::<ID3D12Pageable>().ok()).map(|p| p.as_raw() as usize).collect();
+    let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut make: Vec<Option<ID3D12Pageable>> = Vec::new();
+    for r in raised.iter_mut().filter(|r| r.1 == NOT_RESIDENT && keys.contains(&(r.0.as_raw() as usize))) {
+        make.push(Some(r.0.clone()));
+        r.1 = LOW;
+    }
+    if make.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: live resources (`textures` holds them).
+    if let Err(e) = unsafe { host.device.MakeResident(&make) } {
+        tracing::warn!(error = %e, count = make.len(), "host textures not made resident");
+    }
+    RESIDENT_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Makes `raised` textures resident and sets their priorities, emptying it.
 #[cfg(windows)]
 fn apply(

@@ -211,8 +211,11 @@ mod read_kinds {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
 
-    /// (dimension, format, width, height, depth and levels) -> slots made.
-    static MADE: Mutex<BTreeMap<(u32, u32, u64, u32, u32), u32>> = Mutex::new(BTreeMap::new());
+    /// Dimension, format, width, height, depth and levels.
+    type Kind = (u32, u32, u64, u32, u32);
+
+    /// Slots made, by kind.
+    static MADE: Mutex<BTreeMap<Kind, u32>> = Mutex::new(BTreeMap::new());
 
     pub(super) fn allowed(dimension: u32) -> bool {
         static DIMS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
@@ -1263,24 +1266,47 @@ impl HostHeap {
         if crate::shader_cache::read_marks() && !picked.is_empty() && !crate::vram::room() {
             self.give_back_unread(frame);
         }
+        // Read slots come first, up to their own line: a shader reads them
+        // null until made, and they are few (`crate::vram::has_room_for_read`).
+        // The rest stop at the common line, which leaves lowering alone.
+        // Usage changes only once made textures are resident, so the line
+        // is asked once a frame for read slots and once for the rest.
+        let (read_room, other_room) = (crate::vram::room_for_read(), crate::vram::room());
+        let picked: Vec<(u32, u64, bool)> = picked
+            .into_iter()
+            .take_while(|&(_, _, read)| if read { read_room } else { other_room })
+            .collect();
+        #[cfg(feature = "diagnostics")]
+        let picked: Vec<(u32, u64, bool)> = picked
+            .into_iter()
+            .filter(|&(_, handle, read)| match super::view(handle) {
+                // Left waiting: a slot of a kind the switch leaves out.
+                Some(View::Placed(_, resource, _)) if read => read_kinds::allowed(resource[0]),
+                _ => true,
+            })
+            .collect();
+        // Their textures resident before their slots are written: the heap
+        // is the one the GPU runs from, and the submission running now may
+        // read these very slots (they are read slots because shaders read
+        // them each frame). A host texture is made not resident and made
+        // resident only before the next submission (`crate::resource`): a
+        // shader of the running one reading it there hung the GPU.
+        let textures: Vec<_> = picked
+            .iter()
+            .filter_map(|&(_, handle, _)| {
+                let view = super::view(handle)?;
+                let View::Shader(texture, _) = placed_texture(&view)? else { return None };
+                crate::resource::host_copy(texture as crate::object::This)
+            })
+            .collect();
+        crate::resource::make_resident_now(&textures);
         let mut served = 0;
         for (index, handle, read) in picked {
             #[cfg(not(feature = "diagnostics"))]
             let _ = read;
-            // Read slots come first, up to their own line: a shader reads
-            // them null until made, and they are few (`crate::vram::has_room_for_read`).
-            // The rest stop at the common line, which leaves lowering alone.
-            let room = if read { crate::vram::room_for_read() } else { crate::vram::room() };
-            if !room {
-                break;
-            }
             #[cfg(feature = "diagnostics")]
             if read {
                 if let Some(View::Placed(_, resource, _)) = super::view(handle) {
-                    // Left waiting: a slot of a kind the switch leaves out.
-                    if !read_kinds::allowed(resource[0]) {
-                        continue;
-                    }
                     read_kinds::note(&resource);
                 }
                 READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
