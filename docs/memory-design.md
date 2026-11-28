@@ -89,7 +89,7 @@ kept backed (a share of frames, not a fixed time).
 
 Shaders pick most textures by index at run time, so the CPU cannot know
 beforehand which a draw reads. Shaders mark what they read (read marks,
-built, today opt-in: `VICTORY_READ_MARKS=1`; they must get cheaper, such as
+on by default, `VICTORY_READ_MARKS=0` turns them off; they must get cheaper, such as
 one mark per draw and slot, not per pixel). A slot read empty is made for
 the next frame from its source; a texture no shader read for a while is
 evicted and its slot made empty again. Over budget, textures go to system

@@ -8,7 +8,8 @@
 //! lowest residency priority (over the budget, the memory manager moves
 //! them out first; they stay resident, as heap-indexing shaders may reach
 //! them), longer-idle first, until usage is back to [`TARGET_PCT`] (see
-//! [`counted`]); the closer to the budget, the
+//! [`counted`]); lowered ones no heap slot holds are evicted once idle for
+//! [`EVICT_IDLE_MS`] (`resource::lower_idle`); the closer to the budget, the
 //! shorter the idle time that qualifies. No size is fixed: every figure is a
 //! share of the budget. [`resolve`] picks the (budget, usage) pair: the
 //! query's, or when it fails the `MemoryPlan` budget (`caps::memory_plan`: the
@@ -29,6 +30,11 @@ pub(crate) const START_PCT: u64 = 75;
 pub(crate) const TARGET_PCT: u64 = 70;
 /// Usage from which idle time stops mattering much ([`IDLE_HIGH_MS`]).
 pub(crate) const HIGH_PCT: u64 = 85;
+/// Share of the budget that what is resident, less textures lowering took
+/// down, stays under while textures shaders were seen reading are made
+/// ([`has_room_for_read`]): past [`START_PCT`], where lowering starts.
+pub(crate) const READ_PCT: u64 = 90;
+const _: () = assert!(START_PCT < HIGH_PCT && HIGH_PCT < READ_PCT && READ_PCT < 100);
 /// Usage from which only textures touched this very submission stay.
 pub(crate) const CRITICAL_PCT: u64 = 95;
 /// Idle time that qualifies a texture below [`HIGH_PCT`].
@@ -38,6 +44,10 @@ pub(crate) const IDLE_HIGH_MS: u64 = 250;
 /// Idle time from [`CRITICAL_PCT`] on (a texture a list touched in the last
 /// 50 ms stays: it may be in the list about to run).
 pub(crate) const IDLE_CRITICAL_MS: u64 = 50;
+/// Idle time from which a lowered texture no heap slot holds is evicted
+/// (`resource::lower_idle`): longer than a world frame takes (seconds on
+/// slow hosts), so that a texture each frame uses stays.
+pub(crate) const EVICT_IDLE_MS: u64 = 10_000;
 /// Time between samples of the budget.
 pub(crate) const SAMPLE_MS: u64 = 250;
 /// Time between log lines of budget and usage.
@@ -101,6 +111,30 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
     percent(budget, usage) < START_PCT
 }
 
+/// Whether a texture shaders were seen reading (read marks) may be made:
+/// at `usage` bytes of a `budget`, `own` of them host textures resident,
+/// `lowered` of those lowering took down from the normal priority with
+/// nothing asking for them since (`crate::resource`: list-only textures no
+/// list reached for a while). What is resident less the lowered bytes stays
+/// under [`READ_PCT`] of the budget: textures views hold, read ones
+/// included, and those lists use now fit in that share, and only lowered
+/// ones, evicted once idle long enough (`crate::resource`), may take usage
+/// past the budget, by no more than they take, while a read slot left null
+/// is a wrong frame. A line on `usage` alone, or on the budget, would let
+/// lowered textures hold read slots null (the memory manager trims the
+/// budget mid-run). Lowered bytes moved out already are not in a queried
+/// `usage`, so it is never counted below the host textures resident less
+/// the lowered ones: every texture made here counts, and the line closes.
+/// Read slots may go past [`START_PCT`]: they are few against the unread
+/// ones, which wait for [`has_room`].
+// shortcut: lowered bytes moved out (the memory manager does so past the
+// budget) and not used since still count as lowered, so the adapter's other
+// memory may then take the non-lowered share past the line by that much.
+pub(crate) fn has_room_for_read(budget: u64, usage: u64, own: u64, lowered: u64) -> bool {
+    let held = usage.saturating_sub(lowered).max(own.saturating_sub(lowered));
+    percent(budget, held) < READ_PCT
+}
+
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
 /// `decision.idle_ms`, longest idle first, until `decision.free` bytes are
 /// freed (the one that crosses the line included). Keys, in that order.
@@ -123,7 +157,7 @@ pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) ->
 }
 
 #[cfg(windows)]
-pub(crate) use host::{init, room, tick};
+pub(crate) use host::{init, room, room_for_read, tick};
 
 #[cfg(windows)]
 mod host {
@@ -176,11 +210,24 @@ mod host {
         has_room(budget, usage)
     }
 
+    /// [`has_room_for_read`] now, from the same figures as [`room`] and the
+    /// host textures lowered.
+    pub(crate) fn room_for_read() -> bool {
+        let Some(monitor) = MONITOR.get() else {
+            return true;
+        };
+        let asked = monitor.adapter.as_ref().and_then(query);
+        let own = crate::resource::resident_bytes();
+        let (budget, usage) = resolve(asked, monitor.plan, own);
+        has_room_for_read(budget, usage, own, crate::resource::lowered_bytes())
+    }
+
     /// At most every [`SAMPLE_MS`]: samples budget and usage, logs them at
     /// most every [`LOG_MS`], and returns what to lower given `own` bytes
     /// of host textures resident, `lowest` of them at the lowest priority
-    /// already ([`counted`]). `None` between samples.
-    pub(crate) fn tick(own: u64, lowest: u64) -> Option<Decision> {
+    /// already ([`counted`]), `lowered` of those by lowering (logged).
+    /// `None` between samples.
+    pub(crate) fn tick(own: u64, lowest: u64, lowered: u64) -> Option<Decision> {
         let monitor = MONITOR.get()?;
         let now = Instant::now();
         let mut state = monitor.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,12 +250,13 @@ mod host {
                     .map_or(0, |()| info.CurrentUsage)
             });
             tracing::info!(
-                "video memory: {:.0} MB used of a {:.0} MB budget ({}), host textures resident {:.0} MB ({:.0} MB at the lowest priority), lowering {:.0} MB; system memory the GPU uses {:.0} MB",
+                "video memory: {:.0} MB used of a {:.0} MB budget ({}), host textures resident {:.0} MB ({:.0} MB at the lowest priority, {:.0} MB of them lowered), lowering {:.0} MB; system memory the GPU uses {:.0} MB",
                 usage as f64 / 1e6,
                 budget as f64 / 1e6,
                 if asked.is_some() { "DXGI" } else { "query failed: caps plan" },
                 own as f64 / 1e6,
                 lowest as f64 / 1e6,
+                lowered as f64 / 1e6,
                 decision.free as f64 / 1e6,
                 system as f64 / 1e6,
             );
@@ -233,6 +281,43 @@ mod tests {
         ("8 GB", 8 * GB * 9 / 10 / 100 * 100),
         ("24 GB", 24 * GB * 9 / 10 / 100 * 100),
     ];
+
+    #[test]
+    fn read_textures_may_be_made_past_the_start_line_until_their_own() {
+        for (name, budget) in MATRIX {
+            let at = |pct: u64| budget / 100 * pct;
+            assert!(!has_room(budget, at(START_PCT)), "{name}");
+            assert!(has_room_for_read(budget, at(START_PCT), at(START_PCT), 0), "{name}");
+            assert!(has_room_for_read(budget, at(READ_PCT - 1), at(50), 0), "{name}");
+            assert!(!has_room_for_read(budget, at(READ_PCT), at(50), 0), "{name}");
+        }
+        assert!(!has_room_for_read(0, 0, 0, 0), "a zero budget is full");
+    }
+
+    #[test]
+    fn lowered_textures_do_not_hold_back_read_ones_but_made_ones_count() {
+        for (name, budget) in MATRIX {
+            let at = |pct: u64| budget / 100 * pct;
+            // A third of what is resident lowered: room past the line on usage.
+            assert!(has_room_for_read(budget, at(READ_PCT), at(80), at(30)), "{name}");
+            assert!(!has_room_for_read(budget, at(95), at(90), 0), "{name}: nothing lowered");
+            assert!(has_room_for_read(budget, at(105), at(90), at(20)), "{name}: past the budget by less than the lowered");
+            assert!(!has_room_for_read(budget, at(115), at(90), at(20)), "{name}: by more");
+            // Read textures made count (they are not lowered): the line closes.
+            let mut usage = at(80);
+            let mut own = at(70);
+            let lowered = at(20);
+            while has_room_for_read(budget, usage, own, lowered) {
+                usage += at(1);
+                own += at(1);
+                assert!(usage < at(200), "{name}: the line never closed");
+            }
+            assert!(usage - lowered >= at(READ_PCT), "{name}");
+            // Lowered bytes moved out (not in the queried usage) do not open
+            // it: what is resident is counted from the host's own textures.
+            assert!(!has_room_for_read(budget, at(60), at(100), at(10)), "{name}: moved out");
+        }
+    }
 
     #[test]
     fn nothing_is_lowered_below_the_start_line() {

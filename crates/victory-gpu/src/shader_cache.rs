@@ -81,17 +81,19 @@ fn key(translator: &str, encoding: &[u8], limit: u32, reads: bool) -> [u8; 32] {
 }
 
 /// Whether translations mark the heap slots shaders read by index
-/// (`descriptor::host::note_reads`): only with `VICTORY_READ_MARKS=1` in a
-/// diagnostics build. They cost GPU work on every heap read, and the
-/// texture queue cannot make most read slots within the memory budget.
+/// (`descriptor::host::note_reads`): on unless `VICTORY_READ_MARKS=0`.
+/// Without them the texture queue cannot tell the few slots shaders read
+/// from the many they never do, and memory runs out before it reaches
+/// them (problem placed-texture-slots). They cost GPU work on every heap
+/// read (a load, an atomic where the bit is clear).
 pub(crate) fn read_marks() -> bool {
     static READS: OnceLock<bool> = OnceLock::new();
     *READS.get_or_init(|| {
-        let on = cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_READ_MARKS").is_some_and(|v| v == "1");
-        if on {
-            tracing::warn!("VICTORY_READ_MARKS: shaders mark the heap slots they read");
+        let off = std::env::var_os("VICTORY_READ_MARKS").is_some_and(|v| v == "0");
+        if off {
+            tracing::warn!("VICTORY_READ_MARKS=0: shaders do not mark the heap slots they read");
         }
-        on
+        !off
     })
 }
 

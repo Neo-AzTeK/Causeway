@@ -55,6 +55,9 @@ pub(crate) struct Shadow {
     in_place: Option<ID3D12Heap>,
     /// Whether that heap pins the title's view (`crate::inplace::Opened::pins`).
     pins: bool,
+    /// Where the in-place buffer lies in its section
+    /// (`crate::inplace::Opened::place`).
+    place: Option<(usize, u64)>,
     /// An in-place copy the runtime let go before remapping its memory
     /// ([`let_go`]): its buffer shows the section's old pages, no longer
     /// what the title addresses show.
@@ -229,9 +232,17 @@ impl Shadow {
         if !crate::host::read_into(from as *const u8, &mut title) || title == host {
             return 0;
         }
+        // Title memory is the copy's bytes from before only where the copy
+        // tracks the whole page (the check above).
+        #[cfg(feature = "diagnostics")]
+        if self.tracked.is_some() && from == page && to == page + PAGE {
+            crate::trail::gpu_wrote_empty_bounds(from, host, &title, (self.start, self.len));
+        }
         {
             let _writing = crate::watch::gpu_writing(from, n);
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
+            #[cfg(feature = "diagnostics")]
+            crate::trail::wrote(from, n, "written back (memory page table)", Some((self.start, self.len)));
         }
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
@@ -245,10 +256,13 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.in_place.is_some() {
             // The GPU reads it where it lies: pages of this range disk
-            // loads left without bytes take them first (the rest of the
-            // view, textures read through `host::read`, stays without).
+            // loads left without bytes take them first, and again at
+            // submission (`Host::execute`) for loads since. Other pages of
+            // the copy stay without until a submission reaches them
+            // ([`Shadow::update`]: heap-indexed views, the page table, which
+            // names every copy whole).
             crate::watch::fill_lazy(address as usize, len.min(self.left(address)) as usize);
-            list.keep_in_place(self);
+            list.keep_in_place(self, address, len);
             return;
         }
         let len = len.min(self.start + self.len - address);
@@ -285,6 +299,7 @@ impl Shadow {
             block,
             in_place: None,
             pins: false,
+            place: None,
             let_go: Default::default(),
             home,
         });
@@ -311,9 +326,18 @@ impl Shadow {
             block: None,
             in_place: Some(o.heap),
             pins: o.pins,
+            place: o.place,
             let_go: Default::default(),
             home: None,
         })
+    }
+
+    /// An in-place buffer placed in a section: the title addresses it
+    /// showed when placed (start, bytes) and where it lies (section,
+    /// offset).
+    pub(crate) fn placed_run(&self) -> Option<(u64, u64, usize, u64)> {
+        let (section, offset) = self.place?;
+        Some((self.start, self.len, section, offset))
     }
 
     /// Whether the runtime let it go before remapping its memory
@@ -371,7 +395,7 @@ impl Shadow {
             // A GPU write lands past the guard: the load's bytes go in
             // first, or a later fill would cover what the GPU wrote.
             crate::watch::fill_lazy(address as usize, len.min(self.left(address)) as usize);
-            list.keep_in_place(self);
+            list.keep_in_place_write(self, address, len);
             return;
         }
         let len = len.min(self.left(address));
@@ -463,6 +487,8 @@ impl Shadow {
             // (views, textures) take the range again. What it computed
             // from memory with no copy (`back` false) stays there too.
             drop(crate::watch::gpu_writing(address, len));
+            #[cfg(feature = "diagnostics")]
+            crate::trail::wrote(address, len, "written by the GPU in place", Some((self.start, self.len)));
             return 0;
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,6 +542,8 @@ impl Shadow {
                     add(C::BackDiffBytes, n as u64);
                 }
                 if readable {
+                    #[cfg(feature = "diagnostics")]
+                    crate::trail::gpu_wrote_empty_bounds(start + at, host, old, (self.start, self.len));
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
                     #[cfg(feature = "diagnostics")]
@@ -527,6 +555,8 @@ impl Shadow {
                         #[cfg(feature = "diagnostics")]
                         let t3 = std::time::Instant::now();
                         let _writing = crate::watch::gpu_writing(start + at, n);
+                        #[cfg(feature = "diagnostics")]
+                        crate::trail::wrote(start + at, n, "written back", Some((self.start, self.len)));
                         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                         #[cfg(feature = "diagnostics")]
                         crate::copystat::add(crate::copystat::C::BackWriteUs, t3.elapsed().as_micros() as u64);
@@ -610,6 +640,11 @@ impl Shadow {
         if !crate::host::read_into(from as *const u8, &mut title) {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            let before = saved.as_ref().map_or(&title[..], |b| &b[from - page..to - page]);
+            crate::trail::gpu_wrote_empty_bounds(from, host, before, (self.start, self.len));
+        }
         let written = match &saved {
             // The title's bytes are the copy's from before: what differs is
             // the shaders'.
@@ -631,6 +666,8 @@ impl Shadow {
             let _writing = crate::watch::gpu_writing(from, n);
             crate::host::write_mapped(from as *mut u8, bytes, n);
             #[cfg(feature = "diagnostics")]
+            crate::trail::wrote(from, n, "written back (marked page)", Some((self.start, self.len)));
+            #[cfg(feature = "diagnostics")]
             note_write_back(self, from as u64);
         }
         // Equal to title memory now: taken, unless it holds the page in part.
@@ -642,25 +679,37 @@ impl Shadow {
 
     /// Whether [`Shadow::update`] of `[address, address + len)` has anything
     /// to copy: a page there changed since it was taken, or the memory is not
-    /// tracked (copied whole each time).
+    /// tracked (copied whole each time). Used in place: a page there that a
+    /// disk load left without bytes (the GPU would read what the page held).
     pub(crate) fn stale(&self, address: usize, len: usize) -> bool {
-        if self.in_place.is_some() {
-            return false;
-        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
+        if self.in_place.is_some() {
+            return from < to && crate::watch::lazy_within(from, to - from);
+        }
         from < to && self.tracked.as_ref().is_none_or(|t| t.any_changed(from, to))
     }
 
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    ///
+    /// Used in place, nothing is copied: the pages there that disk loads
+    /// left without bytes take them, as a host copy's update reads them
+    /// from their loads (`host::read`). The GPU reads such a page through
+    /// the section without faulting, so it would see what the page held
+    /// before the load, and a later fill would cover what it wrote. The
+    /// ranges heap-indexed views and the page table reach come this way
+    /// only, at submission.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        if self.in_place.is_some() {
-            return 0;
-        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
+        if self.in_place.is_some() {
+            if from < to {
+                crate::watch::fill_lazy(from, to - from);
+            }
+            return 0;
+        }
         if from >= to {
             return 0;
         }
@@ -1056,6 +1105,8 @@ fn in_place(at: u64, n: u64) -> Option<Arc<Shadow>> {
         return Some(s.clone());
     }
     let shadow = Shadow::opened(crate::inplace::open(at, n)?);
+    #[cfg(feature = "diagnostics")]
+    crate::inplace::history::placed(&shadow);
     tracing::info!(
         start = format_args!("{:#x}", shadow.start),
         len = shadow.len,
@@ -1079,11 +1130,16 @@ pub(crate) fn let_go_count() -> u64 {
 /// copies over it go: what those addresses show changes. A heap opened from
 /// the view's address also pins its pages (Windows refuses the unmap while
 /// one lives); one opened from its section does not. Buffers there are
-/// opened or copied again on their next use.
+/// opened or copied again on their next use. The section views there are
+/// forgotten under the same lock as the copies go ([`in_place`] opens under
+/// it): a buffer first used meanwhile on another thread found the view
+/// still known and was placed on the page the address stops showing, in a
+/// copy no later call let go.
 pub(crate) fn let_go(at: u64, len: u64) {
     let end = at.saturating_add(len);
     let gone: Vec<Arc<Shadow>> = {
         let mut map = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        crate::inplace::forget(at, len);
         let hit: Vec<u64> = map.range(..end).filter(|(_, s)| s.start + s.len > at).map(|(&k, _)| k).collect();
         hit.iter().filter_map(|k| map.remove(k)).collect()
     };
@@ -1100,9 +1156,11 @@ pub(crate) fn let_go(at: u64, len: u64) {
     // are made again from their records before the next submission
     // (`descriptor::sync_heaps`), as the console's GPU reads a view's
     // address through the page tables when it runs.
-    // shortcut: lists recorded before the remap keep the copy (their root
-    // views and the in-place copies they hold): one submitted after it
-    // reads and writes the old pages.
+    // Lists recorded before the remap keep the copy (their root views and
+    // the in-place copies they hold name its buffer): when one is submitted,
+    // the old section pages it reaches lend it what the addresses show then
+    // (`crate::inplace::lend`). A copy opened by address is not lent: it
+    // pins the view (the warning below).
     for shadow in &gone {
         shadow.let_go.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -1175,6 +1233,40 @@ const WINDOW: u64 = 4 << 20;
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+
+/// Diagnostics, for the crash report: the copies that hold title address
+/// `at` now (title buffers', loose memory's, in-place ones): whether the
+/// GPU could have written there. None where no copy holds it, or another
+/// thread holds the copies (a crash on several threads at once).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holding(at: u64) -> Option<String> {
+    let describe = |s: &Shadow| {
+        let kind = match (&s.in_place, s.place) {
+            (None, _) => "host copy",
+            (Some(_), Some(_)) => "in place on its section",
+            (Some(_), None) => "in place by address",
+        };
+        let gone = if s.is_let_go() { ", let go" } else { "" };
+        format!("{kind} of {:#x}+{:#x}{gone}", s.start, s.len)
+    };
+    let holds = |s: &Shadow| s.start <= at && at < s.start + s.len;
+    let mut out = Vec::new();
+    if let Ok(map) = BUFFERS.try_lock() {
+        for ((start, _), e) in map.range(..=(at, usize::MAX)).rev().take(64) {
+            if at < e.end {
+                let copy = e.shadow.as_deref().map_or("no copy".to_string(), describe);
+                out.push(format!("buffer {start:#x}..{:#x}: {copy}", e.end));
+            }
+        }
+    }
+    if let Ok(map) = OPEN.try_lock() {
+        out.extend(map.values().filter(|s| holds(s)).map(|s| describe(s)));
+    }
+    if let Ok(map) = LOOSE.try_lock() {
+        out.extend(map.values().filter(|s| holds(s)).map(|s| describe(s)));
+    }
+    (!out.is_empty()).then(|| format!("held by: {}", out.join("; ")))
+}
 
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let start = address & !(WINDOW - 1);
@@ -1921,6 +2013,37 @@ pub(crate) mod tests {
         let left: u32 = (base / 32..=(base + 1) / 32).map(|w| unsafe { *bits.add(w) }).fold(0, |a, w| a | w);
         assert_eq!(left, 0, "bits cleared");
         assert_eq!(copy.copy_back(p, len), 0, "nothing kept to compare");
+        unregister(p, p as u64);
+    }
+
+    /// A page a copy's shaders marked goes back even when another list of
+    /// the submission declares an in-place write over it: the declared
+    /// ranges reach whole copies, and the copy-back would read the page as
+    /// the title's write if they were marked first.
+    #[test]
+    fn a_marked_page_goes_back_beside_an_in_place_write_declared_over_it() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        let (Some(copy), Some(b)) = (find(p as u64, PAGE as u64), bitmap()) else {
+            unregister(p, p as u64);
+            return;
+        };
+        let base = copy.marks.expect("tracked memory gets mark bits") as usize;
+        copy.update(p, PAGE);
+        copy.writing(p, PAGE, true);
+        copy.write_host((p + 10) as u64, &[0xaa]);
+        // SAFETY: a dword of the mapped bitmap.
+        unsafe { *(b.data as *mut u32).add(base / 32) |= 1 << (base % 32) };
+        let list = host.new_list().unwrap();
+        list.declare_in_place_write(p as u64, PAGE as u64);
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: a byte of our pool.
+        assert_eq!(unsafe { ((p + 10) as *const u8).read_volatile() }, 0xaa, "the shader's byte went back");
         unregister(p, p as u64);
     }
 

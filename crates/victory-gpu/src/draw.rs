@@ -607,6 +607,8 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
             return false;
         }
@@ -1083,6 +1085,8 @@ impl State {
             user_data: 0,
             slot: 0,
         };
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| "unordered access clear".to_string());
         readable(list, &written, &view, false);
         self.bind_heaps(list, false);
         list.keep(&resource);
@@ -1124,6 +1128,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| self.writer_text(&format!("dispatch {x}x{y}x{z}")));
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1143,6 +1149,17 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Diagnostics: `kind` and the bound pipeline's shader hashes, the
+    /// writer [`HostList::note_writer`] names. Unlike [`State::op_text`] it
+    /// looks up no copies: it runs before `bind`, which may still refuse.
+    #[cfg(feature = "diagnostics")]
+    fn writer_text(&self, kind: &str) -> String {
+        let hashes = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map(|p| p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        format!("{kind} [{hashes}]")
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -1329,6 +1346,8 @@ impl State {
         // Something of ours may have bound its own compute pipeline.
         (self.host_pipeline, self.host_roots[1]) = (0, 0);
         self.mesh_pass = true;
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| self.writer_text("mesh pass"));
         let bound = self.bind(list, &e.compute, true);
         self.mesh_pass = false;
         #[cfg(feature = "diagnostics")]
@@ -1450,6 +1469,25 @@ impl State {
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 self.table_entry(list, u, compute);
+            }
+        }
+        // A table read in the heap: its range up to the last entry named,
+        // the entries between too (a shader may index a descriptor array),
+        // counts as a table's, so that give-back leaves those slots
+        // (`descriptor::host`; read marks see only reads by index).
+        let mut in_heap: Vec<u8> = used.iter().filter(tables).map(|u| u.slot).filter(|s| !fresh.contains(s)).collect();
+        in_heap.sort_unstable();
+        in_heap.dedup();
+        for slot in in_heap {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let n = used.iter().filter(tables).filter(|u| u.slot == slot).map(|u| u.table_offset_dwords / 8 + 1).max().unwrap_or(1);
+            let Some(heap) = self.heap_of(table) else {
+                continue;
+            };
+            if let (Some(host), Some(base)) = (heap.host(), heap.index(table)) {
+                host.read_through_table(base, n);
             }
         }
         let mut made = Vec::new();
@@ -2143,7 +2181,11 @@ impl State {
             }
             MESH => self.prepare_for(list, false, true),
             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
-                Some(p) if p.compute => self.bind(list, p, true),
+                Some(p) if p.compute => {
+                    #[cfg(feature = "diagnostics")]
+                    list.note_writer(|| self.writer_text("indirect dispatch"));
+                    self.bind(list, p, true)
+                }
                 _ => {
                     not_run("another kind of pipeline");
                     false
