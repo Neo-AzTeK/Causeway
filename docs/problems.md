@@ -42,7 +42,8 @@ Each item names its problem in the ranked table below.
       log, none crashed); the reviewer has not seen the last diff.
       Back on main, 2026-11-28: 2 crashes in 4 world runs, at +0x10823c
       (read -1, smoke-timeD) and +0x108557 (read 0x8, nothing mapped,
-      smoke-kernelcopy1, with the kernel copy)
+      smoke-kernelcopy1, with the kernel copy); then +0x32672e2 (read -1,
+      smoke-refreshA1, refreshes on the pool): 3 in 6
 - [ ] Every run with in-place sections left about the size of the title's
       sections (7.5 GB) charged to system commit after the process exited,
       held by no process until a restart (`inplace-commit-leak`): over a
@@ -139,6 +140,16 @@ Each item names its problem in the ranked table below.
       lines with both copies (faults, not the copy). Next from `2aa8134`:
       a range's partly covered end pages copied at every refresh, and
       runs of nothing changed skipped before the guard lock.
+      Done since (d7418bf, c83d1cf): one guard take per flush, end pages
+      whole, refreshes and copy-back on `crate::pool`, copy-back puts only
+      changed dwords. Refresh batches ~45 ms a frame, watches ~14-28 ms
+      (was ~50), guard wait 1-4 ms (was ~36). The pool gives nothing
+      measurable (smoke-nopool1, `VICTORY_POOL_THREADS=0`: preparing 269
+      against 279 ms); its summed thread time is 5-10x the serial time.
+      Preparing is now spread (world, pool off, ms a frame): GPU-write
+      snapshots 38, heaps synced 30-45 (slots made ~20, checked ~10),
+      heap texture uploads 18-36 (1198 textures checked per submission),
+      heap step 25, last batch 17-40, refresh batches ~50.
       Its docs and history name the
       title: never copy them.
       xcl-dev/xcl (GPL-2.0-only, ideas only), 1729 commits since the last
