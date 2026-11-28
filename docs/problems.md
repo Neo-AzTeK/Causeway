@@ -195,8 +195,10 @@ Each item names its problem in the ranked table below.
       pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
       submissions left running, off by default; judge by dumps and frame
-      medians, fence reads and waits on the copies line). Phases 4 and 5
-      (fewer flushed bytes, textures off the submission path) not started.
+      medians, fence reads and waits on the copies line); one with
+      `VICTORY_COUNT_CHANGED=1` for the bytes refreshes really change. Phases
+      4 and 5 (fewer flushed bytes, textures off the submission path) wait
+      for those counts.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,

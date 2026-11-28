@@ -175,6 +175,22 @@ pub(crate) enum C {
     /// submissions (`mem_opti.md` phase 3).
     FenceReads,
     FenceWaits,
+    /// With `VICTORY_COUNT_CHANGED=1`: bytes refreshes copied and compared
+    /// with what the copy held, and the bytes of the 64-byte chunks, 4 KiB
+    /// and 64 KiB pages among them that differ: how much finer tracking or
+    /// a changed-bytes upload would leave to move.
+    ChangedCompared,
+    Changed64B,
+    Changed4K,
+    Changed64K,
+    /// The heaps step: heaps whose slots were walked again for the ranges
+    /// they reach (a view changed), the time that took, then the ranges
+    /// added to the batch and their bytes (the rest of the step is the
+    /// batch it flushes).
+    HeapWalks,
+    HeapWalkUs,
+    HeapRanges,
+    HeapRangeBytes,
 }
 const COUNTERS: usize = 112;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -245,6 +261,38 @@ pub(crate) fn mode() -> u8 {
 
 /// `VICTORY_COPY_WORKING_SET=1`: refresh copies ask which of their pages are
 /// out of the working set ([`pages_out`]); it doubles preparing time.
+/// `VICTORY_COUNT_CHANGED=1`: refreshes compare what they copy with what
+/// the copy held (`C::ChangedCompared`); a copy of each refreshed range
+/// first, so preparing is slower.
+pub(crate) fn changed_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COUNT_CHANGED").is_ok_and(|v| v == "1"))
+}
+
+/// Counts a refresh of title address `from`: `was` the copy's bytes
+/// before, `now` after.
+pub(crate) fn count_changed(from: usize, was: &[u8], now: &[u8]) {
+    add(C::ChangedCompared, now.len() as u64);
+    for (unit, c) in [(64, C::Changed64B), (0x1000, C::Changed4K), (0x10000, C::Changed64K)] {
+        add(c, differing(from, was, now, unit) as u64);
+    }
+}
+
+/// Bytes of the `unit`-aligned blocks (by title address, cut to the range)
+/// where `was` and `now` differ, for a range starting at `from`.
+fn differing(from: usize, was: &[u8], now: &[u8], unit: usize) -> usize {
+    let mut bytes = 0;
+    let mut i = 0;
+    while i < now.len() {
+        let end = ((from + i) / unit * unit + unit - from).min(now.len());
+        if was[i..end] != now[i..end] {
+            bytes += end - i;
+        }
+        i = end;
+    }
+    bytes
+}
+
 pub(crate) fn working_set_probe() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_COPY_WORKING_SET").is_ok_and(|v| v == "1"))
@@ -503,6 +551,22 @@ pub(crate) fn log(frames: f64) {
         c[C::OwedPages as usize],
         c[C::OwedFilled as usize],
     );
+    tracing::info!(
+        "heaps step per frame: {:.0} heaps walked again in {:.1} ms; {:.0} ranges added, {:.1} MB",
+        c[C::HeapWalks as usize],
+        ms(c[C::HeapWalkUs as usize]),
+        c[C::HeapRanges as usize],
+        mb(c[C::HeapRangeBytes as usize]),
+    );
+    if c[C::ChangedCompared as usize] > 0.0 {
+        tracing::info!(
+            "refresh changes per frame: {:.1} MB compared; changed {:.1} MB by 64-byte chunk, {:.1} MB by 4 KiB page, {:.1} MB by 64 KiB page",
+            mb(c[C::ChangedCompared as usize]),
+            mb(c[C::Changed64B as usize]),
+            mb(c[C::Changed4K as usize]),
+            mb(c[C::Changed64K as usize]),
+        );
+    }
     let kinds = ["constant", "shader", "unordered", "sampler", "placed buffer", "placed texture", "placed texture left for draws", "placed unordered"];
     let made: Vec<String> = MADE
         .iter()
@@ -592,5 +656,22 @@ pub(crate) struct OnDrop<F: FnMut()>(pub(crate) F);
 impl<F: FnMut()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         (self.0)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn changed_blocks_are_counted_by_title_address() {
+        // A range from 0x30: its first 64-byte block is cut to 16 bytes.
+        let was = vec![0u8; 0x2000];
+        let mut now = was.clone();
+        now[0] = 1; // block 0x00-0x40: 16 bytes of it here
+        now[0x10] = 1; // block 0x40-0x80
+        now[0x1fff] = 1; // address 0x202f: the last 48 bytes, from 0x2000
+        assert_eq!(super::differing(0x30, &was, &now, 64), 16 + 64 + 48);
+        assert_eq!(super::differing(0x30, &was, &now, 0x1000), (0x1000 - 0x30) + 0x30, "page 0x1000 unchanged");
+        assert_eq!(super::differing(0x30, &was, &now, 0x10000), 0x2000);
+        assert_eq!(super::differing(0x30, &was, &was, 64), 0);
     }
 }

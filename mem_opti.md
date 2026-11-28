@@ -110,3 +110,13 @@ Target: uploads 22 → 1–3 ms on the path.
   Merging queued submissions and preparing ahead are not built (preparing
   reads title memory, which must wait for the last copy-back). Unit test:
   completion before the held signal, three rounds. Not yet run.
+- Phase 0 counts 4 and 5 built (diagnostics): the line "heaps step per
+  frame" (heaps walked again, their time, ranges and bytes added; the rest
+  of the step is the batch it flushes) and, with `VICTORY_COUNT_CHANGED=1`,
+  "refresh changes per frame" (bytes compared, changed by 64 B chunk, 4 KiB
+  and 64 KiB page). Count 2 is moot (views are deduplicated).
+- Phases 4 and 5 not started: phase 4 waits for count 5 (finer tracking
+  pays only if 4 KiB or 64 B changes are well under the 64 KiB pages
+  copied); phase 5 (a copy queue the main queue waits on) is worth it only
+  if uploads stay large once phase 3 overlaps the GPU. Both need a run
+  first.

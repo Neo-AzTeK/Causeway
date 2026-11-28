@@ -148,6 +148,11 @@ impl Viewed {
         if let Some(hulls) = &inner.hulls {
             return hulls.clone();
         }
+        // Diagnostics: the slots walked again since a view changed.
+        #[cfg(feature = "diagnostics")]
+        let _walk = crate::watch::Timed::new(crate::copystat::C::HeapWalkUs);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::HeapWalks, 1);
         let hulls: Vec<Hull> = inner
             .ends
             .iter()
@@ -293,6 +298,10 @@ impl Drop for Uploads {
 /// is shaders marking the pages they write (as `crate::memory` does).
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
     for (shadow, address, len, _) in viewed.ranges() {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::HeapRanges, 1);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::HeapRangeBytes, len);
         add(&shadow, address as usize, len as usize);
     }
 }

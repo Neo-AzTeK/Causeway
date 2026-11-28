@@ -1001,7 +1001,16 @@ impl Shadow {
             crate::copystat::add(crate::copystat::C::CopyFaultsTitle, read.saturating_sub(before));
             read
         });
+        // What the copy held, to count what the refresh changed.
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: inside the mapping; system memory the GPU is done with.
+        let was = crate::copystat::changed_probe().then(|| unsafe { std::slice::from_raw_parts(at, to - from) }.to_vec());
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        if let Some(was) = was {
+            // SAFETY: as above.
+            crate::copystat::count_changed(from, &was, unsafe { std::slice::from_raw_parts(at, to - from) });
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(faults) = faults {
             crate::copystat::add(crate::copystat::C::CopyFaultsCopy, crate::copystat::page_faults().saturating_sub(faults));
