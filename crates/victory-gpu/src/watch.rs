@@ -1088,6 +1088,17 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         }
     }
     let mut g = guards();
+    // Diagnostics: a remap holding the lock long says where the time went.
+    #[cfg(feature = "diagnostics")]
+    let (started, counts) = (
+        std::time::Instant::now(),
+        (
+            g.lazy.range(first..last).count(),
+            g.protected.range(first..last).count(),
+            g.holders.range(first..last).map(|(_, h)| h.len()).sum::<usize>(),
+            g.alias_of.range(first..last).count(),
+        ),
+    );
     let lazy: Vec<usize> = g.lazy.range(first..last).map(|(&p, _)| p).collect();
     for page in lazy {
         let entry = g.lazy[&page].clone();
@@ -1097,8 +1108,12 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
         }
     }
-    // What it showed is gone already: nothing to keep.
-    changed(&mut g, first, last, false);
+    // What it showed is gone already: nothing to keep. Only here: another
+    // address showing the same page shows what it showed before (marking
+    // it would also fill it under the lock if a load left it without bytes).
+    changed_here(&mut g, first, last, false);
+    #[cfg(feature = "diagnostics")]
+    let marked = started.elapsed();
     // What it showed is not what it shows now: its links go, both ways.
     let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
     for page in stale {
@@ -1110,6 +1125,21 @@ pub fn title_memory_remapped(at: usize, len: usize) {
                 }
             }
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if started.elapsed() > std::time::Duration::from_millis(2) {
+        let (lazy, protected, holders, aliased) = counts;
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            pages = last - first,
+            lazy,
+            protected,
+            holders,
+            aliased,
+            changed_ms = marked.as_secs_f64() * 1e3,
+            all_ms = started.elapsed().as_secs_f64() * 1e3,
+            "a remap held the guard lock long"
+        );
     }
 }
 
@@ -1518,10 +1548,12 @@ pub(crate) mod tests {
     /// A remap fills the pages a disk load left without bytes before they
     /// go, and a kernel write before it lands, reading the load without the
     /// guard lock: every guarded write in the process waits on that lock,
-    /// and a read may wait on the disk.
+    /// and a read may wait on the disk. Another address showing the page
+    /// keeps it as it was.
     #[test]
     fn remaps_and_kernel_writes_read_loads_without_the_guard_lock() {
         static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         struct Free;
         impl crate::lazy::Source for Free {
             fn size(&self) -> usize {
@@ -1532,6 +1564,7 @@ pub(crate) mod tests {
             }
             fn read(&self, at: usize, out: &mut [u8]) -> bool {
                 // Another thread takes the lock while this read runs.
+                READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     drop(guards());
@@ -1559,6 +1592,18 @@ pub(crate) mod tests {
         // SAFETY: filled and open after the kernel write.
         assert_eq!(unsafe { ((p + PAGE + 2) as *const u8).read_volatile() }, byte(PAGE + 2));
         assert!(!HELD.load(std::sync::atomic::Ordering::Relaxed), "a load was read under the guard lock");
+        // An address showing a page another address shows, both left
+        // without bytes by the same load: remapping one leaves the other
+        // as it was (not read, not filled).
+        let reads = || READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(title_memory_lazy(&load, p, 0));
+        title_memory_aliased(p + PAGE, &[p]);
+        assert!(guards().lazy.contains_key(&(p / PAGE + 1)), "left so there too");
+        let before = reads();
+        title_memory_remapped(p + PAGE, PAGE);
+        assert!(guards().lazy.contains_key(&(p / PAGE)), "the other address keeps it");
+        assert_eq!(reads(), before, "not read");
+        title_memory_freed(p);
         free(p);
     }
 
