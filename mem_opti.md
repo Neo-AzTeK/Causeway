@@ -124,3 +124,13 @@ Target: uploads 22 → 1–3 ms on the path.
   are clean, a kernel write whole. The in-place half is the existing
   `VICTORY_IN_PLACE` work in `docs/problems.md` (next lead: open the
   section itself). Not yet run.
+- Phase 5 built as spreading (`VICTORY_SPREAD_UPLOADS=1`, off by
+  default): the 22 ms of heap texture uploads is CPU time, copying title
+  memory into upload buffers one texture after another. While uploads
+  record, the GPU way's copies are queued (`texture::Deferred`) and run
+  together on the pool once all are recorded, and the CPU way's (lossy,
+  unplanned layouts) detiling is spread the same way; heaps stay locked
+  until then. Not built: a copy queue. It would move GPU copy time, which
+  no count shows as a cost, and a second queue breaks the one-queue order
+  the mesh scratch and `vramcopy` rely on. Unit test: heap textures read
+  the same with uploads spread. Not yet run.

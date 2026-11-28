@@ -196,9 +196,10 @@ Each item names its problem in the ranked table below.
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
       submissions left running, off by default; judge by dumps and frame
       medians, fence reads and waits on the copies line); one with
-      `VICTORY_COUNT_CHANGED=1` for the bytes refreshes really change. Phases
-      4 and 5 (fewer flushed bytes, textures off the submission path) wait
-      for those counts.
+      `VICTORY_COUNT_CHANGED=1` for the bytes refreshes really change.
+      Also `VICTORY_WRITE_WATCH=1` (copies only the 4 KiB parts written) and
+      `VICTORY_SPREAD_UPLOADS=1` (heap texture uploads spread on the pool),
+      both off by default.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,

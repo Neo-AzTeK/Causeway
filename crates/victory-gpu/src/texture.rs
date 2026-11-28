@@ -368,11 +368,94 @@ pub(crate) fn upload_changed(list: &HostList, resource: This, texture: &ID3D12Re
     if !staging.refresh() {
         return false;
     }
-    record(list, resource, texture, &staging);
+    record_upload(list, resource, texture, &staging);
+    true
+}
+
+thread_local! {
+    /// While [`Deferred`] lives: the GPU way's copies of title memory into
+    /// upload buffers (to, from, bytes), left to run together.
+    static DEFERRED: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Queues a copy of title memory into an upload buffer if a [`Deferred`]
+/// lives on this thread; false if it is to be done now.
+fn defer_copy(to: *mut u8, from: *const u8, len: usize) -> bool {
+    DEFERRED.with_borrow_mut(|d| d.as_mut().map(|d| d.push((to as usize, from as usize, len)))).is_some()
+}
+
+/// The GPU way's copies of title memory recorded while it lives, done
+/// together on [`crate::pool`] by [`Deferred::run`] (spread uploads,
+/// `bindless::uploads`): the buffers are read only once their submission
+/// runs, and the title memory stays held by its heaps' locks until then.
+pub(crate) struct Deferred(());
+
+impl Deferred {
+    pub(crate) fn new() -> Self {
+        DEFERRED.set(Some(Vec::new()));
+        Deferred(())
+    }
+
+    /// Does the copies queued; the count of them.
+    pub(crate) fn run(self) -> usize {
+        /// Long copies in pieces, so the pool shares them.
+        const PIECE: usize = 256 << 10;
+        let copies = DEFERRED.take().unwrap_or_default();
+        let pieces: Vec<(usize, usize, usize)> = copies
+            .iter()
+            .flat_map(|&(to, from, len)| (0..len).step_by(PIECE).map(move |o| (to + o, from + o, PIECE.min(len - o))))
+            .collect();
+        crate::pool::for_each(pieces.len(), &|k| {
+            let (to, from, len) = pieces[k];
+            crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
+        });
+        copies.len()
+    }
+}
+
+/// Dropped without running (a panic): the copies are done here.
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        for (to, from, len) in DEFERRED.take().unwrap_or_default() {
+            crate::host::copy_mapped(to as *mut u8, from as *const u8, len, false);
+        }
+    }
+}
+
+/// How [`upload_changed`] goes for a texture, split so the CPU way's
+/// detiling can be spread (`VICTORY_SPREAD_UPLOADS`, `bindless::uploads`).
+pub(crate) enum UploadWay {
+    /// Nothing to do: `upload_changed` would return false at once.
+    Nothing,
+    /// The GPU way: `upload_changed` records the conversion.
+    Gpu,
+    /// The CPU way: `Staging::refresh`, then if it did, `record_upload`.
+    Cpu(Arc<Staging>),
+}
+
+/// The way [`upload_changed`] takes for `resource`, without doing it.
+pub(crate) fn upload_way(resource: This, texture: &ID3D12Resource) -> UploadWay {
+    if is_host_written(resource) {
+        return UploadWay::Nothing;
+    }
+    let Some(staging) = staging(resource, texture) else {
+        return UploadWay::Nothing;
+    };
+    if crate::switch::kept("a2") && staging.quiet() {
+        return UploadWay::Nothing;
+    }
+    if staging.on_gpu() {
+        return UploadWay::Gpu;
+    }
+    UploadWay::Cpu(staging)
+}
+
+/// Records the copy of a refreshed staging buffer into its texture.
+pub(crate) fn record_upload(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Staging) {
+    record(list, resource, texture, staging);
     if let Way::Cpu { buffer, .. } = &staging.way {
         list.keep(buffer);
     }
-    true
 }
 
 /// Records the copy of every subresource of `staging` into `texture`,
@@ -513,11 +596,18 @@ impl Staging {
                         let to = unsafe { to.add(a) };
                         match &changed {
                             Changed::Mapped(memory, _) => {
-                                crate::host::copy_mapped(to, memory.wrapping_add(a), b - a, false);
+                                let from = memory.wrapping_add(a);
+                                if !defer_copy(to, from, b - a) {
+                                    crate::host::copy_mapped(to, from, b - a, false);
+                                }
                             }
+                            // Deferred as mapped memory is: the texture's
+                            // own memory, held by its heaps' locks.
                             // SAFETY: as above.
                             Changed::Bytes(tiled) => unsafe {
-                                std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), to, b - a);
+                                if !defer_copy(to, tiled[a..b].as_ptr(), b - a) {
+                                    std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), to, b - a);
+                                }
                             },
                             // Uploaded as it is, above.
                             Changed::Stored(_) => {}

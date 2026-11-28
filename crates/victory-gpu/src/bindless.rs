@@ -224,6 +224,14 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     let list = &*holder.0;
     let mut recorded = false;
     let mut done = std::collections::HashSet::new();
+    let spread = spread_uploads();
+    // Spread: the CPU way's textures, refreshed together once all are
+    // known, then recorded; their heaps stay locked until then.
+    let mut held = Vec::new();
+    let mut cpu: Vec<(This, windows::Win32::Graphics::Direct3D12::ID3D12Resource)> = Vec::new();
+    let mut stagings: Vec<Arc<crate::texture::Staging>> = Vec::new();
+    // And the GPU way's copies of title memory, done together after.
+    let deferred = spread.then(crate::texture::Deferred::new);
     for viewed in heaps {
         // Held while uploading: the title releasing a texture (and its
         // memory) waits in `forget`.
@@ -238,14 +246,53 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
             let Some(texture) = crate::resource::host_resource(r as This) else {
                 continue;
             };
-            if crate::texture::title_written(texture) && crate::texture::upload_changed(list, r as This, texture) {
+            if !crate::texture::title_written(texture) {
+                continue;
+            }
+            if spread {
+                match crate::texture::upload_way(r as This, texture) {
+                    crate::texture::UploadWay::Nothing => continue,
+                    crate::texture::UploadWay::Cpu(staging) => {
+                        cpu.push((r as This, texture.clone()));
+                        stagings.push(staging);
+                        continue;
+                    }
+                    crate::texture::UploadWay::Gpu => {}
+                }
+            }
+            if crate::texture::upload_changed(list, r as This, texture) {
                 crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
                 recorded = true;
                 #[cfg(feature = "diagnostics")]
                 UPLOADED.fetch_add(1, Relaxed);
             }
         }
+        if spread {
+            held.push(inner);
+        }
     }
+    if !stagings.is_empty() {
+        let refreshed: Vec<std::sync::atomic::AtomicBool> =
+            stagings.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        crate::pool::for_each(stagings.len(), &|k| refreshed[k].store(stagings[k].refresh(), Relaxed));
+        for (((r, texture), staging), refreshed) in cpu.iter().zip(&stagings).zip(&refreshed) {
+            if refreshed.load(Relaxed) {
+                #[cfg(test)]
+                tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + 1);
+                crate::texture::record_upload(list, *r, texture, staging);
+                crate::list::ensure_state(list, *r, SHADER_RESOURCE);
+                recorded = true;
+                #[cfg(feature = "diagnostics")]
+                UPLOADED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    if let Some(deferred) = deferred {
+        let _copies = deferred.run();
+        #[cfg(test)]
+        tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + _copies);
+    }
+    drop(held);
     list.close();
     if recorded {
         return Some(Uploads(Some(holder)));
@@ -253,6 +300,18 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     // A list recording nothing is not run (its reset next time is fine).
     *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(holder);
     None
+}
+
+/// `VICTORY_SPREAD_UPLOADS=1`: [`uploads`] detiles the CPU way's changed
+/// textures together on [`crate::pool`], then records their copies, instead
+/// of one after another. Off by default until a run shows it safe.
+fn spread_uploads() -> bool {
+    #[cfg(test)]
+    if tests::SPREAD.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SPREAD_UPLOADS").is_ok_and(|v| v == "1"))
 }
 
 /// The upload list between submissions. A submission takes it out and its
@@ -399,6 +458,26 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::s;
+
+    thread_local! {
+        /// `VICTORY_SPREAD_UPLOADS` on for submissions on this thread.
+        pub(super) static SPREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Uploads recorded after a spread refresh, and copies done
+        /// together, on this thread.
+        pub(super) static SPREAD_RECORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The heap's textures read the same with their uploads spread.
+    #[test]
+    fn heap_textures_are_current_with_uploads_spread() {
+        SPREAD.set(true);
+        heap_views_are_current();
+        placed_textures_picked_by_index_are_read();
+        SPREAD.set(false);
+        if crate::host::host().is_some() {
+            assert!(SPREAD_RECORDED.get() > 0, "uploads went the spread way");
+        }
+    }
 
     /// Reads slots 0 (raw buffer) and 2 (texture) of the heap and writes
     /// slot 1 (raw unordered buffer): through a table over the heap's
