@@ -901,7 +901,7 @@ fn apply(
     if !make.is_empty() {
         let make: Vec<Option<ID3D12Pageable>> = make.into_iter().map(Some).collect();
         // SAFETY: live resources (held by the list).
-        if let Err(e) = unsafe { device.MakeResident(&make) } {
+        if let Err(e) = crate::ledger::probe(|| unsafe { device.MakeResident(&make) }) {
             tracing::warn!(error = %e, count = make.len(), "host textures not made resident");
         }
     }
@@ -1107,7 +1107,7 @@ fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     if !back.is_empty() {
         let objects: Vec<Option<ID3D12Pageable>> = back.iter().map(|(l, _)| Some(l.pageable.clone())).collect();
         // SAFETY: live resources.
-        match unsafe { device.MakeResident(&objects) } {
+        match crate::ledger::probe(|| unsafe { device.MakeResident(&objects) }) {
             Ok(()) => back.iter().for_each(|(l, before)| l.residency.store(*before, Release)),
             // Left not resident: their next raise makes them so.
             Err(e) => tracing::warn!(error = %e, count = objects.len(), "held host textures not made resident again"),
@@ -1847,6 +1847,14 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         }
     }
     let texture = texture?;
+    #[cfg(feature = "diagnostics")]
+    {
+        // SAFETY: a live resource; plain query of its own description.
+        let desc = unsafe { texture.GetDesc() };
+        // SAFETY: as above.
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+        crate::ledger::note_texture(!castable_formats.is_empty(), resident, bytes);
+    }
     if resident {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(desc = ?d, "the host refuses textures made not resident: they are made resident"));
@@ -1863,13 +1871,14 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
 /// not resident ([`residency`]), again without if the host refuses: the
 /// result and whether the texture is resident.
 #[cfg(windows)]
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn not_resident_first(
     mut create: impl FnMut(windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS) -> windows::core::Result<()>,
 ) -> (windows::core::Result<()>, bool) {
     use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE};
-    match create(D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT) {
+    match crate::ledger::probe(|| create(D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT)) {
         Ok(()) => (Ok(()), false),
-        Err(_) => (create(D3D12_HEAP_FLAG_NONE), true),
+        Err(_) => (crate::ledger::probe(|| create(D3D12_HEAP_FLAG_NONE)), true),
     }
 }
 

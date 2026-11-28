@@ -138,7 +138,10 @@ Each item names its problem in the ranked table below.
       112 copies into them dropped). Potential upgrade, not now (owner
       2026-11-28): find what holds idle textures
       (heap slots of CPU-only heaps, retired lists, kept references), so
-      eviction can free them. Next: a run to fill the store's `wanted` list, then
+      eviction can free them. Eviction alone frees no RAM: the driver
+      commits each host texture's size whether resident or not (memory
+      census, 2026-11-28: 9.3 GB live, lists use 2.9 GB, 5 GB resident), so
+      only releasing a texture frees its commit. Next: a run to fill the store's `wanted` list, then
       `victory textures`. Also: after a crashed run ~45 GB of
       commit stayed held with no process owning it (reboot clears it).
       Built before: sections

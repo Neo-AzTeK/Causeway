@@ -1490,7 +1490,7 @@ fn placed_buffer() -> Option<(ID3D12Resource, *mut u8, Block)> {
         };
         let mut heap = None;
         // SAFETY: plain creation.
-        let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+        let made = crate::ledger::probe(|| unsafe { device.CreateHeap(&desc, &mut heap) });
         #[cfg(test)]
         let made = if tests::REFUSE_HEAP.load(std::sync::atomic::Ordering::Relaxed) {
             heap = None;
@@ -1550,6 +1550,20 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
     let mut all: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
+}
+
+/// For the memory census (diagnostics): where buffer copies (not view
+/// copies) are mapped, as (CPU address, bytes); and the view-copy heaps
+/// made, with their blocks free and cooling.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> (Vec<(usize, usize)>, [usize; 3]) {
+    let mapped = all()
+        .iter()
+        .filter(|s| s.in_place.is_none() && s.block.is_none())
+        .map(|s| (s.data as usize, s.host_len() as usize))
+        .collect();
+    let b = blocks();
+    (mapped, [b.heaps.len(), b.free.len(), b.cooling.len()])
 }
 
 /// For device-removed reports: the copy of title memory whose host range

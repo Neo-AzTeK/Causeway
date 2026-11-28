@@ -329,6 +329,10 @@ thread_local! {
 /// Title memory around `[at, at + n)` opened for the GPU, where the device
 /// and the memory allow it; none where a host copy is needed.
 pub(crate) fn open(at: u64, n: u64) -> Option<Opened> {
+    crate::ledger::probe(|| open_here(at, n))
+}
+
+fn open_here(at: u64, n: u64) -> Option<Opened> {
     let host = crate::host::host()?;
     #[cfg(test)]
     let forced = FORM.with(std::cell::Cell::get);

@@ -688,6 +688,9 @@ mod tests {
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Counted while it lives (diagnostics, the memory census).
+    #[cfg(feature = "diagnostics")]
+    _live: crate::ledger::Live,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -988,6 +991,8 @@ impl Host {
                 targets: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                _live: crate::ledger::Live::new(&crate::ledger::LIVE_LISTS),
             })
         }
     }
@@ -1170,7 +1175,7 @@ impl Host {
             crate::resource::life::note(0, crate::resource::life::SUBMITTED, *submitted, 0);
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                crate::ledger::probe(|| self.queue.ExecuteCommandLists(group));
                 if each || i + 1 == groups.len() {
                     *submitted += 1;
                     let waited = self
@@ -2617,7 +2622,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation.
-        let made = unsafe {
+        let made = crate::ledger::probe(|| unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -2626,10 +2631,11 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         made.ok().and(buffer)
     }
 
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -2651,7 +2657,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let made = crate::ledger::probe(|| unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -2665,9 +2671,13 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::ledger::note_cpu_buffer(data as usize, size as usize, std::panic::Location::caller());
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
@@ -2820,6 +2830,8 @@ impl Meter {
                 making = crate::pipeline::making()
             );
             tracing::info!("{}", crate::ledger::line());
+            #[cfg(feature = "diagnostics")]
+            crate::ledger::census_start();
             let (refused, flat_pipelines, flat_draws) = crate::pipeline::fallback_counts();
             if refused > 0 {
                 tracing::info!(
@@ -3103,6 +3115,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -3127,7 +3140,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = crate::ledger::probe(|| unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -3141,9 +3154,13 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::ledger::note_cpu_buffer(data as usize, size as usize, std::panic::Location::caller());
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -3177,7 +3194,7 @@ impl Host {
             let mut made: Option<ID3D12Resource> = None;
             // SAFETY: plain creation of a committed buffer (zeroed: no
             // CREATE_NOT_ZEROED flag).
-            unsafe { self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)? };
+            crate::ledger::probe(|| unsafe { self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) })?;
             made.ok_or_else(windows::core::Error::empty)
         };
         let made = buffer(

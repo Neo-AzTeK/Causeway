@@ -675,6 +675,14 @@ mod library;
 #[cfg(windows)]
 mod make;
 
+/// Host pipelines made and loaded from the library since start (the
+/// memory census).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+}
+
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
