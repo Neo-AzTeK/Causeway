@@ -446,7 +446,8 @@ fn lazy_memory(at: usize) -> bool {
 pub fn title_memory_lazy_part(load: &Arc<crate::lazy::Load>, at: usize, len: usize, offset: usize) -> bool {
     use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
     let page = at / PAGE;
-    if len == 0 || (at + len).div_ceil(PAGE) != page + 1 || !lazy_memory(at) {
+    let view = matches!(allocation(at), Some((_, false)));
+    if !crate::lazy::parts_wanted(view) || len == 0 || (at + len).div_ceil(PAGE) != page + 1 || !lazy_memory(at) {
         return false;
     }
     install();

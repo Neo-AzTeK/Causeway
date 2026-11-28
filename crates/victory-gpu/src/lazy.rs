@@ -266,6 +266,25 @@ pub fn wanted() -> bool {
     *WANTED.get_or_init(|| std::env::var("VICTORY_LAZY_LOADS").map_or(true, |v| v != "0"))
 }
 
+/// Where loads leave the pages they cover in part so too
+/// (`VICTORY_LAZY_PARTS`): nowhere by default (the title crashes in its
+/// own code with them: something reads or writes such pages unseen), `1`
+/// in every memory whole pages are left in, `pools` in write-watched
+/// pools alone.
+pub(crate) fn parts_wanted(view: bool) -> bool {
+    // The tests check them.
+    if cfg!(test) {
+        return true;
+    }
+    static WANTED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (pools, views) = *WANTED.get_or_init(|| match std::env::var("VICTORY_LAZY_PARTS").as_deref() {
+        Ok("1") => (true, true),
+        Ok("pools") => (true, false),
+        _ => (false, false),
+    });
+    if view { views } else { pools }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
