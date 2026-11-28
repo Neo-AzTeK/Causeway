@@ -789,6 +789,37 @@ fn timing() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
 }
 
+/// GPU time and commands by pipeline since the last frame-rate line
+/// (timing on).
+#[cfg(feature = "diagnostics")]
+static GPU_BY_PIPELINE: Mutex<std::collections::BTreeMap<String, (f64, u32)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// What a noted command's time is added under: its words up to the
+/// values it was given (`u0=..`, `[heap ..]`), without its sizes
+/// (`8x8x1`, counts): a dispatch or draw of one pipeline.
+#[cfg(feature = "diagnostics")]
+fn pipeline_key(text: &str) -> String {
+    let words = text.split_whitespace().take_while(|w| !w.starts_with('[') && !(w.starts_with('u') && w.contains('=')));
+    let words: Vec<&str> = words.filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == 'x' || c == ',')).collect();
+    words.join(" ")
+}
+
+/// The pipelines that took the most GPU time, per frame (timing on).
+#[cfg(feature = "diagnostics")]
+fn log_gpu_by_pipeline(frames: f64) {
+    let by = std::mem::take(&mut *GPU_BY_PIPELINE.lock().unwrap_or_else(|e| e.into_inner()));
+    if by.is_empty() || frames <= 0.0 {
+        return;
+    }
+    let all: f64 = by.values().map(|v| v.0).sum();
+    let mut by: Vec<(String, (f64, u32))> = by.into_iter().collect();
+    by.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    tracing::info!("GPU time per frame by pipeline (VICTORY_GPU_TIMING): {:.1} ms timed in {} pipelines", all / frames, by.len());
+    for (key, (ms, n)) in by.iter().take(20) {
+        tracing::info!("  {:.2} ms in {:.0} commands: {}", ms / frames, f64::from(*n) / frames, key.chars().take(200).collect::<String>());
+    }
+}
+
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
@@ -1199,6 +1230,11 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
+            #[cfg(feature = "diagnostics")]
+            if each && i < runs.len() {
+                // SAFETY: a plain query.
+                runs[i].add_gpu_times(unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1));
+            }
             #[cfg(feature = "diagnostics")]
             if each && i < runs.len() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
@@ -1617,6 +1653,18 @@ impl HostList {
                 Some((heap?, back?))
             })
             .as_ref()
+    }
+
+    /// Adds the GPU time of each noted command to its pipeline's
+    /// ([`log_gpu_by_pipeline`]; diagnostics, timing on, after the list ran).
+    #[cfg(feature = "diagnostics")]
+    fn add_gpu_times(&self, frequency: u64) {
+        for (ms, text) in self.slowest(frequency, usize::MAX) {
+            let mut by = GPU_BY_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = by.entry(pipeline_key(&text)).or_default();
+            entry.0 += ms;
+            entry.1 += 1;
+        }
     }
 
     /// The noted commands that took longest on the GPU, longest first, as
@@ -2897,6 +2945,7 @@ impl Meter {
             {
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
                 crate::copystat::log(copy_frames);
+                log_gpu_by_pipeline(copy_frames);
                 crate::bindless::log(copy_frames);
                 crate::levels::sample();
                 crate::shadow::log_views(copy_frames);

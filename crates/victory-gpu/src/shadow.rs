@@ -622,26 +622,51 @@ impl Shadow {
         if !crate::host::read_into(from as *const u8, &mut title) {
             return 0;
         }
+        // What title memory is to hold: the copy, or with `saved` the
+        // title's bytes with the shaders' put in (the copy takes the same).
+        let mut merged = None;
         let written = match &saved {
             // The title's bytes are the copy's from before: what differs is
             // the shaders'.
-            None => (*host != title[..]).then_some(host.as_ptr()),
+            None => *host != title[..],
             Some(before) => {
                 let before = &before[from - page..to - page];
+                let mut now = title.clone();
                 let mut changed = false;
-                for ((t, h), b) in title.iter_mut().zip(host.iter_mut()).zip(before) {
+                for ((t, h), b) in now.iter_mut().zip(host.iter_mut()).zip(before) {
                     if *h != *b && *t != *h {
                         *t = *h;
                         changed = true;
                     }
                     *h = *t;
                 }
-                changed.then_some(title.as_ptr())
+                merged = Some(now);
+                changed
             }
         };
-        if let Some(bytes) = written {
+        if written {
+            let now: &[u8] = merged.as_deref().unwrap_or(&*host);
             let _writing = crate::watch::gpu_writing(from, n);
-            crate::host::write_mapped(from as *mut u8, bytes, n);
+            if crate::safecopy::on() {
+                // Only the dwords that differ from what was read: the
+                // title's threads may write the rest meanwhile, and a whole
+                // page put back undid their writes. A page it cannot write
+                // (unmapped since): 4 KiB at a time, the others still go.
+                let put = |a: usize, b: usize| {
+                    // SAFETY: title memory; a page that faults fails the put.
+                    unsafe { crate::safecopy::put_changed((from + a) as *mut u8, &title[a..b], &now[a..b]) }
+                };
+                if !put(0, n) {
+                    let mut a = 0;
+                    while a < n {
+                        let b = ((from + a) / 4096 * 4096 + 4096 - from).min(n);
+                        put(a, b);
+                        a = b;
+                    }
+                }
+            } else {
+                crate::host::write_mapped(from as *mut u8, now.as_ptr(), n);
+            }
             #[cfg(feature = "diagnostics")]
             note_write_back(self, from as u64);
         }
@@ -649,7 +674,7 @@ impl Shadow {
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
-        written.map_or(0, |_| n)
+        if written { n } else { 0 }
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` has anything
@@ -1087,22 +1112,36 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
             })
             .collect()
     };
-    for (copy, page) in pages {
-        if withheld
-            .iter()
-            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
-        {
-            continue;
+    let mut pages: Vec<(Arc<Shadow>, usize)> = pages
+        .into_iter()
+        .filter(|&(ref copy, page)| {
+            !withheld
+                .iter()
+                .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + n)
+        })
+        .collect();
+    // Pages are independent but for the copies of one title page (several
+    // copies may show it): those go one after another, in one call.
+    pages.sort_by_key(|(_, page)| *page);
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, (_, page)) in pages.iter().enumerate() {
+        match groups.last_mut() {
+            Some(g) if pages[g.start].1 == *page => g.end = i + 1,
+            _ => groups.push(i..i + 1),
         }
-        let written = copy.copy_back_marked(page);
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, 1);
-            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = written;
     }
+    crate::pool::for_each(groups.len(), &|g| {
+        for (copy, page) in &pages[groups[g].clone()] {
+            let written = copy.copy_back_marked(*page);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::MarkedPages, 1);
+                crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = written;
+        }
+    });
 }
 
 struct Entry {

@@ -1112,6 +1112,8 @@ impl HostHeap {
         let mut unmade = Vec::new();
         #[cfg(feature = "diagnostics")]
         let mut census = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let scanning = crate::watch::Timed::new(crate::copystat::C::SyncScanUs);
         {
             let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1141,6 +1143,10 @@ impl HostHeap {
             let remapped = self.remapped.lock().unwrap_or_else(|e| e.into_inner());
             changed.extend(unmade.into_iter().filter(|&index| remapped.0[(index - self.count) as usize] != 0));
         }
+        #[cfg(feature = "diagnostics")]
+        drop(scanning);
+        #[cfg(feature = "diagnostics")]
+        let _making = crate::watch::Timed::new(crate::copystat::C::SyncMakeUs);
         for index in changed {
             self.mirror(index, handle(index), false);
         }

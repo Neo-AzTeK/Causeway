@@ -6,7 +6,9 @@
 //! instead of faulting. It locks the pages it copies, which made refresh
 //! copies run at a fraction of memory speed on the submitting thread.
 //!
-//! [`copy`] is one `rep movsb`. A fault inside it is sent by the handler of
+//! [`copy`] is one `rep movsb`; [`put_changed`] stores only the dwords
+//! that differ (copy-back into memory the title's threads write too). A
+//! fault inside either is sent by the handler of
 //! [`crate::watch`] (the first in the process) to the copy's failing exit
 //! before anything else, taking no lock: the copy fails where the kernel's
 //! would (pages loads left without bytes, guarded or unmapped pages), and
@@ -44,6 +46,42 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_put",
+    ".globl victory_safe_put_at",
+    ".globl victory_safe_put_after",
+    ".globl victory_safe_put_failed",
+    // AVX2. rcx destination, rdx what was there, r8 what is to be there, r9
+    // blocks of eight dwords: stores the dwords in which the two differ,
+    // and no other byte. eax: whether all could be stored.
+    "victory_safe_put:",
+    "test r9, r9",
+    "jz 4f",
+    "vpcmpeqd ymm3, ymm3, ymm3",
+    "2:",
+    "vmovdqu ymm1, ymmword ptr [r8]",
+    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
+    "vmovmskps eax, ymm2",
+    "cmp eax, 255",
+    "je 3f",
+    "vpxor ymm2, ymm2, ymm3",
+    "victory_safe_put_at:",
+    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
+    "victory_safe_put_after:",
+    "nop",
+    "3:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 2b",
+    "vzeroupper",
+    "4:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_put_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -51,6 +89,60 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
+    fn victory_safe_put_at();
+    fn victory_safe_put_after();
+    fn victory_safe_put_failed();
+}
+
+/// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
+/// is aligned) and not a byte beside them: other threads may be writing
+/// those. At the ends, single bytes of a dword only partly in the stretch.
+/// False if a page could not be written; then some may have been.
+///
+/// # Safety
+/// As [`copy`]'s.
+pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
+    // SAFETY: the caller's.
+    unsafe { put_changed_by(dst, was, now, avx2()) }
+}
+
+/// Whether the processor has AVX2 (the 32-byte put); without it, dword by
+/// dword.
+fn avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+unsafe fn put_changed_by(dst: *mut u8, was: &[u8], now: &[u8], wide: bool) -> bool {
+    assert_eq!(was.len(), now.len());
+    let n = now.len();
+    let head = (dst.addr().wrapping_neg() & 3).min(n);
+    let blocks = if wide { (n - head) / 32 } else { 0 };
+    let tail = head + blocks * 32;
+    let mut all = true;
+    if blocks > 0 {
+        // SAFETY: the two slices hold the blocks; the destination's faults
+        // leave through the failing exit.
+        all &= unsafe { victory_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 };
+    }
+    let single = |from: usize, to: usize| {
+        let mut all = true;
+        let mut i = from;
+        while i < to {
+            // A whole aligned dword, or the bytes there are of one.
+            let len = (4 - (dst.addr() + i) % 4).min(to - i);
+            if was[i..i + len] != now[i..i + len] {
+                // SAFETY: inside the stretch.
+                all &= unsafe { copy(dst.add(i), now[i..].as_ptr(), len) };
+            }
+            i += len;
+        }
+        all
+    };
+    all &= single(0, head);
+    all &= single(tail, n);
+    all
 }
 
 /// Whether copies are made here and not by the kernel.
@@ -79,10 +171,14 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
-/// it is [`copy`]'s.
+/// it is [`copy`]'s or [`put_changed`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_copy_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_put_failed as *const () as usize)
 }
 
 #[cfg(test)]
@@ -133,6 +229,53 @@ mod tests {
                     assert_eq!(to[da..da + len], from[sa..sa + len]);
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
+            }
+        }
+    }
+
+    /// The dwords that changed are stored, and no byte of any other, at
+    /// every alignment and length, with AVX2 (where there is) and without;
+    /// a page that is not there fails.
+    #[test]
+    fn only_changed_dwords_are_put() {
+        assert!(on());
+        for wide in [false, avx2()] {
+            let pages = Pages::new(3 << 12);
+            for at in [0usize, 1, 2, 3, 4, 13, 4090] {
+                for len in [0usize, 1, 3, 4, 5, 31, 32, 33, 64, 100, 1000, 4096] {
+                    let was: Vec<u8> = (0..len).map(|i| (i * 13 + 1) as u8).collect();
+                    for step in [1usize, 5, 17, 64, 10_000] {
+                        let mut now = was.clone();
+                        for i in (0..len).step_by(step) {
+                            now[i] ^= 0x5A;
+                        }
+                        // Other threads changed everything meanwhile.
+                        // SAFETY: inside the allocation.
+                        unsafe {
+                            std::ptr::write_bytes(pages.0, 0xC3, pages.1);
+                            assert!(put_changed_by(pages.0.add(at), &was, &now, wide));
+                            let there = std::slice::from_raw_parts(pages.0, pages.1);
+                            let base = pages.0.addr();
+                            let dwords: std::collections::HashSet<usize> =
+                                (0..len).filter(|&i| now[i] != was[i]).map(|i| (base + at + i) / 4).collect();
+                            for (k, &byte) in there.iter().enumerate().take(at + len + 64) {
+                                let changed = (at..at + len).contains(&k) && dwords.contains(&((base + k) / 4));
+                                let expect = if changed { now[k - at] } else { 0xC3 };
+                                assert_eq!(byte, expect, "wide {wide} at {at} len {len} step {step} byte {k}");
+                            }
+                        }
+                    }
+                }
+            }
+            // SAFETY: pages of our allocation.
+            unsafe {
+                VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT);
+                let (was, now) = (vec![0u8; 8192], vec![1u8; 8192]);
+                assert!(!put_changed_by(pages.0, &was, &now, wide));
+                // Nothing differs on the page that is not there: nothing fails.
+                let mut now = was.clone();
+                now[0] = 1;
+                assert!(put_changed_by(pages.0, &was, &now, wide));
             }
         }
     }

@@ -136,6 +136,10 @@ pub(crate) enum C {
     /// slots those made again.
     SyncSlots,
     SyncMade,
+    /// Of [C::SyncHeapsUs]: checking the written slots' records, and making
+    /// the changed ones.
+    SyncScanUs,
+    SyncMakeUs,
     /// Refresh batches: time bringing ranges up to date where no shader
     /// writes, and under ranges shaders write.
     UpdateFreeUs,
@@ -380,8 +384,8 @@ pub(crate) fn log(frames: f64) {
          asking for other mappings, {:.1} ms waiting for the guard lock; preparing: {:.1} ms in \
          refresh batches, steps (each with the batch it flushes): refresh {:.1} ms, copy {:.1} ms, \
          work {:.1} ms, GPU writes {:.1} ms, textures {:.1} ms, heaps {:.1} ms, title memory {:.1} ms; \
-         heap texture uploads {:.1} ms, state preludes {:.1} ms, heaps synced {:.1} ms, textures touched {:.1} ms, last batch {:.1} ms, residency {:.1} ms, mark reads {:.1} ms, in all {:.1} ms; heap slots synced {:.0}, \
-         made {:.0}; refreshes free {:.1} ms, busy {:.1} ms; copying back compared {:.1} MB          in {:.1} ms; marked pages: {:.0} compared, {:.1} MB written back in {:.1} ms, {:.0} kept the title's, {:.0} saved; working set {:.0} MB, \
+         heap texture uploads {:.1} ms, state preludes {:.1} ms, heaps synced {:.1} ms, textures touched {:.1} ms, last batch {:.1} ms, residency {:.1} ms, mark reads {:.1} ms, in all {:.1} ms; heap slots synced {:.0} (checked in {:.1} ms), \
+         made {:.0} (in {:.1} ms); refreshes free {:.1} ms, busy {:.1} ms; copying back compared {:.1} MB          in {:.1} ms; marked pages: {:.0} compared, {:.1} MB written back in {:.1} ms, {:.0} kept the title's, {:.0} saved; working set {:.0} MB, \
          {:.0} hard faults",
         c[C::Submissions as usize],
         c[C::Copies as usize],
@@ -449,7 +453,9 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::MarksUs as usize]),
         ms(c[C::PrepareUs as usize]),
         c[C::SyncSlots as usize],
+        ms(c[C::SyncScanUs as usize]),
         c[C::SyncMade as usize],
+        ms(c[C::SyncMakeUs as usize]),
         ms(c[C::UpdateFreeUs as usize]),
         ms(c[C::UpdateBusyUs as usize]),
         mb(c[C::CompareBytes as usize]),
