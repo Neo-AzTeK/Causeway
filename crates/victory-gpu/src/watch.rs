@@ -257,6 +257,12 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+/// [`runtime_memory`] with views (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn is_title_memory(at: usize) -> bool {
+    runtime_memory(at, true)
+}
+
 /// Whether memory at `at` is the runtime's GPU memory: a write-watched
 /// pool, or (with `views`) a view or a placeholder (anything but plain
 /// committed memory).

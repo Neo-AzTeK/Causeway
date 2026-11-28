@@ -1023,6 +1023,11 @@ impl Host {
         let faults = crate::copystat::page_faults();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
+        #[cfg(feature = "diagnostics")]
+        crate::wsfaults::PREPARING.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: plain query.
+        crate::wsfaults::SUBMITTER.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as usize, std::sync::atomic::Ordering::Relaxed);
         // Descriptors the title copied into its heaps itself, before the
         // heaps' views are brought up to date below.
         #[cfg(feature = "diagnostics")]
@@ -1164,6 +1169,8 @@ impl Host {
         crate::copystat::add(crate::copystat::C::PrepareUs, started.elapsed().as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsPrep, crate::copystat::page_faults().saturating_sub(faults));
+        #[cfg(feature = "diagnostics")]
+        crate::wsfaults::PREPARING.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let each = timing();
         #[cfg(not(feature = "diagnostics"))]
@@ -2836,6 +2843,11 @@ impl Meter {
             tracing::info!("{}", crate::ledger::line());
             #[cfg(feature = "diagnostics")]
             crate::ledger::census_start();
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::wsfaults::start();
+                crate::wsfaults::log(frames);
+            }
             let (refused, flat_pipelines, flat_draws) = crate::pipeline::fallback_counts();
             if refused > 0 {
                 tracing::info!(
