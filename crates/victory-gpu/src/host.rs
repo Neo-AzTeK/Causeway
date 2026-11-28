@@ -2388,9 +2388,8 @@ impl Batch {
 /// destination (`title_dst`) that is not all mapped takes nothing from its
 /// first unmapped page on.
 ///
-/// The copy runs in the kernel (`ReadProcessMemory`), which reports an
-/// unmapped page of the source, or of the destination it writes, instead of
-/// faulting. Asking `VirtualQuery` first cost about 2 ms per copy in the
+/// The copy ([`read`]) reports an unmapped page of the source, or of the
+/// destination it writes, instead of faulting. Asking `VirtualQuery` first cost about 2 ms per copy in the
 /// title's big pools (it walks the page tables to the region's end), which
 /// made copies run at 100-200 MB/s; a title destination is asked only once
 /// its copy has failed (asked before each, the world's 80 copies per frame
@@ -2451,12 +2450,21 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
-/// Copies `len` bytes from `src` to `dst` in the kernel: false if a source
-/// page is not readable or a destination page not writable (the bytes
-/// before that page may have been copied). Pages disk loads left without
-/// bytes are read from their loads (`crate::lazy`).
+/// Copies `len` bytes from `src` to `dst`: false if a source page is not
+/// readable or a destination page not writable (the bytes before that page
+/// may have been copied). Pages disk loads left without bytes are read from
+/// their loads (`crate::lazy`). By [`crate::safecopy`], which fails where
+/// the kernel's copy (`ReadProcessMemory`, which locks the pages it
+/// copies) does, without the kernel's cost, unless `VICTORY_SAFE_COPY=0`.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    read_kernel(src, dst, len) || {
+    let copied = if crate::safecopy::on() {
+        // SAFETY: the caller's destination is `len` bytes it may write; a
+        // page of either side that faults fails the copy.
+        unsafe { crate::safecopy::copy(dst, src, len) }
+    } else {
+        read_kernel(src, dst, len)
+    };
+    copied || {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed::new(crate::copystat::C::LazyReadUs);
         crate::watch::read_lazy(src as usize, dst, len)

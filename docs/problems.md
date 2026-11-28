@@ -39,7 +39,10 @@ Each item names its problem in the ranked table below.
       2026-11-28: 3 of 3 default runs of 300 s clean (trmo-h7-5,
       trmo-leakfix-1, trmo-leakfix-2); merged into main. Open: lists
       recorded before a remap still use the old pages (16 per run in the
-      log, none crashed); the reviewer has not seen the last diff
+      log, none crashed); the reviewer has not seen the last diff.
+      Back on main, 2026-11-28: 2 crashes in 4 world runs, at +0x10823c
+      (read -1, smoke-timeD) and +0x108557 (read 0x8, nothing mapped,
+      smoke-kernelcopy1, with the kernel copy)
 - [ ] Every run with in-place sections left about the size of the title's
       sections (7.5 GB) charged to system commit after the process exited,
       held by no process until a restart (`inplace-commit-leak`): over a
@@ -125,11 +128,19 @@ Each item names its problem in the ranked table below.
       (only tables past the host heap are made fresh), so `1f1a433` would be
       a redesign of `draw.rs` `tables`; their `shadow.rs` keeps an asking
       number per page, worker threads and copies in video memory, so `2aa8134`
-      is ideas only. Ours: refreshes copy ~120 MB a frame in ~120 ms, under
-      1 GB/s, so the cost is per refresh (~8,700 a frame), not per byte.
+      is ideas only. Ported (owner chose piece by piece, 2026-11-28): its
+      safe copy (`7fa0128`, `safecopy.rs`, `rep movsb` that fails where
+      `ReadProcessMemory` does) for every title copy; `VICTORY_SAFE_COPY=0`
+      goes back. A/B on one build (smoke-safecopy1 vs smoke-kernelcopy2):
+      preparing median 359 against 414 ms, refresh moves ~57 against
+      ~106 ms a frame (within noise by `compare`). Left of a refresh run
+      (~35 µs, ~4.5-6.4k a frame): the watch's take (~12 µs: guard lock
+      wait, protect calls, aliases), moves that spike to 140-340 ms on some
+      lines with both copies (faults, not the copy). Next from `2aa8134`:
+      a range's partly covered end pages copied at every refresh, and
+      runs of nothing changed skipped before the guard lock.
       Its docs and history name the
-      title: never copy them. Owner to choose: time the fork on this machine
-      (needs the owner's OK to build and run it), or port piece by piece.
+      title: never copy them.
       xcl-dev/xcl (GPL-2.0-only, ideas only), 1729 commits since the last
       look: split wave64 groups on wave32 hosts, descriptors published
       outside heap locks, title texture uploads on the submitting queue

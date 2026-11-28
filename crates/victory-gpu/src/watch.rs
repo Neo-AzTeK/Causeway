@@ -1269,7 +1269,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-fn install() {
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -1278,6 +1278,14 @@ fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // A fault of our own copies (`crate::safecopy`), whatever it is: the
+        // copy fails, as the kernel's did. First and without a lock, so a
+        // copy made while holding one cannot wait on itself.
+        if let Some(exit) = crate::safecopy::failing_exit(r.ExceptionAddress as usize) {
+            // SAFETY: the context the system passes, to go on from.
+            unsafe { (*(*info).ContextRecord).Rip = exit as u64 };
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         const WRITE: usize = 1;
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
