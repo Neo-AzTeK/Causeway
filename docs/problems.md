@@ -89,17 +89,18 @@ Each item names its problem in the ranked table below.
       second loss is in lighting or composition. Measured in one frame of
       one shot; not pinned to one pass, no causal test yet
 - [ ] Texture slots shaders pick by index stay empty because memory runs
-      out (`placed-texture-slots`): probes show the waiting slots need about
-      as much video memory again as the textures already resident, which
-      are all mapped (holding only mapped levels would not free room) and
-      kept resident only because the heap views them. Read bits are built:
-      shaders mark each host slot they read by index (`view_reads`, bits
-      after the write bits in the marks bitmap), and the texture queue makes
-      read slots first, up to the critical memory level; the full shader
-      scan lost no program. Next: a world run's "read marks since the last
-      queue line" figures (how many read slots wait null, how many get made)
-      and its frames against the last run; if read slots then fit, stop
-      keeping unread heap-viewed textures resident (null their slots first)
+      out (`placed-texture-slots`; blocked on an owner question). World runs
+      with read marks: ~3,000 slots shaders read wait null (~620 MB), against
+      ~33,000 unread (~4 GB); usage sits at ~86% of the budget, above the
+      queue's line, so none is made. The "lowest priority" ~3 GB is each
+      frame's working set (lowered after 250 ms idle), not idle memory.
+      On the problem's branch (not merged): evicting lowered textures no heap
+      slot holds (idle 10 s), give-back of any unread placed slot, read slots
+      up to 90%. Making the read slots hangs the GPU: device removed seconds
+      after the queue made 512 of them, in 2 of 3 runs that made any (0 of 5
+      that made none), in heap-indexing compute dispatches of one family.
+      Next, if the owner says go on: which made texture turns those
+      dispatches long (GPU timing, per-slot views)
 - [ ] Owner decides how the original project's later updates come in: one
       commit at a time, or squashed; cleaned either way
 - [ ] Game run that includes the newest shader fix (lane mask joined with data)
@@ -239,7 +240,7 @@ measure what the picture loses.
 | rank | id | effect | how sure |
 |------|----|--------|----------|
 | 1 | `scene-blocker` | which loss keeps the 3D scene from showing is unknown; the answer ranks the rest | unknown |
-| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); real textures not tried |
+| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); making the ~3,000 read slots hangs the GPU in 2 of 3 runs (branch, not merged) |
 | 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | counts measured; picture effect a guess |
 | 4 | `descriptor-slots` | draws and dispatches dropped for lack of descriptor slots; a large share of drops | fixed in `main`, confirmed on the GTX 1070 (capped heap); an uncapped host (AMD) not run; picture effect a guess |
 | 5 | `mesh-pipeline-invalid` | a mesh pipeline the host rejects loses many indirect draws in some runs, almost none in others | cause unknown |
