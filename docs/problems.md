@@ -11,6 +11,18 @@ Goal: **one correct frame** (`docs/agent-workflow.md`).
 
 Each item names its problem in the ranked table below.
 
+- [ ] GPU time per world frame under 100 ms (`gpu-frame-cost`, the owner's
+      goal for testing). Runs and `victory run` now default to Series S: the
+      title renders 720p and upscales to 1080p (Series X renders 3840x2160;
+      1080p alone moved GPU time ~11%). The title's ray-traced shadows off in
+      its settings file (`rtDynamicShadows`, in the data folder runs copy;
+      machine-local) cut GPU time further. The title's console FSR4 upscaler
+      cost ~180 ms a frame; the PC upscaler (`VICTORY_FIDELITYFX_DIR`) runs
+      in its place since its output (R9G9B9E5, which NVIDIA cannot write)
+      has a writable stand-in. Still ~1 s of GPU a frame, spread over many
+      compute programs: next, rank all timed commands (not only each slow
+      list's six slowest) and take the largest
+
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
       manager's eviction (a failed page lock). Resets stopped: none in 56
@@ -19,7 +31,9 @@ Each item names its problem in the ranked table below.
       runtime did not report: none in the run that stopped (weak lead). The
       branch's cap on host copies is not merged (no way to show it helps
       without resets). On the next 0x10E or device removal: copy the dump
-      and find which allocation the lock lacked before any fix
+      and find which allocation the lock lacked before any fix. One removal
+      since, 2026-11-28 22:43Z, a minute into a Series S run before the
+      world: the NVIDIA driver logged event 153 twice; Windows kept no dump
 
 - [x] `descriptor-slots` confirmed on `main`: two quiet world runs lose no
       draw for lack of slots. The merge did not raise refusals. The pixel
@@ -206,6 +220,11 @@ Each item names its problem in the ranked table below.
 
 Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
 
+- [x] Series S's final colour shows on NVIDIA: textures the title renders to
+      or writes in R9G9B9E5 are made in R11G11B10 where the host cannot
+      write R9G9B9E5 (before: every write lost, a flat frame; the PC
+      upscaler refused to run). The frame now shows the street, washed out
+
 - [x] GPU timing times every command of long lists (`gpu-timing-stamps`):
       timestamps in chunks of 4,096 made as a list notes more commands; a
       command left without an end stamp is counted as not timed, never
@@ -257,6 +276,7 @@ measure what the picture loses.
 | 17 | `image-uncommitted-write` | the title's code wrote to an address reserved but never committed and the run stopped with an access violation (rank not confirmed by the owner) | seen once on 2026-11-27, in a quiet run of `main`; a wild index in the title's interpreter, its source unknown; crash report extended to catch it |
 | 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | three holes fixed on the problem's branch (lazy fill order, stale page lists, slots over in-place memory after a remap); after a restart, 3 of 3 default 300 s runs clean on the fixes (2026-11-28), merged into main; later the same code crashed again (4 of 5 runs on main, 2026-11-28 03:17-03:38Z), and 3 of 3 right after another restart: not fixed, the clean runs were luck |
 | 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
+| 20 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
 
 ## Finding what keeps the 3D scene from showing
 
