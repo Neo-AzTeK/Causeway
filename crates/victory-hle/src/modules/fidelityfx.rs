@@ -404,20 +404,26 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let list = dispatch.list.cast::<Object>().cast_const();
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
-    for r in dispatch
+    for (index, r) in dispatch
         .resources
         .iter_mut()
-        .filter(|r| !r.resource.is_null())
+        .enumerate()
+        .filter(|(_, r)| !r.resource.is_null())
     {
         let wanted = host_state(r.state);
-        let texture = wanted.and_then(|w| {
-            victory_gpu::external::host_texture(list, r.resource.cast::<Object>(), w)
-                .filter(|&(_, state)| state == w)
-        });
-        let Some((texture, _)) = texture else {
+        let found = wanted.and_then(|w| victory_gpu::external::host_texture(list, r.resource.cast::<Object>(), w));
+        let Some((texture, _)) = found.clone().filter(|&(_, state)| Some(state) == wanted) else {
+            // SAFETY: a live texture.
+            let host = found.as_ref().map(|(t, state)| (unsafe { t.GetDesc() }, *state));
             once!(
                 warn,
+                // Colour, depth, motion vectors, exposure, reactive, transparency, output.
+                index,
                 state = r.state,
+                ?wanted,
+                host_format = host.map(|(d, _)| d.Format.0),
+                host_flags = host.map(|(d, _)| d.Flags.0),
+                host_state = host.map(|(_, s)| s),
                 "FidelityFX: a resource has no host texture in its state; the upscaling did not run"
             );
             return PARAMETER;

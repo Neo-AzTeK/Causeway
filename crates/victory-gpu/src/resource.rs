@@ -236,6 +236,64 @@ pub(crate) fn pc_format(format: u32) -> u32 {
     }
 }
 
+/// Writable stand-ins: (a format the host may lack rendering to or writing,
+/// one of the same texel size it may have both for). A texture the title
+/// renders to or writes in the first is made in the second where the host
+/// needs it; its views and targets take the stand-in (the console's
+/// R9G9B9E5 final colour on NVIDIA, which writes no R9G9B9E5).
+/// shortcut: the texture's bytes are the stand-in's, so what the title
+/// reads of them on the CPU, uploads into it, or copies between it and a
+/// texture of the first format is wrong or left out; R9G9B9E5's 9-bit
+/// mantissas become R11G11B10's 6 and 5 bits.
+const STAND_INS: [(u32, u32); 1] = [(67, 26)];
+
+/// The format the host makes a texture the title renders to or writes in
+/// `format` in: its stand-in ([`STAND_INS`]) where the host has rendering
+/// or unordered access to the stand-in and lacks one for `format`, else
+/// `format`.
+pub(crate) fn written_format(format: u32) -> u32 {
+    active_stand_ins()
+        .iter()
+        .find(|&&(f, _)| f == format)
+        .map_or(format, |&(_, s)| s)
+}
+
+/// Whether one of `a`, `b` is a format and the other its stand-in in use
+/// (no copy between them is valid on the host).
+pub(crate) fn mixes_stand_in(a: u32, b: u32) -> bool {
+    active_stand_ins().iter().any(|&(f, s)| (a, b) == (f, s) || (a, b) == (s, f))
+}
+
+/// The [`STAND_INS`] this host needs, found once.
+fn active_stand_ins() -> &'static [(u32, u32)] {
+    static ACTIVE: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| {
+        #[cfg(windows)]
+        if let Some(host) = crate::host::host() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+            let both = TARGET | UNORDERED;
+            let takes = |f: u32| {
+                let support = crate::caps::per_resource::format_support(&host.device, DXGI_FORMAT(f as i32));
+                flags_the_format_takes(support, both)
+            };
+            return stand_ins_needed(&STAND_INS, takes);
+        }
+        Vec::new()
+    })
+}
+
+/// The pairs of `pairs` whose first format lacks a use of both
+/// (rendering, unordered access) that its stand-in has; `takes` gives
+/// the uses a format keeps of both.
+fn stand_ins_needed(pairs: &[(u32, u32)], takes: impl Fn(u32) -> u32) -> Vec<(u32, u32)> {
+    const BOTH: u32 = 1 | 4; // rendering, unordered access
+    pairs
+        .iter()
+        .copied()
+        .filter(|&(f, s)| takes(f) != BOTH && takes(s) == BOTH)
+        .collect()
+}
+
 /// The typeless format of a format's family (itself if it has none).
 pub(crate) fn family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [
@@ -283,7 +341,7 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     let host = host_resource(this)?;
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    (format != own).then_some(own)
+    (format != own && format != written_format(own)).then_some(own)
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -1419,6 +1477,9 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
     }
+    if d.flags & (TARGET | UNORDERED) != 0 {
+        d.format = written_format(d.format);
+    }
     // Without the uses the host lacks in this format.
     if let Some(host) = crate::host::host() {
         d.flags = supported_flags(&host.device, d.format, d.flags);
@@ -1561,6 +1622,7 @@ fn takes(t: &HostTexture, d: &ResourceDesc) -> bool {
     let (flags, own) = (td.Flags.0 as u32, td.Format.0 as u32);
     d.flags & USES & !flags == 0
         && (family(d.format) == family(own)
+            || written_format(d.format) == own
             || t.castable.iter().any(|&c| family(c) == family(d.format)))
 }
 
@@ -1595,6 +1657,10 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
+        // A texture made in a stand-in clears in it.
+        if written_format(value[0]) == d.format {
+            value[0] = d.format;
+        }
         value
     });
     let clear_value = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
@@ -2786,6 +2852,61 @@ pub(crate) mod tests {
         assert_eq!(left(Some(D3D12_FORMAT_SUPPORT1(0))), 0);
         assert_eq!(left(Some(D3D12_FORMAT_SUPPORT1_RENDER_TARGET)), TARGET);
         assert_eq!(left(Some(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)), UNORDERED);
+    }
+
+    #[test]
+    fn a_stand_in_serves_only_where_the_format_lacks_a_use_it_has() {
+        let pairs = [(67, 26), (86, 28)];
+        // 67 neither, 86 rendering only; both stand-ins have both.
+        let takes = |f: u32| match f {
+            67 => 0,
+            86 => 1,
+            _ => 5,
+        };
+        assert_eq!(stand_ins_needed(&pairs, takes), pairs);
+        assert_eq!(stand_ins_needed(&pairs, |_| 5), Vec::<(u32, u32)>::new());
+        // A stand-in lacking a use is no help.
+        assert_eq!(stand_ins_needed(&pairs, |f| if f == 26 { 4 } else { takes(f) }), [(86, 28)]);
+    }
+
+    #[test]
+    fn a_written_texture_in_a_format_the_host_cannot_write_takes_its_stand_in() {
+        let Some(_host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let stand_in = written_format(67);
+        if stand_in == 67 {
+            eprintln!("the host writes R9G9B9E5: nothing tested");
+            return;
+        }
+        let null = std::ptr::null();
+        let make = |flags| {
+            let mut desc = texture(64, 64, 67, 1);
+            desc.flags = flags;
+            let mut image = null;
+            let clear = [67u32, 0, 0, 0, 0];
+            assert_eq!(
+                create_committed(null, &PROPERTIES, 0, &desc, 0x4, clear.as_ptr().cast(), &RESOURCE_IIDS[0], &mut image),
+                S_OK
+            );
+            image
+        };
+        // Rendered to and written: the stand-in, with both uses; its views
+        // need no format of their own.
+        let written = make(5);
+        let t = host_resource(written).unwrap();
+        // SAFETY: a live resource.
+        let d = unsafe { t.GetDesc() };
+        assert_eq!((d.Format.0 as u32, d.Flags.0 as u32), (stand_in, 5));
+        assert_eq!(view_format(written), None);
+        assert!(mixes_stand_in(67, stand_in) && mixes_stand_in(stand_in, 67) && !mixes_stand_in(67, 67));
+        // Only sampled: its own format, whose bytes it keeps.
+        let sampled = make(0);
+        let s = host_resource(sampled).unwrap();
+        // SAFETY: a live resource.
+        assert_eq!(unsafe { s.GetDesc() }.Format.0, 67);
+        assert_eq!(resource_release(sampled), 0);
+        assert_eq!(resource_release(written), 0);
     }
 
     #[test]
