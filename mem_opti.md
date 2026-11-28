@@ -143,3 +143,15 @@ Target: uploads 22 → 1–3 ms on the path.
   at most 16 are held. Line "merging per frame" counts them. Unit test:
   held until flushed, then run before a list the title waits on, in one
   submission. Not yet run.
+- Not built, for the owner to decide:
+  - Copy queue for texture uploads (phase 5): most heap textures convert
+    by compute (`detile::Plan`), which a copy queue cannot run, and the
+    CPU-way copies (lossy textures) are few. It would only move GPU copy
+    time, which no count shows as a cost, and needs cross-queue fences on
+    a path every submission takes. Revisit if a run shows upload copies
+    in GPU time.
+  - In-place sections for CPU-written memory (phase 4): the earlier
+    `VICTORY_IN_PLACE` attempt crashed the title (open heaps pin views the
+    title unmaps). The next lead, opening the section itself, needs runs
+    to learn how the runtime maps its sections; built blind it would be a
+    guess. Its entry in `docs/problems.md` stays the place for it.
