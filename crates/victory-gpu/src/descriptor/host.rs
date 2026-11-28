@@ -946,6 +946,8 @@ impl HostHeap {
             return Some(view);
         }
         if !done {
+            // The slot's view and its bindless entry ask for one copy.
+            let _found = Found::new();
             let Some(slot) = self.slot_of(index, true) else {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
@@ -1868,7 +1870,7 @@ pub(crate) fn buffer_view(view: &View) -> Option<(u64, u64, u64)> {
 /// the view [`make`] makes.
 pub(crate) fn view_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len, align) = buffer_view(view)?;
-    let (shadow, _) = crate::shadow::for_view(address, len, align)?;
+    let (shadow, _) = for_view(address, len, align)?;
     Some((shadow, address, len))
 }
 
@@ -1928,7 +1930,7 @@ fn buffer_srv(
     // The copy its own bytes are in, its first element on `align` there.
     let start = address + buffer.FirstElement * element;
     let Some((shadow, own)) =
-        crate::shadow::for_view(start, u64::from(buffer.NumElements) * element, align)
+        for_view(start, u64::from(buffer.NumElements) * element, align)
     else {
         #[cfg(feature = "diagnostics")]
         if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
@@ -2004,7 +2006,7 @@ fn buffer_uav(
     }
     let stride = buffer.StructureByteStride;
     let start = address + buffer.FirstElement * element;
-    let (shadow, own) = crate::shadow::for_view(
+    let (shadow, own) = for_view(
         start,
         u64::from(buffer.NumElements) * element,
         alignment(element, stride),
@@ -2041,6 +2043,55 @@ fn buffer_uav(
     };
     MARK.with(|m| m.set(shadow.mark_entry(start)));
     Some(Some((shadow.buffer.clone(), own.then_some(shadow))))
+}
+
+/// The copy a buffer view reads ([`crate::shadow::for_view`]), asked once
+/// per slot made: while a [`Found`] lives on this thread, the slot's view
+/// ([`make`]) and its bindless entry (`crate::bindless`, through
+/// [`view_copy`]) share one answer. Asked twice, the second lookup cost
+/// 18-36 ms of placed-buffer slots a world frame (`VICTORY_OFF=found`: asked
+/// twice again).
+fn for_view(address: u64, len: u64, align: u64) -> Option<(std::sync::Arc<crate::shadow::Shadow>, bool)> {
+    let key = (address, len, align);
+    let hit = FOUND.with(|f| match &*f.borrow() {
+        Some((Some(k), v)) if *k == key => Some(v.clone()),
+        _ => None,
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let found = crate::shadow::for_view(address, len, align);
+    FOUND.with(|f| {
+        if let Some(memo) = &mut *f.borrow_mut() {
+            *memo = (Some(key), found.clone());
+        }
+    });
+    found
+}
+
+type Memo = (Option<(u64, u64, u64)>, Option<(std::sync::Arc<crate::shadow::Shadow>, bool)>);
+
+thread_local! {
+    /// [`for_view`]'s last answer while a [`Found`] lives (none: not kept).
+    static FOUND: std::cell::RefCell<Option<Memo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps [`for_view`]'s answers on this thread until dropped.
+struct Found;
+
+impl Found {
+    fn new() -> Option<Found> {
+        crate::switch::kept("found").then(|| {
+            FOUND.with(|f| *f.borrow_mut() = Some((None, None)));
+            Found
+        })
+    }
+}
+
+impl Drop for Found {
+    fn drop(&mut self) {
+        FOUND.with(|f| *f.borrow_mut() = None);
+    }
 }
 
 thread_local! {
@@ -2507,6 +2558,28 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While a slot is made, its view and its bindless entry share one
+    /// copy lookup; outside that, nothing is kept.
+    #[test]
+    fn a_slot_asks_for_its_copy_once() {
+        if host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let p = crate::watch::tests::pool(1) as u64;
+        let found = Found::new().expect("kept by default");
+        let a = for_view(p + 64, 256, 16).expect("a copy");
+        FOUND.with(|f| assert_eq!(f.borrow().as_ref().and_then(|m| m.0), Some((p + 64, 256, 16))));
+        let b = for_view(p + 64, 256, 16).expect("a copy");
+        assert!(std::sync::Arc::ptr_eq(&a.0, &b.0));
+        drop(found);
+        FOUND.with(|f| assert!(f.borrow().is_none(), "kept only while a slot is made"));
+        assert!(for_view(p + 64, 256, 16).is_some());
+        FOUND.with(|f| assert!(f.borrow().is_none()));
+        drop((a, b));
+        crate::watch::tests::free(p as usize);
+    }
 
     std::thread_local! {
         /// Slots `HostHeap::mirror` made (again) on this thread.

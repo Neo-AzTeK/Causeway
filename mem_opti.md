@@ -92,3 +92,9 @@ Target: uploads 22 → 1–3 ms on the path.
   owing the copy's bytes as lazy-load pages (`watch::title_memory_owed`,
   source `shadow::Owed`); `probe` mode is phase 0 count 1 (copy-back line:
   owed, filled). Unit tests pass; not yet run on the title.
+- Phase 2 premise was wrong: views are deduplicated (`descriptor::Views`),
+  so an equal view keeps its key and is never made again; the ~20k slots a
+  frame really change. From smoke-cutsA4's parts line, placed-buffer slots
+  (~5.8k a frame) cost make 15-46 ms and bindless 18-36 ms, the bindless
+  part mostly a second `for_view` of the same view. Built: one lookup per
+  slot made (`descriptor::host::Found`, `VICTORY_OFF=found`). Not yet run.
