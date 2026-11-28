@@ -133,15 +133,18 @@ struct Made {
     /// Per title slot, the frame (plus one; 0: never) shaders last read it
     /// by index (read marks), wrapping.
     read_at: Vec<u32>,
-    /// Slots the queue made, by title slot, with their records: given back (null, waiting
-    /// again) once shaders stop reading them and memory is short
-    /// ([`HostHeap::give_back_unread`]).
-    from_queue: std::collections::BTreeMap<u32, u64>,
+    /// Slots made with a view of a texture the title placed (for a table,
+    /// by the queue or when written), by title slot, with their records:
+    /// given back (null, waiting again) once neither shaders nor tables
+    /// read them and memory is short ([`HostHeap::give_back_unread`]).
+    placed_made: std::collections::BTreeMap<u32, u64>,
 }
 
-/// Frames without a read (read marks) after which a slot the queue made may
-/// be given back when video memory is short.
-const UNREAD_FRAMES: u32 = 120;
+/// Frames without a read (read marks or a table) after which a slot made
+/// with a placed texture's view may be given back when video memory is
+/// short: given back too soon, a slot read now and then reads null for a
+/// frame and is made again ([`HostHeap::give_back_unread`]).
+const UNREAD_FRAMES: u32 = 30;
 /// Slots given back in one frame at most.
 const GIVEN_BACK_PER_FRAME: usize = 1024;
 
@@ -394,7 +397,7 @@ impl HostHeap {
                 writes: 0,
                 served: 0,
                 read_at: vec![0; title_count as usize],
-                from_queue: Default::default(),
+                placed_made: Default::default(),
             }),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
@@ -1035,6 +1038,11 @@ impl HostHeap {
             // memory, say): waits again, tried [`RETRY_FRAMES`] later, its
             // place among writes kept. A table read finding it fails as
             // before (once, then left null until rewritten).
+            if kept.is_some() && is_placed_texture(&view) {
+                made.placed_made.insert(index, handle);
+            } else {
+                made.placed_made.remove(&index);
+            }
             let retry = kept.is_none() && for_draw && !tabled && is_placed_texture(&view);
             if let Some(waiting) = left.filter(|_| retry) {
                 made.postponed[index as usize] = true;
@@ -1225,7 +1233,6 @@ impl HostHeap {
             }
             // Made as for a draw: the slot leaves the queue there.
             self.make_slot(index, handle, true, false);
-            self.made.lock().unwrap_or_else(|e| e.into_inner()).from_queue.insert(index, handle);
             served += 1;
         }
         // For the measurement of this queue (how many wait, how many a
@@ -1276,8 +1283,9 @@ impl HostHeap {
         served
     }
 
-    /// With read marks, while video memory is short: slots the queue made
-    /// that neither shaders (by index) nor tables read for [`UNREAD_FRAMES`]
+    /// With read marks, while video memory is short: slots made with a
+    /// placed texture's view (any way: [`Made::placed_made`]) that neither
+    /// shaders (by index) nor tables read for [`UNREAD_FRAMES`]
     /// are given back, up to [`GIVEN_BACK_PER_FRAME`]: they read null and
     /// wait again, made again one frame after a shader reads them or when a
     /// draw's table does. Their textures, which the heap then no longer
@@ -1288,7 +1296,7 @@ impl HostHeap {
         let old = |stamp: u32| stamp == 0 || now.wrapping_sub(stamp) > UNREAD_FRAMES;
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let picked: Vec<(u32, u64)> = made
-            .from_queue
+            .placed_made
             .iter()
             .filter(|&(&i, _)| {
                 !made.postponed[i as usize] && old(made.read_at[i as usize]) && old(made.tabled[i as usize])
@@ -1297,7 +1305,7 @@ impl HostHeap {
             .map(|(&i, &h)| (i, h))
             .collect();
         for (index, handle) in picked {
-            made.from_queue.remove(&index);
+            made.placed_made.remove(&index);
             // Made from this record still (a rewrite makes it anew).
             // SAFETY: the handle is a descriptor slot in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -2532,6 +2540,46 @@ mod tests {
         let mut desc = [0u32; 16];
         desc[1] = n;
         super::super::record(handle, View::Placed(false, resource, desc));
+    }
+
+    /// A slot made with a placed texture's view (by a table or the queue)
+    /// that neither shaders nor tables read for `UNREAD_FRAMES` is given
+    /// back: null, waiting in the queue again, no longer viewed; one read
+    /// lately either way stays.
+    #[test]
+    fn unread_placed_slots_are_given_back_whoever_made_them() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let mut slots = vec![[0u32; 8]; 4];
+        let base = slots.as_mut_ptr() as u64;
+        let handle = |i: u32| base + u64::from(i) * 32;
+        let frame = crate::frame::current() + 1000;
+        for i in 1..4 {
+            place(handle(i), 4);
+        }
+        heap.sync(0, 4, handle);
+        {
+            // As if made (these views have no memory: none is): slot 1 read
+            // by nothing, slot 2 by a table lately, slot 3 by a shader.
+            let mut m = heap.made.lock().unwrap();
+            for i in 1..4u32 {
+                m.postponed[i as usize] = false;
+                m.queue.remove(&i);
+                m.placed_made.insert(i, handle(i));
+            }
+            let lately = (frame as u32).wrapping_sub(UNREAD_FRAMES / 2);
+            m.tabled[2] = lately;
+            m.read_at[3] = lately;
+        }
+        heap.give_back_unread(frame);
+        let m = heap.made.lock().unwrap();
+        assert!(m.postponed[1] && m.queue.get(&1).is_some_and(|w| w.due == u64::MAX && !w.read), "slot 1 given back");
+        assert!(!m.placed_made.contains_key(&1));
+        for i in [2, 3] {
+            assert!(!m.postponed[i as usize] && m.placed_made.contains_key(&i), "slot {i} read lately: kept");
+        }
     }
 
     /// A postponed slot waits in the queue and is tried once a frame by
