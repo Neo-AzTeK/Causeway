@@ -129,6 +129,14 @@ impl Viewed {
         }
     }
 
+    /// The title slots holding a title texture with a host texture, and
+    /// that texture (`descriptor::host`'s memory probe).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots(&self) -> Vec<(u32, usize)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slots.iter().filter_map(|(&i, s)| if let Seen::Texture(r) = s { Some((i, *r)) } else { None }).collect()
+    }
+
     /// The title slots viewing a copy the runtime let go before remapping
     /// its memory (`crate::shadow::let_go`).
     pub(crate) fn let_go_slots(&self) -> Vec<u32> {

@@ -1546,6 +1546,15 @@ pub(crate) fn host_resource<'a>(
     })
 }
 
+/// Bytes of a title resource's host texture, if it has one (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_bytes(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.as_deref().map(HostTexture::bytes)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {

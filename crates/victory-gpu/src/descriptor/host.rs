@@ -1356,6 +1356,7 @@ impl HostHeap {
                 r[0], r[1], r[2], r[3]
             );
             read_kinds::log();
+            self.log_held(frame);
             if crate::levels::sampled() {
                 // What making the waiting slots would add (all of them, then
                 // those shaders read): distinct title textures without a
@@ -1386,6 +1387,42 @@ impl HostHeap {
             }
         }
         served
+    }
+
+    /// Diagnostics, at the queue line: the host textures this heap's slots
+    /// hold (kept resident for heap-indexing shaders, `crate::bindless`),
+    /// by who read them: shaders by index in the last [`UNREAD_FRAMES`]
+    /// (read marks), else a draw's table lately ([`lately`]), else neither;
+    /// a texture counts once, in the first of those its slots reach.
+    #[cfg(feature = "diagnostics")]
+    fn log_held(&self, frame: u64) {
+        let slots = self.viewed.texture_slots();
+        if slots.is_empty() {
+            return;
+        }
+        let now = (frame as u32).wrapping_add(1);
+        let mut class: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        for (index, r) in slots {
+            let i = index as usize;
+            let read = made.read_at.get(i).is_some_and(|&s| s != 0 && now.wrapping_sub(s) <= UNREAD_FRAMES);
+            let tabled = made.tabled.get(i).is_some_and(|&s| lately(s, frame));
+            let c = if read { 0 } else if tabled { 1 } else { 2 };
+            let e = class.entry(r).or_insert(c);
+            *e = (*e).min(c);
+        }
+        drop(made);
+        let (mut n, mut mb) = ([0u64; 3], [0u64; 3]);
+        for (&r, &c) in &class {
+            if let Some(bytes) = crate::resource::host_bytes(r as crate::object::This) {
+                n[c as usize] += 1;
+                mb[c as usize] += bytes;
+            }
+        }
+        tracing::info!(
+            "heap-held host textures: read by index {} ({} MB), by a table lately {} ({} MB), neither {} ({} MB)",
+            n[0], mb[0] >> 20, n[1], mb[1] >> 20, n[2], mb[2] >> 20
+        );
     }
 
     /// With read marks, while video memory is short: slots made with a
