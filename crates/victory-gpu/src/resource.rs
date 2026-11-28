@@ -769,11 +769,14 @@ struct Resource {
 /// element size share it, each viewing it in its own format.
 #[cfg(windows)]
 pub(crate) struct HostTexture {
-    pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// The host resource and the formats views may take besides its own
+    /// family (the castable formats the host took), made when first reached
+    /// ([`HostTexture::texture`]).
+    made: std::sync::OnceLock<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<u32>)>,
+    /// What it is made from, and the castable formats asked for; `None`
+    /// for a texture made at once (twins).
+    plan: Option<(Plan, Vec<u32>)>,
     pub(crate) state: std::sync::atomic::AtomicU32,
-    /// Formats views may take besides the texture's own family: the host
-    /// took them as castable formats when it made the texture.
-    pub(crate) castable: Vec<u32>,
     /// A host copy or resolve wrote it: its contents are the host's, not
     /// title memory's (`crate::texture`).
     pub(crate) host_written: std::sync::atomic::AtomicBool,
@@ -808,7 +811,9 @@ pub(crate) struct HostTexture {
 /// Host textures in video memory only once the GPU may reach them. The
 /// title makes far more textures than it draws with (streaming: 8 GB made,
 /// 3 GB used), and a GPU of 8 GB pages them all over the bus. Title
-/// textures are made not resident; anything handing their host resource
+/// textures are made only when first reached ([`HostTexture::texture`]: the
+/// driver commits a made texture's size in system memory, resident or not),
+/// and made not resident; anything handing their host resource
 /// out (views, barriers, copies, lists: [`host_resource`], [`host_copy`])
 /// raises them to [`LOW`], a list's use to [`NORMAL`]. Heap-indexing
 /// shaders read any view of the heap, so a view is enough to need
@@ -863,6 +868,10 @@ static RAISED: std::sync::Mutex<Vec<(windows::Win32::Graphics::Direct3D12::ID3D1
 static RESIDENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static RESIDENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Time making host textures on their first reach took since the last
+/// stats line (microseconds).
+#[cfg(windows)]
+static MAKING_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Bytes of live host textures made resident ([`RESIDENT`]).
 #[cfg(windows)]
@@ -1178,52 +1187,116 @@ pub(crate) fn resident_counts() -> (u64, f64) {
 
 #[cfg(windows)]
 impl HostTexture {
-    /// A host texture made outside the title's resources (twins), or not
-    /// resident (`resident` false: [`residency`]).
-    pub(crate) fn new(
-        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        state: u32,
-        castable: Vec<u32>,
-        resident: bool,
-    ) -> Self {
+    /// A host texture made outside the title's resources (twins), resident.
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Self {
         let bytes = crate::host::host().map_or(0, |h| {
             // SAFETY: plain queries on a live resource.
             unsafe { h.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes
         });
+        let t = Self::with(None, bytes, state);
+        t.register(&texture, true);
+        let _ = t.made.set((texture, Vec::new()));
+        t
+    }
+
+    /// A title texture's host texture of `bytes`, made from `plan` when
+    /// first reached ([`Self::texture`]), castable to `castable` where the
+    /// host takes that.
+    fn planned(plan: Plan, bytes: u64, castable: Vec<u32>) -> Self {
+        let state = plan.initial;
+        Self::with(Some((plan, castable)), bytes, state)
+    }
+
+    fn with(plan: Option<(Plan, Vec<u32>)>, bytes: u64, state: u32) -> Self {
         TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        TEXTURE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        if resident {
-            RESIDENT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        }
-        let residency = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(if resident { NORMAL } else { NOT_RESIDENT }));
-        let last_used = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
-        let evicted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            use windows::core::Interface;
-            LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
-                key: texture.as_raw() as usize,
-                pageable: texture.cast().expect("a resource is pageable"),
-                bytes,
-                residency: residency.clone(),
-                last_used: last_used.clone(),
-                evicted: evicted.clone(),
-            });
-        }
+        PLANNED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         HostTexture {
-            texture,
+            made: std::sync::OnceLock::new(),
+            plan,
             state: state.into(),
-            castable,
             host_written: false.into(),
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
             bytes,
             used: false.into(),
-            residency,
-            last_used,
-            evicted,
+            residency: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(NOT_RESIDENT)),
+            last_used: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
+            evicted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lossy: false,
             #[cfg(feature = "diagnostics")]
             title: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Counts `texture`, about to be its host resource, as made, puts it in
+    /// [`LIVE`] for lowering, and at the normal level if `resident`.
+    fn register(&self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, resident: bool) {
+        use windows::core::Interface;
+        PLANNED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        TEXTURE_BYTES.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        if resident {
+            self.residency.store(NORMAL, std::sync::atomic::Ordering::Release);
+            RESIDENT.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
+            key: texture.as_raw() as usize,
+            pageable: texture.cast().expect("a resource is pageable"),
+            bytes: self.bytes,
+            residency: self.residency.clone(),
+            last_used: self.last_used.clone(),
+            evicted: self.evicted.clone(),
+        });
+    }
+
+    /// The host resource and its castable formats, made now if this is the
+    /// first reach.
+    fn made_now(&self) -> &(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<u32>) {
+        // One thread makes it; others reaching it meanwhile wait.
+        self.made.get_or_init(|| {
+            let (plan, castable) = self.plan.as_ref().expect("a host texture without a resource has a plan");
+            let started = std::time::Instant::now();
+            let (texture, castable, resident) = create_texture(plan, castable);
+            MAKING_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.register(&texture, resident);
+            (texture, castable)
+        })
+    }
+
+    /// Its host resource, made on the first call.
+    pub(crate) fn texture(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+        &self.made_now().0
+    }
+
+    /// The formats views may take besides the texture's own family (the
+    /// castable formats the host took); makes the texture.
+    pub(crate) fn castable(&self) -> &[u32] {
+        &self.made_now().1
+    }
+
+    /// Its host resource if made already.
+    fn made(&self) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        self.made.get().map(|m| &m.0)
+    }
+
+    /// The castable formats it has, or will ask for if not made yet.
+    fn castable_planned(&self) -> &[u32] {
+        match (self.made.get(), &self.plan) {
+            (Some(m), _) => &m.1,
+            (None, Some(p)) => &p.1,
+            (None, None) => &[],
+        }
+    }
+
+    /// Its resource flags and format, without making it.
+    fn flags_and_format(&self) -> (u32, u32) {
+        match (self.made(), &self.plan) {
+            (Some(t), _) => {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                (d.Flags.0 as u32, d.Format.0 as u32)
+            }
+            (None, Some(p)) => (p.0.desc.flags, p.0.desc.format),
+            (None, None) => unreachable!("a host texture has a resource or a plan"),
         }
     }
 
@@ -1267,13 +1340,15 @@ impl HostTexture {
         if self.residency.load(Acquire) >= level {
             return;
         }
+        // Made on its first reach, outside the lock submissions take.
+        let texture = self.texture();
         let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
         let before = self.residency.load(Acquire);
         if before >= level {
             return;
         }
         use windows::core::Interface;
-        raised.push((self.texture.cast().expect("a resource is pageable"), before, level));
+        raised.push((texture.cast().expect("a resource is pageable"), before, level));
         self.residency.store(level, Release);
         if before == NOT_RESIDENT {
             RESIDENT.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -1304,6 +1379,9 @@ static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 static TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes of live host textures not made yet (nothing reached them).
+#[cfg(windows)]
+static PLANNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Title textures that found their memory's host texture made already.
 #[cfg(windows)]
 static SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1316,7 +1394,7 @@ static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 #[cfg(windows)]
 static REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Host textures alive, their bytes and the bytes of those lists used,
+/// Host textures alive, the bytes of those made and of those lists used,
 /// title textures that shared one (and the bytes that saved), those that
 /// replaced their memory's.
 #[cfg(windows)]
@@ -1326,18 +1404,36 @@ pub(crate) fn texture_counts() -> (u64, u64, u64, u64, u64, u64) {
     (TEXTURES.load(Relaxed), TEXTURE_BYTES.load(Relaxed), USED.load(Relaxed), shared.0, shared.1, shared.2)
 }
 
+/// Bytes of live host textures not made yet: nothing reached them.
+#[cfg(windows)]
+pub(crate) fn planned_bytes() -> u64 {
+    PLANNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Milliseconds spent making host textures on their first reach since the
+/// last call.
+#[cfg(windows)]
+pub(crate) fn making_ms() -> f64 {
+    MAKING_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3
+}
+
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         if *self.used.get_mut() {
             USED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
+        // Never reached: nothing was made.
+        let Some(texture) = self.made() else {
+            PLANNED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         {
             // Under the lock lowering holds: none runs on it now.
             use windows::core::Interface;
-            let key = self.texture.as_raw() as usize;
+            let key = texture.as_raw() as usize;
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(i) = live.iter().position(|l| l.key == key) {
                 live.swap_remove(i);
@@ -1357,7 +1453,7 @@ impl Drop for HostTexture {
         #[cfg(feature = "diagnostics")]
         {
             use windows::core::Interface;
-            life::note(self.texture.as_raw() as usize, life::LET_GO, 0, life::holders(&self.texture));
+            life::note(texture.as_raw() as usize, life::LET_GO, 0, life::holders(texture));
         }
     }
 }
@@ -1454,7 +1550,7 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
     let before = host
         .state
         .swap(wanted, std::sync::atomic::Ordering::Relaxed);
-    (before != wanted).then(|| (host.texture.as_raw(), before))
+    (before != wanted).then(|| (host.texture().as_raw(), before))
 }
 
 /// The host GPU's copy of a title resource, if it has one.
@@ -1468,7 +1564,7 @@ pub(crate) fn host_resource<'a>(
     // Whoever asks may hand it to the GPU ([`residency`]).
     resource(this).host.as_deref().map(|h| {
         h.raise(LOW);
-        &h.texture
+        h.texture()
     })
 }
 
@@ -1731,12 +1827,10 @@ pub(crate) fn titled() -> Vec<std::sync::Arc<HostTexture>> {
 /// castable list.
 #[cfg(windows)]
 fn takes(t: &HostTexture, d: &ResourceDesc) -> bool {
-    // SAFETY: a live resource.
-    let td = unsafe { t.texture.GetDesc() };
-    let (flags, own) = (td.Flags.0 as u32, td.Format.0 as u32);
+    let (flags, own) = t.flags_and_format();
     d.flags & USES & !flags == 0
         && (family(d.format) == family(own)
-            || t.castable.iter().any(|&c| family(c) == family(d.format)))
+            || t.castable_planned().iter().any(|&c| family(c) == family(d.format)))
 }
 
 /// Whether `this`'s host texture is still its memory's (not replaced by one
@@ -1753,34 +1847,76 @@ fn current(this: This) -> bool {
         .is_none_or(|live| std::sync::Arc::ptr_eq(&live, h))
 }
 
-/// A host texture of host description `d` in GPU memory, castable to
-/// [`castable`]'s formats (colour textures, through the enhanced-barrier
-/// creation; it starts in the common state) where the host takes that.
+/// A host texture of host description `d`, made in GPU memory when first
+/// reached ([`HostTexture::texture`]): the driver commits a texture's size
+/// in system memory when it makes one, resident or not, and the title
+/// makes far more textures than anything reaches. Colour textures are
+/// castable to [`castable`]'s formats (through the enhanced-barrier
+/// creation; they start in the common state) where the host takes that.
 #[cfg(windows)]
 fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
     let host = crate::host::host()?;
     // A clear value only belongs to textures drawn to.
     const DRAWN: u32 = TARGET | DEPTH;
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
-    let clear_value = (!clear.is_null() && d.flags & DRAWN != 0).then(|| {
+    let clear = (!clear.is_null() && d.flags & DRAWN != 0).then(|| {
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
         value
     });
-    let clear_value = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
+    let castable_formats = if d.flags & DEPTH == 0 && host.device.cast::<ID3D12Device10>().is_ok() {
+        castable(d.format)
+    } else {
+        Vec::new()
+    };
+    // The castable creation starts in the common state (its layout).
+    let initial = if castable_formats.is_empty() { crate::host::legal_for(d.flags, crate::host::texture_state(state)) } else { 0 };
+    // SAFETY: a plain query on a host description (same layout).
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned()]) };
+    if info.SizeInBytes == u64::MAX {
+        tracing::warn!(desc = ?d, "no host texture: the host refuses its description");
+        return None;
+    }
+    Some(HostTexture::planned(Plan { desc: *d, clear, initial }, info.SizeInBytes, castable_formats))
+}
+
+/// What a host texture is made from when first reached.
+#[cfg(windows)]
+pub(crate) struct Plan {
+    /// Its host description.
+    desc: ResourceDesc,
+    /// Its clear value (host format first), for textures drawn to.
+    clear: Option<[u32; 5]>,
+    /// The state it starts in.
+    initial: u32,
+}
+
+/// Makes the texture `plan` describes, castable to `castable` if that is
+/// not empty: the texture, the castable formats it has, and whether it is
+/// resident. The host refusing a description it took the size of is out of
+/// video and system memory: fatal.
+#[cfg(windows)]
+fn create_texture(
+    plan: &Plan,
+    castable: &[u32],
+) -> (windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<u32>, bool) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+    let host = crate::host::host().expect("a host texture is planned only with a host");
+    let d = &plan.desc;
+    let clear_value = plan.clear.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
     let mut resident = false;
-    let mut castable_formats = if d.flags & DEPTH == 0 { castable(d.format) } else { Vec::new() };
-    let mut initial = crate::host::legal_for(d.flags, crate::host::texture_state(state));
+    let mut castable_formats = castable.to_vec();
     if !castable_formats.is_empty()
         && let Ok(device) = host.device.cast::<ID3D12Device10>()
     {
@@ -1822,9 +1958,6 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
                 tracing::warn!(error = %e, desc = ?d, "the host refuses castable formats: textures of one memory in other formats get their own host texture");
             });
             texture = None;
-        } else {
-            // The common layout is the common state.
-            initial = 0;
         }
     }
     if texture.is_none() {
@@ -1837,16 +1970,16 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
                 &heap,
                 flags,
                 std::ptr::from_ref(d).cast(),
-                D3D12_RESOURCE_STATES(initial as i32),
+                D3D12_RESOURCE_STATES(plan.initial as i32),
                 clear_value,
                 &mut texture,
             )
         });
         if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no host texture");
+            crate::host::fail(format_args!("no host texture for {d:?} ({e})"));
         }
     }
-    let texture = texture?;
+    let texture = texture.expect("made");
     #[cfg(feature = "diagnostics")]
     {
         // SAFETY: a live resource; plain query of its own description.
@@ -1863,8 +1996,7 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         // Its address, for the lifetime notes (`life`) of a freed one.
         format!("texture {}x{} f{} flags {:#x} @{:#x}", d.width, d.height, d.format, d.flags, texture.as_raw() as usize)
     });
-    let initial = crate::host::legal_state(&texture, initial);
-    Some(HostTexture::new(texture, initial, castable_formats, resident))
+    (texture, castable_formats, resident)
 }
 
 /// Runs `create` (a texture's creation) with the heap flag that makes it
@@ -1971,7 +2103,7 @@ fn hand_out_resource(
     #[cfg(windows)]
     if let Some(host) = &resource.host
         && desc.flags & (TARGET | UNORDERED) != 0
-        && crate::texture::title_written(&host.texture)
+        && host.flags_and_format().0 & (TARGET | DEPTH | UNORDERED) == 0
     {
         crate::texture::host_written(std::ptr::from_ref::<Resource>(&resource).cast());
     }
@@ -2042,9 +2174,9 @@ impl Drop for Resource {
             }
         }
         #[cfg(feature = "diagnostics")]
-        if let Some(h) = &self.host {
+        if let Some(t) = self.host.as_ref().and_then(|h| h.made()) {
             use windows::core::Interface;
-            life::note(h.texture.as_raw() as usize, life::RELEASED, 0, life::holders(&h.texture));
+            life::note(t.as_raw() as usize, life::RELEASED, 0, life::holders(t));
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension != BUFFER {
@@ -2874,6 +3006,36 @@ pub(crate) mod tests {
         assert_eq!(resource_release(image), 0);
     }
 
+    /// A title texture nothing reaches is never made (the driver commits a
+    /// texture's size when it makes one); its first reach makes it, with the
+    /// state and formats it was planned with.
+    #[test]
+    fn title_textures_are_made_when_first_reached() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let desc = texture(64, 64, 28, 1);
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x4, std::ptr::null(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let copy = resource(image).host.clone().expect("a host texture");
+        assert!(copy.made().is_none());
+        let (flags, format) = copy.flags_and_format();
+        let state = copy.state.load(std::sync::atomic::Ordering::Relaxed);
+        let planned = copy.castable_planned().to_vec();
+        let texture = host_resource(image).expect("made on its first reach");
+        assert!(copy.made().is_some());
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        assert_eq!((d.Flags.0 as u32, d.Format.0 as u32), (flags, format));
+        assert_eq!(copy.state.load(std::sync::atomic::Ordering::Relaxed), state);
+        assert_eq!(copy.castable(), planned);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        drop(copy);
+        assert_eq!(resource_release(image), 0);
+    }
+
     /// Idle textures are lowered, never evicted: one a list used stays
     /// resident at the lowest priority, and the GPU still reaches it with no
     /// raise in between (as heap-indexing shaders do: no list names it); its
@@ -2908,7 +3070,7 @@ pub(crate) mod tests {
         submit(&|_| {});
         {
             let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            let key = copy.texture.as_raw() as usize;
+            let key = copy.texture().as_raw() as usize;
             let entry = live.iter().find(|l| l.key == key).expect("a live entry");
             assert_eq!(copy.residency(), NORMAL, "not lowered by another submission");
             assert_eq!(lower(&host.device, &[entry]), entry.bytes);
@@ -2916,7 +3078,7 @@ pub(crate) mod tests {
         assert_eq!(copy.residency(), LOW, "still resident, at the lowest priority");
         // The GPU reads it with nothing raising it first.
         // SAFETY: a plain query of a live texture.
-        let d = unsafe { copy.texture.GetDesc() };
+        let d = unsafe { copy.texture().GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
         // SAFETY: an out structure for one subresource.
@@ -2926,7 +3088,7 @@ pub(crate) mod tests {
         submit(&|list| {
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the copy does not release.
-                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                pResource: unsafe { std::mem::transmute_copy(copy.texture()) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
@@ -2940,11 +3102,11 @@ pub(crate) mod tests {
             // SAFETY: an open list; live resources, the texture in `state`.
             unsafe {
                 if state != source {
-                    list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, state, source)]);
+                    list.list.ResourceBarrier(&[crate::host::transition(copy.texture(), state, source)]);
                 }
                 list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 if state != source {
-                    list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, source, state)]);
+                    list.list.ResourceBarrier(&[crate::host::transition(copy.texture(), source, state)]);
                 }
             }
             list.keep(&out);
@@ -2986,7 +3148,7 @@ pub(crate) mod tests {
             host.execute(&[&list]);
         };
         // SAFETY: a plain query of a live texture.
-        let d = unsafe { copy.texture.GetDesc() };
+        let d = unsafe { copy.texture().GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
         // SAFETY: an out structure for one subresource.
@@ -2998,7 +3160,7 @@ pub(crate) mod tests {
             submit(&|list| {
                 let texture = D3D12_TEXTURE_COPY_LOCATION {
                     // SAFETY: a borrowed pointer the copy does not release.
-                    pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                    pResource: unsafe { std::mem::transmute_copy(copy.texture()) },
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
@@ -3016,11 +3178,11 @@ pub(crate) mod tests {
                 // SAFETY: an open list; live resources, the texture in `state`.
                 unsafe {
                     if state != there {
-                        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, state, there)]);
+                        list.list.ResourceBarrier(&[crate::host::transition(copy.texture(), state, there)]);
                     }
                     list.list.CopyTextureRegion(to, 0, 0, 0, from, None);
                     if state != there {
-                        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, there, state)]);
+                        list.list.ResourceBarrier(&[crate::host::transition(copy.texture(), there, state)]);
                     }
                 }
                 list.keep(&buffer);
@@ -3032,11 +3194,11 @@ pub(crate) mod tests {
         assert_eq!(copy.residency(), NORMAL);
         let entry = |f: &dyn Fn(&Live)| {
             let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            let key = copy.texture.as_raw() as usize;
+            let key = copy.texture().as_raw() as usize;
             f(live.iter().find(|l| l.key == key).expect("a live entry"));
         };
         // Held by another (as a heap slot holds what it views): not evicted.
-        let held = copy.texture.clone();
+        let held = copy.texture().clone();
         entry(&|l| assert_eq!(evict(&host.device, &[l]), 0));
         assert_eq!(copy.residency(), NORMAL);
         drop(held);

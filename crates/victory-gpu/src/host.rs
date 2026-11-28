@@ -1766,10 +1766,10 @@ impl HostList {
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<D3D12_RESOURCE_BARRIER> {
-        let wanted = legal_state(&copy.texture, wanted);
+        let wanted = legal_state(copy.texture(), wanted);
         let before = self.track(copy, wanted)?;
         Some(transition(
-            &copy.texture,
+            copy.texture(),
             D3D12_RESOURCE_STATES(before as i32),
             D3D12_RESOURCE_STATES(wanted as i32),
         ))
@@ -1822,7 +1822,7 @@ impl HostList {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 (real != *first).then(|| {
                     transition(
-                        &copy.texture,
+                        copy.texture(),
                         D3D12_RESOURCE_STATES(real as i32),
                         D3D12_RESOURCE_STATES(*first as i32),
                     )
@@ -1844,14 +1844,14 @@ impl HostList {
                     let mut back = Vec::new();
                     twin.copy(list, depth, *to_depth, &mut |t, wanted| {
                         let real = t.state.load(Ordering::Relaxed);
-                        let wanted = legal_state(&t.texture, wanted);
+                        let wanted = legal_state(t.texture(), wanted);
                         (real != wanted).then(|| {
                             back.push(transition(
-                                &t.texture,
+                                t.texture(),
                                 D3D12_RESOURCE_STATES(wanted as i32),
                                 D3D12_RESOURCE_STATES(real as i32),
                             ));
-                            transition(&t.texture, D3D12_RESOURCE_STATES(real as i32), D3D12_RESOURCE_STATES(wanted as i32))
+                            transition(t.texture(), D3D12_RESOURCE_STATES(real as i32), D3D12_RESOURCE_STATES(wanted as i32))
                         })
                     });
                     if !back.is_empty() {
@@ -2842,14 +2842,16 @@ impl Meter {
             let (resident, resident_ms) = crate::resource::resident_counts();
             let (stored, unstored) = crate::store::counts();
             tracing::info!(
-                "host textures: {textures} ({:.0} MB, {:.0} MB of them used by lists, {:.0} MB resident, {:.1} ms/frame making them so), \
+                "host textures: {textures} ({:.0} MB made, {:.0} MB not made yet: nothing reached them; {:.0} MB of them used by lists, {:.0} MB resident, {:.1} ms/frame making them so, {:.1} ms/frame making them), \
                  title textures sharing one {shared} (saving {:.0} MB), replacing one {replaced}; \
                  copies between textures of one memory {:.1}/frame, depth twin copies {:.1}/frame; \
                  from the texture store {stored} uploads, {unstored} without an entry since the start",
                 bytes as f64 / 1e6,
+                crate::resource::planned_bytes() as f64 / 1e6,
                 used as f64 / 1e6,
                 resident as f64 / 1e6,
                 resident_ms / frames,
+                crate::resource::making_ms() / frames,
                 saved as f64 / 1e6,
                 crate::texture::ALIAS_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / frames,

@@ -141,7 +141,10 @@ Each item names its problem in the ranked table below.
       eviction can free them. Eviction alone frees no RAM: the driver
       commits each host texture's size whether resident or not (memory
       census, 2026-11-28: 9.3 GB live, lists use 2.9 GB, 5 GB resident), so
-      only releasing a texture frees its commit. Next: a run to fill the store's `wanted` list, then
+      only releasing a texture frees its commit. Host textures are now made
+      on first reach (2026-11-28): ~4.0-4.7 GB of them never are; private
+      25.8 -> 22.8 GB in plain runs (smoke-merged2 vs smoke-lazytex4), making
+      them 0.5-1 ms/frame; page faults not fewer (37-43k preparing). Next: a run to fill the store's `wanted` list, then
       `victory textures`. Also: after a crashed run ~45 GB of
       commit stayed held with no process owning it (reboot clears it).
       Built before: sections

@@ -345,7 +345,7 @@ pub(crate) fn dump_targets(frame: u64) {
     }
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy, by)) in targets.iter().enumerate() {
-        let texture = &copy.texture;
+        let texture = copy.texture();
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -370,7 +370,7 @@ pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
         let Some(copy) = crate::resource::host_copy(*resource as crate::object::This) else {
             continue;
         };
-        let texture = &copy.texture;
+        let texture = copy.texture();
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -383,10 +383,10 @@ pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
         // views wrote, which reaches the depth texture at its next use.
         for (p, plane) in copy.twin.get().and_then(Option::as_ref).iter().flat_map(|t| t.planes.iter().enumerate()) {
             // SAFETY: a live resource.
-            let pd = unsafe { plane.texture.GetDesc() };
+            let pd = unsafe { plane.texture().GetDesc() };
             let by = format!("{by}-twin{p}");
             let target = (i, *resource as crate::object::This, by.as_str());
-            dump_one(host, &plane.texture, plane.state.load(Relaxed), &format!("frame-{frame}-s{sub:04}"), target, &pd);
+            dump_one(host, plane.texture(), plane.state.load(Relaxed), &format!("frame-{frame}-s{sub:04}"), target, &pd);
         }
     }
 }

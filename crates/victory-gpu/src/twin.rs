@@ -139,7 +139,7 @@ fn make(console: u32, depth: &ID3D12Resource) -> Option<Twin> {
         }
         let texture = texture?;
         crate::host::name(&texture, || format!("depth twin {}x{} f{f}", dd.Width, dd.Height));
-        planes.push(Arc::new(HostTexture::new(texture, 0, Vec::new(), true)));
+        planes.push(Arc::new(HostTexture::new(texture, 0)));
     }
     // The depth texture's footprints, every plane, and the twin's.
     let n = subs * planes.len() as u32;
@@ -157,7 +157,7 @@ fn make(console: u32, depth: &ID3D12Resource) -> Option<Twin> {
     };
     for (p, plane) in planes.iter().enumerate() {
         // SAFETY: a live resource.
-        let td = unsafe { plane.texture.GetDesc() };
+        let td = unsafe { plane.texture().GetDesc() };
         let mut tf = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs as usize];
         let mut trows = vec![0u32; subs as usize];
         // SAFETY: outputs sized for `subs` subresources.
@@ -237,7 +237,7 @@ pub(crate) fn uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<ID3D12Resource> {
     let console = crate::resource::title_format(resource)?;
-    let twin = copy.twin.get_or_init(|| make(console, &copy.texture)).as_ref()?;
+    let twin = copy.twin.get_or_init(|| make(console, copy.texture())).as_ref()?;
     let mut words = *words?;
     const TEXTURE_2D: u32 = 4;
     const TEXTURE_2D_ARRAY: u32 = 5;
@@ -257,7 +257,7 @@ pub(crate) fn uav(
         return None;
     };
     // SAFETY: a live resource.
-    let own = unsafe { texture.texture.GetDesc() }.Format.0 as u32;
+    let own = unsafe { texture.texture().GetDesc() }.Format.0 as u32;
     let view = crate::resource::pc_format(words[0]);
     let format = if crate::resource::family(view) == own {
         view
@@ -277,8 +277,8 @@ pub(crate) fn uav(
     // SAFETY: 40 bytes in the host's layout.
     let desc = unsafe { std::ptr::from_ref(&words).cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned() };
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { host()?.device.CreateUnorderedAccessView(&texture.texture, None, Some(&desc), at) };
-    Some(texture.texture.clone())
+    unsafe { host()?.device.CreateUnorderedAccessView(texture.texture(), None, Some(&desc), at) };
+    Some(texture.texture().clone())
 }
 
 /// Whether a format holds integers (`_UINT`, `_SINT`).
@@ -404,11 +404,11 @@ impl Twin {
                 l.ResourceBarrier(&barriers);
             }
             for r in &self.routes {
-                let plane = &self.planes[r.plane].texture;
+                let plane = self.planes[r.plane].texture();
                 if to_depth {
                     l.CopyTextureRegion(&placed(r.twin), 0, 0, 0, &at(plane, r.twin_sub), None);
                 } else {
-                    l.CopyTextureRegion(&placed(r.depth.unwrap_or(r.twin)), 0, 0, 0, &at(&depth.texture, r.depth_sub), None);
+                    l.CopyTextureRegion(&placed(r.depth.unwrap_or(r.twin)), 0, 0, 0, &at(depth.texture(), r.depth_sub), None);
                 }
             }
             if converts && let Some(c) = converter() {
@@ -429,9 +429,9 @@ impl Twin {
                 l.ResourceBarrier(&[state(COPY_DEST as i32, COPY_SOURCE as i32)]);
             }
             for r in &self.routes {
-                let plane = &self.planes[r.plane].texture;
+                let plane = self.planes[r.plane].texture();
                 if to_depth {
-                    l.CopyTextureRegion(&at(&depth.texture, r.depth_sub), 0, 0, 0, &placed(r.depth.unwrap_or(r.twin)), None);
+                    l.CopyTextureRegion(&at(depth.texture(), r.depth_sub), 0, 0, 0, &placed(r.depth.unwrap_or(r.twin)), None);
                 } else {
                     l.CopyTextureRegion(&at(plane, r.twin_sub), 0, 0, 0, &placed(r.twin), None);
                 }
