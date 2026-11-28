@@ -65,6 +65,8 @@ pub mod queue;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod pool;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;

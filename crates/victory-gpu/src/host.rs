@@ -2343,31 +2343,40 @@ impl Batch {
         if !self.refreshes.is_empty() {
             crate::copystat::add(crate::copystat::C::BatchFlushes, 1);
         }
+        // Most refreshes find nothing: each of a world submission's
+        // thousands of heap-read copies is checked, over 100,000 checks a
+        // frame, and the full path's locks and timers cost far more than
+        // the check. The rest are done as one step (`Shadow::update_many`).
+        let stale: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = self
+            .refreshes
+            .iter()
+            .filter(|(shadow, from, to)| shadow.stale(*from, to - from))
+            .map(|(shadow, from, to)| (shadow, *from, to - from))
+            .collect();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::CleanSkips, (self.refreshes.len() - stale.len()) as u64);
         let mut total = 0;
-        for (shadow, from, to) in self.refreshes.drain(..) {
-            // Most refreshes find nothing: each of a world submission's
-            // thousands of heap-read copies is checked, over 100,000 checks a
-            // frame, and the full path's locks and timers cost far more than
-            // the check.
-            if shadow.stale(from, to - from) {
-                let started = std::time::Instant::now();
-                let copied = shadow.update(from, to - from);
-                let took = started.elapsed();
-                let us = took.as_micros() as u64;
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add, range};
-                    range(from, to - from, us, 0);
-                    add(C::Updates, 1);
-                    add(C::UpdateNs, took.as_nanos() as u64);
+        if !stale.is_empty() {
+            let started = std::time::Instant::now();
+            let copied = crate::shadow::Shadow::update_many(&stale);
+            let took = started.elapsed();
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add, range};
+                // The step's time, shared out evenly.
+                let us = took.as_micros() as u64 / stale.len() as u64;
+                for &(_, from, len) in &stale {
+                    range(from, len, us, 0);
                 }
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-                total += copied;
-            } else {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::CleanSkips, 1);
+                add(C::Updates, stale.len() as u64);
+                add(C::UpdateNs, took.as_nanos() as u64);
             }
+            total = copied.iter().sum();
+            PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+            PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
+        }
+        drop(stale);
+        for (shadow, from, to) in self.refreshes.drain(..) {
             // Kept: the union with what was current if they touch, else
             // the larger.
             let key = std::sync::Arc::as_ptr(&shadow) as usize;

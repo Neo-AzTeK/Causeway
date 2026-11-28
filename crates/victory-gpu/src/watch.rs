@@ -735,70 +735,99 @@ impl Tracked {
     /// `[from, to)`, in order. A page whose part in the tracked memory lies
     /// only partly in `[from, to)` is copied in part and stays changed.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        let (from, to) = (from.max(self.start), to.min(self.end));
-        if from >= to {
-            return Vec::new();
+        Tracked::take_many(&[(self, from, to)]).pop().unwrap_or_default()
+    }
+
+    /// [`Tracked::take`] of each request, under one hold of the guard lock
+    /// and one protection pass for all of them (a flush asks for dozens of
+    /// copies; one hold each was most of the guard-lock wait). Requests
+    /// with no changed page never take the guard lock. The same pages are
+    /// taken and guarded as by the takes one by one.
+    pub(crate) fn take_many(requests: &[(&Tracked, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+        // Per request: its range cut to the tracker, its changed pages, and
+        // those wholly inside the range.
+        let mut asked: Vec<(usize, usize, Vec<usize>, Vec<usize>)> = Vec::with_capacity(requests.len());
+        for &(t, from, to) in requests {
+            let (from, to) = (from.max(t.start), to.min(t.end));
+            let pages: Vec<usize> = if from < to && t.changed.2.load(Ordering::Acquire) != 0 {
+                #[cfg(feature = "diagnostics")]
+                let waited = Timed::new(crate::copystat::C::GuardWaitUs);
+                let changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                drop(waited);
+                changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+            } else {
+                Vec::new()
+            };
+            let whole = pages
+                .iter()
+                .copied()
+                .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
+                .collect();
+            asked.push((from, to, pages, whole));
         }
-        let pages: Vec<usize> = {
-            #[cfg(feature = "diagnostics")]
-            let waited = Timed::new(crate::copystat::C::GuardWaitUs);
-            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(feature = "diagnostics")]
-            drop(waited);
-            changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
-        };
-        if pages.is_empty() {
-            return Vec::new();
+        if asked.iter().all(|a| a.2.is_empty()) {
+            return vec![Vec::new(); requests.len()];
         }
-        let whole: Vec<usize> = pages
-            .iter()
-            .copied()
-            .filter(|&p| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to)
-            .collect();
+        let mut all: Vec<usize> = asked.iter().flat_map(|a| a.3.iter().copied()).collect();
+        all.sort_unstable();
+        all.dedup();
         // Every address showing the same pages is guarded too. A write in
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
         let waited = Timed::new(crate::copystat::C::GuardWaitUs);
         let mut g = guards();
-        let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         drop(waited);
         #[cfg(feature = "diagnostics")]
-        let asked = Timed::new(crate::copystat::C::AliasUs);
-        let others = aliases(&g, &whole);
+        let looked = Timed::new(crate::copystat::C::AliasUs);
+        let others = aliases(&g, &all);
         guard_aliases(&mut g, &others);
         #[cfg(feature = "diagnostics")]
-        drop(asked);
-        #[cfg(feature = "diagnostics")]
-        let mut guarded = 0;
-        for page in protect(&mut g, &whole) {
-            changed.remove(&page);
-            self.changed.taken(page);
-            #[cfg(feature = "diagnostics")]
-            {
-                guarded += 1;
+        drop(looked);
+        let taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
+        for (&(t, ..), (_, _, _pages, whole)) in requests.iter().zip(&asked) {
+            if whole.is_empty() {
+                continue;
             }
+            let mut changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            let mut guarded = 0;
+            for page in whole.iter().filter(|p| taken.contains(p)) {
+                changed.remove(page);
+                t.changed.taken(*page);
+                #[cfg(feature = "diagnostics")]
+                {
+                    guarded += 1;
+                }
+            }
+            t.changed.count(&changed);
+            drop(changed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::UnguardedPages, (whole.len() - guarded) as u64);
         }
-        self.changed.count(&changed);
-        drop(changed);
         #[cfg(feature = "diagnostics")]
-        {
+        for (_, _, pages, whole) in &asked {
             use crate::copystat::{C, add};
             add(C::TakenPages, pages.len() as u64);
             add(C::PartPages, (pages.len() - whole.len()) as u64);
-            add(C::UnguardedPages, (whole.len() - guarded) as u64);
-            g.copied.extend(&pages);
+            g.copied.extend(pages);
         }
         drop(g);
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        for p in pages {
-            let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
-            match runs.last_mut() {
-                Some((_, end)) if *end == a => *end = b,
-                _ => runs.push((a, b)),
-            }
-        }
-        runs
+        asked
+            .into_iter()
+            .map(|(from, to, pages, _)| {
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for p in pages {
+                    let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
+                    match runs.last_mut() {
+                        Some((_, end)) if *end == a => *end = b,
+                        _ => runs.push((a, b)),
+                    }
+                }
+                runs
+            })
+            .collect()
     }
 
     /// Whether page `page` (a page number) changed since it was taken.
@@ -1832,6 +1861,43 @@ pub(crate) mod tests {
         assert!(!t.any_changed(start, end));
         drop(t);
         free(p);
+    }
+
+    /// [`Tracked::take_many`] takes, guards and leaves changed the same
+    /// pages as the same takes one by one: two trackers sharing pages, a
+    /// range ending inside a page, a request with nothing changed.
+    #[test]
+    fn take_many_is_the_takes_one_by_one() {
+        // Runs, protections and what stays changed, relative to the pool.
+        let outcome = |together: bool| {
+            let p = pool(6);
+            let a = track(p, 4 * PAGE, true).expect("tracked");
+            let b = track(p + 2 * PAGE, 4 * PAGE, true).expect("tracked");
+            let quiet = track(p + 5 * PAGE, PAGE, true).expect("tracked");
+            quiet.take(p + 5 * PAGE, p + 6 * PAGE);
+            a.take(p, p + 4 * PAGE);
+            b.take(p + 2 * PAGE, p + 6 * PAGE);
+            for page in [1, 2, 3, 4] {
+                // SAFETY: our pool, guarded since the takes.
+                unsafe { ((p + page * PAGE + 8) as *mut u8).write_volatile(1) };
+            }
+            let requests = [(&a, p + PAGE, p + 3 * PAGE + 100), (&b, p + 2 * PAGE, p + 6 * PAGE), (&quiet, p + 5 * PAGE, p + 6 * PAGE)];
+            let runs = if together {
+                Tracked::take_many(&requests)
+            } else {
+                requests.iter().map(|&(t, from, to)| t.take(from, to)).collect()
+            };
+            let runs: Vec<Vec<(usize, usize)>> = runs.into_iter().map(|r| r.into_iter().map(|(x, y)| (x - p, y - p)).collect()).collect();
+            let protections: Vec<u32> = (0..6).map(|i| protection(p + i * PAGE)).collect();
+            let left = [a.any_changed(p, p + 4 * PAGE), a.changed((p + 3 * PAGE) / PAGE), b.any_changed(p + 2 * PAGE, p + 6 * PAGE)];
+            drop((a, b, quiet));
+            free(p);
+            (runs, protections, left)
+        };
+        let (one_by_one, together) = (outcome(false), outcome(true));
+        assert_eq!(together, one_by_one);
+        assert_eq!(together.0[0], [(PAGE, 3 * PAGE + 100)], "pages 1, 2 and part of 3");
+        assert!(together.0[2].is_empty() && together.2[1], "nothing for the quiet one; a's page 3 stays changed");
     }
 
     /// Every way a page is marked changed reaches the check, also on a
