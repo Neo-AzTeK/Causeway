@@ -484,6 +484,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        // BC7 and RGBA do not copy into each other (`crate::lossy`).
+        if crate::lossy::on() && (crate::lossy::is(dst) || crate::lossy::is(src)) {
+            crate::lossy::dropped("copy resource");
+            return;
+        }
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -557,6 +562,11 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // BC7 and RGBA do not copy into each other (`crate::lossy`).
+        if crate::lossy::on() && (crate::lossy::is(dst.resource) || crate::lossy::is(src.resource)) {
+            crate::lossy::dropped("copy texture region");
+            return;
+        }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             let source_box = (!source_box.is_null()).then(|| {
                 // SAFETY: the title passes a whole box.

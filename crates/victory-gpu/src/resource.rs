@@ -283,7 +283,8 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     let host = host_resource(this)?;
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    (format != own).then_some(own)
+    // A lossy texture (`crate::lossy`) is typed: its own format views it.
+    (format != own && crate::lossy::view_format(own) != Some(format)).then_some(own)
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -795,6 +796,9 @@ pub(crate) struct HostTexture {
     /// Whether it is evicted now ([`evict`]); shared with its [`LIVE`]
     /// entry.
     evicted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Made in BC7 for an RGBA title texture (`crate::lossy`): views read
+    /// it in BC7, copies skip it, uploads encode its texels.
+    pub(crate) lossy: bool,
     /// The title memory and console layout it was made for
     /// (`crate::levels`).
     #[cfg(feature = "diagnostics")]
@@ -1007,6 +1011,8 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
             lowerable.push((i, idle, l.bytes));
         }
     }
+    #[cfg(feature = "diagnostics")]
+    holders_line(&live, now);
     let (evicted, lowered) = crate::vram::split(decision, &evictable, &lowerable);
     let evicted: Vec<&Live> = evicted.into_iter().map(|i| &live[i]).collect();
     let lowered: Vec<&Live> = lowered.into_iter().map(|i| &live[i]).collect();
@@ -1022,6 +1028,34 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
             low as f64 / 1e6
         );
     }
+}
+
+/// Diagnostics, every 5 s at most while video memory is short: resident
+/// host textures idle for [`crate::vram::EVICT_IDLE_MS`], by how many
+/// references their resource has (2: only the texture and its entry, so
+/// evictable), count and MB: what keeps idle textures from eviction.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn holders_line(live: &[Live], now: u64) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LOGGED.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 5000 {
+        return;
+    }
+    LOGGED.store(now.max(1), Relaxed);
+    let mut by = [(0u64, 0u64); 5];
+    for l in live {
+        if l.residency.load(Acquire) == NOT_RESIDENT || now.saturating_sub(l.last_used.load(Relaxed)) < crate::vram::EVICT_IDLE_MS {
+            continue;
+        }
+        let i = (references(&l.pageable) as usize).clamp(2, 6) - 2;
+        by[i] = (by[i].0 + 1, by[i].1 + l.bytes);
+    }
+    let mb = |b: u64| b as f64 / 1e6;
+    tracing::info!(
+        "idle resident host textures by references: 2 {} ({:.0} MB), 3 {} ({:.0} MB), 4 {} ({:.0} MB), 5 {} ({:.0} MB), 6+ {} ({:.0} MB)",
+        by[0].0, mb(by[0].1), by[1].0, mb(by[1].1), by[2].0, mb(by[2].1), by[3].0, mb(by[3].1), by[4].0, mb(by[4].1)
+    );
 }
 
 /// Evicts `textures` ([`alone`] when picked): their video memory is
@@ -1187,6 +1221,7 @@ impl HostTexture {
             residency,
             last_used,
             evicted,
+            lossy: false,
             #[cfg(feature = "diagnostics")]
             title: std::sync::OnceLock::new(),
         }
@@ -1544,6 +1579,12 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     if let Some(host) = crate::host::host() {
         d.flags = supported_flags(&host.device, d.format, d.flags);
     }
+    // Opt-in: sampled RGBA textures in BC7 (`crate::lossy`).
+    if crate::lossy::on()
+        && let Some(bc7) = crate::lossy::host_format(d.dimension, d.format, d.width, d.height, d.sample_count, d.flags)
+    {
+        d.format = bc7;
+    }
     Some(d)
 }
 
@@ -1645,7 +1686,20 @@ fn shared_texture(
     // shortcut: title textures of a replaced host texture keep it (placed
     // views move to the new one, `texture_at`); copies (`alias_source`)
     // bridge the two where the shapes allow.
-    let t = std::sync::Arc::new(make_texture(&d, state, clear)?);
+    let mut made = make_texture(&d, state, clear)?;
+    // In BC7 for an RGBA title texture (`host_desc`): views, copies and
+    // uploads tell it apart from a title BC7 texture by this.
+    made.lossy = crate::lossy::view_format(pc_format(desc.format)) == Some(d.format);
+    if made.lossy
+        && let Some(host) = crate::host::host()
+    {
+        let mut rgba = d;
+        rgba.format = crate::lossy::texel_format(d.format);
+        // SAFETY: a plain query on a host description (same layout).
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[std::ptr::from_ref(&rgba).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read_unaligned()]) };
+        crate::lossy::made(made.bytes, info.SizeInBytes);
+    }
+    let t = std::sync::Arc::new(made);
     #[cfg(feature = "diagnostics")]
     if let Some(tex) = texture_layout(desc) {
         let plane = &tex.planes[0];
