@@ -232,8 +232,12 @@ impl Shadow {
         if !crate::host::read_into(from as *const u8, &mut title) || title == host {
             return 0;
         }
+        // Title memory is the copy's bytes from before only where the copy
+        // tracks the whole page (the check above).
         #[cfg(feature = "diagnostics")]
-        crate::trail::gpu_wrote_empty_bounds(from, host, &title, (self.start, self.len));
+        if self.tracked.is_some() && from == page && to == page + PAGE {
+            crate::trail::gpu_wrote_empty_bounds(from, host, &title, (self.start, self.len));
+        }
         {
             let _writing = crate::watch::gpu_writing(from, n);
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);

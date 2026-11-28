@@ -608,7 +608,7 @@ impl State {
             return false;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_writer(|| self.op_text("draw".to_string(), false));
+        list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
             return false;
         }
@@ -1085,6 +1085,8 @@ impl State {
             user_data: 0,
             slot: 0,
         };
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| "unordered access clear".to_string());
         readable(list, &written, &view, false);
         self.bind_heaps(list, false);
         list.keep(&resource);
@@ -1127,7 +1129,7 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_writer(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        list.note_writer(|| self.writer_text(&format!("dispatch {x}x{y}x{z}")));
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1147,6 +1149,17 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Diagnostics: `kind` and the bound pipeline's shader hashes, the
+    /// writer [`HostList::note_writer`] names. Unlike [`State::op_text`] it
+    /// looks up no copies: it runs before `bind`, which may still refuse.
+    #[cfg(feature = "diagnostics")]
+    fn writer_text(&self, kind: &str) -> String {
+        let hashes = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map(|p| p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        format!("{kind} [{hashes}]")
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -1334,7 +1347,7 @@ impl State {
         (self.host_pipeline, self.host_roots[1]) = (0, 0);
         self.mesh_pass = true;
         #[cfg(feature = "diagnostics")]
-        list.note_writer(|| self.op_text("mesh pass".to_string(), true));
+        list.note_writer(|| self.writer_text("mesh pass"));
         let bound = self.bind(list, &e.compute, true);
         self.mesh_pass = false;
         #[cfg(feature = "diagnostics")]
@@ -2170,7 +2183,7 @@ impl State {
             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
                 Some(p) if p.compute => {
                     #[cfg(feature = "diagnostics")]
-                    list.note_writer(|| self.op_text("indirect dispatch".to_string(), true));
+                    list.note_writer(|| self.writer_text("indirect dispatch"));
                     self.bind(list, p, true)
                 }
                 _ => {

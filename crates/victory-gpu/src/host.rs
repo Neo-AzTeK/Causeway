@@ -1381,9 +1381,12 @@ impl Host {
         } else {
             Vec::new()
         };
-        // The control: in-place ranges the lists only read (up to 64). Bounds
-        // appearing there are a title thread's: as often as in the written
-        // ranges, those are mostly the title's too.
+        // The control: in-place ranges the lists only read (up to 64), on no
+        // page the written ranges reach (at any address showing it). Bounds
+        // appearing there are mostly a title thread's (or written back by a
+        // lend or a copy-back meanwhile, which read after `lend` also
+        // counts); as often as in the written ranges, those are mostly not
+        // the GPU's in-place writes either.
         #[cfg(feature = "diagnostics")]
         let only_read: Vec<(u64, u64)> = if crate::trail::probe_empty_bounds() {
             let mut read = std::collections::BTreeSet::new();
@@ -1396,8 +1399,16 @@ impl Host {
                         .flat_map(|(s, ranges)| ranges.iter().map(|&(at, n)| (at, n.min(s.left(at))))),
                 );
             }
+            let page = crate::watch::PAGE as u64;
+            let mut written: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            for &(b, m) in &written_in_place {
+                for p in (b / page..(b + m).div_ceil(page)).take(16) {
+                    written.insert(p);
+                    written.extend(crate::watch::shown_elsewhere((p * page) as usize).into_iter().map(|o| o as u64 / page));
+                }
+            }
             read.into_iter()
-                .filter(|&(a, n)| !written_in_place.iter().any(|&(b, m)| a < b + m && b < a + n))
+                .filter(|&(a, n)| (a / page..(a + n).div_ceil(page)).all(|p| !written.contains(&p)))
                 .take(64)
                 .collect()
         } else {
