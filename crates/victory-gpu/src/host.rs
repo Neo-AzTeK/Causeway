@@ -77,6 +77,9 @@ pub(crate) struct Host {
     landed: std::sync::Condvar,
     /// The thread completing submissions left running, made with the first.
     completer: OnceLock<std::sync::mpsc::Sender<Left>>,
+    /// The title's lists held back to run with the next (`VICTORY_MERGE`),
+    /// by address, in order.
+    merged: Mutex<Vec<usize>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -117,6 +120,25 @@ unsafe impl Send for Left {}
 thread_local! {
     /// On the completer thread: `settle` does not wait for itself.
     static COMPLETING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While this thread submits held-back lists: our own lists submitted
+    /// meanwhile (dumps) do not flush them again.
+    static MERGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Title lists held back at most before they run (`VICTORY_MERGE`).
+const MERGE_MAX: usize = 16;
+
+/// `VICTORY_MERGE=1`: the title's lists nothing waits on are held back
+/// and run with the next as one submission (`Host::execute_title`). Off by
+/// default: they run later than the console's GPU would take them, an A/B
+/// by dumps first.
+fn merges() -> bool {
+    #[cfg(test)]
+    if tests::MERGE.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MERGE").is_ok_and(|v| v == "1"))
 }
 
 /// `VICTORY_ASYNC=1`: the title's submissions are left running and
@@ -348,6 +370,7 @@ fn create() -> windows::core::Result<Host> {
             flight: Mutex::new(Flight::default()),
             landed: std::sync::Condvar::new(),
             completer: OnceLock::new(),
+            merged: Mutex::new(Vec::new()),
         })
     }
 }
@@ -598,6 +621,63 @@ mod tests {
         list.close();
         host.execute(&[&list]);
         assert_eq!((0..64).map(read).max(), Some(0), "the bitmap was zeroed");
+    }
+
+    thread_local! {
+        /// `VICTORY_MERGE` on for the title's lists submitted on this thread.
+        pub(super) static MERGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Merging: a title list nothing waits on is held back until a flush
+    /// or one the title waits on, then they run together, in order.
+    #[test]
+    fn title_lists_nothing_waits_on_run_with_the_next() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let Some(host) = host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        MERGE.set(true);
+        let (src, from) = host.shared_buffer(256).unwrap();
+        let (dst, to) = host.shared_buffer(256).unwrap();
+        // SAFETY: our mapped buffers, the GPU idle on them.
+        unsafe {
+            from.cast::<u32>().write_volatile(7);
+            to.cast::<u32>().write_volatile(0);
+        }
+        // SAFETY: as above.
+        let read = || unsafe { to.cast::<u32>().read_volatile() };
+        let copy = host.new_list().unwrap();
+        // SAFETY: an open list, live buffers.
+        unsafe { copy.list.CopyBufferRegion(&dst, 0, &src, 0, 4) };
+        copy.keep(&src);
+        copy.keep(&dst);
+        copy.close();
+        host.execute_title(&[&copy]);
+        assert_eq!(read(), 0, "held back");
+        host.flush();
+        host.settle();
+        assert_eq!(read(), 7, "ran once flushed");
+        // Held again, then run before a list the title waits on.
+        // SAFETY: as above.
+        unsafe { from.cast::<u32>().write_volatile(9) };
+        host.execute_title(&[&copy]);
+        assert_eq!(read(), 7, "held back again");
+        let seen = Arc::new(AtomicBool::new(false));
+        let waited = host.new_list().unwrap();
+        let shown = seen.clone();
+        let at = to as usize;
+        waited.defer_after(move || {
+            // SAFETY: our mapped buffer, read once the lists have run.
+            let value = unsafe { (at as *const u32).read_volatile() };
+            shown.store(value == 9, Ordering::SeqCst);
+        });
+        waited.close();
+        host.execute_title(&[&waited]);
+        host.settle();
+        assert!(seen.load(Ordering::SeqCst), "the held list ran first, in the same submission");
+        MERGE.set(false);
     }
 
     #[test]
@@ -1159,6 +1239,8 @@ impl Host {
 
     /// Runs closed lists and waits for them.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // After the title's lists held back: they were submitted first.
+        self.flush();
         self.submit(runs, false);
     }
 
@@ -1166,15 +1248,59 @@ impl Host {
     /// they are submitted and their completion (copy-back, bottom-of-pipe
     /// writes, then the title's queue fence signals given meanwhile, in that
     /// order) runs on the completer thread when the GPU is done.
+    ///
+    /// With `VICTORY_MERGE=1`, lists nothing waits on (no bottom-of-pipe
+    /// writes, read-backs or work after them) are held back and run with
+    /// the next, as one submission: prepared once, one wait. They run at
+    /// the latest when the title signals a fence from a queue, presents,
+    /// resets or releases a list, remaps pages, or we submit lists of our
+    /// own (`flush`), or once `MERGE_MAX` are held.
     pub(crate) fn execute_title(&self, runs: &[&HostList]) {
-        self.submit(runs, leaves());
+        if !merges() || MERGING.get() {
+            self.submit(runs, leaves());
+            return;
+        }
+        let mut held = self.merged.lock().unwrap_or_else(|e| e.into_inner());
+        held.extend(runs.iter().map(|&r| r as *const HostList as usize));
+        let awaited = runs.iter().any(|r| {
+            let d = r.deferred();
+            !d.writes.is_empty() || !d.read_back.is_empty() || !d.after.is_empty()
+        });
+        if !awaited && held.len() < MERGE_MAX {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::MergedLists, runs.len() as u64);
+            return;
+        }
+        self.submit_held(&mut held);
+    }
+
+    /// Runs the title's lists held back (`execute_title`), if any.
+    pub(crate) fn flush(&self) {
+        if !merges() || MERGING.get() || COMPLETING.get() {
+            return;
+        }
+        let mut held = self.merged.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.is_empty() {
+            self.submit_held(&mut held);
+        }
+    }
+
+    /// Submits `held` as one, under its lock, so lists held later run
+    /// after; lists our dumps submit meanwhile do not flush again.
+    fn submit_held(&self, held: &mut Vec<usize>) {
+        // SAFETY: held lists stay put until they run: resetting or
+        // releasing one flushes first (`settle`).
+        let runs: Vec<&HostList> = held.drain(..).map(|r| unsafe { &*(r as *const HostList) }).collect();
+        MERGING.set(true);
+        self.submit(&runs, leaves());
+        MERGING.set(false);
     }
 
     /// Runs closed lists: waits for them, or with `leave` may leave them
     /// running (`execute_title`).
     fn submit(&self, runs: &[&HostList], leave: bool) {
         if REMOVAL_SURVIVED.load(Ordering::Relaxed) {
-            self.settle();
+            self.wait_landed();
             Self::finish_without_gpu(runs);
             return;
         }
@@ -1183,7 +1309,7 @@ impl Host {
         // One left running completes first, so preparing still finds the
         // GPU idle and every earlier write back in title memory.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        self.settle();
+        self.wait_landed();
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
@@ -1507,7 +1633,14 @@ impl Host {
     /// Waits until no submission is left running (at once if none is, or on
     /// the completer itself): before anything that reuses or releases what
     /// one may still run or complete.
+    /// Lists held back to merge (`VICTORY_MERGE`) run first.
     pub(crate) fn settle(&self) {
+        self.flush();
+        self.wait_landed();
+    }
+
+    /// `settle` without running held-back lists: inside a submission.
+    fn wait_landed(&self) {
         if COMPLETING.get() {
             return;
         }

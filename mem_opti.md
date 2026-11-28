@@ -134,3 +134,12 @@ Target: uploads 22 → 1–3 ms on the path.
   no count shows as a cost, and a second queue breaks the one-queue order
   the mesh scratch and `vramcopy` rely on. Unit test: heap textures read
   the same with uploads spread. Not yet run.
+- Phase 3 merging built (`VICTORY_MERGE=1`, off by default, combines with
+  `VICTORY_ASYNC`): title lists nothing waits on are held back and run
+  with the next as one submission, prepared once, one wait. A list with
+  bottom-of-pipe writes, read-backs or work after it runs at once with
+  those held; a queue fence signal, present, list reset or release, page
+  remap or one of our own submissions runs them first (`Host::flush`), and
+  at most 16 are held. Line "merging per frame" counts them. Unit test:
+  held until flushed, then run before a list the title waits on, in one
+  submission. Not yet run.

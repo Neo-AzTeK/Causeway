@@ -191,6 +191,8 @@ pub(crate) enum C {
     HeapWalkUs,
     HeapRanges,
     HeapRangeBytes,
+    /// With `VICTORY_MERGE=1`: title lists held back to run with the next.
+    MergedLists,
 }
 const COUNTERS: usize = 112;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -558,6 +560,9 @@ pub(crate) fn log(frames: f64) {
         c[C::HeapRanges as usize],
         mb(c[C::HeapRangeBytes as usize]),
     );
+    if c[C::MergedLists as usize] > 0.0 {
+        tracing::info!("merging per frame: {:.0} title lists held back to run with the next", c[C::MergedLists as usize]);
+    }
     if c[C::ChangedCompared as usize] > 0.0 {
         tracing::info!(
             "refresh changes per frame: {:.1} MB compared; changed {:.1} MB by 64-byte chunk, {:.1} MB by 4 KiB page, {:.1} MB by 64 KiB page",

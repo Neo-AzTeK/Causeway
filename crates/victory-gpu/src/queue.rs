@@ -168,9 +168,13 @@ extern "system" fn signal(_: This, fence: This, value: u64) -> HRESULT {
     }
     // Submissions are complete when they return, so it signals at once;
     // one left running (`VICTORY_ASYNC`) signals once it is complete.
+    // Lists held back to merge run first: the signal follows them.
     #[cfg(windows)]
-    if crate::host::host().is_some_and(|h| h.defer_signal(fence, value)) {
-        return S_OK;
+    if let Some(host) = crate::host::host() {
+        host.flush();
+        if host.defer_signal(fence, value) {
+            return S_OK;
+        }
     }
     crate::fence::signal(fence, value)
 }
