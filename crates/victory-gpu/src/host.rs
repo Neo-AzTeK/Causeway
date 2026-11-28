@@ -439,6 +439,21 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
 
 #[cfg(test)]
 mod tests {
+    /// Groups put before the runs' own (the probe's video-memory copy)
+    /// shift every run by one: group 0 is no run, and the last run's group
+    /// comes before the read-back of the marks, which is no run either.
+    #[test]
+    fn groups_name_their_runs() {
+        use super::run_of_group;
+        // No group before the runs: group i is run i; the marks' group after.
+        assert_eq!((0..4).map(|g| run_of_group(g, 0, 3)).collect::<Vec<_>>(), [Some(0), Some(1), Some(2), None]);
+        // The probe's copy first: group i is run i - 1.
+        assert_eq!(
+            (0..5).map(|g| run_of_group(g, 1, 3)).collect::<Vec<_>>(),
+            [None, Some(0), Some(1), Some(2), None]
+        );
+    }
+
     /// A list noting more commands than one chunk has slots: each command
     /// is timed from its own stamp to the next, and where a slot is
     /// missing the end stamp is not put on an earlier slot, which would
@@ -1100,6 +1115,9 @@ enum Step {
     Memory(usize),
 }
 
+/// An in-place copy a list holds and the ranges it uses there.
+type InPlaceUse = (std::sync::Arc<crate::shadow::Shadow>, std::collections::HashSet<(u64, u64)>);
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -1137,9 +1155,10 @@ struct Deferred {
     /// Written-pages bitmaps the list's shaders mark: read back and zeroed
     /// after each submission of the list (`Host::read_marks`).
     marks: Vec<MarkBits>,
-    /// Copies the GPU uses in place that the list reads, by address: held
-    /// until the list is reset, with nothing to refresh.
-    in_place: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Copies the GPU uses in place that the list reads, by address, and the
+    /// ranges it uses there (address, bytes): held until the list is reset,
+    /// with nothing to refresh (`crate::inplace::lend` reads the ranges).
+    in_place: std::collections::HashMap<usize, InPlaceUse>,
 }
 
 impl Host {
@@ -1310,6 +1329,18 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         drop(touching);
+        // Remapped pages lists reach through in-place copies recorded before
+        // the remap take the bytes their addresses show, after the steps
+        // above wrote title memory (given back once the GPU is done). One
+        // list's lock at a time: a submission may name a list twice.
+        let lending = {
+            let mut let_go: Vec<InPlaceUse> = Vec::new();
+            for list in runs {
+                let deferred = list.deferred();
+                let_go.extend(deferred.in_place.values().filter(|(s, _)| s.is_let_go()).cloned());
+            }
+            crate::inplace::lend(let_go.iter().map(|(s, r)| (&**s, r)))
+        };
         // Last before the lists run: every texture they reach is raised by
         // now (`resource::residency`).
         #[cfg(feature = "diagnostics")]
@@ -1333,7 +1364,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let to_video = [crate::vramcopy::list(&self.device)];
         #[cfg(feature = "diagnostics")]
-        if to_video[0].is_some() {
+        let lead = usize::from(to_video[0].is_some());
+        #[cfg(not(feature = "diagnostics"))]
+        let lead = 0;
+        #[cfg(feature = "diagnostics")]
+        if lead > 0 {
             groups.insert(0, &to_video);
         }
         // Last: the written-pages bitmaps the lists marked, read back.
@@ -1385,13 +1420,14 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
+            let run = run_of_group(i, lead, runs.len());
             #[cfg(feature = "diagnostics")]
-            if each && i < runs.len() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if let Some(r) = run.filter(|_| each && started.elapsed() > std::time::Duration::from_millis(50)) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let commands = runs[r].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
-                let (slowest, untimed) = runs[i].slowest(frequency, 6);
+                let (slowest, untimed) = runs[r].slowest(frequency, 6);
                 for (ms, op) in slowest {
                     tracing::warn!("slow list command, {ms:.1} ms: {op}");
                 }
@@ -1400,8 +1436,8 @@ impl Host {
                 }
             }
             // SAFETY: a plain query.
-            if groups.len() > 1 && i < runs.len() && removed_in.is_none() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                removed_in = Some(i);
+            if groups.len() > 1 && run.is_some() && removed_in.is_none() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                removed_in = run;
             }
             let _ = (i, started);
         }
@@ -1447,6 +1483,7 @@ impl Host {
         let copying = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
+        lending.give_back();
         // One list's lock at a time: a submission may name a list twice.
         let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)> = Vec::new();
         let mut index: std::collections::HashMap<(usize, usize, usize), usize> = std::collections::HashMap::new();
@@ -2105,9 +2142,15 @@ impl HostList {
             .push(Step::Fill(dst as usize, src as usize, len));
     }
 
-    /// The list reads a copy the GPU uses in place: held until the reset.
-    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        self.deferred().in_place.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
+    /// The list uses `[address, address + len)` of a copy the GPU uses in
+    /// place: held until the reset.
+    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) {
+        self.deferred()
+            .in_place
+            .entry(std::sync::Arc::as_ptr(shadow) as usize)
+            .or_insert_with(|| (shadow.clone(), Default::default()))
+            .1
+            .insert((address, len));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -2308,11 +2351,12 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
-        // A list recorded before a remap reads the old pages through the
-        // in-place copies it holds (`crate::shadow::let_go`): how often.
+        // A list recorded before a remap holds in-place copies let go
+        // (`crate::shadow::let_go`; `crate::inplace::lend` gives it the new
+        // pages): how often.
         #[cfg(feature = "diagnostics")]
         {
-            let stale = self.deferred().in_place.values().filter(|s| s.is_let_go()).count();
+            let stale = self.deferred().in_place.values().filter(|(s, _)| s.is_let_go()).count();
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if stale > 0 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                 tracing::info!(stale, "a list submitted holds in-place copies let go since it was recorded");
@@ -2548,6 +2592,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // The kernel writes the destination: it must not be guarded meanwhile.
     let _writing = title_dst.then(|| crate::watch::gpu_writing(dst as usize, len));
+    #[cfg(feature = "diagnostics")]
+    if title_dst {
+        crate::trail::wrote(dst as usize, len, "copied by a title list", None);
+    }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     let whole = read(src, dst, len);
@@ -3477,6 +3525,13 @@ fn traced(what: &str) {
     if hashes.iter().any(|h| what.contains(h.as_str())) && LOGGED.fetch_add(1, Ordering::Relaxed) < 500 {
         tracing::info!("traced command: {what}");
     }
+}
+
+/// The run whose lists submission group `group` holds, when `lead` groups
+/// that are no run go before the runs' own (the probe's video-memory copy)
+/// and others may follow them (the read-back of the marks).
+fn run_of_group(group: usize, lead: usize, runs: usize) -> Option<usize> {
+    group.checked_sub(lead).filter(|&run| run < runs)
 }
 
 /// Diagnostics, `VICTORY_GPU_TIMING`: every command of the list during

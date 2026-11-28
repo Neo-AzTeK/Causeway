@@ -21,50 +21,19 @@ Each item names its problem in the ranked table below.
       without resets). On the next 0x10E or device removal: copy the dump
       and find which allocation the lock lacked before any fix
 
-- [x] `descriptor-slots` confirmed on `main`: two quiet world runs lose no
-      draw for lack of slots. The merge did not raise refusals. The pixel
-      programs refused for "a descriptor read only as data" are counted
-      under their own reason on every path, before and after the merge, and
-      lose the same per frame whenever they are on screen. Runs differ only
-      in how long that content stays on screen (same commit: short in one
-      run, long in the next). Refused work without them is the same on
-      both sides (problem notes, "Confirm: refusal shift")
-- [ ] The title's code reads a pointer of all ones from a loaded resource
-      and the run stops, in most world runs on `main` since lazy disk loads
-      (`title-read-minus-one`). The resource's page holds another load's
-      bytes. Two holes are fixed on the problem's branch, each with a test:
-      a lazy page was opened before its bytes were written, and a half-full
-      DirectStorage queue started a read whose page list the title had not
-      written yet (old page numbers: another load's memory written). A third
-      is fixed too: heap slots made over memory the GPU uses in place kept
-      the section's old pages after the title remapped it (made again only
-      when rewritten), so shaders wrote memory mapped elsewhere since. With
-      in-place sections off, two runs were clean, and lazy loads off still
-      crashed once. With all three fixes: one clean run, one crash of
-      another kind (a stack array indexed by a half float, the title's
-      read past its stack, as in `image-uncommitted-write`), two runs lost
-      to the machine running out of memory (next item). After a restart on
-      2026-11-28: 3 of 3 default runs of 300 s clean (trmo-h7-5,
-      trmo-leakfix-1, trmo-leakfix-2); merged into main. Not fixed: the
-      same code crashed later the same day (d36da21, same code as
-      e28cfd7: 1 of 2 runs; 58a42c9: 3 of 3, plus the frame-record branch
-      on it), reads of -1 at the image sites seen before the fixes
-      (+0x52ecfd9, +0x52ec9f5, +0x8f92a). The 3 clean runs were luck: after
-      another restart, 3 of 3 runs on d36da21 crashed (rb-d36-1..3: +0x8f92a
-      twice, one before the menu). Open: lists recorded before a remap
-      still use the old pages (16 per run in the log, clean runs too)
-- [ ] Every run with in-place sections left about the size of the title's
-      sections (7.5 GB) charged to system commit after the process exited,
-      held by no process until a restart (`inplace-commit-leak`): over a
-      session the machine ran out of commit and runs failed to allocate.
-      Cause shown by the probe `inplace::tests::section_commit_after_exit`
-      (no title): a 1 GiB section opened by handle
-      (`OpenExistingHeapFromFileMapping`) leaves 1 GiB after exit, heap
-      released or not; a view of it opened by address leaves nothing, and
-      both take the same physical memory. Fixed on the problem's branch:
-      section heaps are opened by address over a view of our own; the probe's
-      runtime path now leaves nothing, and two title runs on the fix left
-      system commit flat (trmo-leakfix-1/2); merged into main
+- [ ] With in-place sections on, the title's code still writes half or f32
+      infinities (empty bounding boxes, after two -1 quadwords) over its
+      own objects, then reads a pointer or an index from them and faults
+      (`inplace-float-overwrite`): rb-h10-4 (c398ad7, GTX 1070, 300 s,
+      default switches) before the world, at +0x535a5f0, half floats over
+      0x50e9ac110; nothing was lent in that run, so it is not a list
+      recorded before a remap. The pages hit are held by no copy and never
+      written by the runtime (crash report trail and "held by" lines), so a
+      wrong value the GPU produced (or lost) steers the title's code. In-place
+      off: 7 of 8 runs clean, none of this family. Next: what in-place memory
+      the title reads before such a write (heap slots over in-place copies
+      used by heap-indexed shaders before they are made again, copy-queue
+      writes to section memory), compared with in-place off
 - [ ] The title's code wrote to memory reserved but never committed and the
       run stopped (0xc0000005 in the title's image, one quiet run of `main`
       before the `descriptor-slots` merge; `image-uncommitted-write`). Not a
@@ -73,10 +42,6 @@ Each item names its problem in the ranked table below.
       the stack's top. Find where the bad index came from; the crash report
       now names the reservation, the thread's stack and what the registers
       point at, for the next time it happens
-- [x] `victory-shader` test `direct_barycentrics_weigh_the_second_and_third_vertex`
-      failed on a host without barycentrics (GTX 1070) instead of skipping;
-      fixed on `main` (5ce24f1: `Host::has_barycentrics`, the test skips with
-      a message)
 
 - [ ] Find the pass that should put lit people and ground into the scene's
       colour before tonemap (`scene-blocker`). Traced on the newest build:
@@ -115,16 +80,16 @@ Each item names its problem in the ranked table below.
 - [ ] Remaining shader refusals with a lead (`untranslated-shaders`): lane mask
       read as data (the AMD fork's `d1f883e`; its switch must be in the shader
       cache key, or go), `v_permlanex16_b32` (`fxceless/victory-fork`)
-- [ ] Waves of 64: the unmerged branch with several console waves per group
-      (`wave64-refusals`; needs the owner's OK to take it over)
+- [ ] Waves of 64 (`wave64-refusals`): 39 compute programs still require
+      them (22 an exchange in a block a branch skips, 13 in a loop, 2 a
+      barrier under a lane-derived branch, 2 no shared memory room). The 25
+      refused in world runs are 19 skipped-block, 5 loop, 1 shared memory:
+      start with those. The census reason should name the exchanging
+      instruction. Also the unmerged branch with several console waves per
+      group (needs the owner's OK to take it over)
 - [ ] Refusals with no fix found yet (`untranslated-shaders`): structured
       buffer of unknown stride; a descriptor read as data (may need the
       descriptor heap's contents; that work is ours too)
-- [x] Look for fixes in forks not yet checked: `avatarmanz/VIctory-7900XTX`,
-      `DexNom/VIctory`: done 2026-11-27, best leads are x7900 wave32 shader
-      commits and DexNom `76749ce` (lane mask); list in the fork-scan notes
-      (developer's notes folder, `fork-scan.md`); x7900's `431cab5` is being
-      ported (`wave64-refusals`)
 - [ ] Reach one fixed test scene that every run can repeat (`scene-blocker`)
 - [ ] When shader changes stop: make pipelines ahead of time again, with the
       same build that plays (`compile-backlog`)
@@ -207,10 +172,34 @@ Each item names its problem in the ranked table below.
 
 Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
 
+- [x] Pointers of all ones read from loaded resources (`title-read-minus-one`):
+      seven holes fixed, each with a test (lazy pages opened before their
+      bytes were written, DirectStorage reads started on unwritten page
+      lists, heap slots over in-place memory kept after a remap, lists
+      recorded before a remap or an unmap, a copy opened during an unmap,
+      undeclared writes to remapped pages); all merged into main (273d94d),
+      7 of 9 default 300 s runs clean on them (1 of 8 before). The crash
+      left is problem 20 (`inplace-float-overwrite`)
+- [x] In-place sections left their size charged to system commit after
+      exit (`inplace-commit-leak`): a section opened for the GPU by handle
+      stays charged (probe `inplace::tests::section_commit_after_exit`);
+      section heaps are opened by address over a view of our own (e28cfd7,
+      merged); two title runs left system commit flat
+- [x] `descriptor-slots` confirmed on `main`: two quiet world runs lose no
+      draw for lack of slots, and the merge did not raise refusals (problem
+      notes, "Confirm: refusal shift")
+- [x] `victory-shader` barycentrics test skips on a host without them
+      (5ce24f1, `Host::has_barycentrics`)
+- [x] Forks `avatarmanz/VIctory-7900XTX` and `DexNom/VIctory` scanned
+      (2026-11-27): leads in the developer's `fork-scan.md`; x7900's
+      `431cab5` ported and merged into `main` (`wave64-refusals`)
 - [x] GPU timing times every command of long lists (`gpu-timing-stamps`):
       timestamps in chunks of 4,096 made as a list notes more commands; a
       command left without an end stamp is counted as not timed, never
       charged with the rest of the list
+- [x] With `VICTORY_PROBE_VRAM_COPIES=1`, slow-list warnings and "removed
+      while list N ran alone" named the list before the one that ran: the
+      probe's copy is submission group 0 (`host::run_of_group`, unit test)
 - [x] Loop limits by shader stage (`gpu-long-dispatch`)
 - [x] Shader flag for UAVs outside pixel and compute (validator refusals)
 - [x] Compute shaders with implicit derivatives pass the validator
@@ -240,8 +229,8 @@ measure what the picture loses.
 | rank | id | effect | how sure |
 |------|----|--------|----------|
 | 1 | `scene-blocker` | which loss keeps the 3D scene from showing is unknown; the answer ranks the rest | unknown |
-| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); making the ~3,000 read slots hangs the GPU in 2 of 3 runs (branch, not merged) |
-| 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | counts measured; picture effect a guess |
+| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); on the problem's branch, the queue makes the ~3,000 slots shaders read (read marks); making them hung the GPU until their textures were made resident before the slots were written |
+| 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | census: 42 programs before, 39 on `main` since first-lane reads of console-wave-alike values (from the avatarmanz fork); the 3 gained (ray-tracing structure builder) are not refused in the usual world scene, which still refuses the same 25 pipelines; picture effect a guess |
 | 4 | `descriptor-slots` | draws and dispatches dropped for lack of descriptor slots; a large share of drops | fixed in `main`, confirmed on the GTX 1070 (capped heap); an uncapped host (AMD) not run; picture effect a guess |
 | 5 | `mesh-pipeline-invalid` | a mesh pipeline the host rejects loses many indirect draws in some runs, almost none in others | cause unknown |
 | 6 | `gpu-long-dispatch` | evicting idle host textures that bindless shaders still write hung the GPU seconds into most world runs (fixed on main by fdc72fc: idle textures are lowered in priority, not evicted) | shown by 600 s runs: no such hang in 11 fix runs; main 0 of 2 past 11 s |
@@ -256,8 +245,9 @@ measure what the picture loses.
 | 15 | `gpu-timing-stamps` | with `VICTORY_GPU_TIMING`, a list of more than 4,095 noted commands charged the rest of the list to its last timed command, so slow-command lines misled on long lists (rank not confirmed by the owner) | seen once: a dropped dispatch charged 4.9 s of a 5 s list; fixed in `main` (timestamps in chunks made on demand, each command timed; tests), not yet seen in a title run |
 | 16 | `host-bugcheck` | Windows itself stops (bug check 0x10E, VIDEO_MEMORY_MANAGEMENT_INTERNAL, first parameter 0x37: the video memory manager's own check) during GPU runs, ending every session on the machine; seen during a game run and during a frame replay (rank not confirmed by the owner) | seen three times on 2026-11-27 on the GTX 1070, each right after a GPU reset or stall; dumps: `dxgmms2!VIDMM_GLOBAL::EnsureLockedPages` after a failed lock of our process's pages, during an eviction from a system-memory segment; which pages, not known; no reset and no stop in 56 runs since 2026-11-27 17:50 (on watch) |
 | 17 | `image-uncommitted-write` | the title's code wrote to an address reserved but never committed and the run stopped with an access violation (rank not confirmed by the owner) | seen once on 2026-11-27, in a quiet run of `main`; a wild index in the title's interpreter, its source unknown; crash report extended to catch it |
-| 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | three holes fixed on the problem's branch (lazy fill order, stale page lists, slots over in-place memory after a remap); after a restart, 3 of 3 default 300 s runs clean on the fixes (2026-11-28), merged into main; later the same code crashed again (4 of 5 runs on main, 2026-11-28 03:17-03:38Z), and 3 of 3 right after another restart: not fixed, the clean runs were luck |
+| 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | seven holes fixed (lazy fill order, stale page lists, slots over in-place memory after a remap, lists recorded before a remap or an unmap, a copy opened during an unmap, undeclared writes to remapped pages); the first three merged into main, then crashes again in 7 of 8 runs; the last four merged into main (273d94d): 7 of 9 default 300 s runs clean on them (1 of 8 before), the crash left is problem 20; in-place off 7 of 8 clean |
 | 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
+| 20 | `inplace-float-overwrite` | with in-place sections on, the title's code writes float infinities over its own objects and faults reading them; about 1 run of 6 on the fixes of problem 18 (rank not confirmed by the owner) | split from problem 18 after seven in-place holes were fixed; one crash before the world with nothing lent; in-place off clean in 7 of 8 runs |
 
 ## Finding what keeps the 3D scene from showing
 
