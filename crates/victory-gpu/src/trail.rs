@@ -175,18 +175,105 @@ pub(crate) fn scan_empty_bounds(at: usize, len: usize, what: &'static str) {
 
 /// [`scan_empty_bounds`], leaving out the bounds at `before` (addresses
 /// [`empty_bounds`] gave before the write): what is left appeared since.
-pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], what: &'static str) {
-    let mut last_page = None;
+/// Returns the bounds noted (the first new ones of each page).
+pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], what: &'static str) -> Vec<usize> {
+    let mut noted = Vec::new();
     for hit in empty_bounds(at, len) {
-        if last_page == Some(hit / PAGE) || before.binary_search(&hit).is_ok() {
+        if noted.last().is_some_and(|&n: &usize| n / PAGE == hit / PAGE) || before.binary_search(&hit).is_ok() {
             continue;
         }
-        last_page = Some(hit / PAGE);
+        noted.push(hit);
         wrote(hit, 16, what, None);
         // Also where else the title shows the page: the address its code
         // reads may be another mapping of it.
         for other in crate::watch::shown_elsewhere(hit) {
             wrote(other + hit % PAGE, 16, what, None);
+        }
+    }
+    noted
+}
+
+/// In-place ranges scanned before and after a submission, and those where
+/// empty bounds appeared: [written, only read] x [scanned, with a hit].
+static PROBED: [[std::sync::atomic::AtomicU64; 2]; 2] = [
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+];
+
+/// Counts one in-place range scanned (`written` by the lists, or only read)
+/// and whether empty bounds appeared in it; every 20000 ranges the totals
+/// are logged: hits in ranges only read are mostly a title thread's (the
+/// control, `Host::execute`), so a like share in written ranges says those
+/// are mostly not the GPU's either.
+pub(crate) fn probe_count(written: bool, hit: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = usize::from(!written);
+    let n = PROBED[k][0].fetch_add(1, Relaxed) + 1;
+    if hit {
+        PROBED[k][1].fetch_add(1, Relaxed);
+    }
+    let all = n + PROBED[1 - k][0].load(Relaxed);
+    if all.is_multiple_of(20000) {
+        let g = |i: usize, j: usize| PROBED[i][j].load(Relaxed);
+        tracing::info!(
+            "empty-bounds probe: written in place {} ranges, {} with bounds appeared; only read {} ranges, {} with bounds appeared",
+            g(0, 0), g(0, 1), g(1, 0), g(1, 1)
+        );
+    }
+}
+
+/// The title addresses (the first of each page) of quadwords of -1 beside
+/// one of infinities in `gpu`, the bytes of title memory at `at`, where
+/// `old` held no -1: aligned to 8 in title memory, as [`empty_bounds`].
+fn own_empty_bounds(at: usize, gpu: &[u8], old: &[u8]) -> Vec<usize> {
+    let skip = at.wrapping_neg() & 7;
+    let (at, gpu, old) = (at + skip, gpu.get(skip..).unwrap_or(&[]), old.get(skip..).unwrap_or(&[]));
+    let q = |b: &[u8], i: usize| b.get(8 * i..8 * i + 8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")));
+    let n = gpu.len().min(old.len()) / 8;
+    let mut hits: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if q(gpu, i) != Some(u64::MAX) || q(old, i) == Some(u64::MAX) {
+            continue;
+        }
+        let beside = |j: usize| j < n && q(gpu, j).is_some_and(infinities);
+        if !(beside(i + 1) || (i > 0 && beside(i - 1))) {
+            continue;
+        }
+        let hit = at + 8 * i;
+        if hits.last().is_some_and(|&h| h / PAGE == hit / PAGE) {
+            continue;
+        }
+        hits.push(hit);
+    }
+    hits
+}
+
+/// Copy-backs (`VICTORY_PROBE_EMPTY_BOUNDS`): `gpu` is what a host copy of
+/// title memory at `at` holds after a submission, `old` what it held
+/// before. Empty bounds among the quadwords the GPU changed are its own
+/// writes (unlike [`scan_new_empty_bounds`], whose hits a title thread may
+/// have written meanwhile): each becomes a write of the trail, here and
+/// where else the title shows the page, and the first few are logged with
+/// the copy (`copy`: its title address and length).
+pub(crate) fn gpu_wrote_empty_bounds(at: usize, gpu: &[u8], old: &[u8], copy: (u64, u64)) {
+    if !probe_empty_bounds() {
+        return;
+    }
+    for hit in own_empty_bounds(at, gpu, old) {
+        const WHAT: &str = "the GPU's own bytes: -1 beside infinities (empty bounds), written back";
+        wrote(hit, 16, WHAT, Some(copy));
+        let others = crate::watch::shown_elsewhere(hit);
+        for &other in &others {
+            wrote(other + hit % PAGE, 16, WHAT, Some(copy));
+        }
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            tracing::warn!(
+                hit = format_args!("{hit:#x}"),
+                copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
+                shown_also = ?others.iter().map(|p| format!("{:#x}", p + hit % PAGE)).collect::<Vec<_>>(),
+                "GPU work wrote empty bounds into title memory (its own bytes, written back)"
+            );
         }
     }
 }
@@ -238,8 +325,17 @@ fn writes(at: usize) -> Option<String> {
 /// if it has none, or another thread holds them (a crash on several threads
 /// at once).
 pub fn note(at: u64) -> Option<String> {
-    let parts: Vec<String> =
+    let mut parts: Vec<String> =
         [loaded(at), writes(at as usize), crate::shadow::holding(at), crate::inplace::physical(at)].into_iter().flatten().collect();
+    // The same physical page at other addresses: GPU work writing there
+    // lands here (empty bounds seen there are noted on this page too,
+    // [`scan_new_empty_bounds`]).
+    for other in crate::watch::try_shown_elsewhere(at as usize).unwrap_or_default() {
+        let there = other as u64 + at % PAGE as u64;
+        let what: Vec<String> = [writes(there as usize), crate::shadow::holding(there)].into_iter().flatten().collect();
+        let what = if what.is_empty() { "no writes kept".to_string() } else { what.join("; ") };
+        parts.push(format!("shown also at {there:#x}: {what}"));
+    }
     (!parts.is_empty()).then(|| parts.join("\n    "))
 }
 
@@ -393,11 +489,37 @@ mod tests {
         assert_eq!(before, [page + 0x40]);
         mem[at(0x300)] = u64::MAX;
         mem[at(0x308)] = 0xff80_0000_ff80_0000;
-        scan_new_empty_bounds(page, PAGE, &before, "test: appeared");
+        let new = scan_new_empty_bounds(page, PAGE, &before, "test: appeared");
+        assert_eq!(new, [page + 0x300], "the new one only");
         let n = note((page + 0x40) as u64).expect("a note");
         assert!(n.contains("test: appeared +0x300..+0x310"), "the new one: {n}");
         assert!(!n.contains("+0x40..+0x50"), "not the one there before: {n}");
         drop(mem);
+    }
+
+    #[test]
+    fn only_empty_bounds_the_gpu_changed_are_its_own() {
+        // An address no test maps: only numbers are compared.
+        let at = 0x7_2340_0000usize;
+        let mut old = vec![0u8; PAGE + 64];
+        let put = |b: &mut [u8], offset: usize, q: u64| b[offset..offset + 8].copy_from_slice(&q.to_le_bytes());
+        // There before: not the GPU's.
+        put(&mut old, 0x40, u64::MAX);
+        put(&mut old, 0x48, 0x7f80_0000_7f80_0000);
+        let mut gpu = old.clone();
+        // Written by the GPU: the first of the page counts, then the next page's.
+        put(&mut gpu, 0x100, u64::MAX);
+        put(&mut gpu, 0x108, 0xff80_0000_ff80_0000);
+        put(&mut gpu, 0x200, u64::MAX);
+        put(&mut gpu, 0x1f8, 0x7c00_fc00_7c00_7c00);
+        put(&mut gpu, PAGE + 8, u64::MAX);
+        put(&mut gpu, PAGE + 16, 0x7f80_0000_ff80_0000);
+        // -1 beside no infinities: not bounds.
+        put(&mut gpu, 0x400, u64::MAX);
+        assert_eq!(own_empty_bounds(at, &gpu, &old), [at + 0x100, at + PAGE + 8]);
+        // From an address 4 bytes past a quadword: the same quadwords of
+        // title memory.
+        assert_eq!(own_empty_bounds(at - 4, &[&[0u8; 4][..], &gpu].concat(), &[&[0u8; 4][..], &old].concat()), [at + 0x100, at + PAGE + 8]);
     }
 
     #[test]

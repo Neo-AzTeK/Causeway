@@ -1018,6 +1018,15 @@ pub(crate) fn shown_elsewhere(at: usize) -> Vec<usize> {
     guards().alias_of.get(&(at / PAGE)).map_or_else(Vec::new, |o| o.iter().map(|p| p * PAGE).collect())
 }
 
+/// Diagnostics, for the crash report: [`shown_elsewhere`] without waiting
+/// for the lock (`None` while another thread holds it: a crash there would
+/// wait forever).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn try_shown_elsewhere(at: usize) -> Option<Vec<usize>> {
+    let g = GUARDS.try_lock().ok()?;
+    Some(g.alias_of.get(&(at / PAGE)).map_or_else(Vec::new, |o| o.iter().map(|p| p * PAGE).collect()))
+}
+
 /// What [`kernel_will_write`] and [`gpu_writing`] do.
 fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
