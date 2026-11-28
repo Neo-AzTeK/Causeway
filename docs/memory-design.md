@@ -166,7 +166,9 @@ per change.
   making textures resident cost 0.2-0.6 ms per frame.
 - **Lossy textures**, opt-in (`VICTORY_LOSSY=1`, `lossy.rs`,
   `victory_formats::bc7`): sampled RGBA textures made in BC7 mode 6,
-  encoded on the CPU when uploaded.
+  encoded on the CPU when uploaded. One run: only 75 textures qualify
+  (95 MB in RGBA made in 26 MB); the title's textures are mostly block
+  formats already.
 
 ## Unknowns that decide the order
 

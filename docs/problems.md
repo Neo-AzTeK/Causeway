@@ -82,13 +82,17 @@ Each item names its problem in the ranked table below.
       lives where its users are; assets stream from disk to video memory,
       GPU-only memory lives only there, the title's pages for both stay
       unbacked and guarded, and textures are made when read and evicted
-      when not. Built 2026-11-28, not yet run: the texture store (textures
-      detiled once and kept on disk, `victory textures` makes them
-      offline; design section "Textures detiled once"). Next: a run to fill
-      its `wanted` list, `victory textures`, a run counting store uploads;
-      then idle host textures give up their video memory (reserved
-      resources, unmapped when idle, tiled resources tier 2+), then the
-      optional lossy BC7 entries. Also: after a crashed run ~45 GB of
+      when not. Built 2026-11-28: the texture store (textures detiled once
+      and kept on disk, `victory textures` makes them offline; design
+      section "Textures detiled once"); idle host textures nothing else
+      holds are evicted (one run: 42-76 MB, while 2.3 GB of idle ones stay
+      held: every idle resident texture has 1-4+ references beyond its
+      own, diagnostics line "idle resident host textures by references");
+      lossy BC7, opt-in (one run: 75 textures, 95 MB in RGBA made in 26 MB,
+      112 copies into them dropped). Next: find what holds idle textures
+      (heap slots of CPU-only heaps, retired lists, kept references), so
+      eviction can free them; a run to fill the store's `wanted` list, then
+      `victory textures`. Also: after a crashed run ~45 GB of
       commit stayed held with no process owning it (reboot clears it).
       Built before: sections
       used in place (median frame 500 ms against ~880-980, but 6.1 GB
