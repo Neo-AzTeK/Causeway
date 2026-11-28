@@ -98,10 +98,12 @@ impl Load {
 }
 
 /// What a 64 KiB title page left without bytes holds (`watch`): its bytes
-/// in order, as pieces of disk loads and, where no load covers it, bytes
-/// put aside from what it held. Loads at addresses off the page grid (the
-/// title streams textures in 64 KiB requests at any 2 KiB) cover their
-/// first and last pages only in part: a later load may cover the rest.
+/// in order, as pieces of disk loads and, where no load covers it, what
+/// memory holds there. Loads at addresses off the page grid (the title
+/// streams textures in 64 KiB requests at any 2 KiB) cover their first and
+/// last pages only in part: a later load may cover the rest. Such a page
+/// keeps its memory: its other part may be another resource the GPU uses
+/// where it lies, which no protection keeps from it.
 #[derive(Clone)]
 pub(crate) struct Page(Vec<Piece>);
 
@@ -117,34 +119,14 @@ pub(crate) struct Piece {
 pub(crate) enum Bytes {
     /// The load's decoded bytes from this offset on.
     Load(Arc<Load>, usize),
-    /// What the page held there, out of a copy of the whole page.
-    Held(Arc<Held>),
-    /// What the page holds there, in memory: a filled page's part no load
-    /// covers.
+    /// What the page's memory holds there.
     Memory,
-}
-
-/// A page's bytes put aside, counted in the ledger while kept.
-pub(crate) struct Held(Box<[u8]>);
-
-impl Held {
-    pub(crate) fn new(page: &[u8]) -> Arc<Held> {
-        crate::ledger::add(crate::ledger::Owner::LazyHeld, page.len() as i64);
-        Arc::new(Held(page.into()))
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        crate::ledger::add(crate::ledger::Owner::LazyHeld, -(self.0.len() as i64));
-    }
 }
 
 impl Bytes {
     fn same(&self, other: &Bytes) -> bool {
         match (self, other) {
             (Bytes::Load(a, x), Bytes::Load(b, y)) => Arc::ptr_eq(a, b) && x == y,
-            (Bytes::Held(a), Bytes::Held(b)) => Arc::ptr_eq(a, b),
             (Bytes::Memory, Bytes::Memory) => true,
             _ => false,
         }
@@ -156,7 +138,7 @@ impl Piece {
     fn starting(&self, from: usize) -> Piece {
         let bytes = match &self.bytes {
             Bytes::Load(load, at) => Bytes::Load(load.clone(), at + (from - self.from)),
-            held => held.clone(),
+            Bytes::Memory => Bytes::Memory,
         };
         Piece { from, to: self.to, bytes }
     }
@@ -166,7 +148,6 @@ impl Piece {
         self.to == next.from
             && match (&self.bytes, &next.bytes) {
                 (Bytes::Load(a, x), Bytes::Load(b, y)) => Arc::ptr_eq(a, b) && x + (self.to - self.from) == *y,
-                (Bytes::Held(a), Bytes::Held(b)) => Arc::ptr_eq(a, b),
                 (Bytes::Memory, Bytes::Memory) => true,
                 _ => false,
             }
@@ -179,23 +160,11 @@ impl Page {
         Page(vec![Piece { from: 0, to: len, bytes: Bytes::Load(load, at) }])
     }
 
-    /// A page that held `held` (its size), now a load's bytes from `at` on
-    /// over `[from, to)`. `was`: what the page was until now, filled from
-    /// loads: their pieces stay theirs.
-    pub(crate) fn part(held: &[u8], was: Option<&Page>, from: usize, to: usize, load: Arc<Load>, at: usize) -> Page {
-        let held = Held::new(held);
-        let mut page = match was {
-            Some(was) => Page(
-                was.0
-                    .iter()
-                    .map(|p| match p.bytes {
-                        Bytes::Memory => Piece { bytes: Bytes::Held(held.clone()), ..p.clone() },
-                        _ => p.clone(),
-                    })
-                    .collect(),
-            ),
-            None => Page(vec![Piece { from: 0, to: held.0.len(), bytes: Bytes::Held(held) }]),
-        };
+    /// A page of `len` bytes, now a load's bytes from `at` on over
+    /// `[from, to)`, the rest what memory holds. `was`: what the page was
+    /// until now, filled from loads: their pieces stay theirs.
+    pub(crate) fn part(len: usize, was: Option<&Page>, from: usize, to: usize, load: Arc<Load>, at: usize) -> Page {
+        let mut page = was.cloned().unwrap_or_else(|| Page(vec![Piece { from: 0, to: len, bytes: Bytes::Memory }]));
         page.put(from, to, load, at);
         page
     }
@@ -232,41 +201,41 @@ impl Page {
         self.0 = merged;
     }
 
-    /// The page's bytes `[from, from + out.len())`; false if a load's cannot
-    /// be read.
+    /// Whether `[from, to)` is loads' bytes alone.
+    pub(crate) fn loaded(&self, from: usize, to: usize) -> bool {
+        self.0.iter().filter(|p| p.to > from && p.from < to).all(|p| matches!(p.bytes, Bytes::Load(..)))
+    }
+
+    /// The page's bytes `[from, from + out.len())` where loads' (the rest
+    /// of `out` as it was); false if a load's cannot be read.
     pub(crate) fn read(&self, from: usize, out: &mut [u8]) -> bool {
         let end = from + out.len();
         self.0.iter().filter(|p| p.to > from && p.from < end).all(|p| {
             let (a, b) = (p.from.max(from), p.to.min(end));
-            let dst = &mut out[a - from..b - from];
             match &p.bytes {
-                Bytes::Load(load, at) => load.bytes(at + (a - p.from), dst),
-                Bytes::Held(held) => {
-                    dst.copy_from_slice(&held.0[a..b]);
-                    true
-                }
-                Bytes::Memory => false,
+                Bytes::Load(load, at) => load.bytes(at + (a - p.from), &mut out[a - from..b - from]),
+                Bytes::Memory => true,
             }
         })
     }
 
-    /// The page once filled: its loads' pieces, the rest in memory (the
-    /// bytes put aside are there now).
-    pub(crate) fn filled(&self) -> Page {
-        let mut out: Vec<Piece> = Vec::with_capacity(self.0.len());
+    /// Copies the loads' parts of `bytes` (the whole page) into `out`.
+    pub(crate) fn copy_loads(&self, bytes: &[u8], out: &mut [u8]) {
         for p in &self.0 {
-            let p = match p.bytes {
-                Bytes::Load(..) => p.clone(),
-                _ => Piece { bytes: Bytes::Memory, ..p.clone() },
-            };
-            match out.last_mut() {
-                Some(last) if last.runs_on(&p) => last.to = p.to,
-                _ => out.push(p),
+            if let Bytes::Load(..) = p.bytes {
+                out[p.from..p.to].copy_from_slice(&bytes[p.from..p.to]);
             }
         }
-        Page(out)
     }
 
+    /// Zeros the loads' parts of `out` (the whole page).
+    pub(crate) fn zero_loads(&self, out: &mut [u8]) {
+        for p in &self.0 {
+            if let Bytes::Load(..) = p.bytes {
+                out[p.from..p.to].fill(0);
+            }
+        }
+    }
 
     /// Whether `other` is the same bytes (two addresses showing one
     /// physical page, left so by the same loads).

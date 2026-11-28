@@ -354,16 +354,16 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
     let out = unsafe { std::slice::from_raw_parts_mut((page * PAGE) as *mut u8, PAGE) };
     let ok = match read {
         Some((bytes, ok)) => {
-            out.copy_from_slice(bytes);
+            entry.copy_loads(bytes, out);
             ok
         }
         None => entry.read(0, out),
     };
     if !ok {
         tracing::warn!(page = format_args!("{:#x}", page * PAGE), "a disk load's bytes could not be read again: zeros");
-        out.fill(0);
+        entry.zero_loads(out);
     } else {
-        g.filled.insert(page, entry.filled());
+        g.filled.insert(page, entry.clone());
     }
     let others = g.alias_of.get(&page).cloned().unwrap_or_default();
     for other in others {
@@ -371,7 +371,7 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
             g.lazy.remove(&other);
             add(Owner::LazyPages, -(PAGE as i64));
             if ok {
-                g.filled.insert(other, entry.filled());
+                g.filled.insert(other, entry.clone());
             }
             settle(g, other);
         }
@@ -441,10 +441,10 @@ fn lazy_memory(at: usize) -> bool {
 
 /// [`title_memory_lazy`] for part of a page: a disk load's bytes from
 /// `offset` on go to `[at, at + len)`, within one page. What the page holds
-/// elsewhere is put aside, or stays what earlier loads left it, so a later
+/// elsewhere stays in memory, or what earlier loads left it, so a later
 /// load can cover the rest. False as there: the caller writes its part.
 pub fn title_memory_lazy_part(load: &Arc<crate::lazy::Load>, at: usize, len: usize, offset: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
     let page = at / PAGE;
     if len == 0 || (at + len).div_ceil(PAGE) != page + 1 || !lazy_memory(at) {
         return false;
@@ -465,24 +465,13 @@ pub fn title_memory_lazy_part(load: &Arc<crate::lazy::Load>, at: usize, len: usi
     // Filled from loads and unwritten since: those pieces stay theirs.
     let was = g.filled.get(&page).cloned();
     changed_here(&mut g, page, page + 1, true);
-    // Read-only while its bytes are put aside: a write before lands
-    // before the copy, one after faults and waits for the guard lock,
-    // then finds the page left without bytes. Fails where nothing is
-    // committed: the caller writes it then.
-    if !set_protection(page, PAGE_READONLY) {
-        return false;
-    }
-    // SAFETY: a committed page, readable now.
-    let held = unsafe { std::slice::from_raw_parts((page * PAGE) as *const u8, PAGE) };
-    let entry = crate::lazy::Page::part(held, was.as_ref(), from, to, load.clone(), offset);
+    // Its memory stays: what it holds outside the load is still there
+    // when it is filled. Fails where nothing is committed: the caller
+    // writes it then.
     if !set_protection(page, PAGE_NOACCESS) {
-        set_protection(page, PAGE_READWRITE);
         return false;
     }
-    // What the page held goes back to the system, after the protection
-    // keeps a read from seeing it go.
-    // SAFETY: a committed title page whose bytes are kept in `entry`.
-    unsafe { DiscardVirtualMemory((page * PAGE) as *mut _, PAGE) };
+    let entry = crate::lazy::Page::part(PAGE, was.as_ref(), from, to, load.clone(), offset);
     g.protected.insert(page);
     g.lazy.insert(page, entry);
     crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
@@ -594,7 +583,12 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
         // SAFETY: the caller's destination holds `len` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(dst.add(at - src), to - at) };
         let read = match entries.iter().find(|e| e.0 == page) {
-            Some((_, entry)) => entry.read(at % PAGE, out),
+            Some((_, entry)) if entry.loaded(at % PAGE, at % PAGE + out.len()) => entry.read(at % PAGE, out),
+            // Part of it is in memory, behind the protection: filled first.
+            Some(_) => {
+                fill_unlocked(page);
+                crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len())
+            }
             None => crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len()),
         };
         if !read {
