@@ -30,6 +30,11 @@ pub(crate) const START_PCT: u64 = 75;
 pub(crate) const TARGET_PCT: u64 = 70;
 /// Usage from which idle time stops mattering much ([`IDLE_HIGH_MS`]).
 pub(crate) const HIGH_PCT: u64 = 85;
+/// Usage under which textures shaders were seen reading may still be made
+/// ([`has_room_for_read`]): past [`HIGH_PCT`], short of [`CRITICAL_PCT`],
+/// where lowering's policy does not change.
+pub(crate) const READ_PCT: u64 = 90;
+const _: () = assert!(START_PCT < HIGH_PCT && HIGH_PCT < READ_PCT && READ_PCT < CRITICAL_PCT);
 /// Usage from which only textures touched this very submission stay.
 pub(crate) const CRITICAL_PCT: u64 = 95;
 /// Idle time that qualifies a texture below [`HIGH_PCT`].
@@ -107,14 +112,14 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
 }
 
 /// Whether a texture shaders were seen reading (read marks) may be made:
-/// usage under [`HIGH_PCT`]. A shader reads its slot null until then, and
+/// usage under [`READ_PCT`]. A shader reads its slot null until then, and
 /// those slots are few (in a world run, ~3,000 read slots needing ~620 MB
 /// waited, against ~33,000 unread ones needing ~4 GB), so they may go past
 /// [`START_PCT`], where lowering and eviction make room. Not up to
 /// [`CRITICAL_PCT`]: there lowering takes nearly every texture each
 /// submission, and one world run that made read slots up to it hung the GPU.
 pub(crate) fn has_room_for_read(budget: u64, usage: u64) -> bool {
-    percent(budget, usage) < HIGH_PCT
+    percent(budget, usage) < READ_PCT
 }
 
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
@@ -261,13 +266,13 @@ mod tests {
     ];
 
     #[test]
-    fn read_textures_may_be_made_past_the_start_line_until_the_high_one() {
+    fn read_textures_may_be_made_past_the_start_line_until_their_own() {
         for (name, budget) in MATRIX {
             let at = |pct: u64| budget / 100 * pct;
             assert!(!has_room(budget, at(START_PCT)), "{name}");
             assert!(has_room_for_read(budget, at(START_PCT)), "{name}");
-            assert!(has_room_for_read(budget, at(HIGH_PCT - 1)), "{name}");
-            assert!(!has_room_for_read(budget, at(HIGH_PCT)), "{name}");
+            assert!(has_room_for_read(budget, at(READ_PCT - 1)), "{name}");
+            assert!(!has_room_for_read(budget, at(READ_PCT)), "{name}");
         }
         assert!(!has_room_for_read(0, 0), "a zero budget is full");
     }
