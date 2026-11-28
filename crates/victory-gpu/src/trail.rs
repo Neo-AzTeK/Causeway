@@ -193,6 +193,34 @@ pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], wha
     noted
 }
 
+/// In-place ranges scanned before and after a submission, and those where
+/// empty bounds appeared: [written, only read] x [scanned, with a hit].
+static PROBED: [[std::sync::atomic::AtomicU64; 2]; 2] = [
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+];
+
+/// Counts one in-place range scanned (`written` by the lists, or only read)
+/// and whether empty bounds appeared in it; every 20000 ranges the totals
+/// are logged: hits in ranges only read are a title thread's, so a like
+/// share in written ranges says those are mostly the title's too.
+pub(crate) fn probe_count(written: bool, hit: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = usize::from(!written);
+    let n = PROBED[k][0].fetch_add(1, Relaxed) + 1;
+    if hit {
+        PROBED[k][1].fetch_add(1, Relaxed);
+    }
+    let all = n + PROBED[1 - k][0].load(Relaxed);
+    if all.is_multiple_of(20000) {
+        let g = |i: usize, j: usize| PROBED[i][j].load(Relaxed);
+        tracing::info!(
+            "empty-bounds probe: written in place {} ranges, {} with bounds appeared; only read {} ranges, {} with bounds appeared",
+            g(0, 0), g(0, 1), g(1, 0), g(1, 1)
+        );
+    }
+}
+
 /// Copy-backs (`VICTORY_PROBE_EMPTY_BOUNDS`): `gpu` is what a host copy of
 /// title memory at `at` holds after a submission, `old` what it held
 /// before. Empty bounds among the quadwords the GPU changed are its own

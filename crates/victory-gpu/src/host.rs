@@ -1381,6 +1381,31 @@ impl Host {
         } else {
             Vec::new()
         };
+        // The control: in-place ranges the lists only read (up to 64). Bounds
+        // appearing there are a title thread's: as often as in the written
+        // ranges, those are mostly the title's too.
+        #[cfg(feature = "diagnostics")]
+        let only_read: Vec<(u64, u64)> = if crate::trail::probe_empty_bounds() {
+            let mut read = std::collections::BTreeSet::new();
+            for list in runs {
+                let deferred = list.deferred();
+                read.extend(
+                    deferred
+                        .in_place
+                        .values()
+                        .flat_map(|(s, ranges)| ranges.iter().map(|&(at, n)| (at, n.min(s.left(at))))),
+                );
+            }
+            read.into_iter()
+                .filter(|&(a, n)| !written_in_place.iter().any(|&(b, m)| a < b + m && b < a + n))
+                .take(64)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "diagnostics")]
+        let read_before: Vec<Vec<usize>> =
+            only_read.iter().map(|&(at, len)| crate::trail::empty_bounds(at as usize, (len as usize).min(1 << 20))).collect();
         // Last before the lists run: every texture they reach is raised by
         // now (`resource::residency`).
         #[cfg(feature = "diagnostics")]
@@ -1593,6 +1618,7 @@ impl Host {
                     before,
                     "-1 beside infinities (empty bounds) appeared while GPU work wrote in place",
                 );
+                crate::trail::probe_count(true, !new.is_empty());
                 // The first few hundred: a run may see thousands.
                 static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if let Some(&hit) = new.first()
@@ -1608,6 +1634,26 @@ impl Host {
                         writers.join(" || ")
                     );
                 }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        for (&(at, len), before) in only_read.iter().zip(&read_before) {
+            let new = crate::trail::scan_new_empty_bounds(
+                at as usize,
+                (len as usize).min(1 << 20),
+                before,
+                "-1 beside infinities (empty bounds) appeared while GPU work only read in place",
+            );
+            crate::trail::probe_count(false, !new.is_empty());
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if let Some(&hit) = new.first()
+                && LOGGED.fetch_add(1, Ordering::Relaxed) < 300
+            {
+                tracing::warn!(
+                    hit = format_args!("{hit:#x}"),
+                    range = format_args!("{at:#x}+{len:#x}"),
+                    "empty bounds appeared in a range only read in place (the control)"
+                );
             }
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
