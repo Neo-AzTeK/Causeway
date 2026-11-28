@@ -238,8 +238,17 @@ fn writes(at: usize) -> Option<String> {
 /// if it has none, or another thread holds them (a crash on several threads
 /// at once).
 pub fn note(at: u64) -> Option<String> {
-    let parts: Vec<String> =
+    let mut parts: Vec<String> =
         [loaded(at), writes(at as usize), crate::shadow::holding(at), crate::inplace::physical(at)].into_iter().flatten().collect();
+    // The same physical page at other addresses: GPU work writing there
+    // lands here (empty bounds seen there are noted on this page too,
+    // [`scan_new_empty_bounds`]).
+    for other in crate::watch::try_shown_elsewhere(at as usize).unwrap_or_default() {
+        let there = other as u64 + at % PAGE as u64;
+        let what: Vec<String> = [writes(there as usize), crate::shadow::holding(there)].into_iter().flatten().collect();
+        let what = if what.is_empty() { "no writes kept".to_string() } else { what.join("; ") };
+        parts.push(format!("shown also at {there:#x}: {what}"));
+    }
     (!parts.is_empty()).then(|| parts.join("\n    "))
 }
 
