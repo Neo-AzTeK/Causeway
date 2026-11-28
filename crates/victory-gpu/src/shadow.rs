@@ -771,7 +771,23 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // Diagnostics: which side of the copy faults, title memory (each
+        // 4 KiB page read first) or the host copy (the copy after).
+        #[cfg(feature = "diagnostics")]
+        let faults = {
+            let before = crate::copystat::page_faults();
+            let mut byte = 0u8;
+            for page in (from & !0xfff..to).step_by(0x1000) {
+                // As the copy reads: an unmapped page fails, not faults.
+                crate::host::read_kernel(page.max(from) as *const u8, &mut byte, 1);
+            }
+            let read = crate::copystat::page_faults();
+            crate::copystat::add(crate::copystat::C::CopyFaultsTitle, read.saturating_sub(before));
+            read
+        };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::CopyFaultsCopy, crate::copystat::page_faults().saturating_sub(faults));
         #[cfg(feature = "diagnostics")]
         if let Some(home) = &self.home {
             crate::vramcopy::copied(&self.buffer, home, (from - start) as u64, (to - from) as u64);
