@@ -857,6 +857,12 @@ static RESIDENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 #[cfg(windows)]
 static RESIDENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Bytes of live host textures at the lowest priority ([`LOWEST`]).
+#[cfg(windows)]
+pub(crate) fn lowest_bytes() -> u64 {
+    LOWEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Bytes of live host textures made resident ([`RESIDENT`]).
 #[cfg(windows)]
 pub(crate) fn resident_bytes() -> u64 {
@@ -1193,7 +1199,8 @@ fn lower(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
 
 /// Bytes of live host textures resident at the lowest priority ([`LOW`]):
 /// given back to the memory manager, so not counted against the budget
-/// when the adapter's usage cannot be queried (`crate::vram::counted`).
+/// when the adapter's usage cannot be queried (`crate::vram::counted`), nor
+/// against the line for textures shaders read (`crate::vram::has_room_for_read`).
 #[cfg(windows)]
 static LOWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

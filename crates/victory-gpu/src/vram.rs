@@ -30,9 +30,9 @@ pub(crate) const START_PCT: u64 = 75;
 pub(crate) const TARGET_PCT: u64 = 70;
 /// Usage from which idle time stops mattering much ([`IDLE_HIGH_MS`]).
 pub(crate) const HIGH_PCT: u64 = 85;
-/// Usage under which textures shaders were seen reading may still be made
-/// ([`has_room_for_read`]): past [`HIGH_PCT`], short of [`CRITICAL_PCT`],
-/// where lowering's policy does not change.
+/// Usage, less the bytes at the lowest priority, under which textures
+/// shaders were seen reading may still be made ([`has_room_for_read`]): past
+/// [`HIGH_PCT`], short of [`CRITICAL_PCT`].
 pub(crate) const READ_PCT: u64 = 90;
 const _: () = assert!(START_PCT < HIGH_PCT && HIGH_PCT < READ_PCT && READ_PCT < CRITICAL_PCT);
 /// Usage from which only textures touched this very submission stay.
@@ -112,14 +112,21 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
 }
 
 /// Whether a texture shaders were seen reading (read marks) may be made:
-/// usage under [`READ_PCT`]. A shader reads its slot null until then, and
-/// those slots are few (in a world run, ~3,000 read slots needing ~620 MB
-/// waited, against ~33,000 unread ones needing ~4 GB), so they may go past
-/// [`START_PCT`], where lowering and eviction make room. Not up to
-/// [`CRITICAL_PCT`]: there lowering takes nearly every texture each
-/// submission, and one world run that made read slots up to it hung the GPU.
-pub(crate) fn has_room_for_read(budget: u64, usage: u64) -> bool {
-    percent(budget, usage) < READ_PCT
+/// `usage` less the `lowest` bytes of host textures at the lowest priority
+/// under [`READ_PCT`] of the budget. A shader reads its slot null until
+/// then, and those slots are few (in a world run, ~3,000 read slots needing
+/// ~620 MB waited, against ~33,000 unread ones needing ~4 GB), so they may
+/// go past [`START_PCT`] and past the budget itself: lowest-priority
+/// textures are what the memory manager moves out first once the budget is
+/// passed, and a read slot that stays null is a wrong frame, where a moved
+/// out texture is a slower one. Counting them as taken (a line on `usage`
+/// alone) kept read slots null all run on 8 GB, ~40% of the reads, with
+/// 2.5 GB at the lowest priority. Lowest-priority bytes the memory manager
+/// already moved out are not in a queried `usage`, so the figure undercounts
+/// then; read slots stay bounded by what shaders read, and unread ones are
+/// given back (`descriptor::host`).
+pub(crate) fn has_room_for_read(budget: u64, usage: u64, lowest: u64) -> bool {
+    percent(budget, usage.saturating_sub(lowest)) < READ_PCT
 }
 
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
@@ -197,14 +204,15 @@ mod host {
         has_room(budget, usage)
     }
 
-    /// [`has_room_for_read`] now, from the same figures as [`room`].
+    /// [`has_room_for_read`] now, from the same figures as [`room`] and the
+    /// host textures at the lowest priority.
     pub(crate) fn room_for_read() -> bool {
         let Some(monitor) = MONITOR.get() else {
             return true;
         };
         let asked = monitor.adapter.as_ref().and_then(query);
         let (budget, usage) = resolve(asked, monitor.plan, crate::resource::resident_bytes());
-        has_room_for_read(budget, usage)
+        has_room_for_read(budget, usage, crate::resource::lowest_bytes())
     }
 
     /// At most every [`SAMPLE_MS`]: samples budget and usage, logs them at
@@ -270,11 +278,24 @@ mod tests {
         for (name, budget) in MATRIX {
             let at = |pct: u64| budget / 100 * pct;
             assert!(!has_room(budget, at(START_PCT)), "{name}");
-            assert!(has_room_for_read(budget, at(START_PCT)), "{name}");
-            assert!(has_room_for_read(budget, at(READ_PCT - 1)), "{name}");
-            assert!(!has_room_for_read(budget, at(READ_PCT)), "{name}");
+            assert!(has_room_for_read(budget, at(START_PCT), 0), "{name}");
+            assert!(has_room_for_read(budget, at(READ_PCT - 1), 0), "{name}");
+            assert!(!has_room_for_read(budget, at(READ_PCT), 0), "{name}");
         }
-        assert!(!has_room_for_read(0, 0), "a zero budget is full");
+        assert!(!has_room_for_read(0, 0, 0), "a zero budget is full");
+    }
+
+    #[test]
+    fn lowest_priority_textures_do_not_hold_back_read_ones() {
+        for (name, budget) in MATRIX {
+            let at = |pct: u64| budget / 100 * pct;
+            // The world run on 8 GB: 90% used, a third of it at the lowest priority.
+            assert!(has_room_for_read(budget, at(READ_PCT), at(35)), "{name}");
+            assert!(has_room_for_read(budget, at(110), at(25)), "{name}: past the budget");
+            assert!(!has_room_for_read(budget, at(110), at(20)), "{name}");
+            assert!(!has_room_for_read(budget, at(READ_PCT), 0), "{name}");
+            assert!(has_room_for_read(budget, at(10), at(50)), "{name}: more lowest than counted");
+        }
     }
 
     #[test]
