@@ -189,6 +189,14 @@ Each item names its problem in the ranked table below.
 - [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
       likely when a snapshot stalls the submitting thread for seconds
       (9 recordings, no other run); being fixed on its own branch
+- [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28,
+      none run on the title yet. Runs to make, each against a default run
+      of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
+      pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
+      copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
+      submissions left running, off by default; judge by dumps and frame
+      medians, fence reads and waits on the copies line). Phases 4 and 5
+      (fewer flushed bytes, textures off the submission path) not started.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,

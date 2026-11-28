@@ -205,16 +205,18 @@ fn left_kind(view: &View) -> usize {
 /// shortcut: a title copy into texture memory recorded in the same
 /// submission shows from the next one on.
 pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
-    static LIST: Mutex<Holder> = Mutex::new(Holder(None));
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-    let mut guard = LIST.lock().unwrap_or_else(|e| e.into_inner());
-    match &guard.0 {
+    let taken = UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let holder = match taken {
         // Closed by the last submission, which has run.
-        Some(list) => list.reset(),
+        Some(holder) => {
+            holder.0.reset();
+            holder
+        }
         // Made open.
-        None => guard.0 = Some(crate::host::host()?.new_list().ok()?),
-    }
-    let list = guard.0.as_ref()?;
+        None => Holder(Box::new(crate::host::host()?.new_list().ok()?)),
+    };
+    let list = &*holder.0;
     let mut recorded = false;
     let mut done = std::collections::HashSet::new();
     for viewed in heaps {
@@ -240,22 +242,41 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         }
     }
     list.close();
+    if recorded {
+        return Some(Uploads(Some(holder)));
+    }
     // A list recording nothing is not run (its reset next time is fine).
-    recorded.then_some(Uploads(guard))
+    *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(holder);
+    None
 }
 
-/// The upload list, used under its lock only.
-pub(crate) struct Holder(Option<HostList>);
+/// The upload list between submissions. A submission takes it out and its
+/// completion puts it back: one submission prepares at a time, after the
+/// last one completed (`Host::execute`). Owned rather than held under a
+/// lock guard, so a completion on another thread can give it back
+/// (`VICTORY_ASYNC`).
+static UPLOAD_LIST: Mutex<Option<Holder>> = Mutex::new(None);
+
+/// The upload list, boxed: a submission names its lists by address until
+/// it has run, and the holder moves.
+pub(crate) struct Holder(Box<HostList>);
 // SAFETY: D3D12 objects are free-threaded; the list is used by one
-// submission at a time, under the lock.
+// submission at a time.
 unsafe impl Send for Holder {}
 
 /// The upload list of a submission, ours until it has run.
-pub(crate) struct Uploads(std::sync::MutexGuard<'static, Holder>);
+pub(crate) struct Uploads(Option<Holder>);
 
 impl Uploads {
     pub(crate) fn list(&self) -> &HostList {
-        self.0.0.as_ref().expect("made before it is handed out")
+        &self.0.as_ref().expect("given back only when dropped").0
+    }
+}
+
+/// The submission has run: the list goes back for the next.
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = self.0.take();
     }
 }
 

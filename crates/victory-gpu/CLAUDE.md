@@ -18,8 +18,12 @@
 - A resource's GPU address is its CPU address. Title threads write that memory
   while the GPU runs: `Shadow::copy_back` must write back only the bytes
   shaders changed.
-- `host.rs` waits for every submission today. A change to that must keep the
-  order: copy-back first, then bottom-of-pipe writes.
+- `host.rs` runs one submission at a time, completed before the next is
+  prepared; it waits for each unless `VICTORY_ASYNC=1` leaves the title's
+  running (`Host::execute_title`, completed on the completer thread). Keep
+  the order: copy-back first, then bottom-of-pipe writes, then the title's
+  queue fence signals; anything reusing what a submission names calls
+  `Host::settle` first.
 - Layouts the title's inlined code reads are fixed: never reorder their fields
   or table slots.
 - Debug code sits behind `feature = "diagnostics"`: also run clippy with

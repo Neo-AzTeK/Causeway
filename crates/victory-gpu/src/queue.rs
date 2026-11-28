@@ -110,7 +110,8 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Queue>(this)
 }
 
-/// Runs the lists' host lists and waits for them (decision 0007).
+/// Runs the lists' host lists and waits for them (decision 0007), or with
+/// `VICTORY_ASYNC=1` leaves them running (`Host::execute_title`).
 extern "system" fn execute(_: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
@@ -123,7 +124,7 @@ extern "system" fn execute(_: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&host_lists);
+        host.execute_title(&host_lists);
         #[cfg(feature = "diagnostics")]
         for &l in lists {
             crate::list::with_state(l, |_, state| state.executed());
@@ -148,8 +149,8 @@ pub(crate) struct Plane {
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
     execute(this, count, lists);
 }
-/// Signal with sync settings for the top and bottom of the pipe; our
-/// submissions are complete when they return, so it signals at once.
+/// Signal with sync settings for the top and bottom of the pipe; as
+/// `signal`.
 extern "system" fn signal2_x(
     this: This,
     fence: This,
@@ -165,10 +166,17 @@ extern "system" fn signal(_: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    // Submissions are complete when they return, so it signals at once;
+    // one left running (`VICTORY_ASYNC`) signals once it is complete.
+    #[cfg(windows)]
+    if crate::host::host().is_some_and(|h| h.defer_signal(fence, value)) {
+        return S_OK;
+    }
     crate::fence::signal(fence, value)
 }
 /// A queue wait does not block. Earlier submissions have completed when they
-/// return (`host`), so their signals are reached.
+/// return (`host`), so their signals are reached; one left running signals
+/// later, and our submissions run in order on one queue anyway.
 /// shortcut: a value signalled only later (by the CPU, or a submission still
 /// to come) does not hold this queue's later work back. Revise if a title
 /// waits for one, or if submissions overlap.
@@ -385,6 +393,12 @@ extern "system" fn copy_page_mappings(
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
+    // Queued after the work before it: a submission left running still
+    // reads the old mappings.
+    #[cfg(windows)]
+    if let Some(host) = crate::host::host() {
+        host.settle();
+    }
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }

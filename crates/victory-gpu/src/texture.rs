@@ -285,22 +285,28 @@ fn convert(list: &HostList, textures: &[(Arc<Staging>, usize)]) -> bool {
 
 /// The lists a submission's conversions are recorded in, one for each of
 /// its lists that needs one. Kept from submission to submission; used by
-/// one at a time, under this lock, until it has run.
+/// one at a time until it has run: taken out of the pool and given back
+/// when dropped, so a completion on another thread can drop it
+/// (`VICTORY_ASYNC`). One submission prepares at a time, after the last one
+/// completed (`Host::execute`), so the pool is full when taken.
 pub(crate) struct ConversionLists {
-    lists: std::sync::MutexGuard<'static, Pool>,
+    lists: Pool,
     used: usize,
 }
 
+/// The lists; a submission names only their D3D12 lists, so they may move.
 pub(crate) struct Pool(Vec<HostList>);
 // SAFETY: D3D12 objects are free-threaded; the lists are used by one
-// submission at a time, under the pool's lock.
+// submission at a time.
 unsafe impl Send for Pool {}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool(Vec::new()));
 
 impl ConversionLists {
     pub(crate) fn new() -> Self {
-        static POOL: Mutex<Pool> = Mutex::new(Pool(Vec::new()));
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         ConversionLists {
-            lists: POOL.lock().unwrap_or_else(|e| e.into_inner()),
+            lists: Pool(std::mem::take(&mut pool.0)),
             used: 0,
         }
     }
@@ -336,6 +342,8 @@ impl Drop for ConversionLists {
         for list in &self.lists.0[..self.used] {
             list.reset();
         }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.0.append(&mut self.lists.0);
     }
 }
 

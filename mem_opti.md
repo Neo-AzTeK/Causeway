@@ -98,3 +98,15 @@ Target: uploads 22 → 1–3 ms on the path.
   (~5.8k a frame) cost make 15-46 ms and bindless 18-36 ms, the bindless
   part mostly a second `for_view` of the same view. Built: one lookup per
   slot made (`descriptor::host::Found`, `VICTORY_OFF=found`). Not yet run.
+- Phase 3 built without merging (`VICTORY_ASYNC=1`, off by default): the
+  title's submissions return once queued; the completer thread waits for
+  the host fence, then copy-back, `after`/`read_back`, bottom-of-pipe writes
+  and the title's queue fence signals held meanwhile (`Host::defer_signal`).
+  Still one submission at a time: the next prepares only after the last is
+  complete (`Host::settle`, also on list reset/release, present, page
+  remaps), so preparing finds the GPU idle as before and the mesh scratch,
+  `vramcopy`, upload and conversion lists keep their one-at-a-time rule.
+  What overlaps is the title's own CPU work with the GPU and copy-back.
+  Merging queued submissions and preparing ahead are not built (preparing
+  reads title memory, which must wait for the last copy-back). Unit test:
+  completion before the held signal, three rounds. Not yet run.

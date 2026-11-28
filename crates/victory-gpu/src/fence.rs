@@ -1,6 +1,7 @@
 //! Fences: a 64-bit value and the events waiting for it. Only signal calls
-//! move one: the title's, and the queue's, which signals at once because every
-//! submission is waited for (`host`).
+//! move one: the title's, and the queue's, which signals at once because its
+//! submissions are waited for, or once the one left running is complete
+//! (`VICTORY_ASYNC`, `Host::defer_signal`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
@@ -120,6 +121,17 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
         !reached
     });
     S_OK
+}
+
+/// Keeps a fence alive for a signal held back (`Host::defer_signal`).
+pub(crate) fn hold(this: This) {
+    object::add_ref(this);
+}
+
+/// A held-back signal: given now, then the hold let go.
+pub(crate) fn signal_held(this: This, value: u64) {
+    signal(this, value);
+    release(this);
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {
