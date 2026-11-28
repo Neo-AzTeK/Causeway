@@ -786,7 +786,7 @@ pub(crate) struct HostTexture {
     /// A list used it (counted once).
     used: std::sync::atomic::AtomicBool,
     /// Its [`residency`] level, raised (under its lock) and lowered from
-    /// [`NORMAL`] to [`LOW`] by [`lower_idle`]; shared with its [`LIVE`]
+    /// [`NORMAL`] to [`LOWERED`] by [`lower_idle`]; shared with its [`LIVE`]
     /// entry.
     residency: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// When a list or a view last reached it ([`now_ms`]); shared with its
@@ -816,12 +816,23 @@ pub(crate) struct HostTexture {
 mod residency {
     /// Not resident: made so, nothing reached it yet.
     pub(super) const NOT_RESIDENT: u8 = 0;
+    /// Resident at the lowest priority, lowered there from [`NORMAL`]
+    /// because no list reached it for a while (`lower_idle`), and nothing
+    /// asked for it since (a view asking raises it to [`LOW`]): of what is
+    /// resident, the share the process can do without, so not counted
+    /// against the line for textures shaders read (`crate::vram`).
+    pub(super) const LOWERED: u8 = 1;
     /// Resident at the lowest priority: it has a view (or a use outside
     /// lists) but no list used it, so the memory manager moves it out of
     /// video memory first.
-    pub(super) const LOW: u8 = 1;
+    pub(super) const LOW: u8 = 2;
     /// Resident at the normal priority: a list used it.
-    pub(super) const NORMAL: u8 = 2;
+    pub(super) const NORMAL: u8 = 3;
+
+    /// Whether a level is at the lowest priority.
+    pub(super) fn lowest(level: u8) -> bool {
+        level == LOW || level == LOWERED
+    }
 
     /// Of host textures raised in order (each with its level before and
     /// after; one texture's raises come in rising order), those to make
@@ -843,7 +854,7 @@ mod residency {
     }
 }
 #[cfg(windows)]
-use residency::{LOW, NORMAL, NOT_RESIDENT};
+use residency::{LOW, LOWERED, NORMAL, NOT_RESIDENT};
 
 /// Host textures raised since the last submission ([`residency`]): the
 /// resource and its level before and after.
@@ -857,10 +868,11 @@ static RESIDENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 #[cfg(windows)]
 static RESIDENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes of live host textures at the lowest priority ([`LOWEST`]).
+/// Bytes of live host textures lowering lowered and nothing asked for
+/// since ([`LOWERED`]).
 #[cfg(windows)]
-pub(crate) fn lowest_bytes() -> u64 {
-    LOWEST.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn lowered_bytes() -> u64 {
+    LOWERED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Bytes of live host textures made resident ([`RESIDENT`]).
@@ -944,7 +956,7 @@ fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable
         if l.residency.compare_exchange(NOT_RESIDENT, LOW, AcqRel, Acquire).is_ok() {
             raised.push((l.pageable.clone(), NOT_RESIDENT, LOW));
             RESIDENT.fetch_add(l.bytes, Relaxed);
-            LOWEST.fetch_add(l.bytes, Relaxed);
+            account(NOT_RESIDENT, LOW, l.bytes);
         }
     }
 }
@@ -1009,7 +1021,7 @@ fn apply(
         let (objects, priorities): (Vec<_>, Vec<_>) = levels
             .into_iter()
             .map(|(p, level)| {
-                let priority = if level == LOW {
+                let priority = if residency::lowest(level) {
                     D3D12_RESIDENCY_PRIORITY_MINIMUM
                 } else {
                     D3D12_RESIDENCY_PRIORITY_NORMAL
@@ -1063,7 +1075,7 @@ fn now_ms() -> u64 {
 #[cfg(windows)]
 fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(decision) = crate::vram::tick(RESIDENT.load(Relaxed), LOWEST.load(Relaxed)) else {
+    let Some(decision) = crate::vram::tick(RESIDENT.load(Relaxed), LOWEST.load(Relaxed), LOWERED_BYTES.load(Relaxed)) else {
         return;
     };
     if decision.free == 0 {
@@ -1092,7 +1104,7 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     let candidates: Vec<(usize, u64, u64)> = live
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == LOW)
+        .filter(|(_, l)| residency::lowest(l.residency.load(std::sync::atomic::Ordering::Acquire)))
         .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.bytes))
         .collect();
     let decision = crate::vram::Decision { idle_ms, ..decision };
@@ -1103,7 +1115,7 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     }
 }
 
-/// Evicts those of `textures` (at [`LOW`]) no heap slot holds
+/// Evicts those of `textures` (at the lowest priority) no heap slot holds
 /// ([`heap_holds`]) and none reached since `now` minus
 /// `crate::vram::EVICT_IDLE_MS`: (how many, bytes). None is in flight: the host waits
 /// for every submission, and this runs before the next one's lists, whose
@@ -1121,7 +1133,8 @@ fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     if textures.is_empty() {
         return (0, 0);
     }
-    let mut taken: Vec<&Live> = Vec::new();
+    // Each with the level it was evicted from.
+    let mut taken: Vec<(&Live, u8)> = Vec::new();
     {
         // Under the lock slots count under: a slot taking one after this
         // revives it.
@@ -1130,43 +1143,47 @@ fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
             if held.slots.contains_key(&l.key) {
                 continue;
             }
-            if l.residency.compare_exchange(LOW, NOT_RESIDENT, SeqCst, SeqCst).is_err() {
+            let level = l.residency.load(SeqCst);
+            if !residency::lowest(level) || l.residency.compare_exchange(level, NOT_RESIDENT, SeqCst, SeqCst).is_err() {
                 continue;
             }
             // Reached since it was picked (a raise that saw it resident,
             // its fast path, before the exchange): it stays.
             if now.saturating_sub(l.last_used.load(SeqCst)) < crate::vram::EVICT_IDLE_MS {
-                l.residency.store(LOW, SeqCst);
+                l.residency.store(level, SeqCst);
                 continue;
             }
             held.evicted.insert(l.key);
-            taken.push(l);
+            taken.push((l, level));
         }
     }
     if taken.is_empty() {
         return (0, 0);
     }
-    let objects: Vec<Option<ID3D12Pageable>> = taken.iter().map(|l| Some(l.pageable.clone())).collect();
+    let objects: Vec<Option<ID3D12Pageable>> = taken.iter().map(|(l, _)| Some(l.pageable.clone())).collect();
     // SAFETY: live resources, none in flight (above).
     if let Err(e) = unsafe { device.Evict(&objects) } {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(error = %e, count = objects.len(), "idle host textures not evicted"));
-        // Still resident: back to the lowest priority.
+        // Still resident: back to its level.
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        for l in &taken {
+        for (l, level) in &taken {
             held.evicted.remove(&l.key);
-            l.residency.store(LOW, std::sync::atomic::Ordering::Release);
+            l.residency.store(*level, std::sync::atomic::Ordering::Release);
         }
         return (0, 0);
     }
-    let bytes: u64 = taken.iter().map(|l| l.bytes).sum();
+    let mut bytes = 0;
+    for (l, level) in &taken {
+        account(*level, NOT_RESIDENT, l.bytes);
+        bytes += l.bytes;
+    }
     RESIDENT.fetch_sub(bytes, Relaxed);
-    LOWEST.fetch_sub(bytes, Relaxed);
     (taken.len(), bytes)
 }
 
-/// Sets `textures` to the lowest residency priority, keeping them
-/// resident ([`LOW`]); a later use raises them again
+/// Sets `textures` (at [`NORMAL`]) to the lowest residency priority,
+/// keeping them resident ([`LOWERED`]); a later use raises them again
 /// ([`HostTexture::raise`]). The bytes lowered; 0 if the host has no
 /// residency priorities.
 #[cfg(windows)]
@@ -1189,20 +1206,47 @@ fn lower(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     }
     // A use racing this store (a raise's fast path, which saw NORMAL) keeps
     // the texture resident, at the lowest priority until its next raise.
+    let mut bytes = 0;
     for l in textures {
-        l.residency.store(LOW, std::sync::atomic::Ordering::Release);
+        l.residency.store(LOWERED, std::sync::atomic::Ordering::Release);
+        account(NORMAL, LOWERED, l.bytes);
+        bytes += l.bytes;
     }
-    let bytes = textures.iter().map(|l| l.bytes).sum();
-    LOWEST.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     bytes
 }
 
 /// Bytes of live host textures resident at the lowest priority ([`LOW`]):
 /// given back to the memory manager, so not counted against the budget
-/// when the adapter's usage cannot be queried (`crate::vram::counted`), nor
-/// against the line for textures shaders read (`crate::vram::has_room_for_read`).
+/// when the adapter's usage cannot be queried (`crate::vram::counted`).
 #[cfg(windows)]
 static LOWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of [`LOWEST`], the bytes at [`LOWERED`].
+#[cfg(windows)]
+static LOWERED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Which of ([`LOWEST`], [`LOWERED_BYTES`]) a texture's bytes join (+1) or
+/// leave (-1) when its level goes from `before` to `after`.
+#[cfg(windows)]
+fn shares(before: u8, after: u8) -> (i8, i8) {
+    let side = |was: bool, is: bool| i8::from(is) - i8::from(was);
+    (side(residency::lowest(before), residency::lowest(after)), side(before == LOWERED, after == LOWERED))
+}
+
+/// Keeps [`LOWEST`] and [`LOWERED_BYTES`] up to date as a texture of
+/// `bytes` goes from level `before` to `after` ([`RESIDENT`] is the
+/// caller's): every change of level goes through here.
+#[cfg(windows)]
+fn account(before: u8, after: u8, bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (lowest, lowered) = shares(before, after);
+    for (counter, side) in [(&LOWEST, lowest), (&LOWERED_BYTES, lowered)] {
+        match side {
+            1 => counter.fetch_add(bytes, Relaxed),
+            -1 => counter.fetch_sub(bytes, Relaxed),
+            _ => 0,
+        };
+    }
+}
 
 /// Bytes of live host textures resident, and milliseconds spent making
 /// them resident since the last call.
@@ -1312,11 +1356,7 @@ impl HostTexture {
         if before == NOT_RESIDENT {
             RESIDENT.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
-        match (before, level) {
-            (LOW, _) => LOWEST.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed),
-            (_, LOW) => LOWEST.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed),
-            _ => 0,
-        };
+        account(before, level, self.bytes);
     }
 
     /// Its level, for tests.
@@ -1380,9 +1420,7 @@ impl Drop for HostTexture {
         if level != NOT_RESIDENT {
             RESIDENT.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
-        if level == LOW {
-            LOWEST.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
-        }
+        account(level, NOT_RESIDENT, self.bytes);
         #[cfg(feature = "diagnostics")]
         {
             use windows::core::Interface;
@@ -2844,6 +2882,25 @@ pub(crate) mod tests {
     /// alive.
     #[cfg(windows)]
     #[test]
+    fn lowered_bytes_are_those_lowering_took_down_until_anything_asks() {
+        use super::residency::{LOW, LOWERED, NORMAL, NOT_RESIDENT};
+        // (lowest priority, lowered) each change of level joins or leaves.
+        assert_eq!(super::shares(NORMAL, LOWERED), (1, 1), "lowering");
+        assert_eq!(super::shares(LOWERED, LOW), (0, -1), "a view asks: counted again");
+        assert_eq!(super::shares(LOWERED, NORMAL), (-1, -1), "a list uses it");
+        assert_eq!(super::shares(NOT_RESIDENT, LOW), (1, 0), "a view's texture made resident");
+        assert_eq!(super::shares(LOW, NORMAL), (-1, 0));
+        assert_eq!(super::shares(LOWERED, NOT_RESIDENT), (-1, -1), "evicted or dropped");
+        assert_eq!(super::shares(LOW, NOT_RESIDENT), (-1, 0));
+        assert_eq!(super::shares(NORMAL, NOT_RESIDENT), (0, 0));
+        // Any path of levels back to where it began leaves both as they were.
+        let path = [NOT_RESIDENT, LOW, NORMAL, LOWERED, LOW, NORMAL, LOWERED, NOT_RESIDENT];
+        let sum = path.windows(2).map(|w| super::shares(w[0], w[1])).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        assert_eq!(sum, (0, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn raised_textures_are_made_resident_once_at_their_last_level() {
         use super::residency::{LOW, NORMAL, NOT_RESIDENT, plan};
         // a: a view, then a list; b: a list first; c: resident already.
@@ -2887,7 +2944,7 @@ pub(crate) mod tests {
     /// taking an evicted one makes it resident again before the next lists.
     #[test]
     fn idle_textures_no_heap_slot_holds_are_evicted_and_a_slot_revives_them() {
-        use super::residency::{LOW, NOT_RESIDENT};
+        use super::residency::{LOW, LOWERED, NOT_RESIDENT};
         use windows::core::Interface;
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
@@ -2913,10 +2970,10 @@ pub(crate) mod tests {
             lower(&host.device, &[entry]);
             let later = now_ms() + crate::vram::EVICT_IDLE_MS;
             assert_eq!(evict(&host.device, &[entry], now_ms()), (0, 0), "reached just now");
-            assert_eq!(copy.residency(), LOW);
+            assert_eq!(copy.residency(), LOWERED);
             heap_holds(None, Some(key));
             assert_eq!(evict(&host.device, &[entry], later), (0, 0), "a heap slot holds it");
-            assert_eq!(copy.residency(), LOW);
+            assert_eq!(copy.residency(), LOWERED);
             heap_holds(Some(key), None);
             assert_eq!(evict(&host.device, &[entry], later), (1, entry.bytes), "no slot holds it");
             assert_eq!(copy.residency(), NOT_RESIDENT);
@@ -2940,7 +2997,7 @@ pub(crate) mod tests {
     /// next use raises it again.
     #[test]
     fn idle_textures_are_lowered_not_evicted() {
-        use super::residency::{LOW, NORMAL};
+        use super::residency::{LOWERED, NORMAL};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
         let Some(host) = crate::host::host() else {
@@ -2973,7 +3030,7 @@ pub(crate) mod tests {
             assert_eq!(copy.residency(), NORMAL, "not lowered by another submission");
             assert_eq!(lower(&host.device, &[entry]), entry.bytes);
         }
-        assert_eq!(copy.residency(), LOW, "still resident, at the lowest priority");
+        assert_eq!(copy.residency(), LOWERED, "still resident, at the lowest priority");
         // The GPU reads it with nothing raising it first.
         // SAFETY: a plain query of a live texture.
         let d = unsafe { copy.texture.GetDesc() };
