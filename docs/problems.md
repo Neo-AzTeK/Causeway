@@ -120,7 +120,14 @@ Each item names its problem in the ranked table below.
       `descriptor_data` also sizes views nothing uses (`sized_view`,
       `unused_descriptor_kind`, lane-copied descriptors), our largest
       untranslated loss; it comes from fxceless's 32k-line squash `6fa814f`,
-      so it does not port as one function. Its docs and history name the
+      so it does not port as one function. Checked 2026-11-28: none of these
+      ports as a diff. Our draws read tables through the mirrored host slots
+      (only tables past the host heap are made fresh), so `1f1a433` would be
+      a redesign of `draw.rs` `tables`; their `shadow.rs` keeps an asking
+      number per page, worker threads and copies in video memory, so `2aa8134`
+      is ideas only. Ours: refreshes copy ~120 MB a frame in ~120 ms, under
+      1 GB/s, so the cost is per refresh (~8,700 a frame), not per byte.
+      Its docs and history name the
       title: never copy them. Owner to choose: time the fork on this machine
       (needs the owner's OK to build and run it), or port piece by piece.
       xcl-dev/xcl (GPL-2.0-only, ideas only), 1729 commits since the last
