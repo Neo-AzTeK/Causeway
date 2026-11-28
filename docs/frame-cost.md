@@ -17,8 +17,9 @@ The design these tests lead to: `docs/memory-design.md`.
   **missing** (a function or feature we lack), **design** (a choice that
   several parts depend on).
 
-None of the hypotheses below is tested yet. When one is tested, write the
-result next to it, and move it out of the hypotheses when it is settled.
+When a hypothesis is tested, write the result next to it (date, switch, run
+length), and move it to "Tried" as one line when it is settled. This file is
+the only place for those results; `docs/problems.md` names the next one.
 
 ## The frame
 

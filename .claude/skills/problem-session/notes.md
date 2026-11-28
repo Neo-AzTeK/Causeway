@@ -4,7 +4,7 @@ Not started.
 
 ## Next step
 
-Fill problem.md, then ask the owner to agree its "Done when".
+Fill problem.md, then quote its "Scope" and "Done when" to the owner.
 
 ## Sub-causes
 

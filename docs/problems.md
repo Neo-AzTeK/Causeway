@@ -21,14 +21,6 @@ Each item names its problem in the ranked table below.
       is not caught. Not proven: first log any guard on a view the runtime
       did not report; low memory could also fail the lock
 
-- [x] `descriptor-slots` confirmed on `main`: two quiet world runs lose no
-      draw for lack of slots. The merge did not raise refusals. The pixel
-      programs refused for "a descriptor read only as data" are counted
-      under their own reason on every path, before and after the merge, and
-      lose the same per frame whenever they are on screen. Runs differ only
-      in how long that content stays on screen (same commit: short in one
-      run, long in the next). Refused work without them is the same on
-      both sides (problem notes, "Confirm: refusal shift")
 - [ ] The title's code wrote to memory reserved but never committed and the
       run stopped (0xc0000005 in the title's image, one quiet run of `main`
       before the `descriptor-slots` merge; `image-uncommitted-write`). Not a
@@ -37,10 +29,6 @@ Each item names its problem in the ranked table below.
       the stack's top. Find where the bad index came from; the crash report
       now names the reservation, the thread's stack and what the registers
       point at, for the next time it happens
-- [x] `victory-shader` test `direct_barycentrics_weigh_the_second_and_third_vertex`
-      failed on a host without barycentrics (GTX 1070) instead of skipping;
-      fixed on branch `claude/bary-test-skip-8f4ace` (`Host::has_barycentrics`,
-      the test skips with a message); not yet on `main`
 
 - [ ] Find the pass that should put lit people and ground into the scene's
       colour before tonemap (`scene-blocker`). Traced on the newest build:
@@ -105,37 +93,10 @@ Each item names its problem in the ranked table below.
       Built before: sections
       used in place (median frame 500 ms against ~880-980, but 6.1 GB
       committed up front, to decide after step 0). Remaining hypotheses in
-      `docs/frame-cost.md`, one at a time, writing each result there. Order
-      (cheap tests first, then by bytes touched):
-      - [x] H6.2 the slow GPU copy programs read a wrong or stale count:
-            refuted (counts sane); second-long commands are H6.6
-            (also correctness)
-      - [x] H0.2 the title marks GPU-only memory: partly (protection bit 0x800
-            never written; the GPU heap is one class). Old wording: CPU
-            writes into buffers on default heaps
-      - [x] H0.1 bytes by writer: confirmed (title code writes ~3% of
-            tracked memory; ~44% written by nobody in two minutes)
-      - [x] H0.4 streaming volume is real: ~4.4 GB of DirectStorage loads per
-            ~2 minutes standing still, ~18% reloads of the same data
-      - [x] H0.5 our memory answers make the title evict and reload: mostly
-            refuted (it never asks for working-set statistics)
-      - [ ] H0.6 the title's own streaming churns (not retries: tested);
-            parked until its streaming inputs are known
-      - [ ] H0.3 CPU reads of pages the GPU writes
-      - [x] H1.2 our own write-backs refreshed back in: small (~1% of pages)
-      - [ ] H1.3 one title page in several host copies
-      - [ ] H1.1 changed 64-byte pieces per copied page
-      - [ ] H3.1 / H3.2 changed and equal-rewritten heap slots per page
-      - [ ] H5.1 views per frame seen the frame before
-      - [ ] H1.4 kernel read against plain copy (offline benchmark)
-      - [ ] H1.5 / H5.4 the same scene with the release build
-      - [x] H6.1 buffers in video memory: mostly refuted (GPU time about
-            unchanged with every copy in video memory)
-      - [ ] H6.6 second-long one-off stalls (paging, GPU faults, device
-            drift); redo the GPU ranking from runs without removal
-      - [ ] H6.3 / H6.4 / H6.5 wave 64, translated code, idle gaps
-      - [ ] H2.1 refresh cost per byte with and without shader writes
-      - [ ] H7.1 overlap preparing with the GPU, if H0.x hold
+      `docs/frame-cost.md`, one at a time, results written there only. Next
+      (cheap tests first): H0.3 CPU reads of pages the GPU writes, H1.3 one
+      title page in several host copies, H1.1, H3.1 / H3.2, H5.1, then H6.6
+      second-long one-off stalls
 - [ ] Ideas from xcl-dev/xcl (GPL-2.0-only: ideas only, our own code), by
       measured cost (world frame ~1.3 s: 709 ms preparing on the submitting
       thread, 550 ms GPU): (1) changed-bytes upload: copy only 64-byte chunks
@@ -157,19 +118,6 @@ Each item names its problem in the ranked table below.
       itself (`OpenExistingHeapFromFileMapping`), which pins no addresses;
       title addresses then need their section offset, contiguous only where
       the title maps pages in order
-
-## Done lately
-
-Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
-
-- [x] Loop limits by shader stage (`gpu-long-dispatch`)
-- [x] Shader flag for UAVs outside pixel and compute (validator refusals)
-- [x] Compute shaders with implicit derivatives pass the validator
-- [x] Lane mask joined with data at a uniform join
-- [x] Render-target dumps no longer stop the game: a submission kept the
-      lock of the GPU detiling's lists while the dumps at its end submitted
-      again (it stopped the title at the first captured frame since
-      `a69a361`); one game run with dumps ran its full time
 
 ## Ranked problems
 

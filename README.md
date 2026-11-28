@@ -9,7 +9,7 @@ that name. No game files are included.
 
 ## Status (2026-11-24)
 
-**Not playable.**
+**Not playable.** Live state and todo: `docs/problems.md`.
 
 | Part | State |
 |------|-------|

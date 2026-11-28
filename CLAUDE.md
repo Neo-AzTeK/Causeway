@@ -33,14 +33,15 @@ and ask the owner for the title's folder if none is set.
 
 - Real-GPU runs through `cargo xtask smoke` are pre-approved by the owner;
   `--accept-terms` still needs the owner's OK for that launch.
-- Before a build or test, check no title is running (the check under "The GPU"
-  in `docs/problem-sessions.md`; offline `translate`/`census` scans do not
+- Before a build or test, check no title is running (the check under "Sharing
+  the GPU" in `docs/debugging.md`; offline `translate`/`census` scans do not
   count): it spoils that run's timings, and several crates' tests use the GPU.
 - `target/**` reads are denied by `.claude/settings.json` on purpose.
 - One main session does the work, debugging included; it may work on several
   problems at once (no locks). Now: one correct frame; fix the earliest
-  missing or wrong step first, then speed. Test a change on a frame replay
-  (`docs/frame-replay.md`) rather than reasoning from logs. Add a session or
+  missing or wrong step first, then speed. Test a change on a run of the
+  stable scene, judged by dumps and counts rather than guessed from logs (a
+  frame replay, `docs/frame-replay.md`, is planned, not built). Add a session or
   agent only for a separate task with a clear test, or when the owner asks.
   No agents by default.
 - Before working on a listed problem that has notes, also after compaction or

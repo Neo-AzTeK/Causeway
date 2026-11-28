@@ -154,10 +154,10 @@ fn fixed_takes_the_definition_every_sub_cause_the_proof_and_the_merge() {
     world.fill("first", "problem.md", DEFINITION, "ten frames show it");
     let defined = std::fs::read_to_string(world.folder("first").join("problem.md")).unwrap();
 
-    // "Done when" stays the last section, under headings spelled as the template's.
+    // The template's sections and no other: "Done when" stays the last one.
     for reshaped in [
         format!("{defined}## Amendment\n\none frame is enough\n"),
-        defined.replace("## Done when\n\nten", "##  Done when\n\none"),
+        defined.replace("## Done when", "## Exceptions\n\nhalf\n\n## Done when"),
     ] {
         std::fs::write(world.folder("first").join("problem.md"), reshaped).unwrap();
         assert!(error(&a, &proven).contains("headings must be"));
