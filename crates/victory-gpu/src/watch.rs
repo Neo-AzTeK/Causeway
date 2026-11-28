@@ -130,6 +130,13 @@ struct Guards {
     /// Pages [`Tracked::take`] gave to copy this frame (diagnostics).
     #[cfg(feature = "diagnostics")]
     copied: BTreeSet<usize>,
+    /// Pages a take copies whole, not only the parts the system's write
+    /// watch saw written (`VICTORY_WRITE_WATCH`): marked changed by
+    /// anything but a title write fault (loads, kernel and GPU writes,
+    /// unmaps, new copies), until their watch is reset.
+    whole: BTreeSet<usize>,
+    /// Set by the fault handler while it marks a title write.
+    by_fault: bool,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -145,6 +152,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     written_before: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
     copied: BTreeSet::new(),
+    whole: BTreeSet::new(),
+    by_fault: false,
 });
 
 #[cfg(not(feature = "diagnostics"))]
@@ -248,6 +257,10 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     let changed = Arc::new(Changed(Mutex::new(pages.clone().collect()), Mutex::default(), AtomicUsize::new(pages.len())));
     let mut g = guards();
     for page in pages {
+        // Its first bytes: all of them.
+        if write_watch() {
+            g.whole.insert(page);
+        }
         g.holders.entry(page).or_default().push(changed.clone());
     }
     Some(Tracked {
@@ -261,6 +274,63 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn is_title_memory(at: usize) -> bool {
     runtime_memory(at, true)
+}
+
+/// The 4 KiB parts of a 64 KiB page.
+const PART: usize = 4 << 10;
+
+/// `VICTORY_WRITE_WATCH=1`: a take copies of a changed page only the 4 KiB
+/// parts the system's write watch saw written since the page was last
+/// clean in every copy (the runtime's pools are write-watched for this,
+/// `victory_hle` xmem), not the whole 64 KiB; pages marked by anything but
+/// a title write fault go whole (`Guards::whole`). Off by default until a
+/// run shows it safe (`VICTORY_COUNT_CHANGED` says what it would save).
+fn write_watch() -> bool {
+    #[cfg(test)]
+    if tests::WRITE_WATCH.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WRITE_WATCH").is_ok_and(|v| v == "1"))
+}
+
+/// The parts of page `page` written since its watch was last reset, a bit
+/// per part; `None` if it is not watched (views, the C heap).
+fn written_parts(page: usize) -> Option<u16> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let mut found = [0usize; PAGE / PART];
+    let (mut count, mut granularity) = (found.len(), 0u32);
+    // SAFETY: room for `count` addresses; no reset.
+    let read = unsafe { GetWriteWatch(0, (page * PAGE) as *const _, PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity) };
+    if read != 0 || granularity as usize != PART {
+        return None;
+    }
+    Some(found[..count].iter().fold(0u16, |m, &at| m | 1 << ((at - page * PAGE) / PART)))
+}
+
+/// Starts page `page`'s watch over; false if it is not watched.
+fn reset_watch(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    // SAFETY: a plain call on our address range.
+    unsafe { ResetWriteWatch((page * PAGE) as *const _, PAGE) == 0 }
+}
+
+/// The address runs of page `page` to copy: its written parts, or all of
+/// it without them.
+fn written_runs(page: usize, parts: Option<u16>) -> Vec<(usize, usize)> {
+    let base = page * PAGE;
+    let Some(mask) = parts else {
+        return vec![(base, base + PAGE)];
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for k in (0..PAGE / PART).filter(|k| mask >> k & 1 != 0) {
+        let (a, b) = (base + k * PART, base + (k + 1) * PART);
+        match runs.last_mut() {
+            Some((_, end)) if *end == a => *end = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
 }
 
 /// Whether memory at `at` is the runtime's GPU memory: a write-watched
@@ -869,6 +939,20 @@ impl Tracked {
         #[cfg(feature = "diagnostics")]
         drop(looked);
         let taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
+        // The parts written of each page asked for, read once guarded:
+        // nothing writes a guarded page without the lock we hold.
+        let parts: BTreeMap<usize, u16> = if write_watch() {
+            let mut asked_pages: Vec<usize> = asked.iter().flat_map(|a| a.2.iter().copied()).collect();
+            asked_pages.sort_unstable();
+            asked_pages.dedup();
+            asked_pages
+                .into_iter()
+                .filter(|p| !g.whole.contains(p))
+                .filter_map(|p| written_parts(p).map(|m| (p, m)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         for (&(t, ..), (_, _, _pages, whole)) in requests.iter().zip(&asked) {
             if whole.is_empty() {
                 continue;
@@ -889,6 +973,18 @@ impl Tracked {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::UnguardedPages, (whole.len() - guarded) as u64);
         }
+        // Pages no tracker holds changed any more: every copy matches them
+        // and they are guarded, so their watch starts over.
+        if write_watch() {
+            for &page in &taken {
+                let clean = g.holders.get(&page).is_none_or(|holders| {
+                    holders.iter().all(|c| !c.0.lock().unwrap_or_else(|e| e.into_inner()).contains(&page))
+                });
+                if clean && reset_watch(page) {
+                    g.whole.remove(&page);
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         for (_, _, pages, whole) in &asked {
             use crate::copystat::{C, add};
@@ -902,10 +998,15 @@ impl Tracked {
             .map(|(from, to, pages, _)| {
                 let mut runs: Vec<(usize, usize)> = Vec::new();
                 for p in pages {
-                    let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
-                    match runs.last_mut() {
-                        Some((_, end)) if *end == a => *end = b,
-                        _ => runs.push((a, b)),
+                    for (a, b) in written_runs(p, parts.get(&p).copied()) {
+                        let (a, b) = (a.max(from), b.min(to));
+                        if a >= b {
+                            continue;
+                        }
+                        match runs.last_mut() {
+                            Some((_, end)) if *end == a => *end = b,
+                            _ => runs.push((a, b)),
+                        }
                     }
                 }
                 runs
@@ -1163,6 +1264,10 @@ fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
 /// Marks pages `[first, last)` changed in every tracker holding them (with
 /// `save`, as [`changed_here`]).
 fn mark_holders(g: &mut Guards, first: usize, last: usize, save: bool) {
+    if !g.by_fault && write_watch() {
+        let held: Vec<usize> = g.holders.range(first..last).map(|(&p, _)| p).collect();
+        g.whole.extend(held);
+    }
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
             let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1433,7 +1538,10 @@ pub(crate) fn install() {
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
-        if changed(&mut g, at / PAGE, at / PAGE + 1, true) {
+        g.by_fault = true;
+        let marked = changed(&mut g, at / PAGE, at / PAGE + 1, true);
+        g.by_fault = false;
+        if marked {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             #[cfg(feature = "diagnostics")]
@@ -1515,6 +1623,40 @@ pub(crate) mod tests {
     thread_local! {
         /// `plain_pages`' region queries on this thread.
         pub(super) static REGION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// `VICTORY_WRITE_WATCH` on for takes on this thread.
+        pub(super) static WRITE_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// With the write watch, takes copy only the 4 KiB parts written since
+    /// every copy was last clean: a part another copy still owes stays in
+    /// both, and a write the guards do not fault on goes whole.
+    #[test]
+    fn takes_copy_only_the_parts_written() {
+        WRITE_WATCH.set(true);
+        let p = pool(2);
+        let a = track(p, 2 * PAGE, true).expect("tracked");
+        let b = track(p + PAGE, PAGE, true).expect("tracked");
+        let rel = |r: Vec<(usize, usize)>| r.into_iter().map(|(x, y)| (x - p, y - p)).collect::<Vec<_>>();
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(0, 2 * PAGE)], "new copies take all");
+        assert_eq!(rel(b.take(p + PAGE, p + 2 * PAGE)), [(PAGE, 2 * PAGE)]);
+        let write = |at: usize| {
+            // SAFETY: our pool, guarded since the takes.
+            unsafe { ((p + at) as *mut u8).write_volatile(1) };
+        };
+        write(8);
+        write(PAGE + 2 * PART + 8);
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(0, PART), (PAGE + 2 * PART, PAGE + 3 * PART)]);
+        assert_eq!(rel(b.take(p + PAGE, p + 2 * PAGE)), [(PAGE + 2 * PART, PAGE + 3 * PART)]);
+        // Both clean: the watch started over.
+        write(PAGE + 5 * PART);
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(PAGE + 5 * PART, PAGE + 6 * PART)]);
+        assert_eq!(rel(b.take(p + PAGE, p + 2 * PAGE)), [(PAGE + 5 * PART, PAGE + 6 * PART)]);
+        // A kernel write: whole.
+        drop(kernel_will_write(p + 16, 4));
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        drop((a, b));
+        free(p);
+        WRITE_WATCH.set(false);
     }
 
     /// A page of a big committed view (the runtime's pool view of its

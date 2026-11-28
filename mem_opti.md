@@ -115,8 +115,12 @@ Target: uploads 22 → 1–3 ms on the path.
   of the step is the batch it flushes) and, with `VICTORY_COUNT_CHANGED=1`,
   "refresh changes per frame" (bytes compared, changed by 64 B chunk, 4 KiB
   and 64 KiB page). Count 2 is moot (views are deduplicated).
-- Phases 4 and 5 not started: phase 4 waits for count 5 (finer tracking
-  pays only if 4 KiB or 64 B changes are well under the 64 KiB pages
-  copied); phase 5 (a copy queue the main queue waits on) is worth it only
-  if uploads stay large once phase 3 overlaps the GPU. Both need a run
-  first.
+- Phase 4 built, write-watch half (`VICTORY_WRITE_WATCH=1`, off by
+  default): the runtime's pools are already write-watched and nothing else
+  resets them. A take reads, once the page is guarded, which 4 KiB parts
+  were written and copies only those; the watch is reset when no copy
+  holds the page changed. Pages marked by anything but a title write fault
+  go whole (`Guards::whole`). Unit test: parts per copy, reset once both
+  are clean, a kernel write whole. The in-place half is the existing
+  `VICTORY_IN_PLACE` work in `docs/problems.md` (next lead: open the
+  section itself). Not yet run.
