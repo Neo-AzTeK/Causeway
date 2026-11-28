@@ -1546,13 +1546,17 @@ pub(crate) fn host_resource<'a>(
     })
 }
 
-/// Bytes of a title resource's host texture, if it has one (diagnostics).
+/// Bytes of a title resource's host texture, if it has one, and whether
+/// it is at the normal priority (a list used it lately) (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn host_bytes(this: This) -> Option<u64> {
+pub(crate) fn host_bytes(this: This) -> Option<(u64, bool)> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.as_deref().map(HostTexture::bytes)
+    resource(this)
+        .host
+        .as_deref()
+        .map(|h| (h.bytes, h.residency.load(std::sync::atomic::Ordering::Relaxed) == NORMAL))
 }
 
 /// A title texture's host copy, shared, for a list to hold.

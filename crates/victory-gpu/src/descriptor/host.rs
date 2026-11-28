@@ -1402,9 +1402,14 @@ impl HostHeap {
         }
         let now = (frame as u32).wrapping_add(1);
         let mut class: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+        // Of the textures no one read: one of whose slots give-back may take.
+        let mut placed = std::collections::HashSet::new();
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         for (index, r) in slots {
             let i = index as usize;
+            if made.placed_made.contains_key(&index) {
+                placed.insert(r);
+            }
             let read = made.read_at.get(i).is_some_and(|&s| s != 0 && now.wrapping_sub(s) <= UNREAD_FRAMES);
             let tabled = made.tabled.get(i).is_some_and(|&s| lately(s, frame));
             let c = if read { 0 } else if tabled { 1 } else { 2 };
@@ -1413,15 +1418,24 @@ impl HostHeap {
         }
         drop(made);
         let (mut n, mut mb) = ([0u64; 3], [0u64; 3]);
+        // Of "neither": (placed_made, list-used at the normal priority).
+        let (mut by_placed, mut by_list) = ((0u64, 0u64), (0u64, 0u64));
         for (&r, &c) in &class {
-            if let Some(bytes) = crate::resource::host_bytes(r as crate::object::This) {
+            if let Some((bytes, listed)) = crate::resource::host_bytes(r as crate::object::This) {
                 n[c as usize] += 1;
                 mb[c as usize] += bytes;
+                if c == 2 && placed.contains(&r) {
+                    by_placed = (by_placed.0 + 1, by_placed.1 + bytes);
+                }
+                if c == 2 && listed {
+                    by_list = (by_list.0 + 1, by_list.1 + bytes);
+                }
             }
         }
         tracing::info!(
-            "heap-held host textures: read by index {} ({} MB), by a table lately {} ({} MB), neither {} ({} MB)",
-            n[0], mb[0] >> 20, n[1], mb[1] >> 20, n[2], mb[2] >> 20
+            "heap-held host textures: read by index {} ({} MB), by a table lately {} ({} MB), neither {} ({} MB; of them give-back may take {} ({} MB), a list uses {} ({} MB))",
+            n[0], mb[0] >> 20, n[1], mb[1] >> 20, n[2], mb[2] >> 20,
+            by_placed.0, by_placed.1 >> 20, by_list.0, by_list.1 >> 20
         );
     }
 
