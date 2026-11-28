@@ -289,8 +289,8 @@ compute programs take nearly half: two near-identical wave-64 programs
 with cross-lane steps (DPP, lane permutes, prefix sums) and ~25 branches,
 dispatched ~600 times a frame between them, 34%; one more, dispatched ~33
 times a frame at ~5 ms each, 13%. The next eleven programs take 1-4% each;
-draws (emulated mesh included) under 1% each. Under Series X the title's
-console FSR4 upscaler was ~180 ms a frame on top (gone with the PC one).
+draws (emulated mesh included) under 1% each. The title's own console
+FSR4 upscaler cost ~180 ms a frame more (gone with the PC one).
 So the 100 ms goal needs the first three cut by roughly ten: H6.3 (waves
 of 64) is the first test for the two wave-64 ones.
 
