@@ -607,6 +607,8 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| self.op_text("draw".to_string(), false));
         if !self.bind(list, p, false) {
             return false;
         }
@@ -1124,6 +1126,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1329,6 +1333,8 @@ impl State {
         // Something of ours may have bound its own compute pipeline.
         (self.host_pipeline, self.host_roots[1]) = (0, 0);
         self.mesh_pass = true;
+        #[cfg(feature = "diagnostics")]
+        list.note_writer(|| self.op_text("mesh pass".to_string(), true));
         let bound = self.bind(list, &e.compute, true);
         self.mesh_pass = false;
         #[cfg(feature = "diagnostics")]
@@ -2143,7 +2149,11 @@ impl State {
             }
             MESH => self.prepare_for(list, false, true),
             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
-                Some(p) if p.compute => self.bind(list, p, true),
+                Some(p) if p.compute => {
+                    #[cfg(feature = "diagnostics")]
+                    list.note_writer(|| self.op_text("indirect dispatch".to_string(), true));
+                    self.bind(list, p, true)
+                }
                 _ => {
                     not_run("another kind of pipeline");
                     false

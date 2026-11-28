@@ -175,13 +175,14 @@ pub(crate) fn scan_empty_bounds(at: usize, len: usize, what: &'static str) {
 
 /// [`scan_empty_bounds`], leaving out the bounds at `before` (addresses
 /// [`empty_bounds`] gave before the write): what is left appeared since.
-pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], what: &'static str) {
-    let mut last_page = None;
+/// Returns the bounds noted (the first new ones of each page).
+pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], what: &'static str) -> Vec<usize> {
+    let mut noted = Vec::new();
     for hit in empty_bounds(at, len) {
-        if last_page == Some(hit / PAGE) || before.binary_search(&hit).is_ok() {
+        if noted.last().is_some_and(|&n: &usize| n / PAGE == hit / PAGE) || before.binary_search(&hit).is_ok() {
             continue;
         }
-        last_page = Some(hit / PAGE);
+        noted.push(hit);
         wrote(hit, 16, what, None);
         // Also where else the title shows the page: the address its code
         // reads may be another mapping of it.
@@ -189,6 +190,7 @@ pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], wha
             wrote(other + hit % PAGE, 16, what, None);
         }
     }
+    noted
 }
 
 /// The addresses in `[at, at + len)` (pages [`wrote`] keeps at most), in

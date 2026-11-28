@@ -1162,6 +1162,13 @@ struct Deferred {
     /// Of those, the ranges its shaders write (address, bytes): marked
     /// written once it has run ([`crate::watch::gpu_wrote`]).
     in_place_written: std::collections::BTreeSet<(u64, u64)>,
+    /// Diagnostics (`VICTORY_PROBE_EMPTY_BOUNDS`): the draw or dispatch
+    /// being bound ([`HostList::note_writer`]), and the ones that declared
+    /// each range of `in_place_written` (a few each).
+    #[cfg(feature = "diagnostics")]
+    writer: Option<std::sync::Arc<str>>,
+    #[cfg(feature = "diagnostics")]
+    in_place_writers: std::collections::BTreeMap<(u64, u64), Vec<std::sync::Arc<str>>>,
 }
 
 impl Host {
@@ -1580,12 +1587,27 @@ impl Host {
             crate::watch::gpu_wrote(at as usize, len as usize);
             #[cfg(feature = "diagnostics")]
             if let Some(before) = bounds_before.get(i) {
-                crate::trail::scan_new_empty_bounds(
+                let new = crate::trail::scan_new_empty_bounds(
                     at as usize,
                     (len as usize).min(1 << 20),
                     before,
                     "-1 beside infinities (empty bounds) appeared while GPU work wrote in place",
                 );
+                // The first few hundred: a run may see thousands.
+                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if let Some(&hit) = new.first()
+                    && LOGGED.fetch_add(1, Ordering::Relaxed) < 300
+                {
+                    let writers: Vec<String> =
+                        runs.iter().flat_map(|l| l.in_place_writers((at, len))).map(|w| w.to_string()).collect();
+                    tracing::warn!(
+                        hit = format_args!("{hit:#x}"),
+                        range = format_args!("{at:#x}+{len:#x}"),
+                        shown_also = ?crate::watch::shown_elsewhere(hit).iter().map(|p| format!("{:#x}", p + hit % crate::watch::PAGE)).collect::<Vec<_>>(),
+                        "empty bounds appeared in a range written in place by: {}",
+                        writers.join(" || ")
+                    );
+                }
             }
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2210,7 +2232,32 @@ impl HostList {
     /// GPU uses in place ([`HostList::keep_in_place`] too).
     pub(crate) fn keep_in_place_write(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) {
         self.keep_in_place(shadow, address, len);
-        self.deferred().in_place_written.insert((address, len.min(shadow.left(address))));
+        let range = (address, len.min(shadow.left(address)));
+        let mut deferred = self.deferred();
+        deferred.in_place_written.insert(range);
+        #[cfg(feature = "diagnostics")]
+        if let Some(who) = deferred.writer.clone() {
+            let writers = deferred.in_place_writers.entry(range).or_default();
+            if writers.len() < 4 && !writers.contains(&who) {
+                writers.push(who);
+            }
+        }
+    }
+
+    /// Diagnostics (`VICTORY_PROBE_EMPTY_BOUNDS`): the draw or dispatch
+    /// whose views are bound next, named where empty bounds appear in a
+    /// range it declared written in place.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_writer(&self, who: impl FnOnce() -> String) {
+        if crate::trail::probe_empty_bounds() {
+            self.deferred().writer = Some(who().into());
+        }
+    }
+
+    /// Diagnostics: who declared in-place range `range` written.
+    #[cfg(feature = "diagnostics")]
+    fn in_place_writers(&self, range: (u64, u64)) -> Vec<std::sync::Arc<str>> {
+        self.deferred().in_place_writers.get(&range).cloned().unwrap_or_default()
     }
 
     /// Tests: the list's shaders write `[address, address + len)` in place,
