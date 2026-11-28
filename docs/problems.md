@@ -89,9 +89,10 @@ Each item names its problem in the ranked table below.
       held: every idle resident texture has 1-4+ references beyond its
       own, diagnostics line "idle resident host textures by references");
       lossy BC7, opt-in (one run: 75 textures, 95 MB in RGBA made in 26 MB,
-      112 copies into them dropped). Next: find what holds idle textures
+      112 copies into them dropped). Potential upgrade, not now (owner
+      2026-11-28): find what holds idle textures
       (heap slots of CPU-only heaps, retired lists, kept references), so
-      eviction can free them; a run to fill the store's `wanted` list, then
+      eviction can free them. Next: a run to fill the store's `wanted` list, then
       `victory textures`. Also: after a crashed run ~45 GB of
       commit stayed held with no process owning it (reboot clears it).
       Built before: sections
