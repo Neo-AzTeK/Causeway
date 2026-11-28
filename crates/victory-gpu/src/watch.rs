@@ -1053,6 +1053,9 @@ pub(crate) fn gpu_writing(at: usize, len: usize) -> Writing {
 fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // Pages a disk load left without bytes take them first, read without
+    // the guard lock ([`fill_lazy`]): a read may wait on the disk.
+    fill_lazy(at, len);
     let mut g = guards();
     g.busy.push((first, last));
     changed(&mut g, first, last, true);
@@ -1068,21 +1071,27 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::shadow::let_go(at as u64, len as u64);
     crate::inplace::forget(at as u64, len as u64);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    let mut g = guards();
     // A page a disk load left without bytes that another address still
     // shows, left so by the same load, keeps its bytes there; the others
-    // are filled before they go (`open`, below): the physical page may be
-    // mapped again later.
+    // are filled before they go: the physical page may be mapped again
+    // later. They are read without the guard lock first ([`fill_unlocked`]):
+    // a read may wait on the disk or decode a whole load, and every guarded
+    // write in the process waits on that lock. One loaded again meanwhile
+    // is filled under it (`open`, below).
+    if crate::ledger::bytes(crate::ledger::Owner::LazyPages) > 0 {
+        let fill: Vec<usize> = {
+            let g = guards();
+            g.lazy.range(first..last).filter(|&(&p, e)| !shown_elsewhere(&g, p, e, first, last)).map(|(&p, _)| p).collect()
+        };
+        for page in fill {
+            fill_unlocked(page);
+        }
+    }
+    let mut g = guards();
     let lazy: Vec<usize> = g.lazy.range(first..last).map(|(&p, _)| p).collect();
     for page in lazy {
         let entry = g.lazy[&page].clone();
-        let shown = g.alias_of.get(&page).is_some_and(|others| {
-            others.iter().any(|o| {
-                !(first..last).contains(o)
-                    && g.lazy.get(o).is_some_and(|e| e.same(&entry))
-            })
-        });
-        if shown {
+        if shown_elsewhere(&g, page, &entry, first, last) {
             g.lazy.remove(&page);
             g.protected.remove(&page);
             crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
@@ -1102,6 +1111,14 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             }
         }
     }
+}
+
+/// Whether page `page`, which load `entry` left without bytes, is shown
+/// outside `[first, last)` by an address the same load left so.
+fn shown_elsewhere(g: &Guards, page: usize, entry: &crate::lazy::Page, first: usize, last: usize) -> bool {
+    g.alias_of.get(&page).is_some_and(|others| {
+        others.iter().any(|o| !(first..last).contains(o) && g.lazy.get(o).is_some_and(|e| e.same(entry)))
+    })
 }
 
 /// The runtime mapped the page at `at` where `others` show it already: the
@@ -1495,6 +1512,53 @@ pub(crate) mod tests {
         title_memory_freed(p);
         assert!(!guards().lazy.range(p / PAGE..p / PAGE + 3).any(|_| true));
         drop(t);
+        free(p);
+    }
+
+    /// A remap fills the pages a disk load left without bytes before they
+    /// go, and a kernel write before it lands, reading the load without the
+    /// guard lock: every guarded write in the process waits on that lock,
+    /// and a read may wait on the disk.
+    #[test]
+    fn remaps_and_kernel_writes_read_loads_without_the_guard_lock() {
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        struct Free;
+        impl crate::lazy::Source for Free {
+            fn size(&self) -> usize {
+                2 * PAGE
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, at: usize, out: &mut [u8]) -> bool {
+                // Another thread takes the lock while this read runs.
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    drop(guards());
+                    let _ = tx.send(());
+                });
+                if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+                    HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = ((at + i) % 251) as u8;
+                }
+                true
+            }
+        }
+        let byte = |at: usize| (at % 251) as u8;
+        let p = pool(2);
+        let load = crate::lazy::Load::new(Box::new(Free));
+        assert!(title_memory_lazy(&load, p, 0));
+        title_memory_remapped(p, PAGE);
+        assert!(!guards().lazy.contains_key(&(p / PAGE)), "filled before it goes");
+        // SAFETY: our pool page, read-write after the remap.
+        assert_eq!(unsafe { ((p + 7) as *const u8).read_volatile() }, byte(7));
+        assert!(title_memory_lazy(&load, p + PAGE, PAGE));
+        drop(kernel_will_write(p + PAGE + 1, 1));
+        // SAFETY: filled and open after the kernel write.
+        assert_eq!(unsafe { ((p + PAGE + 2) as *const u8).read_volatile() }, byte(PAGE + 2));
+        assert!(!HELD.load(std::sync::atomic::Ordering::Relaxed), "a load was read under the guard lock");
         free(p);
     }
 
