@@ -138,11 +138,12 @@ struct Made {
     /// Per title slot, the frame (plus one; 0: never) shaders last read it
     /// by index (read marks), wrapping.
     read_at: Vec<u32>,
-    /// Slots made with a view of a texture the title placed (by the queue,
-    /// for a table), by title slot, with their records: given back (null,
-    /// waiting again) once shaders stop reading them, if no table read them,
-    /// and memory is short ([`HostHeap::give_back_unread`]).
-    placed_made: std::collections::BTreeMap<u32, u64>,
+    /// Slots made with a view of a host texture ([`holds_texture`]: one the
+    /// title placed, by the queue or for a table, or one it made with its
+    /// memory, when written), by title slot, with their records: given back
+    /// (null, waiting again) once shaders stop reading them, if no table read
+    /// them, and memory is short ([`HostHeap::give_back_unread`]).
+    textures_made: std::collections::BTreeMap<u32, u64>,
 }
 
 /// Frames without a read (read marks or a table) after which a slot made
@@ -471,7 +472,7 @@ impl HostHeap {
                 writes: 0,
                 served: 0,
                 read_at: vec![0; title_count as usize],
-                placed_made: Default::default(),
+                textures_made: Default::default(),
             }),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
@@ -1113,10 +1114,10 @@ impl HostHeap {
             // memory, say): waits again, tried [`RETRY_FRAMES`] later, its
             // place among writes kept. A table read finding it fails as
             // before (once, then left null until rewritten).
-            if kept.is_some() && is_placed_texture(&view) {
-                made.placed_made.insert(index, handle);
+            if kept.is_some() && holds_texture(&view) {
+                made.textures_made.insert(index, handle);
             } else {
-                made.placed_made.remove(&index);
+                made.textures_made.remove(&index);
             }
             let retry = kept.is_none() && for_draw && !tabled && is_placed_texture(&view);
             if let Some(waiting) = left.filter(|_| retry) {
@@ -1318,8 +1319,10 @@ impl HostHeap {
             let textures: Vec<_> = batch
                 .iter()
                 .filter_map(|&(_, handle, _)| {
+                    // A placed texture's view, or a shader view (a slot given
+                    // back, [`HostHeap::give_back_unread`]).
                     let view = super::view(handle)?;
-                    let View::Shader(texture, _) = placed_texture(&view)? else { return None };
+                    let View::Shader(texture, _) = placed_texture(&view).unwrap_or(view) else { return None };
                     crate::resource::host_copy(texture as crate::object::This)
                 })
                 .collect();
@@ -1407,7 +1410,7 @@ impl HostHeap {
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         for (index, r) in slots {
             let i = index as usize;
-            if made.placed_made.contains_key(&index) {
+            if made.textures_made.contains_key(&index) {
                 placed.insert(r);
             }
             let read = made.read_at.get(i).is_some_and(|&s| s != 0 && now.wrapping_sub(s) <= UNREAD_FRAMES);
@@ -1418,7 +1421,7 @@ impl HostHeap {
         }
         drop(made);
         let (mut n, mut mb) = ([0u64; 3], [0u64; 3]);
-        // Of "neither": (placed_made, list-used at the normal priority).
+        // Of "neither": (textures_made, list-used at the normal priority).
         let (mut by_placed, mut by_list) = ((0u64, 0u64), (0u64, 0u64));
         for (&r, &c) in &class {
             if let Some((bytes, listed)) = crate::resource::host_bytes(r as crate::object::This) {
@@ -1440,7 +1443,7 @@ impl HostHeap {
     }
 
     /// With read marks, while video memory is short: slots made with a
-    /// placed texture's view (any way: [`Made::placed_made`]) that shaders
+    /// host texture's view (any way: [`Made::textures_made`]) that shaders
     /// (by index) did not read for [`UNREAD_FRAMES`] and no table ever read
     /// (a list recorded once may run again and read the table's slot)
     /// are given back, up to [`GIVEN_BACK_PER_FRAME`]: they read null and
@@ -1453,14 +1456,14 @@ impl HostHeap {
         let old = |stamp: u32| stamp == 0 || now.wrapping_sub(stamp) > UNREAD_FRAMES;
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let picked: Vec<(u32, u64)> = made
-            .placed_made
+            .textures_made
             .iter()
             .filter(|&(&i, _)| !made.postponed[i as usize] && old(made.read_at[i as usize]) && made.tabled[i as usize] == 0)
             .take(GIVEN_BACK_PER_FRAME)
             .map(|(&i, &h)| (i, h))
             .collect();
         for (index, handle) in picked {
-            made.placed_made.remove(&index);
+            made.textures_made.remove(&index);
             // Made from this record still (a rewrite makes it anew).
             // SAFETY: the handle is a descriptor slot in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -2506,6 +2509,14 @@ fn is_placed_texture(view: &View) -> bool {
     matches!(view, View::Placed(_, resource, _) if resource[0] != 1)
 }
 
+/// Whether a view's slot holds a host texture the heap keeps resident while
+/// it views it (`crate::bindless`): a placed texture's, or a shader view of
+/// a title resource with a host texture.
+fn holds_texture(view: &View) -> bool {
+    is_placed_texture(view)
+        || matches!(view, View::Shader(r, _) if crate::resource::has_host_texture(*r as crate::object::This))
+}
+
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
@@ -2708,6 +2719,21 @@ mod tests {
     /// for `UNREAD_FRAMES` is given back: null, waiting in the queue again,
     /// no longer viewed; one a shader read lately stays, and so does one a
     /// table ever read (a list may run again).
+    /// Give-back takes slots holding any host texture: a placed texture's
+    /// view (shader or unordered) and a shader view of a title resource with
+    /// one; never a placed buffer's, nor a view of a resource without one.
+    #[test]
+    fn slots_holding_a_host_texture_are_the_ones_give_back_takes() {
+        let mut texture = [0u32; 14];
+        texture[0] = 4;
+        let mut buffer = [0u32; 14];
+        buffer[0] = 1;
+        assert!(holds_texture(&View::Placed(false, texture, [0; 16])));
+        assert!(holds_texture(&View::Placed(true, texture, [0; 16])));
+        assert!(!holds_texture(&View::Placed(false, buffer, [0; 16])));
+        assert!(!holds_texture(&View::Shader(0, None)), "no resource");
+    }
+
     #[test]
     fn unread_placed_slots_are_given_back_unless_a_table_read_them() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -2729,7 +2755,7 @@ mod tests {
             for i in 1..4u32 {
                 m.postponed[i as usize] = false;
                 m.queue.remove(&i);
-                m.placed_made.insert(i, handle(i));
+                m.textures_made.insert(i, handle(i));
             }
             // Slot 2 read by a table long ago.
             m.tabled[2] = (frame as u32).wrapping_sub(UNREAD_FRAMES * 4);
@@ -2738,9 +2764,9 @@ mod tests {
         heap.give_back_unread(frame);
         let m = heap.made.lock().unwrap();
         assert!(m.postponed[1] && m.queue.get(&1).is_some_and(|w| w.due == u64::MAX && !w.read), "slot 1 given back");
-        assert!(!m.placed_made.contains_key(&1));
+        assert!(!m.textures_made.contains_key(&1));
         for i in [2, 3] {
-            assert!(!m.postponed[i as usize] && m.placed_made.contains_key(&i), "slot {i} kept");
+            assert!(!m.postponed[i as usize] && m.textures_made.contains_key(&i), "slot {i} kept");
         }
     }
 

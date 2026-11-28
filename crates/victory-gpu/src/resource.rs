@@ -1559,6 +1559,12 @@ pub(crate) fn host_bytes(this: This) -> Option<(u64, bool)> {
         .map(|h| (h.bytes, h.residency.load(std::sync::atomic::Ordering::Relaxed) == NORMAL))
 }
 
+/// Whether a title resource has a host texture (nothing raised).
+#[cfg(windows)]
+pub(crate) fn has_host_texture(this: This) -> bool {
+    !this.is_null() && resource(this).host.is_some()
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
