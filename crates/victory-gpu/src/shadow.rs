@@ -793,9 +793,12 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         // Diagnostics: which side of the copy faults, title memory (each
-        // 4 KiB page read first) or the host copy (the copy after).
+        // 4 KiB page read first) or the host copy (the copy after). Only
+        // with the probe: a kernel read per page costs preparing time.
         #[cfg(feature = "diagnostics")]
-        if crate::copystat::working_set_probe() {
+        let probe = crate::copystat::working_set_probe();
+        #[cfg(feature = "diagnostics")]
+        if probe {
             use crate::copystat::{C, add, pages_out};
             // Title pages seen in the working set at a refresh: one out of
             // it later has left it since.
@@ -822,7 +825,7 @@ impl Shadow {
             add(if first { C::CopyOutFirst } else { C::CopyOutLater }, pages_out(at as usize, at as usize + (to - from)));
         }
         #[cfg(feature = "diagnostics")]
-        let faults = {
+        let faults = probe.then(|| {
             let before = crate::copystat::page_faults();
             let mut byte = 0u8;
             for page in (from & !0xfff..to).step_by(0x1000) {
@@ -832,10 +835,12 @@ impl Shadow {
             let read = crate::copystat::page_faults();
             crate::copystat::add(crate::copystat::C::CopyFaultsTitle, read.saturating_sub(before));
             read
-        };
+        });
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::CopyFaultsCopy, crate::copystat::page_faults().saturating_sub(faults));
+        if let Some(faults) = faults {
+            crate::copystat::add(crate::copystat::C::CopyFaultsCopy, crate::copystat::page_faults().saturating_sub(faults));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(home) = &self.home {
             crate::vramcopy::copied(&self.buffer, home, (from - start) as u64, (to - from) as u64);

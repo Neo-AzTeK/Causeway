@@ -107,6 +107,26 @@ Each item names its problem in the ranked table below.
       commits and DexNom `76749ce` (lane mask); list in the fork-scan notes
       (developer's notes folder, `fork-scan.md`); x7900's `431cab5` is being
       ported (`wave64-refusals`)
+- [ ] trustno1-coder/VIctory-NVIDIA (fxceless lineage, same upstream base,
+      GPL-3.0; read 2026-11-28 at 63b902f): its docs give 28 ms frames,
+      preparing ~21 ms, on an RTX 5080 (~400 ms on a 12 GB laptop), against
+      our ~1070 ms. Same design as ours (watch, shadow, host copies), 114k
+      lines in victory-gpu against our 41k. Measured levers there that map to
+      our run-A costs: guard faults rest and open one view (`7bc7c07`,
+      `3f55056`; our handler 57 ms), draws' own records left to the draws in
+      the heap sync (`1f1a433`; our heaps 27 + 30 ms), lighter refreshes
+      (`2aa8134`; our refresh batches 181 ms), preparing on its own thread,
+      list calls translated on threads (`VICTORY_THIN`). Shaders:
+      `descriptor_data` also sizes views nothing uses (`sized_view`,
+      `unused_descriptor_kind`, lane-copied descriptors), our largest
+      untranslated loss; it comes from fxceless's 32k-line squash `6fa814f`,
+      so it does not port as one function. Its docs and history name the
+      title: never copy them. Owner to choose: time the fork on this machine
+      (needs the owner's OK to build and run it), or port piece by piece.
+      xcl-dev/xcl (GPL-2.0-only, ideas only), 1729 commits since the last
+      look: split wave64 groups on wave32 hosts, descriptors published
+      outside heap locks, title texture uploads on the submitting queue
+      without a CPU wait
 - [ ] Reach one fixed test scene that every run can repeat (`scene-blocker`)
 - [ ] When shader changes stop: make pipelines ahead of time again, with the
       same build that plays (`compile-backlog`)
@@ -147,6 +167,12 @@ Each item names its problem in the ranked table below.
       them 0.5-1 ms/frame; page faults not fewer (37-43k preparing). Those faults are not on host copies (2026-11-28, `VICTORY_COPY_WORKING_SET=1`, smoke-wsout2/4): copies' pages are in the working set before each refresh writes them (0-30 out a frame); faults during the copy are other threads', at the same rate (~50-65 per ms) in every preparing step, ~10x the rate outside preparing. Refreshes read 4-31k title pages a frame out of the working set, most never in it at an earlier refresh. Which threads (2026-11-28, `VICTORY_WS_FAULTS=1`, smoke-wsfaults1/3): the title's, preparing or not: DirectStorage workers writing loads into title pages touched first (memcpy, and our zlib inflate in `dstorage.rs`), and title code filling fresh memory; our own code is a small share. Faults are not a preparing lever: they run on other threads at the same time. Next: a run to fill the store's `wanted` list, then
       `victory textures`. Also: after a crashed run ~45 GB of
       commit stayed held with no process owning it (reboot clears it).
+      Draws are not the cost (2026-11-28, quiet, `VICTORY_PROFILE` world
+      medians): default 1067 ms (preparing 338, GPU 398, ~3400 draws, ~3700
+      dispatches); with `VICTORY_DRAW_BUDGET_MS=33` (32 draws drawn) 834 ms,
+      preparing 361, GPU 352; `+VICTORY_LOSSY=1` 867 ms. GPU time is the
+      dispatches, preparing is per submission, not per draw. With the budget
+      the smoke judge counts only drawn draws and stops the run at 150 s.
       Built before: sections
       used in place (median frame 500 ms against ~880-980, but 6.1 GB
       committed up front, to decide after step 0). Remaining hypotheses in
