@@ -170,6 +170,11 @@ pub(crate) enum C {
     /// remap).
     OwedPages,
     OwedFilled,
+    /// The title asking its fences how far the GPU is (completed values),
+    /// and waiting for one (events): how often it needs GPU results, against
+    /// submissions (`mem_opti.md` phase 3).
+    FenceReads,
+    FenceWaits,
 }
 const COUNTERS: usize = 112;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -379,7 +384,7 @@ pub(crate) fn log(frames: f64) {
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
-        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
+        "copies per frame: {:.1} submissions, title fences {:.0} read {:.0} waited on; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
@@ -393,6 +398,8 @@ pub(crate) fn log(frames: f64) {
          made {:.0} (in {:.1} ms); refreshes free {:.1} ms, busy {:.1} ms; copying back compared {:.1} MB          in {:.1} ms; marked pages: {:.0} compared, {:.1} MB written back in {:.1} ms, {:.0} kept the title's, {:.0} saved; working set {:.0} MB, \
          {:.0} hard faults",
         c[C::Submissions as usize],
+        c[C::FenceReads as usize],
+        c[C::FenceWaits as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
         c[C::Refreshes as usize],
