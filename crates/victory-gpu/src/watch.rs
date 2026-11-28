@@ -703,6 +703,12 @@ pub fn memory_kind(at: usize) -> &'static str {
     }
 }
 
+/// Whether `at` is in a pool of the runtime's: private memory it
+/// write-watches, which the title's CPU writes.
+pub(crate) fn is_pool(at: usize) -> bool {
+    matches!(allocation(at), Some((_, true))) && runtime_memory(at, false)
+}
+
 /// The runtime releases the title reservation holding `at`: pages disk
 /// loads left without bytes there go without being filled, and are no
 /// longer guarded (the addresses may hold other memory later).

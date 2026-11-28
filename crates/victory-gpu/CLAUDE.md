@@ -5,7 +5,7 @@
 | object header, function tables | `object.rs` |
 | device, adapter, console model | `device.rs`, `dxgi.rs`, `console.rs` |
 | host device, submission, per-list host state | `host.rs` |
-| queues, fences, frame pacing | `queue.rs`, `fence.rs`, `frame.rs` |
+| queues, fences, frame pacing | `queue.rs`, `fence.rs`, `frame.rs`; copy queue: `copyqueue.rs` |
 | command lists, draw state, indirect | `list.rs`, `draw.rs`, `indirect.rs`, `signature.rs` |
 | pipelines (made by workers, kept on disk) | `pipeline.rs`, `pipeline/` |
 | translated-shader cache | `shader_cache.rs` (store: `victory-pipeline`) |

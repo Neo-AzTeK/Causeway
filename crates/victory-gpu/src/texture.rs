@@ -372,6 +372,12 @@ pub(crate) fn upload_changed(list: &HostList, resource: This, texture: &ID3D12Re
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Textures staged on this thread go the CPU way (tests of its paths).
+    pub(crate) static CPU_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 thread_local! {
     /// While [`Deferred`] lives: the GPU way's copies of title memory into
     /// upload buffers (to, from, bytes), left to run together.
@@ -458,6 +464,36 @@ pub(crate) fn record_upload(list: &HostList, resource: This, texture: &ID3D12Res
     }
 }
 
+/// [`record_upload`] on the copy queue (`crate::copyqueue`): the copies go
+/// into `copies`, and `list`, the upload list that runs after them, moves
+/// the texture to the common state first (its prelude, at submission) and
+/// keeps the buffer. False, recording nothing, for a texture the copy queue
+/// cannot take: one with a writable twin, or the GPU way.
+pub(crate) fn record_copy(
+    copies: &mut crate::copyqueue::Copies,
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+    staging: &Staging,
+) -> bool {
+    const COMMON: u32 = 0;
+    let Way::Cpu { buffer, .. } = &staging.way else {
+        return false;
+    };
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return false;
+    };
+    if matches!(copy.twin.get(), Some(Some(_))) {
+        return false;
+    }
+    crate::list::ensure_state(list, resource, COMMON);
+    for (i, footprint) in staging.footprints.iter().enumerate() {
+        copy_region_on(copies.list(), texture, buffer, i, footprint);
+    }
+    list.keep(buffer);
+    true
+}
+
 /// Records the copy of every subresource of `staging` into `texture`,
 /// moving it to the copy destination state first. Nothing for the GPU way,
 /// which records at submission ([`convert`]).
@@ -508,6 +544,17 @@ pub(crate) fn copy_region(
     i: usize,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    copy_region_on(&list.list, texture, buffer, i, footprint);
+}
+
+/// [`copy_region`] into any open list, a copy queue's included.
+fn copy_region_on(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    buffer: &ID3D12Resource,
+    i: usize,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
     let to = D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -525,7 +572,7 @@ pub(crate) fn copy_region(
         },
     };
     // SAFETY: an open list; both locations name live resources.
-    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
 }
 
 impl Staging {
@@ -876,7 +923,11 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         }
         Lossy { footprints, rows, size, texels: Mutex::new(vec![0; size as usize]) }
     });
-    let plan = if lossy.is_some() { None } else { crate::detile::Plan::new(&layout, &footprints, &rows, mips, total) };
+    #[cfg(test)]
+    let lossy_or_cpu = lossy.is_some() || CPU_WAY.get();
+    #[cfg(not(test))]
+    let lossy_or_cpu = lossy.is_some();
+    let plan = if lossy_or_cpu { None } else { crate::detile::Plan::new(&layout, &footprints, &rows, mips, total) };
     let way = match plan {
         Some(plan) => Way::Gpu(plan),
         None => {

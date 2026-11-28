@@ -352,8 +352,8 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            victory_gpu::title_memory_freed(address as usize);
-            VirtualFree(address, 0, MEM_RELEASE);
+            // Its in-place copies go first; the release may wait for them.
+            victory_gpu::title_memory_release(address as usize);
             return;
         }
         let user = address.cast::<u8>();

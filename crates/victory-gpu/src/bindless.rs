@@ -225,6 +225,11 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     let mut recorded = false;
     let mut done = std::collections::HashSet::new();
     let spread = spread_uploads();
+    // With the copy queue on, the CPU way's copies go to it (`crate::copyqueue`).
+    let mut copies = crate::host::host().and_then(|h| crate::copyqueue::Copies::take(&h.device));
+    // The CPU way's textures go apart when spread or when they may go to
+    // the copy queue.
+    let apart = spread || copies.is_some();
     // Spread: the CPU way's textures, refreshed together once all are
     // known, then recorded; their heaps stay locked until then.
     let mut held = Vec::new();
@@ -249,7 +254,7 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
             if !crate::texture::title_written(texture) {
                 continue;
             }
-            if spread {
+            if apart {
                 match crate::texture::upload_way(r as This, texture) {
                     crate::texture::UploadWay::Nothing => continue,
                     crate::texture::UploadWay::Cpu(staging) => {
@@ -267,19 +272,30 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                 UPLOADED.fetch_add(1, Relaxed);
             }
         }
-        if spread {
+        if apart {
             held.push(inner);
         }
     }
     if !stagings.is_empty() {
         let refreshed: Vec<std::sync::atomic::AtomicBool> =
             stagings.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        crate::pool::for_each(stagings.len(), &|k| refreshed[k].store(stagings[k].refresh(), Relaxed));
+        if spread {
+            crate::pool::for_each(stagings.len(), &|k| refreshed[k].store(stagings[k].refresh(), Relaxed));
+        } else {
+            for (staging, refreshed) in stagings.iter().zip(&refreshed) {
+                refreshed.store(staging.refresh(), Relaxed);
+            }
+        }
         for (((r, texture), staging), refreshed) in cpu.iter().zip(&stagings).zip(&refreshed) {
             if refreshed.load(Relaxed) {
                 #[cfg(test)]
                 tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + 1);
-                crate::texture::record_upload(list, *r, texture, staging);
+                let queued = copies
+                    .as_mut()
+                    .is_some_and(|c| crate::texture::record_copy(c, list, *r, texture, staging));
+                if !queued {
+                    crate::texture::record_upload(list, *r, texture, staging);
+                }
                 crate::list::ensure_state(list, *r, SHADER_RESOURCE);
                 recorded = true;
                 #[cfg(feature = "diagnostics")]
@@ -294,8 +310,11 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     }
     drop(held);
     list.close();
+    // Dropped (given back) if it has nothing to copy.
+    let copies = copies.filter(|c| c.count() > 0).filter(|_| recorded);
+    let copies = copies.and_then(|mut c| c.close().then_some(c));
     if recorded {
-        return Some(Uploads(Some(holder)));
+        return Some(Uploads(Some(holder), copies));
     }
     // A list recording nothing is not run (its reset next time is fine).
     *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(holder);
@@ -329,11 +348,16 @@ pub(crate) struct Holder(Box<HostList>);
 unsafe impl Send for Holder {}
 
 /// The upload list of a submission, ours until it has run.
-pub(crate) struct Uploads(Option<Holder>);
+pub(crate) struct Uploads(Option<Holder>, Option<crate::copyqueue::Copies>);
 
 impl Uploads {
     pub(crate) fn list(&self) -> &HostList {
         &self.0.as_ref().expect("given back only when dropped").0
+    }
+
+    /// Its copies for the copy queue, run before the upload list (`crate::copyqueue`).
+    pub(crate) fn copies(&self) -> Option<&crate::copyqueue::Copies> {
+        self.1.as_ref()
     }
 }
 
@@ -476,6 +500,24 @@ mod tests {
         SPREAD.set(false);
         if crate::host::host().is_some() {
             assert!(SPREAD_RECORDED.get() > 0, "uploads went the spread way");
+        }
+    }
+
+    /// The heap's textures read the same when the CPU way's copies run on
+    /// the copy queue, spread or not.
+    #[test]
+    fn heap_textures_are_current_with_copies_on_the_copy_queue() {
+        crate::texture::CPU_WAY.set(true);
+        crate::copyqueue::tests::ON.set(true);
+        heap_views_are_current();
+        placed_textures_picked_by_index_are_read();
+        SPREAD.set(true);
+        heap_views_are_current();
+        SPREAD.set(false);
+        crate::copyqueue::tests::ON.set(false);
+        crate::texture::CPU_WAY.set(false);
+        if crate::host::host().is_some() {
+            assert!(crate::copyqueue::tests::RAN.get() > 0, "copies ran on the copy queue");
         }
     }
 

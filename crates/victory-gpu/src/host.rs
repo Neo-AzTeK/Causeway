@@ -1473,13 +1473,28 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let mut leaving = leave;
         let mut removed_in = None;
+        // The upload list's copies on the copy queue (`crate::copyqueue`):
+        // run once the main queue has run what comes before the upload list
+        // in its group (its prelude, which leaves their textures common).
+        let copies = uploads.as_ref().and_then(|u| u.copies());
         for (i, group) in groups.iter().enumerate() {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::SUBMITTED, *submitted, 0);
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                crate::ledger::probe(|| self.queue.ExecuteCommandLists(group));
+                // The upload list is the first run, so its group starts the lists.
+                match copies.filter(|_| std::ptr::eq(group.as_ptr(), lists.as_ptr())) {
+                    Some(copies) => {
+                        let (before, upload) = group.split_at(group.len() - 1);
+                        if !before.is_empty() {
+                            crate::ledger::probe(|| self.queue.ExecuteCommandLists(before));
+                        }
+                        copies.run(&self.queue);
+                        crate::ledger::probe(|| self.queue.ExecuteCommandLists(upload));
+                    }
+                    None => crate::ledger::probe(|| self.queue.ExecuteCommandLists(group)),
+                }
                 if leaving && i + 1 == groups.len() {
                     *submitted += 1;
                     let left = self
@@ -1637,6 +1652,8 @@ impl Host {
     pub(crate) fn settle(&self) {
         self.flush();
         self.wait_landed();
+        // Lists reset since may have held the last copy pinning a pool.
+        crate::inplace::retry_releases();
     }
 
     /// `settle` without running held-back lists: inside a submission.

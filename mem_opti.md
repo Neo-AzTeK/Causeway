@@ -143,15 +143,27 @@ Target: uploads 22 → 1–3 ms on the path.
   at most 16 are held. Line "merging per frame" counts them. Unit test:
   held until flushed, then run before a list the title waits on, in one
   submission. Not yet run.
-- Not built, for the owner to decide:
-  - Copy queue for texture uploads (phase 5): most heap textures convert
-    by compute (`detile::Plan`), which a copy queue cannot run, and the
-    CPU-way copies (lossy textures) are few. It would only move GPU copy
-    time, which no count shows as a cost, and needs cross-queue fences on
-    a path every submission takes. Revisit if a run shows upload copies
-    in GPU time.
-  - In-place sections for CPU-written memory (phase 4): the earlier
-    `VICTORY_IN_PLACE` attempt crashed the title (open heaps pin views the
-    title unmaps). The next lead, opening the section itself, needs runs
-    to learn how the runtime maps its sections; built blind it would be a
-    guess. Its entry in `docs/problems.md` stays the place for it.
+- Phase 5 copy queue built (`VICTORY_COPY_QUEUE=1`, off by default,
+  combines with spreading): the CPU way's copies of changed heap textures
+  (lossy textures, layouts with no detile plan) go into a copy list of
+  ours (`copyqueue`). The upload list's prelude leaves those textures
+  common; the main queue signals, the copy queue waits, copies, signals,
+  and the main queue waits in the GPU before the upload list moves them
+  on to be read. Textures with a writable twin stay on the main queue.
+  The GPU way (compute detiling, most textures) cannot run on a copy
+  queue and is unchanged. Unit test: heap textures read the same with
+  the CPU way forced and its copies on the copy queue, spread or not.
+  Not yet run.
+- Phase 4 in-place half: the runtime's section views are already used in
+  place, opened whole from their sections (`inplace::open_section`, on by
+  default). Built for CPU-written memory (`VICTORY_IN_PLACE_POOLS=1`, off
+  by default): the runtime's write-watched pools are opened by address,
+  the whole allocation (at most 1 GiB), and the GPU uses them without a
+  host copy. The earlier crash came from views the title unmapped and
+  mapped again while a heap pinned them; a pool is only ever freed, so its
+  release (`XMemFreeDefault`, `inplace::release`) lets the copies go and,
+  if Windows refuses while a list still holds the heap, is held and done
+  at a later settle. A pool the device refuses is copied and not asked
+  again. Unit tests: a pool opened whole and pinned, its release held
+  while the copy lives and done once it is gone; the pool window. Not yet
+  run.

@@ -200,7 +200,10 @@ Each item names its problem in the ranked table below.
       Also `VICTORY_WRITE_WATCH=1` (copies only the 4 KiB parts written) and
       `VICTORY_SPREAD_UPLOADS=1` (heap texture uploads spread on the pool),
       `VICTORY_MERGE=1` (title lists nothing waits on run with the next),
-      both off by default.
+      `VICTORY_COPY_QUEUE=1` (CPU-way texture copies on a copy queue) and
+      `VICTORY_IN_PLACE_POOLS=1` (CPU-written pools used in place; watch
+      the log for "pool release held" and for pools refused), all off by
+      default.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,
