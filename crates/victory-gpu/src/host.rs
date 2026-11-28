@@ -466,6 +466,20 @@ mod tests {
         assert_eq!(command_ticks(&stamps[..11], 10).len(), 10);
     }
 
+    /// GPU time is summed by command kind and programs, not by the rest of
+    /// a note (sizes, views), which differs between calls of one program.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn gpu_time_is_summed_by_kind_and_programs() {
+        use super::program_key;
+        let a = program_key("dispatch 76x1x1 [compute 8080af82aaac33df] | 8080af82aaac33df: u4=0xa67100 [heap 340872]");
+        let b = program_key("dispatch 15x1x1 [compute 8080af82aaac33df] | u4=0x1");
+        assert_eq!(a, "dispatch [compute 8080af82aaac33df]");
+        assert_eq!(a, b);
+        assert_eq!(program_key("copy resource 0x1 to 0x2"), "copy");
+        assert_eq!(program_key(""), "");
+    }
+
     /// Stamps past one chunk land in the next one and every one is read
     /// back, in order.
     #[cfg(feature = "diagnostics")]
@@ -941,6 +955,41 @@ fn command_ticks(stamps: &[u64], commands: usize) -> Vec<(usize, u64)> {
         .collect()
 }
 
+/// GPU milliseconds and commands by [`program_key`] since the last log
+/// (diagnostics, `VICTORY_GPU_TIMING`).
+#[cfg(feature = "diagnostics")]
+static BY_PROGRAM: Mutex<Option<std::collections::HashMap<String, (f64, u32)>>> = Mutex::new(None);
+
+/// What GPU time is summed by: a command's kind (its note's first word) and
+/// its note's first bracketed part (its programs, `[compute 0123…]`).
+#[cfg(feature = "diagnostics")]
+fn program_key(note: &str) -> String {
+    let kind = note.split_whitespace().next().unwrap_or("");
+    match (note.find('['), note.find(']')) {
+        (Some(a), Some(b)) if a < b => format!("{kind} {}", &note[a..=b]),
+        _ => kind.to_owned(),
+    }
+}
+
+/// Logs the GPU time [`HostList::account`] summed, per frame over `frames`,
+/// the largest first, and starts again.
+#[cfg(feature = "diagnostics")]
+fn log_by_program(frames: f64) {
+    let Some(by) = BY_PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    if frames <= 0.0 {
+        return;
+    }
+    let total: f64 = by.values().map(|v| v.0).sum();
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    tracing::info!(ms = total / frames, keys = rows.len(), "GPU time of timed commands per frame");
+    for (key, (ms, n)) in rows.iter().take(15) {
+        tracing::info!("GPU by program: {:.1} ms/frame, {:.1}/frame: {key}", ms / frames, f64::from(*n) / frames);
+    }
+}
+
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
@@ -1394,6 +1443,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
             #[cfg(feature = "diagnostics")]
+            if each && i < runs.len() {
+                // SAFETY: a plain query.
+                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                runs[i].account(frequency);
+            }
+            #[cfg(feature = "diagnostics")]
             if each && i < runs.len() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
@@ -1791,6 +1846,24 @@ impl HostList {
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
         times.truncate(n);
         (times, untimed)
+    }
+
+    /// Adds each timed command's GPU time to [`BY_PROGRAM`] (diagnostics,
+    /// timing on, after the list ran): every list, not only slow ones.
+    #[cfg(feature = "diagnostics")]
+    fn account(&self, frequency: u64) {
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(read) = stamps.read(stamps.written(notes.len())) else {
+            return;
+        };
+        let mut by = BY_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
+        let by = by.get_or_insert_with(Default::default);
+        for (i, ticks) in command_ticks(&read, notes.len()) {
+            let sum = by.entry(program_key(&notes[i].0)).or_default();
+            sum.0 += ticks as f64 * 1e3 / frequency.max(1) as f64;
+            sum.1 += 1;
+        }
     }
 
     /// Whether `node` of the device-removed data (its breadcrumbs) is this
@@ -3000,6 +3073,7 @@ impl Meter {
             {
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
                 crate::copystat::log(copy_frames);
+                log_by_program(copy_frames);
                 crate::bindless::log(copy_frames);
                 crate::levels::sample();
                 crate::shadow::log_views(copy_frames);
