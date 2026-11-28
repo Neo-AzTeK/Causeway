@@ -808,9 +808,10 @@ pub(crate) struct HostTexture {
 /// residency. Raised textures are made resident before the next submission
 /// runs ([`make_resident`], under the submission lock): a texture raised
 /// while recording a list is resident when the list runs.
-// Lowered to the lowest priority again (never evicted) when video memory
-// nears the adapter's budget and no list reached the texture for a while
-// ([`lower_idle`], policy in `crate::vram`).
+// Lowered to the lowest priority again when video memory nears the
+// adapter's budget and no list reached the texture for a while, and evicted
+// (made [`NOT_RESIDENT`] again) once idle long if no heap slot holds it
+// ([`lower_idle`], [`heap_holds`], policy in `crate::vram`).
 #[cfg(windows)]
 mod residency {
     /// Not resident: made so, nothing reached it yet.
@@ -870,10 +871,76 @@ pub(crate) fn make_resident(device: &windows::Win32::Graphics::Direct3D12::ID3D1
     // Held through the calls: a raise seen by another thread (its fast
     // path) is resident before that thread's submission runs.
     let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+    revive(&mut raised);
     apply(device, &mut raised);
     // After the raises: a texture lowered now ends at the lowest priority
     // its level says.
     lower_idle(device);
+}
+
+/// Host textures some heap slot holds (`descriptor::host`, its kept views:
+/// shader and unordered access alike), by resource address, with how many
+/// slots; and those evicted ([`evict`]), which a slot taking one makes
+/// resident again ([`revive`]). Heap-indexing shaders reach a held texture
+/// with no list naming it, so a held one is never evicted (problem
+/// gpu-long-dispatch: a clear wrote a texture only through heap UAVs).
+#[cfg(windows)]
+#[derive(Default)]
+struct Held {
+    slots: std::collections::HashMap<usize, u32>,
+    evicted: std::collections::HashSet<usize>,
+    revive: Vec<usize>,
+}
+
+#[cfg(windows)]
+static HELD: std::sync::LazyLock<std::sync::Mutex<Held>> = std::sync::LazyLock::new(Default::default);
+
+/// A heap slot let go of the resource at `old` and holds the one at `new`
+/// (addresses of `ID3D12Resource`s; buffers count too, harmlessly). A
+/// texture evicted is made resident again before the next submission runs
+/// ([`revive`]).
+// shortcut: a heap that goes away leaves its slots counted: their textures
+// are then never evicted (it errs toward residency).
+#[cfg(windows)]
+pub(crate) fn heap_holds(old: Option<usize>, new: Option<usize>) {
+    if old == new {
+        return;
+    }
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = old
+        && let std::collections::hash_map::Entry::Occupied(mut o) = held.slots.entry(old)
+    {
+        *o.get_mut() -= 1;
+        if *o.get() == 0 {
+            o.remove();
+        }
+    }
+    if let Some(new) = new {
+        *held.slots.entry(new).or_insert(0) += 1;
+        if held.evicted.remove(&new) {
+            held.revive.push(new);
+        }
+    }
+}
+
+/// Evicted textures a heap slot took since ([`heap_holds`]): raised to
+/// [`LOW`] in `raised`, so that [`apply`] makes them resident. With the
+/// [`RAISED`] lock held.
+#[cfg(windows)]
+fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable, u8, u8)>) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    let keys = std::mem::take(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()).revive);
+    if keys.is_empty() {
+        return;
+    }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    for l in live.iter().filter(|l| keys.contains(&l.key)) {
+        if l.residency.compare_exchange(NOT_RESIDENT, LOW, AcqRel, Acquire).is_ok() {
+            raised.push((l.pageable.clone(), NOT_RESIDENT, LOW));
+            RESIDENT.fetch_add(l.bytes, Relaxed);
+            LOWEST.fetch_add(l.bytes, Relaxed);
+        }
+    }
 }
 
 /// Makes `raised` textures resident and sets their priorities, emptying it.
@@ -945,12 +1012,13 @@ fn now_ms() -> u64 {
 /// residency priority when video memory nears the adapter's budget
 /// (`crate::vram`): once the process goes over its budget, the memory
 /// manager moves them out of video memory first, and back in when the GPU
-/// reaches them. They are not evicted: heap-indexing shaders reach any
-/// view of the heap without a list naming its texture, so no texture with
-/// a view is known to be unreachable, and the GPU reaching an evicted one
-/// hangs it (problem gpu-long-dispatch: a clear writing a texture only
-/// through the heap). Called with the [`RAISED`] lock held, before the next
-/// lists run.
+/// reaches them. Heap-indexing shaders reach any view of the heap without
+/// a list naming its texture, and the GPU reaching an evicted one hangs it
+/// (problem gpu-long-dispatch: a clear writing a texture only through the
+/// heap), so only lowered textures no heap slot holds are evicted, once
+/// idle for `crate::vram::EVICT_IDLE_MS` ([`evict`]): lowering alone frees
+/// nothing below the budget. Called with the [`RAISED`] lock held, before
+/// the next lists run.
 #[cfg(windows)]
 fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -976,6 +1044,75 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
         // what is being lowered.
         tracing::debug!("lowered {} idle host textures ({:.0} MB) to the lowest residency priority", picked.len(), lowered as f64 / 1e6);
     }
+    // Lowering frees nothing until the process goes over its budget: of
+    // those lowered already, the ones no heap slot holds and no list
+    // reached for long are evicted ([`evict`]).
+    let idle_ms = decision.idle_ms.max(crate::vram::EVICT_IDLE_MS);
+    let candidates: Vec<(usize, u64, u64)> = live
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == LOW)
+        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.bytes))
+        .collect();
+    let decision = crate::vram::Decision { idle_ms, ..decision };
+    let picked: Vec<&Live> = crate::vram::pick(decision, &candidates).into_iter().map(|i| &live[i]).collect();
+    let evicted = evict(device, &picked);
+    if evicted.0 > 0 {
+        tracing::info!("evicted {} idle host textures no heap slot holds ({:.0} MB)", evicted.0, evicted.1 as f64 / 1e6);
+    }
+}
+
+/// Evicts those of `textures` (at [`LOW`]) no heap slot holds
+/// ([`heap_holds`]): (how many, bytes). None is in flight: the host waits
+/// for every submission, and this runs before the next one's lists, whose
+/// textures were stamped just now (not idle). A list using one later raises
+/// it ([`HostTexture::raise`]); a heap slot taking one, [`revive`].
+// shortcut: a thread that saw a texture resident (the raise's fast path)
+// just before its eviction and makes a heap view of it while the next lists
+// run: those lists may reach it evicted; the next submission makes it
+// resident again (`revive`).
+#[cfg(windows)]
+fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: &[&Live]) -> (usize, u64) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    if textures.is_empty() {
+        return (0, 0);
+    }
+    let mut taken: Vec<&Live> = Vec::new();
+    {
+        // Under the lock slots count under: a slot taking one after this
+        // revives it.
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        for l in textures {
+            if held.slots.contains_key(&l.key) {
+                continue;
+            }
+            if l.residency.compare_exchange(LOW, NOT_RESIDENT, AcqRel, Acquire).is_ok() {
+                held.evicted.insert(l.key);
+                taken.push(l);
+            }
+        }
+    }
+    if taken.is_empty() {
+        return (0, 0);
+    }
+    let objects: Vec<Option<ID3D12Pageable>> = taken.iter().map(|l| Some(l.pageable.clone())).collect();
+    // SAFETY: live resources, none in flight (above).
+    if let Err(e) = unsafe { device.Evict(&objects) } {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(error = %e, count = objects.len(), "idle host textures not evicted"));
+        // Still resident: back to the lowest priority.
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        for l in &taken {
+            held.evicted.remove(&l.key);
+            l.residency.store(LOW, std::sync::atomic::Ordering::Release);
+        }
+        return (0, 0);
+    }
+    let bytes: u64 = taken.iter().map(|l| l.bytes).sum();
+    RESIDENT.fetch_sub(bytes, Relaxed);
+    LOWEST.fetch_sub(bytes, Relaxed);
+    (taken.len(), bytes)
 }
 
 /// Sets `textures` to the lowest residency priority, keeping them
@@ -1183,6 +1320,8 @@ impl Drop for HostTexture {
             if let Some(i) = live.iter().position(|l| l.key == key) {
                 live.swap_remove(i);
             }
+            // Its address may be another texture's next.
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).evicted.remove(&key);
         }
         let level = self.residency.load(std::sync::atomic::Ordering::Acquire);
         if level != NOT_RESIDENT {
@@ -2694,6 +2833,52 @@ pub(crate) mod tests {
     /// resident at the lowest priority, and the GPU still reaches it with no
     /// raise in between (as heap-indexing shaders do: no list names it); its
     /// next use raises it again.
+    #[test]
+    fn idle_textures_no_heap_slot_holds_are_evicted_and_a_slot_revives_them() {
+        use super::residency::{LOW, NOT_RESIDENT};
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let mut desc = texture(64, 64, 28, 1);
+        desc.flags = 1;
+        let mut image = null;
+        let clear = [28, 0, 0, 0, 0];
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, 0x4, clear.as_ptr().cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        let copy = resource(image).host.clone().expect("a host texture");
+        crate::list::tests::clear(image);
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        let key = copy.texture.as_raw() as usize;
+        {
+            let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = live.iter().find(|l| l.key == key).expect("a live entry");
+            lower(&host.device, &[entry]);
+            heap_holds(None, Some(key));
+            assert_eq!(evict(&host.device, &[entry]), (0, 0), "a heap slot holds it");
+            assert_eq!(copy.residency(), LOW);
+            heap_holds(Some(key), None);
+            assert_eq!(evict(&host.device, &[entry]), (1, entry.bytes), "no slot holds it");
+            assert_eq!(copy.residency(), NOT_RESIDENT);
+        }
+        // A slot takes it: made resident before the next lists run.
+        heap_holds(None, Some(key));
+        {
+            let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+            revive(&mut raised);
+            assert_eq!(copy.residency(), LOW, "revived");
+            apply(&host.device, &mut raised);
+        }
+        heap_holds(Some(key), None);
+        assert!(!HELD.lock().unwrap().evicted.contains(&key));
+        assert_eq!(resource_release(image), 0);
+    }
+
     #[test]
     fn idle_textures_are_lowered_not_evicted() {
         use super::residency::{LOW, NORMAL};

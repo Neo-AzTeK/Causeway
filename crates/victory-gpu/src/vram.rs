@@ -8,7 +8,8 @@
 //! lowest residency priority (over the budget, the memory manager moves
 //! them out first; they stay resident, as heap-indexing shaders may reach
 //! them), longer-idle first, until usage is back to [`TARGET_PCT`] (see
-//! [`counted`]); the closer to the budget, the
+//! [`counted`]); lowered ones no heap slot holds are evicted once idle for
+//! [`EVICT_IDLE_MS`] (`resource::lower_idle`); the closer to the budget, the
 //! shorter the idle time that qualifies. No size is fixed: every figure is a
 //! share of the budget. [`resolve`] picks the (budget, usage) pair: the
 //! query's, or when it fails the `MemoryPlan` budget (`caps::memory_plan`: the
@@ -38,6 +39,10 @@ pub(crate) const IDLE_HIGH_MS: u64 = 250;
 /// Idle time from [`CRITICAL_PCT`] on (a texture a list touched in the last
 /// 50 ms stays: it may be in the list about to run).
 pub(crate) const IDLE_CRITICAL_MS: u64 = 50;
+/// Idle time from which a lowered texture no heap slot holds is evicted
+/// (`resource::lower_idle`): longer than a world frame takes (seconds on
+/// slow hosts), so that a texture each frame uses stays.
+pub(crate) const EVICT_IDLE_MS: u64 = 10_000;
 /// Time between samples of the budget.
 pub(crate) const SAMPLE_MS: u64 = 250;
 /// Time between log lines of budget and usage.
@@ -102,13 +107,14 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
 }
 
 /// Whether a texture shaders were seen reading (read marks) may be made:
-/// usage under [`CRITICAL_PCT`]. A shader reads its slot null until then,
-/// and those slots are few (in a world run, ~3,000 read slots needing
-/// ~620 MB waited, against ~33,000 unread ones needing ~4 GB), so they may
-/// go past [`START_PCT`]: lowering then takes idle list textures to the
-/// lowest priority (they stay resident) and keeps no room for the others.
+/// usage under [`HIGH_PCT`]. A shader reads its slot null until then, and
+/// those slots are few (in a world run, ~3,000 read slots needing ~620 MB
+/// waited, against ~33,000 unread ones needing ~4 GB), so they may go past
+/// [`START_PCT`], where lowering and eviction make room. Not up to
+/// [`CRITICAL_PCT`]: there lowering takes nearly every texture each
+/// submission, and one world run that made read slots up to it hung the GPU.
 pub(crate) fn has_room_for_read(budget: u64, usage: u64) -> bool {
-    percent(budget, usage) < CRITICAL_PCT
+    percent(budget, usage) < HIGH_PCT
 }
 
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
@@ -255,13 +261,13 @@ mod tests {
     ];
 
     #[test]
-    fn read_textures_may_be_made_past_the_start_line_until_the_critical_one() {
+    fn read_textures_may_be_made_past_the_start_line_until_the_high_one() {
         for (name, budget) in MATRIX {
             let at = |pct: u64| budget / 100 * pct;
             assert!(!has_room(budget, at(START_PCT)), "{name}");
             assert!(has_room_for_read(budget, at(START_PCT)), "{name}");
-            assert!(has_room_for_read(budget, at(CRITICAL_PCT - 1)), "{name}");
-            assert!(!has_room_for_read(budget, at(CRITICAL_PCT)), "{name}");
+            assert!(has_room_for_read(budget, at(HIGH_PCT - 1)), "{name}");
+            assert!(!has_room_for_read(budget, at(HIGH_PCT)), "{name}");
         }
         assert!(!has_room_for_read(0, 0), "a zero budget is full");
     }

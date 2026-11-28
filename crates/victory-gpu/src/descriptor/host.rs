@@ -789,6 +789,9 @@ impl HostHeap {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             let old = std::mem::replace(slot, resource);
+            // Textures a slot holds are never evicted (`crate::resource`).
+            let raw = |k: &Kept| k.as_ref().map(|k| windows::core::Interface::as_raw(&k.0) as usize);
+            crate::resource::heap_holds(raw(&old), raw(slot));
             #[cfg(feature = "diagnostics")]
             if let Some((old, _)) = &old
                 && !self.sampler
