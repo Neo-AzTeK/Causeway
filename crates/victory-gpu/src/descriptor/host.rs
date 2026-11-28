@@ -201,6 +201,53 @@ fn queue_line_due(frame: u64) -> bool {
     due
 }
 
+/// The textures of slots the queue made for being read, by kind
+/// (diagnostics): which kinds a GPU hang follows (problem
+/// placed-texture-slots), and `VICTORY_READ_MAKE_DIMS=<d>,...` to make
+/// only read slots of those resource dimensions (D3D12: 2 one, 3 two,
+/// 4 three dimensions).
+#[cfg(feature = "diagnostics")]
+mod read_kinds {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// (dimension, format, width, height, depth and levels) -> slots made.
+    static MADE: Mutex<BTreeMap<(u32, u32, u64, u32, u32), u32>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn allowed(dimension: u32) -> bool {
+        static DIMS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+        DIMS.get_or_init(|| {
+            let dims = std::env::var("VICTORY_READ_MAKE_DIMS").ok()?;
+            let dims: Vec<u32> = dims.split(',').filter_map(|d| d.trim().parse().ok()).collect();
+            tracing::warn!(?dims, "VICTORY_READ_MAKE_DIMS: read slots made only of these resource dimensions");
+            Some(dims)
+        })
+        .as_ref()
+        .is_none_or(|d| d.contains(&dimension))
+    }
+
+    pub(super) fn note(resource: &[u32; 14]) {
+        let kind = (resource[0], resource[8], u64::from(resource[4]) | u64::from(resource[5]) << 32, resource[6], resource[7]);
+        *MADE.lock().unwrap_or_else(|e| e.into_inner()).entry(kind).or_insert(0) += 1;
+    }
+
+    /// The kinds made since the last line, most made first (12 at most).
+    pub(super) fn log() {
+        let made = std::mem::take(&mut *MADE.lock().unwrap_or_else(|e| e.into_inner()));
+        if made.is_empty() {
+            return;
+        }
+        let mut kinds: Vec<_> = made.into_iter().collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+        let text: Vec<String> = kinds
+            .iter()
+            .take(12)
+            .map(|((dim, format, w, h, dl), n)| format!("{n}x dim {dim} f{format} {w}x{h} depth/levels {dl:#x}"))
+            .collect();
+        tracing::info!("made for being read, by kind ({} kinds): {}", kinds.len(), text.join(", "));
+    }
+}
+
 /// Host view heap slots shaders read since the last served frame (read
 /// marks, [`note_reads`]), sorted.
 static READ: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -1229,6 +1276,13 @@ impl HostHeap {
             }
             #[cfg(feature = "diagnostics")]
             if read {
+                if let Some(View::Placed(_, resource, _)) = super::view(handle) {
+                    // Left waiting: a slot of a kind the switch leaves out.
+                    if !read_kinds::allowed(resource[0]) {
+                        continue;
+                    }
+                    read_kinds::note(&resource);
+                }
                 READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // Made as for a draw: the slot leaves the queue there.
@@ -1251,6 +1305,7 @@ impl HostHeap {
                 "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read",
                 r[0], r[1], r[2], r[3]
             );
+            read_kinds::log();
             if crate::levels::sampled() {
                 // What making the waiting slots would add (all of them, then
                 // those shaders read): distinct title textures without a

@@ -33,6 +33,7 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
 | `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
 | `VICTORY_READ_MARKS=1` | translated shaders mark the heap slots they read by index (own shader cache entries), and the texture queue makes read slots first; "read marks since the last queue line" counts them. Off by default: they cost GPU work on every heap read |
+| `VICTORY_READ_MAKE_DIMS=<d>,...` | with read marks, the texture queue makes only read slots whose resource dimension is listed (D3D12: 2 one, 3 two, 4 three dimensions); the others wait. The queue line then names the kinds it made ("made for being read, by kind"): bisects which textures a GPU hang follows (problem `placed-texture-slots`) |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops of every stage stop after `n` iterations per lane (own shader cache entries) instead of the stage limits: pixel 128, vertex and mesh 256, compute 4,096, lower in deeply nested loops; 2^20 itself means the stage limits; if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
