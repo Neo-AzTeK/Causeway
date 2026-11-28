@@ -165,8 +165,13 @@ pub(crate) enum C {
     PartPages,
     UnguardedPages,
     DistinctTakenPages,
+    /// Lazy copy-back: pages (with their aliases) left owing what shaders
+    /// wrote, and owed pages filled since (by a touch, our write or a
+    /// remap).
+    OwedPages,
+    OwedFilled,
 }
-const COUNTERS: usize = 96;
+const COUNTERS: usize = 112;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -481,13 +486,15 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "copy-back per frame: {:.1} MB in pieces the GPU changed; compare {:.1} ms, title reads \
-         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms",
+         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms; owed {:.0} pages, {:.0} filled",
         mb(c[C::BackDiffBytes as usize]),
         ms(c[C::BackCompareUs as usize]),
         ms(c[C::BackReadUs as usize]),
         ms(c[C::BackMergeUs as usize]),
         ms(c[C::BackWriteUs as usize]),
         ms(c[C::BackWatchUs as usize]),
+        c[C::OwedPages as usize],
+        c[C::OwedFilled as usize],
     );
     let kinds = ["constant", "shader", "unordered", "sampler", "placed buffer", "placed texture", "placed texture left for draws", "placed unordered"];
     let made: Vec<String> = MADE

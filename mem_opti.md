@@ -1,0 +1,94 @@
+# Memory moves: cutting preparing and copy-back
+
+Goal: preparing + copy-back (about 311 ms a world frame, run smoke-cutsA4)
+under 33 ms, and frame time toward the GPU's own (~520 ms) until GPU work
+takes over. Builds on `docs/memory-design.md` (steps) and
+`docs/frame-cost.md` (hypotheses); results go there, state in
+`docs/problems.md`.
+
+Each phase: behind a switch (`switch::kept`, `VICTORY_OFF=<name>`), unit
+tests on `watch::tests::pool` memory, 2 runs of the stable scene judged by
+frame medians first, committed once verified.
+
+Facts from the code that shape it:
+
+- Host copies already live in system memory (`Shadow::data`): a lazy
+  copy-back needs no GPU readback.
+- No-access guards filled on fault already exist for lazy disk loads
+  (`watch::fill`, `read_lazy`).
+- Heap slots are keyed by view id (generation << 32 | index), not by what
+  the view describes; ~20k made a frame are likely new but equal views (H5.1).
+- `list.rs` `reset` assumes every submission has run: the main cost of
+  asynchronous submission.
+
+## Phase 0: counts (diagnostics only)
+
+1. `BackRead`: guard a sample (1 in 16) of copied-back pages against reads;
+   faults per frame (H0.3).
+2. `SlotsEqual`: slots `sync` remakes whose new view equals the old one by
+   description (H5.1/H3.2).
+3. Title waits per frame (`fence::completed`, `set_event_on_completion`,
+   present) against submissions: what merging could combine.
+4. Heaps step split: walking slots vs adding ranges.
+5. `ChangedBytes`: bytes that differ in `put_changed` against bytes copied
+   (H1.1).
+
+## Phase 1: lazy copy-back
+
+`shadow.rs` (`copy_back_marked`, `copy_back_or_not`), `watch.rs` (handler,
+`fill_from`), `host.rs` (copy-back block). At copy-back each marked page goes
+no-access and is recorded as owed (page → copy, saved before-bytes); the
+fault handler's new fill runs today's compare and merge for that page.
+Our own reads settle owed pages first (as `read_lazy`); system-call writes,
+remaps, frees and a second marking settle them too. Pages nobody reads are
+never written back and stop coming back as CPU writes (H1.2).
+Check mode `VICTORY_LAZY_CHECK=1`. Target: copy-back 49 → under 5 ms.
+
+## Phase 2: slots keyed by what the view describes
+
+`descriptor/host.rs` (`sync`, `made.keys`, `make_slot`), `descriptor.rs`.
+A hash of each view's description (made with the view) next to its key;
+an equal new view keeps its host slot, no `for_view`. The description holds
+the copy it resolves to, so remaps and let-go still remake.
+Target: heap sync 54 → 5–15 ms.
+
+## Phase 3: asynchronous submission with merging
+
+`host.rs` (`execute` split into prepare, run, complete; a submit thread),
+`queue.rs`, `fence.rs`, `list.rs` (`reset` takes a fresh host list while the
+old one is queued). One thread prepares all that is queued at once; a
+completion stage does copy-back, `after`/`read_back`, bottom-of-pipe writes,
+then title fence signals, in order. Our own submissions go through the same
+queue. Risk: prepare reads title memory later than the console GPU would;
+A/B by dumps with `VICTORY_OFF=async`. Target: frame toward max(CPU, GPU).
+
+## Phase 4: fewer flushed bytes
+
+`watch.rs`, `shadow.rs` (`update_many`), `inplace.rs`/`xmem.rs`.
+`GetWriteWatch` for the runtime's write-watched pools instead of guard
+faults (4 KiB where count 5 shows inflation); in-place sections for
+CPU-written memory only. Target: flushes 90 → 10–15 ms.
+
+## Phase 5: textures off the submission path
+
+`texture.rs` (`upload_changed`), `bindless.rs` (`uploads`): staging writes
+on a copy queue the main queue waits on in the GPU, detiling by compute.
+Target: uploads 22 → 1–3 ms on the path.
+
+## Estimates
+
+| after | preparing + copy-back | frame |
+|-------|-----------------------|-------|
+| now | ~311 ms | ~833 ms |
+| 1 | ~250 | ~780 |
+| 2 | ~200 | ~740 |
+| 3 | behind the GPU | ~540–600 |
+| 4 | ~30–60 | ~530–560 |
+| 5 | ~10–40 | ~520–550 |
+
+## Results
+
+- Phase 1 built (`VICTORY_LAZY_BACK`, off by default): marked pages left
+  owing the copy's bytes as lazy-load pages (`watch::title_memory_owed`,
+  source `shadow::Owed`); `probe` mode is phase 0 count 1 (copy-back line:
+  owed, filled). Unit tests pass; not yet run on the title.

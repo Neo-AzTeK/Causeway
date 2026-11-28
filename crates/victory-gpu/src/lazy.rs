@@ -36,6 +36,12 @@ pub trait Source: Send + Sync {
     fn describe(&self) -> String {
         String::new()
     }
+    /// The host copy (by address) whose bytes these are, when they are what
+    /// shaders wrote there and title memory has not taken yet (lazy
+    /// copy-back, `crate::shadow`), not a disk load's.
+    fn copy(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// One load: its source, named by a number for the decode cache.
@@ -60,6 +66,11 @@ impl Load {
     /// What names its bytes across runs ([`Source::key`]).
     pub fn key(&self) -> Option<Vec<u8>> {
         self.key.get_or_init(|| self.source.key()).clone()
+    }
+
+    /// [`Source::copy`].
+    pub(crate) fn copy(&self) -> Option<usize> {
+        self.source.copy()
     }
 
     /// Its number and where its bytes come from, for diagnostics.
@@ -255,6 +266,22 @@ impl Page {
 
     pub(crate) fn pieces(&self) -> &[Piece] {
         &self.0
+    }
+
+    /// Whether every load it holds bytes of is host copy `copy`'s (a page
+    /// a copy owes title memory, owed again by the same copy).
+    pub(crate) fn owed_by(&self, copy: usize) -> bool {
+        self.0.iter().all(|p| match &p.bytes {
+            Bytes::Load(l, _) => l.copy() == Some(copy),
+            Bytes::Memory => true,
+        })
+    }
+
+    /// Whether it holds bytes shaders wrote into a host copy
+    /// ([`Source::copy`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn gpu_written(&self) -> bool {
+        self.0.iter().any(|p| matches!(&p.bytes, Bytes::Load(l, _) if l.copy().is_some()))
     }
 
     /// A load the page holds bytes of, and its offset there, for trails

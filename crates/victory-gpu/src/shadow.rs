@@ -116,6 +116,59 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Lazy copy-back (`VICTORY_LAZY_BACK`): what pages shaders marked do after
+/// a submission. Most of them are never read by the CPU (`docs/frame-cost.md`
+/// H0.3), so writing them back each time is mostly wasted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LazyBack {
+    /// Written back at once (the default until runs show the others safe).
+    Off,
+    /// Left without access, owing the copy's bytes until touched
+    /// ([`crate::watch::title_memory_owed`]).
+    On,
+    /// Written back at once, then left so all the same: the touches are
+    /// counted (`OwedFilled`) and the fills put back equal bytes.
+    Probe,
+}
+
+pub(crate) fn lazy_back() -> LazyBack {
+    static MODE: std::sync::OnceLock<LazyBack> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| lazy_back_from(std::env::var("VICTORY_LAZY_BACK").ok().as_deref()))
+}
+
+fn lazy_back_from(value: Option<&str>) -> LazyBack {
+    match value.map(str::trim) {
+        Some("1") => LazyBack::On,
+        Some("probe") => LazyBack::Probe,
+        _ => LazyBack::Off,
+    }
+}
+
+/// What shaders wrote into a host copy, as title memory is to hold it until
+/// it takes it: the bytes a page left owing reads (`crate::lazy`).
+struct Owed(Arc<Shadow>);
+
+impl crate::lazy::Source for Owed {
+    fn size(&self) -> usize {
+        self.0.len as usize
+    }
+    fn whole(&self) -> bool {
+        false
+    }
+    fn read(&self, at: usize, out: &mut [u8]) -> bool {
+        // SAFETY: inside the mapping (`Load::bytes` checks the size); the
+        // GPU may be writing it again, as it may title memory on the console.
+        unsafe { std::ptr::copy_nonoverlapping(self.0.data.add(at), out.as_mut_ptr(), out.len()) };
+        true
+    }
+    fn describe(&self) -> String {
+        format!("shader writes in the host copy of {:#x}", self.0.start)
+    }
+    fn copy(&self) -> Option<usize> {
+        Some(Arc::as_ptr(&self.0) as usize)
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -598,7 +651,10 @@ impl Shadow {
     // shortcut: a page the title wrote that was not armed (a write through
     // the heap's views no list declared) keeps the title's bytes, losing
     // the shaders' there (counted).
-    pub(crate) fn copy_back_marked(&self, page: usize) -> usize {
+    ///
+    /// `alone`: no other copy of the page was marked with it; only then may
+    /// the page be left owing the copy's bytes ([`lazy_back`]).
+    pub(crate) fn copy_back_marked(self: &Arc<Self>, page: usize, alone: bool) -> usize {
         let Some(t) = &self.tracked else {
             return 0;
         };
@@ -617,6 +673,12 @@ impl Shadow {
         if saved.is_none() && t.changed(page / PAGE) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::MarkedKept, 1);
+            return 0;
+        }
+        let mode = if alone { lazy_back() } else { LazyBack::Off };
+        // Nothing written now: whatever touches the page takes the copy's
+        // bytes then. Not over the title's writes since (those merge now).
+        if mode == LazyBack::On && saved.is_none() && self.owe(t, from, to) {
             return 0;
         }
         let n = to - from;
@@ -695,8 +757,18 @@ impl Shadow {
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
+        if mode == LazyBack::Probe {
+            self.owe(t, from, to);
+        }
         TITLE.set(title);
         if written { n } else { 0 }
+    }
+
+    /// Leaves title memory `[from, to)` (within one page) owing this copy's
+    /// bytes ([`crate::watch::title_memory_owed`]); false where it cannot.
+    fn owe(self: &Arc<Self>, t: &crate::watch::Tracked, from: usize, to: usize) -> bool {
+        let load = crate::lazy::Load::new(Box::new(Owed(self.clone())));
+        crate::watch::title_memory_owed(&load, from, to - from, from - self.start as usize, t)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` has anything
@@ -1153,8 +1225,9 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
         }
     }
     crate::pool::for_each(groups.len(), &|g| {
+        let alone = groups[g].len() == 1;
         for (copy, page) in &pages[groups[g].clone()] {
-            let written = copy.copy_back_marked(*page);
+            let written = copy.copy_back_marked(*page, alone);
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::add(crate::copystat::C::MarkedPages, 1);
@@ -1791,6 +1864,14 @@ fn merge_gpu_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_back_modes() {
+        assert_eq!(lazy_back_from(None), LazyBack::Off);
+        assert_eq!(lazy_back_from(Some("0")), LazyBack::Off);
+        assert_eq!(lazy_back_from(Some(" 1")), LazyBack::On);
+        assert_eq!(lazy_back_from(Some("probe")), LazyBack::Probe);
+    }
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     /// The host refuses view-copy heaps, placed buffers (as if).

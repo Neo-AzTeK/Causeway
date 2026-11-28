@@ -354,6 +354,10 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
     use crate::ledger::{Owner, add};
     add(Owner::LazyPages, -(PAGE as i64));
     add(Owner::LazyFilled, PAGE as i64);
+    #[cfg(feature = "diagnostics")]
+    if entry.gpu_written() {
+        crate::copystat::add(crate::copystat::C::OwedFilled, 1);
+    }
     // invariant(a_fill_reads_its_bytes_before_the_page_opens): the bytes
     // are read before the page opens: once it is read-write the title's
     // threads use it without faulting, and a disk read or a decode takes
@@ -536,6 +540,85 @@ pub fn title_memory_lazy_part(load: &Arc<crate::lazy::Load>, at: usize, len: usi
     #[cfg(feature = "diagnostics")]
     crate::trail::step(page, "left without bytes in part", Some((load, offset)));
     crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
+    true
+}
+
+/// Lazy copy-back (`crate::shadow`): shaders wrote title memory `[at, at +
+/// len)`, within one page, into the host copy `owner` tracks it for, whose
+/// bytes `load` reads from `offset` on. Instead of being written back, the
+/// page and every address showing it are left without access, as pages a
+/// disk load left without bytes: whatever touches them first fills them
+/// from the copy (the handler, [`open`], [`fill_lazy`]; our reads take the
+/// bytes from it, [`read_lazy`]). The copy keeps the page taken (it holds
+/// what title memory is to hold), other trackers holding it learn it
+/// changed. False where it cannot be left so (not the runtime's memory, a
+/// write under way, bytes of a disk load or of another copy, the protection
+/// failed): the caller writes it back now.
+pub(crate) fn title_memory_owed(load: &Arc<crate::lazy::Load>, at: usize, len: usize, offset: usize, owner: &Tracked) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+    let page = at / PAGE;
+    let Some(copy) = load.copy() else {
+        return false;
+    };
+    if len == 0 || (at + len).div_ceil(PAGE) != page + 1 || !lazy_memory(at) {
+        return false;
+    }
+    install();
+    let mut g = guards();
+    // The page first: an alias that cannot be left so shows nothing.
+    let mut pages = vec![page];
+    pages.extend(g.alias_of.get(&page).into_iter().flatten().copied());
+    if pages
+        .iter()
+        .any(|&p| g.busy.iter().any(|&(a, b)| (a..b).contains(&p)) || g.lazy.get(&p).is_some_and(|e| !e.owed_by(copy)))
+    {
+        return false;
+    }
+    // Written by the title since the copy took it: the caller merges.
+    if owner.changed(page) {
+        return false;
+    }
+    let (from, to) = (at % PAGE, at % PAGE + len);
+    // One entry for every address, so that filling one fills them all
+    // (`fill_from`): filled apart, a later fill of an alias would put the
+    // copy's bytes over what the title wrote at the page since.
+    let entry = match g.lazy.get(&page) {
+        Some(e) => {
+            let mut e = e.clone();
+            e.put(from, to, load.clone(), offset);
+            e
+        }
+        None => crate::lazy::Page::part(PAGE, g.filled.get(&page), from, to, load.clone(), offset),
+    };
+    let mut left = 0u64;
+    for &p in &pages {
+        let again = g.lazy.contains_key(&p);
+        if !again && !set_protection(p, PAGE_NOACCESS) {
+            if p == page {
+                return false;
+            }
+            continue;
+        }
+        if !again {
+            crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
+        }
+        g.protected.insert(p);
+        g.filled.remove(&p);
+        g.lazy.insert(p, entry.clone());
+        mark_holders(&mut g, p, p + 1, false);
+        left += 1;
+    }
+    // The copy holds what title memory is to hold there (marked above
+    // with the others).
+    let mut set = owner.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+    set.remove(&page);
+    owner.changed.taken(page);
+    owner.changed.count(&set);
+    drop(set);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::OwedPages, left);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = left;
     true
 }
 
@@ -1679,6 +1762,105 @@ pub(crate) mod tests {
         assert!(!guards().lazy.range(p / PAGE..p / PAGE + 3).any(|_| true));
         drop(t);
         free(p);
+    }
+
+    /// What shaders wrote into a host copy, for the lazy copy-back tests:
+    /// `bytes` as host copy number `id` holds them.
+    struct Wrote(Vec<u8>, usize);
+
+    impl crate::lazy::Source for Wrote {
+        fn size(&self) -> usize {
+            self.0.len()
+        }
+        fn whole(&self) -> bool {
+            false
+        }
+        fn read(&self, at: usize, out: &mut [u8]) -> bool {
+            out.copy_from_slice(&self.0[at..at + out.len()]);
+            true
+        }
+        fn copy(&self) -> Option<usize> {
+            Some(self.1)
+        }
+    }
+
+    /// Lazy copy-back: a page left owing a copy's bytes stays taken for that
+    /// copy and changed for the others; our reads take the copy's bytes
+    /// without filling it, a title access fills it (then it is guarded as
+    /// before), and the same copy may leave it owing again.
+    #[test]
+    fn owed_pages_take_the_copys_bytes_when_touched() {
+        let p = pool(2);
+        let owner = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        let other = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(owner.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert_eq!(other.take(p, p + PAGE), [(p, p + PAGE)]);
+        let bytes: Vec<u8> = (0..2 * PAGE).map(|i| (i % 253) as u8 ^ 0x5a).collect();
+        let load = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 1)));
+        // Part of the page: the rest stays what memory holds.
+        assert!(title_memory_owed(&load, p + 16, PAGE - 16, 16, &owner));
+        assert!(owner.take(p, p + 2 * PAGE).is_empty(), "the copy holds what title memory is to hold");
+        assert_eq!(other.take(p, p + PAGE), [(p, p + PAGE)], "the others learn it changed");
+        let mut out = vec![0u8; 48];
+        assert!(crate::host::read_into((p + 16) as *const u8, &mut out));
+        assert_eq!(out[..], bytes[16..64]);
+        assert!(guards().lazy.contains_key(&(p / PAGE)), "a read of owed bytes alone does not fill");
+        // One reaching what memory holds fills the page first.
+        let mut out = vec![9u8; 32];
+        assert!(crate::host::read_into(p as *const u8, &mut out));
+        assert_eq!(out[..16], [0u8; 16], "memory where nothing is owed");
+        assert_eq!(out[16..], bytes[16..32]);
+        assert!(owner.take(p, p + PAGE).is_empty(), "the fill put back what the copy holds");
+        // Owed again by the same copy; another copy's bytes are refused.
+        assert!(title_memory_owed(&load, p, PAGE, 0, &owner));
+        let theirs = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 2)));
+        assert!(!title_memory_owed(&theirs, p, PAGE, 0, &other), "owed to another copy");
+        // SAFETY: a committed page of ours without access: the handler fills it.
+        let v = unsafe { ((p + 9) as *const u8).read_volatile() };
+        assert_eq!(v, bytes[9]);
+        assert!(!guards().lazy.contains_key(&(p / PAGE)));
+        // SAFETY: filled, guarded read-only for the trackers: a write is seen.
+        unsafe { ((p + 9) as *mut u8).write_volatile(1) };
+        assert_eq!(owner.take(p, p + PAGE), [(p, p + PAGE)]);
+        // Written by the title since the copy took it: refused (merged now).
+        // SAFETY: the second page, taken by the owner: guarded read-only.
+        unsafe { ((p + PAGE + 3) as *mut u8).write_volatile(3) };
+        assert!(!title_memory_owed(&load, p + PAGE, PAGE, PAGE, &owner), "the title wrote it since");
+        // Our writes fill an owed page first.
+        assert_eq!(owner.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(title_memory_owed(&load, p + PAGE, PAGE, PAGE, &owner));
+        drop(writing(p + PAGE + 1, 1));
+        // SAFETY: filled and open now.
+        assert_eq!(unsafe { ((p + PAGE + 2) as *const u8).read_volatile() }, bytes[PAGE + 2]);
+        assert!(!guards().lazy.range(p / PAGE..p / PAGE + 2).any(|_| true));
+        // A disk load's page is not owed.
+        assert_eq!(owner.take(p, p + 2 * PAGE).len(), 1);
+        let disk = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 0)));
+        assert!(title_memory_lazy_part(&disk, p, 100, 0) || title_memory_lazy(&disk, p, 0));
+        assert!(!title_memory_owed(&load, p, PAGE, 0, &owner), "bytes of a disk load there");
+        title_memory_freed(p);
+        drop((owner, other));
+        free(p);
+    }
+
+    /// An owed page shown at another address too: both are without access,
+    /// and touching either fills both.
+    #[test]
+    fn owed_pages_fill_at_every_address_showing_them() {
+        let (a, b) = twin_views(1);
+        title_memory_aliased(b, &[a]);
+        let owner = track(a, PAGE, true).expect("views are tracked");
+        assert_eq!(owner.take(a, a + PAGE), [(a, a + PAGE)]);
+        let bytes: Vec<u8> = (0..PAGE).map(|i| (i % 249) as u8 | 1).collect();
+        let load = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 1)));
+        assert!(title_memory_owed(&load, a, PAGE, 0, &owner));
+        assert!(guards().lazy.contains_key(&(b / PAGE)), "the other address owes it too");
+        // SAFETY: the other view, without access: the handler fills both.
+        assert_eq!(unsafe { ((b + 5) as *const u8).read_volatile() }, bytes[5]);
+        assert!(!guards().lazy.contains_key(&(a / PAGE)) && !guards().lazy.contains_key(&(b / PAGE)));
+        // SAFETY: the tracked view, filled through the other.
+        assert_eq!(unsafe { ((a + 7) as *const u8).read_volatile() }, bytes[7]);
+        drop(owner);
     }
 
     /// A run of pages left in one call: each takes its own part of the
