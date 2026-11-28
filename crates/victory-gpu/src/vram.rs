@@ -32,7 +32,8 @@ pub(crate) const TARGET_PCT: u64 = 70;
 pub(crate) const HIGH_PCT: u64 = 85;
 /// Share of the budget that what is resident, less textures lowering took
 /// down, stays under while textures shaders were seen reading are made
-/// ([`has_room_for_read`]): past [`START_PCT`], where lowering starts.
+/// ([`has_room_for_read`]): past [`START_PCT`], where lowering starts; the
+/// usage itself stays under the budget.
 pub(crate) const READ_PCT: u64 = 90;
 const _: () = assert!(START_PCT < HIGH_PCT && HIGH_PCT < READ_PCT && READ_PCT < 100);
 /// Usage from which only textures touched this very submission stay.
@@ -116,19 +117,22 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
 /// `lowered` of those lowering took down from the normal priority with
 /// nothing asking for them since (`crate::resource`: list-only textures no
 /// list reached for a while). What is resident less the lowered bytes stays
-/// under [`READ_PCT`] of the budget: textures views hold, read ones
-/// included, and those lists use now fit in that share, and only lowered
-/// ones may take usage past the budget, where the memory manager may move
-/// them out (a slower frame) while a read slot left null is a wrong one.
+/// under [`READ_PCT`] of the budget, and the usage under the budget itself:
+/// textures views hold, read ones included, and those lists use now fit in
+/// that share, and lowered ones take what is left, evicted once idle long
+/// enough (`crate::resource`), while a read slot left null is a wrong frame.
 /// A line on `usage` alone would let lowered textures, which stay resident
 /// while video memory allows, hold read slots null. Lowered bytes moved out
 /// already are not in a queried `usage`, so it is never counted below the
 /// host textures resident less the lowered ones: every texture made here
-/// counts, and the line closes. Read slots may go past [`START_PCT`]: they
-/// are few against the unread ones, which wait for [`has_room`].
+/// counts, and the line closes. The budget bounds what lowering cannot see
+/// (the adapter's other memory, priorities the memory manager does not tell
+/// apart: lowered and heap-held textures share the lowest). Read slots may
+/// go past [`START_PCT`]: they are few against the unread ones, which wait
+/// for [`has_room`].
 pub(crate) fn has_room_for_read(budget: u64, usage: u64, own: u64, lowered: u64) -> bool {
     let held = usage.saturating_sub(lowered).max(own.saturating_sub(lowered));
-    percent(budget, held) < READ_PCT
+    percent(budget, held) < READ_PCT && percent(budget, usage) < 100
 }
 
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
@@ -296,7 +300,7 @@ mod tests {
             let at = |pct: u64| budget / 100 * pct;
             // A third of what is resident lowered: room past the line on usage.
             assert!(has_room_for_read(budget, at(READ_PCT), at(80), at(30)), "{name}");
-            assert!(has_room_for_read(budget, at(110), at(100), at(25)), "{name}: past the budget");
+            assert!(!has_room_for_read(budget, at(100), at(90), at(50)), "{name}: never past the budget");
             // Read textures made count (they are not lowered): the line closes.
             let mut usage = at(80);
             let mut own = at(70);
@@ -306,7 +310,7 @@ mod tests {
                 own += at(1);
                 assert!(usage < at(200), "{name}: the line never closed");
             }
-            assert!(usage - lowered >= at(READ_PCT), "{name}");
+            assert!(usage - lowered >= at(READ_PCT) || usage >= budget, "{name}");
             // Lowered bytes moved out (not in the queried usage) do not open
             // it: what is resident is counted from the host's own textures.
             assert!(!has_room_for_read(budget, at(60), at(100), at(10)), "{name}: moved out");

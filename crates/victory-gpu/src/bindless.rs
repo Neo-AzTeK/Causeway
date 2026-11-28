@@ -129,12 +129,20 @@ impl Viewed {
         }
     }
 
-    /// The title slots holding a title texture with a host texture, and
-    /// that texture (`descriptor::host`'s memory probe).
+    /// The title slots holding a title texture with a host texture, that
+    /// texture, and what `probe` says of it, asked under the lock the title
+    /// releasing a texture waits for ([`forget`]): it is alive then
+    /// (`descriptor::host`'s memory probe).
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn texture_slots(&self) -> Vec<(u32, usize)> {
+    pub(crate) fn texture_slots<T: Copy>(&self, probe: impl Fn(usize) -> T) -> Vec<(u32, usize, T)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.slots.iter().filter_map(|(&i, s)| if let Seen::Texture(r) = s { Some((i, *r)) } else { None }).collect()
+        let mut asked = std::collections::HashMap::new();
+        inner
+            .slots
+            .iter()
+            .filter_map(|(&i, s)| if let Seen::Texture(r) = s { Some((i, *r)) } else { None })
+            .map(|(i, r)| (i, r, *asked.entry(r).or_insert_with(|| probe(r))))
+            .collect()
     }
 
     /// The title slots viewing a copy the runtime let go before remapping

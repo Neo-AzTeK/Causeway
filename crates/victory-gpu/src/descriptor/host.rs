@@ -1399,7 +1399,7 @@ impl HostHeap {
     /// a texture counts once, in the first of those its slots reach.
     #[cfg(feature = "diagnostics")]
     fn log_held(&self, frame: u64) {
-        let slots = self.viewed.texture_slots();
+        let slots = self.viewed.texture_slots(|r| crate::resource::host_bytes(r as crate::object::This));
         if slots.is_empty() {
             return;
         }
@@ -1408,7 +1408,9 @@ impl HostHeap {
         // Of the textures no one read: one of whose slots give-back may take.
         let mut placed = std::collections::HashSet::new();
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        for (index, r) in slots {
+        let mut sizes = std::collections::HashMap::new();
+        for (index, r, size) in slots {
+            sizes.insert(r, size);
             let i = index as usize;
             if made.textures_made.contains_key(&index) {
                 placed.insert(r);
@@ -1424,7 +1426,7 @@ impl HostHeap {
         // Of "neither": (textures_made, list-used at the normal priority).
         let (mut by_placed, mut by_list) = ((0u64, 0u64), (0u64, 0u64));
         for (&r, &c) in &class {
-            if let Some((bytes, listed)) = crate::resource::host_bytes(r as crate::object::This) {
+            if let Some(&Some((bytes, listed))) = sizes.get(&r) {
                 n[c as usize] += 1;
                 mb[c as usize] += bytes;
                 if c == 2 && placed.contains(&r) {
@@ -1586,6 +1588,22 @@ impl HostHeap {
         let quiet = crate::host::quiet_points();
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((quiet, slot));
         self.viewed.set(index, None, false);
+    }
+
+    /// A draw reads title slots `[first, first + n)` through a table in the
+    /// heap (`crate::draw`): stamped as a table's ([`Made::tabled`]), so
+    /// that give-back leaves them, the entries its shader does not name too
+    /// (descriptor arrays), which read marks do not see.
+    pub(crate) fn read_through_table(&self, first: u32, n: u32) {
+        let to = first.saturating_add(n).min(self.title_count);
+        if first >= to {
+            return;
+        }
+        let stamp = (crate::frame::current() as u32).wrapping_add(1).max(1);
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        for index in first..to {
+            made.tabled[index as usize] = stamp;
+        }
     }
 
     /// Draws read title slots `[first, first + n)` through a table: those
@@ -2715,10 +2733,6 @@ mod tests {
         super::super::record(handle, View::Placed(false, resource, desc));
     }
 
-    /// A slot made with a placed texture's view that shaders did not read
-    /// for `UNREAD_FRAMES` is given back: null, waiting in the queue again,
-    /// no longer viewed; one a shader read lately stays, and so does one a
-    /// table ever read (a list may run again).
     /// Give-back takes slots holding any host texture: a placed texture's
     /// view (shader or unordered) and a shader view of a title resource with
     /// one; never a placed buffer's, nor a view of a resource without one.
@@ -2732,8 +2746,23 @@ mod tests {
         assert!(holds_texture(&View::Placed(true, texture, [0; 16])));
         assert!(!holds_texture(&View::Placed(false, buffer, [0; 16])));
         assert!(!holds_texture(&View::Shader(0, None)), "no resource");
+        if host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        use crate::resource::tests::{committed, texture as desc};
+        let made = committed(&desc(64, 64, 28, 1), 0);
+        assert!(holds_texture(&View::Shader(made as usize, None)), "a title texture with a host one");
+        let buffer = committed(&crate::resource::tests::buffer(4096), 0);
+        assert!(!holds_texture(&View::Shader(buffer as usize, None)), "a buffer has none");
+        assert_eq!(crate::object::release(made), 0);
+        assert_eq!(crate::object::release(buffer), 0);
     }
 
+    /// A slot made with a placed texture's view that shaders did not read
+    /// for `UNREAD_FRAMES` is given back: null, waiting in the queue again,
+    /// no longer viewed; one a shader read lately stays, and so does one a
+    /// table ever read (a list may run again).
     #[test]
     fn unread_placed_slots_are_given_back_unless_a_table_read_them() {
         let Some(heap) = HostHeap::new(false, 4) else {

@@ -823,8 +823,8 @@ mod residency {
     /// against the line for textures shaders read (`crate::vram`).
     pub(super) const LOWERED: u8 = 1;
     /// Resident at the lowest priority: it has a view (or a use outside
-    /// lists) but no list used it, so the memory manager moves it out of
-    /// video memory first.
+    /// lists) and no list used it since it was made or lowered, so the
+    /// memory manager moves it out of video memory first.
     pub(super) const LOW: u8 = 2;
     /// Resident at the normal priority: a list used it.
     pub(super) const NORMAL: u8 = 3;
@@ -1215,7 +1215,8 @@ fn lower(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     bytes
 }
 
-/// Bytes of live host textures resident at the lowest priority ([`LOW`]):
+/// Bytes of live host textures resident at the lowest priority ([`LOW`],
+/// [`LOWERED`]):
 /// given back to the memory manager, so not counted against the budget
 /// when the adapter's usage cannot be queried (`crate::vram::counted`).
 #[cfg(windows)]
@@ -2895,10 +2896,8 @@ pub(crate) mod tests {
         assert_eq!(t, u64::MAX, "no second subresource");
     }
 
-    /// Textures of formats the host cannot render to or write (B5G5R5A1
-    /// with unordered access, B4G4R4A4 as a target: NVIDIA) still get a host
-    /// copy, and clearing one the host cannot render to leaves the device
-    /// alive.
+    /// Bytes at the lowest priority, and of them those lowering took down,
+    /// follow every change of level and come back to where they began.
     #[cfg(windows)]
     #[test]
     fn lowered_bytes_are_those_lowering_took_down_until_anything_asks() {
@@ -2918,6 +2917,10 @@ pub(crate) mod tests {
         assert_eq!(sum, (0, 0));
     }
 
+    /// Textures of formats the host cannot render to or write (B5G5R5A1
+    /// with unordered access, B4G4R4A4 as a target: NVIDIA) still get a host
+    /// copy, and clearing one the host cannot render to leaves the device
+    /// alive.
     #[cfg(windows)]
     #[test]
     fn raised_textures_are_made_resident_once_at_their_last_level() {

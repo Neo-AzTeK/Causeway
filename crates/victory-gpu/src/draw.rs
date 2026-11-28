@@ -1452,6 +1452,25 @@ impl State {
                 self.table_entry(list, u, compute);
             }
         }
+        // A table read in the heap: its range up to the last entry named,
+        // the entries between too (a shader may index a descriptor array),
+        // counts as a table's, so that give-back leaves those slots
+        // (`descriptor::host`; read marks see only reads by index).
+        let mut in_heap: Vec<u8> = used.iter().filter(tables).map(|u| u.slot).filter(|s| !fresh.contains(s)).collect();
+        in_heap.sort_unstable();
+        in_heap.dedup();
+        for slot in in_heap {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let n = used.iter().filter(tables).filter(|u| u.slot == slot).map(|u| u.table_offset_dwords / 8 + 1).max().unwrap_or(1);
+            let Some(heap) = self.heap_of(table) else {
+                continue;
+            };
+            if let (Some(host), Some(base)) = (heap.host(), heap.index(table)) {
+                host.read_through_table(base, n);
+            }
+        }
         let mut made = Vec::new();
         for slot in fresh {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
