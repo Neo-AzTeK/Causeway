@@ -11,16 +11,47 @@ Goal: **one correct frame** (`docs/agent-workflow.md`).
 
 Each item names its problem in the ranked table below.
 
-- [ ] Keep write guards (`watch.rs` `protect`) off mapped views that are
-      not the title's memory (`host-bugcheck`). Both dumps have one stack:
-      the video memory manager evicting a system-memory allocation locks its
-      pages in our process for write, the lock fails, and Windows stops.
-      `protect` makes any committed non-private view in a loose copy's 4 MiB
-      window read-only, and the D3D12 runtime's mapped allocations are such
-      views; our fault handler hides the user-mode writes, the kernel's lock
-      is not caught. Not proven: first log any guard on a view the runtime
-      did not report; low memory could also fail the lock
+- [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
+      stops came right after a GPU reset or stall, in the video memory
+      manager's eviction (a failed page lock). Resets stopped: none in 56
+      runs since 2026-11-27 17:50 (TdrDelay 10 s was set at 17:13), against
+      a device removal in 60 of ~183 runs before. Guards over views the
+      runtime did not report: none in the run that stopped (weak lead). The
+      branch's cap on host copies is not merged (no way to show it helps
+      without resets). On the next 0x10E or device removal: copy the dump
+      and find which allocation the lock lacked before any fix
 
+- [ ] The title's code reads a pointer of all ones from a loaded resource
+      and the run stops, in most world runs on `main` since lazy disk loads
+      (`title-read-minus-one`). The resource's page holds another load's
+      bytes. Two holes are fixed on the problem's branch, each with a test:
+      a lazy page was opened before its bytes were written, and a half-full
+      DirectStorage queue started a read whose page list the title had not
+      written yet (old page numbers: another load's memory written). A third
+      is fixed too: heap slots made over memory the GPU uses in place kept
+      the section's old pages after the title remapped it (made again only
+      when rewritten), so shaders wrote memory mapped elsewhere since. With
+      in-place sections off, two runs were clean, and lazy loads off still
+      crashed once. With all three fixes: one clean run, one crash of
+      another kind (a stack array indexed by a half float, the title's
+      read past its stack, as in `image-uncommitted-write`), two runs lost
+      to the machine running out of memory (next item). After a restart on
+      2026-11-28: 3 of 3 default runs of 300 s clean (trmo-h7-5,
+      trmo-leakfix-1, trmo-leakfix-2); merged into main. Open: lists
+      recorded before a remap still use the old pages (16 per run in the
+      log, none crashed); the reviewer has not seen the last diff
+- [ ] Every run with in-place sections left about the size of the title's
+      sections (7.5 GB) charged to system commit after the process exited,
+      held by no process until a restart (`inplace-commit-leak`): over a
+      session the machine ran out of commit and runs failed to allocate.
+      Cause shown by the probe `inplace::tests::section_commit_after_exit`
+      (no title): a 1 GiB section opened by handle
+      (`OpenExistingHeapFromFileMapping`) leaves 1 GiB after exit, heap
+      released or not; a view of it opened by address leaves nothing, and
+      both take the same physical memory. Fixed on the problem's branch:
+      section heaps are opened by address over a view of our own; the probe's
+      runtime path now leaves nothing, and two title runs on the fix left
+      system commit flat (trmo-leakfix-1/2); merged into main
 - [ ] The title's code wrote to memory reserved but never committed and the
       run stopped (0xc0000005 in the title's image, one quiet run of `main`
       before the `descriptor-slots` merge; `image-uncommitted-write`). Not a
@@ -71,12 +102,27 @@ Each item names its problem in the ranked table below.
 - [ ] Refusals with no fix found yet (`untranslated-shaders`): structured
       buffer of unknown stride; a descriptor read as data (may need the
       descriptor heap's contents; that work is ours too)
-- [ ] Look for fixes in forks not yet checked: `avatarmanz/VIctory-7900XTX`,
-      `DexNom/VIctory`
+- [x] Look for fixes in forks not yet checked: `avatarmanz/VIctory-7900XTX`,
+      `DexNom/VIctory`: done 2026-11-27, best leads are x7900 wave32 shader
+      commits and DexNom `76749ce` (lane mask); list in the fork-scan notes
+      (developer's notes folder, `fork-scan.md`); x7900's `431cab5` is being
+      ported (`wave64-refusals`)
 - [ ] Reach one fixed test scene that every run can repeat (`scene-blocker`)
 - [ ] When shader changes stop: make pipelines ahead of time again, with the
       same build that plays (`compile-backlog`)
-- [ ] Frame replay tool, if the owner chooses it
+- [ ] Frame replay matches the run (branch `frame-record`, not merged;
+      `docs/frame-replay.md`). Now on the replay: descriptors translated,
+      compute-written textures and base colour on people come through,
+      GPU-written counters start as in the run, the run's host copies of
+      title memory are made. Still wrong: no world geometry (emulated mesh
+      draws) reaches depth. Two replay lists read ~43,000 pages of tiled
+      memory (where the title maps page-pool pages) that no host copy of the
+      run covered, so they read zeros and withhold all their writes: the
+      replay computes addresses the run never read. Next: find the first
+      dispatch whose reads leave the run's copies, and which input differs
+- [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
+      likely when a snapshot stalls the submitting thread for seconds
+      (9 recordings, no other run); being fixed on its own branch
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,
@@ -158,8 +204,10 @@ measure what the picture loses.
 | 13 | `gpu-tests-hang` | `victory-gpu` tests can hang or read zeros on a real GPU, which weakens every proof | may be mostly fixed (guess) |
 | 14 | `device-methods-missing` | the title calls device methods that are not implemented; what it loses is unknown (rank not confirmed by the owner) | seen in run reports, effect unknown |
 | 15 | `gpu-timing-stamps` | with `VICTORY_GPU_TIMING`, a list of more than 4,095 noted commands charges the rest of the list to its last timed command, so slow-command lines mislead on long lists (rank not confirmed by the owner) | seen once: a dropped dispatch charged 4.9 s of a 5 s list |
-| 16 | `host-bugcheck` | Windows itself stops (bug check 0x10E, VIDEO_MEMORY_MANAGEMENT_INTERNAL, first parameter 0x37: the video memory manager's own check) during GPU runs, ending every session on the machine; seen during a game run and during a frame replay (rank not confirmed by the owner) | seen twice on 2026-11-27 on the GTX 1070; both dumps: `dxgmms2!VIDMM_GLOBAL::EnsureLockedPages` after a failed lock of our process's pages, during an eviction from a system-memory segment; which pages, not known |
+| 16 | `host-bugcheck` | Windows itself stops (bug check 0x10E, VIDEO_MEMORY_MANAGEMENT_INTERNAL, first parameter 0x37: the video memory manager's own check) during GPU runs, ending every session on the machine; seen during a game run and during a frame replay (rank not confirmed by the owner) | seen three times on 2026-11-27 on the GTX 1070, each right after a GPU reset or stall; dumps: `dxgmms2!VIDMM_GLOBAL::EnsureLockedPages` after a failed lock of our process's pages, during an eviction from a system-memory segment; which pages, not known; no reset and no stop in 56 runs since 2026-11-27 17:50 (on watch) |
 | 17 | `image-uncommitted-write` | the title's code wrote to an address reserved but never committed and the run stopped with an access violation (rank not confirmed by the owner) | seen once on 2026-11-27, in a quiet run of `main`; a wild index in the title's interpreter, its source unknown; crash report extended to catch it |
+| 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | three holes fixed on the problem's branch (lazy fill order, stale page lists, slots over in-place memory after a remap); after a restart, 3 of 3 default 300 s runs clean on the fixes (2026-11-28), merged into main; reviewer and `confirm` on main still to do |
+| 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
 
 ## Finding what keeps the 3D scene from showing
 

@@ -32,6 +32,10 @@ pub trait Source: Send + Sync {
     fn key(&self) -> Option<Vec<u8>> {
         None
     }
+    /// Where the bytes come from, for diagnostics (a file and offset).
+    fn describe(&self) -> String {
+        String::new()
+    }
 }
 
 /// One load: its source, named by a number for the decode cache.
@@ -56,6 +60,11 @@ impl Load {
     /// What names its bytes across runs ([`Source::key`]).
     pub fn key(&self) -> Option<Vec<u8>> {
         self.key.get_or_init(|| self.source.key()).clone()
+    }
+
+    /// Its number and where its bytes come from, for diagnostics.
+    pub fn name(&self) -> String {
+        format!("{} {}", self.id, self.source.describe())
     }
 
     /// Decoded bytes `[at, at + out.len())`.
@@ -246,6 +255,16 @@ impl Page {
 
     pub(crate) fn pieces(&self) -> &[Piece] {
         &self.0
+    }
+
+    /// A load the page holds bytes of, and its offset there, for trails
+    /// (diagnostics; a trail names one load).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn a_load(&self) -> Option<(&Arc<Load>, usize)> {
+        self.0.iter().find_map(|p| match &p.bytes {
+            Bytes::Load(load, at) => Some((load, *at)),
+            Bytes::Memory => None,
+        })
     }
 }
 
