@@ -55,17 +55,18 @@ Each item names its problem in the ranked table below.
       second loss is in lighting or composition. Measured in one frame of
       one shot; not pinned to one pass, no causal test yet
 - [ ] Texture slots shaders pick by index stay empty because memory runs
-      out (`placed-texture-slots`): probes show the waiting slots need about
-      as much video memory again as the textures already resident, which
-      are all mapped (holding only mapped levels would not free room) and
-      kept resident only because the heap views them. Read bits are built:
-      shaders mark each host slot they read by index (`view_reads`, bits
-      after the write bits in the marks bitmap), and the texture queue makes
-      read slots first, up to the critical memory level; the full shader
-      scan lost no program. Next: a world run's "read marks since the last
-      queue line" figures (how many read slots wait null, how many get made)
-      and its frames against the last run; if read slots then fit, stop
-      keeping unread heap-viewed textures resident (null their slots first)
+      out (`placed-texture-slots`). On the problem's branch (not merged):
+      textures shaders read are made first (read marks, on by default) and
+      made resident before their slots are written (writing a slot of a
+      non-resident texture into the heap the GPU runs from hung it); slots
+      holding any host texture that shaders and tables stopped reading are
+      given back (~2.8 GB of unread heap-held textures before); the read line
+      discounts only textures lowering took down, and stays under the
+      budget. GTX 1070, 300 s, steady world lines (owner: "Steady lines
+      only"): null reads ~40% before, 4.3-11.6% after (sums over the lines;
+      memory-bound: what shaders and tables read fills 90% of the budget the
+      OS gives, 7.3-7.6 GB), no regression against the branch before. Not
+      met yet: at most 5%
 - [ ] Owner decides how the original project's later updates come in: one
       commit at a time, or squashed; cleaned either way
 - [ ] Game run that includes the newest shader fix (lane mask joined with data)
@@ -232,7 +233,7 @@ measure what the picture loses.
 | rank | id | effect | how sure |
 |------|----|--------|----------|
 | 1 | `scene-blocker` | which loss keeps the 3D scene from showing is unknown; the answer ranks the rest | unknown |
-| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); real textures not tried |
+| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); on the problem's branch, read slots are made first and resident before written, unread heap-held textures given back: steady null reads ~40% to 4-12% (memory-bound on 8 GB) |
 | 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | census 42 -> 0 programs (first-lane reads of console-wave-alike values; groups of several console waves run memory accesses where a wave is off; slots borrowed from a full LDS); world run: 25 refused pipelines -> 0, no dispatch dropped as refused (was 24 per frame), most of them the tiled shadow renderer; picture effect not seen (3D scene not shown yet) |
 | 4 | `descriptor-slots` | draws and dispatches dropped for lack of descriptor slots; a large share of drops | fixed in `main`, confirmed on the GTX 1070 (capped heap); an uncapped host (AMD) not run; picture effect a guess |
 | 5 | `mesh-pipeline-invalid` | a mesh pipeline the host rejects loses many indirect draws in some runs, almost none in others | cause unknown |

@@ -182,15 +182,70 @@ impl Shader {
         }
         match victory_shader::gfx10::decode(&program.code) {
             Ok(list) => {
-                for i in &list {
-                    let _ = writeln!(text, "{:5x}: {}", i.offset, i.text(program.wave64));
+                let lines: Vec<(usize, String)> = list.iter().map(|i| (i.offset, i.text(program.wave64))).collect();
+                for (offset, line) in &lines {
+                    let _ = writeln!(text, "{offset:5x}: {line}");
                 }
+                text.push_str(&loops(&lines));
             }
             Err(e) => {
                 let _ = writeln!(text, "undecodable: {e}");
             }
         }
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.txt", self.hash)), text);
+    }
+}
+
+/// The loops of a decoded program (`offset`, text), for its dump: each
+/// backward branch, the instructions from its target to it, and the image
+/// and scalar loads among them, so that a loop whose exit hangs on what it
+/// loads stands out (docs/debugging.md, "Reading a GPU hang").
+#[cfg(all(windows, feature = "diagnostics"))]
+fn loops(lines: &[(usize, String)]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("loops:
+");
+    for (at, line) in lines {
+        let Some(target) = line
+            .split_whitespace()
+            .skip_while(|w| !w.starts_with("s_branch") && !w.starts_with("s_cbranch"))
+            .find_map(|w| w.strip_prefix("label_"))
+            .and_then(|l| usize::from_str_radix(l, 16).ok())
+        else {
+            continue;
+        };
+        if target > *at {
+            continue;
+        }
+        let body: Vec<&String> = lines.iter().filter(|(o, _)| (target..=*at).contains(o)).map(|(_, l)| l).collect();
+        let images = body.iter().filter(|l| l.starts_with("image_")).count();
+        let loads = body.iter().filter(|l| l.starts_with("s_load") || l.starts_with("s_buffer_load") || l.starts_with("buffer_load")).count();
+        let branch = line.split_whitespace().next().unwrap_or("");
+        let _ = writeln!(text, "  {target:x}..{at:x}: {} instructions, {images} image, {loads} loads, {branch}", body.len());
+    }
+    text
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod loop_tests {
+    /// Backward branches are loops, with their image and scalar loads;
+    /// forward ones are not.
+    #[test]
+    fn a_dump_lists_its_loops() {
+        let lines: Vec<(usize, String)> = [
+            (0x10, "s_mov_b32 s0, 0"),
+            (0x14, "s_buffer_load_dword s1, s[4:7], s0"),
+            (0x1c, "image_sample_lz v[4:7], v[8:9], s[8:15], s[44:47] dmask:0xf dim:SQ_RSRC_IMG_2D"),
+            (0x24, "s_cbranch_scc1 label_0030"),
+            (0x28, "s_cbranch_scc0 label_0014"),
+            (0x30, "s_endpgm"),
+        ]
+        .into_iter()
+        .map(|(o, l)| (o, l.to_string()))
+        .collect();
+        assert_eq!(super::loops(&lines), "loops:
+  14..28: 4 instructions, 1 image, 1 loads, s_cbranch_scc0
+");
     }
 }
 

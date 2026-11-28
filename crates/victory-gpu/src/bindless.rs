@@ -129,6 +129,22 @@ impl Viewed {
         }
     }
 
+    /// The title slots holding a title texture with a host texture, that
+    /// texture, and what `probe` says of it, asked under the lock the title
+    /// releasing a texture waits for ([`forget`]): it is alive then
+    /// (`descriptor::host`'s memory probe).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots<T: Copy>(&self, probe: impl Fn(usize) -> T) -> Vec<(u32, usize, T)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut asked = std::collections::HashMap::new();
+        inner
+            .slots
+            .iter()
+            .filter_map(|(&i, s)| if let Seen::Texture(r) = s { Some((i, *r)) } else { None })
+            .map(|(i, r)| (i, r, *asked.entry(r).or_insert_with(|| probe(r))))
+            .collect()
+    }
+
     /// The title slots viewing a copy the runtime let go before remapping
     /// its memory (`crate::shadow::let_go`).
     pub(crate) fn let_go_slots(&self) -> Vec<u32> {
@@ -656,6 +672,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::descriptor::create_uav(null, dst, null, &uav, slot(1));
         texture(slot(2));
         let heap_host = title_heap.host().expect("a host view heap");
+        // Made the first round, before any mark could name it.
+        heap_host.without_read_marks();
         let (root, pso) = compile();
         let list = host.new_list().unwrap();
         let (dst_bytes, _) = crate::resource::buffer_bytes(dst).unwrap();
