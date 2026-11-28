@@ -4,20 +4,23 @@
 //! the OS gives a process part of it (`IDXGIAdapter3::QueryVideoMemoryInfo`,
 //! local segment: on an integrated GPU that is the shared memory it may use).
 //! [`decide`] is a pure function of (budget, usage): past [`START_PCT`] of the
-//! budget, host textures no list reached for a while are lowered to the
-//! lowest residency priority (over the budget, the memory manager moves
-//! them out first; they stay resident, as heap-indexing shaders may reach
-//! them), longer-idle first, until usage is back to [`TARGET_PCT`] (see
-//! [`counted`]); the closer to the budget, the
-//! shorter the idle time that qualifies. No size is fixed: every figure is a
-//! share of the budget. [`resolve`] picks the (budget, usage) pair: the
-//! query's, or when it fails the `MemoryPlan` budget (`caps::memory_plan`: the
-//! probe's figure, else dedicated or half the shared memory by UMA, else a
-//! fixed guess) against the bytes the host made resident. This module asks the
-//! adapter for no capability: only the live usage, which `Caps` leaves out.
+//! budget, host textures no list reached for a while give memory back,
+//! longer-idle first, until usage is back to [`TARGET_PCT`] (see
+//! [`counted`]); the closer to the budget, the shorter the idle time that
+//! qualifies. Those nothing else holds (no heap slot views them, no list
+//! touched them for [`EVICT_IDLE_MS`]) are evicted: their video memory is
+//! freed now. The rest are lowered to the lowest residency priority (over
+//! the budget, the memory manager moves them out first; they stay
+//! resident, as heap-indexing shaders may reach them) ([`split`]).
+//! No size is fixed: every figure is a share of the budget. [`resolve`]
+//! picks the (budget, usage) pair: the query's, or when it fails the
+//! `MemoryPlan` budget (`caps::memory_plan`: the probe's figure, else
+//! dedicated or half the shared memory by UMA, else a fixed guess) against
+//! the bytes the host made resident. This module asks the adapter for no
+//! capability: only the live usage, which `Caps` leaves out.
 //!
-//! Lowering runs under the submission lock, before the lists run
-//! (`resource::make_resident`). A lowered texture is raised again the next
+//! Evicting and lowering run under the submission lock, before the lists run
+//! (`resource::make_resident`). Either texture is raised again the next
 //! time anything hands it to the GPU (`resource::residency`).
 
 use crate::caps::MemoryPlan;
@@ -105,13 +108,18 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
 /// `decision.idle_ms`, longest idle first, until `decision.free` bytes are
 /// freed (the one that crosses the line included). Keys, in that order.
 pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) -> Vec<K> {
+    picked(decision, candidates).0
+}
+
+/// [`pick`], and the bytes the picked textures take.
+fn picked<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) -> (Vec<K>, u64) {
+    let mut freed = 0u64;
+    let mut out = Vec::new();
     if decision.free == 0 {
-        return Vec::new();
+        return (out, freed);
     }
     let mut idle: Vec<_> = candidates.iter().filter(|c| c.1 >= decision.idle_ms).collect();
     idle.sort_by_key(|c| std::cmp::Reverse(c.1));
-    let mut freed = 0u64;
-    let mut out = Vec::new();
     for c in idle {
         if freed >= decision.free {
             break;
@@ -119,7 +127,40 @@ pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) ->
         freed = freed.saturating_add(c.2);
         out.push(c.0);
     }
-    out
+    (out, freed)
+}
+
+/// Idle time from which a texture nothing else holds may be evicted, at any
+/// usage: making it resident again costs a copy back into video memory, so
+/// one in use every few frames must not go and come back each frame.
+pub(crate) const EVICT_IDLE_MS: u64 = IDLE_MS;
+
+/// Whether idle textures nothing else holds are evicted (`VICTORY_EVICT=0`:
+/// lowered in priority only, as before eviction was built).
+pub(crate) fn evicting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_EVICT").is_none_or(|v| v != "0");
+        if !on {
+            tracing::warn!("VICTORY_EVICT=0: idle host textures are only lowered in priority");
+        }
+        on
+    })
+}
+
+/// What to free under `decision`: `(evicted, lowered)` keys. Textures of
+/// `evictable` (idle for [`EVICT_IDLE_MS`] at least, longest first) go first,
+/// as they free video memory now; what they leave of `decision.free` is
+/// lowered from `lowerable` ([`pick`]). Both as `(key, idle_ms, bytes)`.
+pub(crate) fn split<K: Copy>(
+    decision: Decision,
+    evictable: &[(K, u64, u64)],
+    lowerable: &[(K, u64, u64)],
+) -> (Vec<K>, Vec<K>) {
+    let first = Decision { idle_ms: decision.idle_ms.max(EVICT_IDLE_MS), ..decision };
+    let (evicted, freed) = picked(first, evictable);
+    let rest = Decision { free: decision.free.saturating_sub(freed), ..decision };
+    (evicted, pick(rest, lowerable))
 }
 
 #[cfg(windows)]
@@ -177,10 +218,11 @@ mod host {
     }
 
     /// At most every [`SAMPLE_MS`]: samples budget and usage, logs them at
-    /// most every [`LOG_MS`], and returns what to lower given `own` bytes
+    /// most every [`LOG_MS`], and returns what to free given `own` bytes
     /// of host textures resident, `lowest` of them at the lowest priority
-    /// already ([`counted`]). `None` between samples.
-    pub(crate) fn tick(own: u64, lowest: u64) -> Option<Decision> {
+    /// already ([`counted`]), and `evicted` bytes of host textures evicted
+    /// now (not in `own`). `None` between samples.
+    pub(crate) fn tick(own: u64, lowest: u64, evicted: u64) -> Option<Decision> {
         let monitor = MONITOR.get()?;
         let now = Instant::now();
         let mut state = monitor.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,12 +245,13 @@ mod host {
                     .map_or(0, |()| info.CurrentUsage)
             });
             tracing::info!(
-                "video memory: {:.0} MB used of a {:.0} MB budget ({}), host textures resident {:.0} MB ({:.0} MB at the lowest priority), lowering {:.0} MB; system memory the GPU uses {:.0} MB",
+                "video memory: {:.0} MB used of a {:.0} MB budget ({}), host textures resident {:.0} MB ({:.0} MB at the lowest priority, {:.0} MB evicted), freeing {:.0} MB; system memory the GPU uses {:.0} MB",
                 usage as f64 / 1e6,
                 budget as f64 / 1e6,
                 if asked.is_some() { "DXGI" } else { "query failed: caps plan" },
                 own as f64 / 1e6,
                 lowest as f64 / 1e6,
+                evicted as f64 / 1e6,
                 decision.free as f64 / 1e6,
                 system as f64 / 1e6,
             );
@@ -340,5 +383,24 @@ mod tests {
         assert!(pick(Decision { free: 0, idle_ms: 0 }, &c).is_empty());
         // Not enough idle ones: all of them go, no more.
         assert_eq!(pick(Decision { free: 10_000, idle_ms: 400 }, &c), [3, 1]);
+    }
+
+    #[test]
+    fn evictable_textures_go_first_and_only_once_idle_long_enough() {
+        // (key, idle ms, bytes).
+        let evictable = [(1, 5000, 100), (2, 300, 100), (3, 2500, 100)];
+        let lowerable = [(7, 900, 100), (8, 400, 100)];
+        // Near the budget (250 ms qualifies): eviction still waits for its
+        // own idle time, and what it frees is not lowered again.
+        let high = Decision { free: 250, idle_ms: IDLE_HIGH_MS };
+        assert_eq!(split(high, &evictable, &lowerable), (vec![1, 3], vec![7]));
+        // Eviction frees it all: nothing is lowered.
+        let little = Decision { free: 150, idle_ms: IDLE_HIGH_MS };
+        assert_eq!(split(little, &evictable, &lowerable), (vec![1, 3], vec![]));
+        // Nothing to free: nothing goes.
+        assert_eq!(split(Decision { free: 0, idle_ms: 0 }, &evictable, &lowerable), (vec![], vec![]));
+        // Nothing idle long enough to evict: lowering alone.
+        let fresh = [(4, EVICT_IDLE_MS - 1, 100)];
+        assert_eq!(split(high, &fresh, &lowerable), (vec![], vec![7, 8]));
     }
 }

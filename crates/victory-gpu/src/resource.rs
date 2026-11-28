@@ -792,6 +792,9 @@ pub(crate) struct HostTexture {
     /// When a list or a view last reached it ([`now_ms`]); shared with its
     /// [`LIVE`] entry.
     last_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Whether it is evicted now ([`evict`]); shared with its [`LIVE`]
+    /// entry.
+    evicted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The title memory and console layout it was made for
     /// (`crate::levels`).
     #[cfg(feature = "diagnostics")]
@@ -808,9 +811,10 @@ pub(crate) struct HostTexture {
 /// residency. Raised textures are made resident before the next submission
 /// runs ([`make_resident`], under the submission lock): a texture raised
 /// while recording a list is resident when the list runs.
-// Lowered to the lowest priority again (never evicted) when video memory
-// nears the adapter's budget and no list reached the texture for a while
-// ([`lower_idle`], policy in `crate::vram`).
+// When video memory nears the adapter's budget, textures no list reached
+// for a while are evicted (back to [`NOT_RESIDENT`]) if no heap slot holds
+// them, else lowered to the lowest priority again ([`lower_idle`], policy
+// in `crate::vram`).
 #[cfg(windows)]
 mod residency {
     /// Not resident: made so, nothing reached it yet.
@@ -932,6 +936,29 @@ struct Live {
     bytes: u64,
     residency: std::sync::Arc<std::sync::atomic::AtomicU8>,
     last_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Whether [`evict`] took it (and no raise since); shared with the
+    /// texture.
+    evicted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The references `resource` has now (its holders, `resource` included).
+#[cfg(windows)]
+pub(crate) fn references(resource: &impl windows::core::Interface) -> u32 {
+    // SAFETY: a live COM object; one reference taken and given back.
+    unsafe {
+        let raw = resource.as_raw();
+        let unknown = &*(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((**unknown).AddRef)(raw);
+        ((**unknown).Release)(raw)
+    }
+}
+
+/// Whether only its host texture and its [`LIVE`] entry hold the resource:
+/// one more holder is a heap slot that views it (or a retired slot, a
+/// raise not applied yet, a copy in hand), so it is not evicted.
+#[cfg(windows)]
+fn alone(l: &Live) -> bool {
+    references(&l.pageable) <= 2
 }
 
 /// Milliseconds since the first call.
@@ -941,20 +968,22 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Lowers resident host textures no list reached for a while to the lowest
-/// residency priority when video memory nears the adapter's budget
-/// (`crate::vram`): once the process goes over its budget, the memory
-/// manager moves them out of video memory first, and back in when the GPU
-/// reaches them. They are not evicted: heap-indexing shaders reach any
-/// view of the heap without a list naming its texture, so no texture with
-/// a view is known to be unreachable, and the GPU reaching an evicted one
-/// hangs it (problem gpu-long-dispatch: a clear writing a texture only
-/// through the heap). Called with the [`RAISED`] lock held, before the next
-/// lists run.
+/// Frees video memory of resident host textures no list reached for a
+/// while, when video memory nears the adapter's budget (`crate::vram`).
+/// Those nothing else holds ([`alone`]: no heap slot views them, so
+/// no heap-indexing shader can reach them without a list naming them, and
+/// a list's use raises them first) are evicted ([`evict`]). The others are
+/// lowered to the lowest residency priority: once the process goes over
+/// its budget, the memory manager moves them out of video memory first,
+/// and back in when the GPU reaches them. Those are not evicted: a
+/// heap-indexing shader reaches any view of the heap without a list naming
+/// its texture, and the GPU reaching an evicted one hangs it (problem
+/// gpu-long-dispatch: a clear writing a texture only through the heap).
+/// Called with the [`RAISED`] lock held, before the next lists run.
 #[cfg(windows)]
 fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let Some(decision) = crate::vram::tick(RESIDENT.load(Relaxed), LOWEST.load(Relaxed)) else {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let Some(decision) = crate::vram::tick(RESIDENT.load(Relaxed), LOWEST.load(Relaxed), EVICTED.load(Relaxed)) else {
         return;
     };
     if decision.free == 0 {
@@ -962,21 +991,110 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     }
     let now = now_ms();
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    // Textures at the lowest priority already are not lowered again.
-    let candidates: Vec<(usize, u64, u64)> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == NORMAL)
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.bytes))
-        .collect();
-    let picked: Vec<&Live> = crate::vram::pick(decision, &candidates).into_iter().map(|i| &live[i]).collect();
-    let lowered = lower(device, &picked);
-    if lowered > 0 {
+    let (mut evictable, mut lowerable) = (Vec::new(), Vec::new());
+    let evicting = crate::vram::evicting();
+    for (i, l) in live.iter().enumerate() {
+        let level = l.residency.load(Acquire);
+        let idle = now.saturating_sub(l.last_used.load(Relaxed));
+        if level == NOT_RESIDENT {
+            continue;
+        }
+        // Held by nothing else, looked at only once idle long enough.
+        if evicting && idle >= crate::vram::EVICT_IDLE_MS && alone(l) {
+            evictable.push((i, idle, l.bytes));
+        } else if level == NORMAL {
+            // Textures at the lowest priority already are not lowered again.
+            lowerable.push((i, idle, l.bytes));
+        }
+    }
+    let (evicted, lowered) = crate::vram::split(decision, &evictable, &lowerable);
+    let evicted: Vec<&Live> = evicted.into_iter().map(|i| &live[i]).collect();
+    let lowered: Vec<&Live> = lowered.into_iter().map(|i| &live[i]).collect();
+    let (gone, low) = (evict(device, &evicted), lower(device, &lowered));
+    if gone + low > 0 {
         // Often (each texture that goes idle again): the budget line names
-        // what is being lowered.
-        tracing::debug!("lowered {} idle host textures ({:.0} MB) to the lowest residency priority", picked.len(), lowered as f64 / 1e6);
+        // what is freed.
+        tracing::debug!(
+            "idle host textures: {} evicted ({:.0} MB), {} lowered to the lowest residency priority ({:.0} MB)",
+            evicted.len(),
+            gone as f64 / 1e6,
+            lowered.len(),
+            low as f64 / 1e6
+        );
     }
 }
+
+/// Evicts `textures` ([`alone`] when picked): their video memory is
+/// freed and their contents kept by the memory manager; the next use of
+/// one (a list, a view: [`HostTexture::raise`]) makes it resident again
+/// before its submission runs. The bytes evicted.
+///
+/// Called with the [`RAISED`] lock held, which a raise that changes a level
+/// takes too: levels change only here meanwhile. A heap slot may still take
+/// a texture (its view made on a title thread) after it was picked: one held
+/// again once evicted is made resident again at once.
+// shortcut: a view made between its raise (which saw it resident) and the
+// holder check after the Evict leaves the slot on an evicted texture until
+// a heap-indexing list's submission raises what its heap views
+// (`crate::bindless::uploads`); a draw reading it only through a table
+// before then would reach it evicted.
+#[cfg(windows)]
+fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: &[&Live]) -> u64 {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    let gone: Vec<(&Live, u8)> = textures
+        .iter()
+        .map(|l| (*l, l.residency.load(Acquire)))
+        .filter(|&(l, before)| before != NOT_RESIDENT && alone(l))
+        .collect();
+    if gone.is_empty() {
+        return 0;
+    }
+    // Not resident from here: a raise takes the slow path, which waits for
+    // the lock and queues a MakeResident after this Evict.
+    for (l, _) in &gone {
+        l.residency.store(NOT_RESIDENT, Release);
+    }
+    let objects: Vec<Option<ID3D12Pageable>> = gone.iter().map(|(l, _)| Some(l.pageable.clone())).collect();
+    // SAFETY: live resources; no submission runs (the caller holds the
+    // submission lock, and the host waits for each), and the lists about
+    // to run raised what they use.
+    if let Err(e) = unsafe { device.Evict(&objects) } {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(error = %e, count = objects.len(), "idle host textures not evicted"));
+        for (l, before) in &gone {
+            l.residency.store(*before, Release);
+        }
+        return 0;
+    }
+    drop(objects);
+    // Held again since (a heap slot): resident again before any list runs.
+    let (back, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|(l, _)| !alone(l));
+    if !back.is_empty() {
+        let objects: Vec<Option<ID3D12Pageable>> = back.iter().map(|(l, _)| Some(l.pageable.clone())).collect();
+        // SAFETY: live resources.
+        match unsafe { device.MakeResident(&objects) } {
+            Ok(()) => back.iter().for_each(|(l, before)| l.residency.store(*before, Release)),
+            // Left not resident: their next raise makes them so.
+            Err(e) => tracing::warn!(error = %e, count = objects.len(), "held host textures not made resident again"),
+        }
+    }
+    let mut bytes = 0;
+    for (l, before) in gone.iter().chain(back.iter().filter(|(l, _)| l.residency.load(Acquire) == NOT_RESIDENT)) {
+        bytes += l.bytes;
+        l.evicted.store(true, Relaxed);
+        if *before == LOW {
+            LOWEST.fetch_sub(l.bytes, Relaxed);
+        }
+    }
+    RESIDENT.fetch_sub(bytes, Relaxed);
+    EVICTED.fetch_add(bytes, Relaxed);
+    bytes
+}
+
+/// Bytes of live host textures evicted now ([`evict`]).
+#[cfg(windows)]
+static EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Sets `textures` to the lowest residency priority, keeping them
 /// resident ([`LOW`]); a later use raises them again
@@ -1045,6 +1163,7 @@ impl HostTexture {
         }
         let residency = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(if resident { NORMAL } else { NOT_RESIDENT }));
         let last_used = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
+        let evicted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             use windows::core::Interface;
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
@@ -1053,6 +1172,7 @@ impl HostTexture {
                 bytes,
                 residency: residency.clone(),
                 last_used: last_used.clone(),
+                evicted: evicted.clone(),
             });
         }
         HostTexture {
@@ -1066,6 +1186,7 @@ impl HostTexture {
             used: false.into(),
             residency,
             last_used,
+            evicted,
             #[cfg(feature = "diagnostics")]
             title: std::sync::OnceLock::new(),
         }
@@ -1121,6 +1242,9 @@ impl HostTexture {
         self.residency.store(level, Release);
         if before == NOT_RESIDENT {
             RESIDENT.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            if self.evicted.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                EVICTED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         match (before, level) {
             (LOW, _) => LOWEST.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed),
@@ -1188,6 +1312,10 @@ impl Drop for HostTexture {
         if level != NOT_RESIDENT {
             RESIDENT.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
+        // Its entry is gone: no eviction changes the flag now.
+        if self.evicted.load(std::sync::atomic::Ordering::Relaxed) {
+            EVICTED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         if level == LOW {
             LOWEST.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1225,14 +1353,7 @@ pub(crate) mod life {
 
     /// The references `texture` has besides the one about to go.
     pub(crate) fn holders(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u32 {
-        use windows::core::Interface;
-        // SAFETY: a live COM object; one reference taken and given back.
-        unsafe {
-            let raw = texture.as_raw();
-            let unknown = &*(raw as *const *const windows::core::IUnknown_Vtbl);
-            ((**unknown).AddRef)(raw);
-            ((**unknown).Release)(raw).saturating_sub(1)
-        }
+        super::references(texture).saturating_sub(1)
     }
 
     /// `left`: the texture's references once the event's own is gone.
@@ -2769,6 +2890,112 @@ pub(crate) mod tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
         crate::list::tests::clear(image);
         assert_eq!(copy.residency(), NORMAL, "raised again by its next use");
+        drop(copy);
+        assert_eq!(resource_release(image), 0);
+    }
+
+    /// An idle texture nothing else holds is evicted, keeps its contents,
+    /// and is made resident again by its next use; one a heap slot holds
+    /// (another reference) is not evicted.
+    #[test]
+    fn idle_textures_nothing_holds_are_evicted_and_come_back_whole() {
+        use super::residency::{NORMAL, NOT_RESIDENT};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let mut desc = texture(64, 64, 28, 1);
+        desc.flags = 1;
+        let mut image = null;
+        let clear = [28, 0, 0, 0, 0];
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, 0x4, clear.as_ptr().cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        let copy = resource(image).host.clone().expect("a host texture");
+        crate::list::tests::clear(image);
+        let submit = |record: &dyn Fn(&crate::host::HostList)| {
+            let list = host.new_list().unwrap();
+            record(&list);
+            list.close();
+            host.execute(&[&list]);
+        };
+        // SAFETY: a plain query of a live texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        // SAFETY: an out structure for one subresource.
+        unsafe { host.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total)) };
+        let (buffer, data) = host.shared_buffer(total).unwrap();
+        let state = D3D12_RESOURCE_STATES(copy.state.load(std::sync::atomic::Ordering::Relaxed) as i32);
+        // One copy between the buffer and the texture, in either direction.
+        let between = |into_texture: bool| {
+            submit(&|list| {
+                let texture = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the copy does not release.
+                    pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let bytes = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(&buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let (to, from, there) = if into_texture {
+                    (&texture, &bytes, D3D12_RESOURCE_STATE_COPY_DEST)
+                } else {
+                    (&bytes, &texture, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                };
+                // SAFETY: an open list; live resources, the texture in `state`.
+                unsafe {
+                    if state != there {
+                        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, state, there)]);
+                    }
+                    list.list.CopyTextureRegion(to, 0, 0, 0, from, None);
+                    if state != there {
+                        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, there, state)]);
+                    }
+                }
+                list.keep(&buffer);
+            });
+        };
+        // SAFETY: the buffer's mapping, `total` bytes; no GPU work on it.
+        unsafe { std::ptr::write_bytes(data, 0x5a, total as usize) };
+        between(true);
+        assert_eq!(copy.residency(), NORMAL);
+        let entry = |f: &dyn Fn(&Live)| {
+            let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let key = copy.texture.as_raw() as usize;
+            f(live.iter().find(|l| l.key == key).expect("a live entry"));
+        };
+        // Held by another (as a heap slot holds what it views): not evicted.
+        let held = copy.texture.clone();
+        entry(&|l| assert_eq!(evict(&host.device, &[l]), 0));
+        assert_eq!(copy.residency(), NORMAL);
+        drop(held);
+        let before = EVICTED.load(std::sync::atomic::Ordering::Relaxed);
+        entry(&|l| assert_eq!(evict(&host.device, &[l]), l.bytes));
+        assert_eq!(copy.residency(), NOT_RESIDENT);
+        assert!(EVICTED.load(std::sync::atomic::Ordering::Relaxed) >= before + copy.bytes);
+        // Its next use (a list's, here stamped by hand) makes it resident
+        // before the copy out runs, with what it held.
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(data, 0, total as usize) };
+        copy.touch();
+        between(false);
+        assert_eq!(copy.residency(), NORMAL);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        let row = footprint.Footprint.RowPitch as usize;
+        // SAFETY: the buffer's mapping; the copy has run.
+        let out = unsafe { std::slice::from_raw_parts(data, total as usize) };
+        for y in 0..64 {
+            assert!(out[y * row..y * row + 64 * 4].iter().all(|&b| b == 0x5a), "row {y} kept");
+        }
         drop(copy);
         assert_eq!(resource_release(image), 0);
     }
