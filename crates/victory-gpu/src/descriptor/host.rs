@@ -180,6 +180,24 @@ const SERVED_PER_FRAME: usize = 256;
 /// frame's share every frame.
 const RETRY_FRAMES: u64 = 30;
 
+/// Longest wait between two texture queue lines (diagnostics), in ms.
+#[cfg(feature = "diagnostics")]
+const QUEUE_LINE_MS: u128 = 5_000;
+
+/// Whether the queue served in `frame` logs its line: every 64th frame, or
+/// [`QUEUE_LINE_MS`] after the last line.
+#[cfg(feature = "diagnostics")]
+fn queue_line_due(frame: u64) -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let due = frame.is_multiple_of(64) || last.is_none_or(|t| now.duration_since(t).as_millis() >= QUEUE_LINE_MS);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
 /// Host view heap slots shaders read since the last served frame (read
 /// marks, [`note_reads`]), sorted.
 static READ: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -1191,10 +1209,11 @@ impl HostHeap {
         for (index, handle, read) in picked {
             #[cfg(not(feature = "diagnostics"))]
             let _ = read;
-            // Read slots come first but share the line of the rest: past it,
-            // eviction runs against textures kept resident by the heap, and
-            // memory thrashes (one world run then timed out on the GPU).
-            if !crate::vram::room() {
+            // Read slots come first, up to their own line: a shader reads
+            // them null until made, and they are few (`crate::vram::has_room_for_read`).
+            // The rest stop at the common line, which leaves lowering alone.
+            let room = if read { crate::vram::room_for_read() } else { crate::vram::room() };
+            if !room {
                 break;
             }
             #[cfg(feature = "diagnostics")]
@@ -1207,11 +1226,13 @@ impl HostHeap {
             served += 1;
         }
         // For the measurement of this queue (how many wait, how many a
-        // frame makes, whether memory stops it): every 64th frame.
+        // frame makes, whether memory stops it): every 64th frame, or
+        // after [`QUEUE_LINE_MS`] without a line (world frames can take
+        // seconds: every 64th alone left whole world runs without one).
         #[cfg(feature = "diagnostics")]
-        if frame.is_multiple_of(64) {
-            let handles: Vec<u64> =
-                self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| w.handle).collect();
+        if queue_line_due(frame) {
+            let handles: Vec<(u64, bool)> =
+                self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| (w.handle, w.read)).collect();
             let waiting = handles.len();
             let given_back = GIVEN_BACK.swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(frame, waiting, served, given_back, room = crate::vram::room(), "texture queue");
@@ -1221,27 +1242,32 @@ impl HostHeap {
                 r[0], r[1], r[2], r[3]
             );
             if crate::levels::sampled() {
-                // What making every waiting slot would add: distinct title
-                // textures without a host texture, and their host bytes.
-                let mut seen = std::collections::BTreeSet::new();
-                let (mut new, mut bytes, mut unknown) = (0u64, 0u64, 0u64);
-                for h in handles {
-                    let Some(View::Placed(false, resource, desc)) = super::view(h) else { continue };
-                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    if !seen.insert((address, resource)) {
-                        continue;
+                // What making the waiting slots would add (all of them, then
+                // those shaders read): distinct title textures without a
+                // host texture, and their host bytes.
+                for read_only in [false, true] {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let (mut slots, mut new, mut bytes, mut unknown) = (0u64, 0u64, 0u64, 0u64);
+                    for &(h, _) in handles.iter().filter(|h| h.1 || !read_only) {
+                        slots += 1;
+                        let Some(View::Placed(false, resource, desc)) = super::view(h) else { continue };
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        if !seen.insert((address, resource)) {
+                            continue;
+                        }
+                        match crate::resource::placed_cost(address, &resource) {
+                            Some(0) => {}
+                            Some(n) => (new, bytes) = (new + 1, bytes + n),
+                            None => unknown += 1,
+                        }
                     }
-                    match crate::resource::placed_cost(address, &resource) {
-                        Some(0) => {}
-                        Some(n) => (new, bytes) = (new + 1, bytes + n),
-                        None => unknown += 1,
-                    }
+                    tracing::info!(
+                        "texture queue (probe{}): {slots} slots, {} distinct textures waiting, {new} without a host texture needing {} MB, {unknown} not sized",
+                        if read_only { ", read slots" } else { "" },
+                        seen.len(),
+                        bytes >> 20,
+                    );
                 }
-                tracing::info!(
-                    "texture queue (probe): {} distinct textures waiting, {new} without a host texture needing {} MB, {unknown} not sized",
-                    seen.len(),
-                    bytes >> 20,
-                );
             }
         }
         served

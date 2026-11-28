@@ -101,6 +101,16 @@ pub(crate) fn has_room(budget: u64, usage: u64) -> bool {
     percent(budget, usage) < START_PCT
 }
 
+/// Whether a texture shaders were seen reading (read marks) may be made:
+/// usage under [`CRITICAL_PCT`]. A shader reads its slot null until then,
+/// and those slots are few (in a world run, ~3,000 read slots needing
+/// ~620 MB waited, against ~33,000 unread ones needing ~4 GB), so they may
+/// go past [`START_PCT`]: lowering then takes idle list textures to the
+/// lowest priority (they stay resident) and keeps no room for the others.
+pub(crate) fn has_room_for_read(budget: u64, usage: u64) -> bool {
+    percent(budget, usage) < CRITICAL_PCT
+}
+
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
 /// `decision.idle_ms`, longest idle first, until `decision.free` bytes are
 /// freed (the one that crosses the line included). Keys, in that order.
@@ -123,7 +133,7 @@ pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) ->
 }
 
 #[cfg(windows)]
-pub(crate) use host::{init, room, tick};
+pub(crate) use host::{init, room, room_for_read, tick};
 
 #[cfg(windows)]
 mod host {
@@ -174,6 +184,16 @@ mod host {
         let asked = monitor.adapter.as_ref().and_then(query);
         let (budget, usage) = resolve(asked, monitor.plan, crate::resource::resident_bytes());
         has_room(budget, usage)
+    }
+
+    /// [`has_room_for_read`] now, from the same figures as [`room`].
+    pub(crate) fn room_for_read() -> bool {
+        let Some(monitor) = MONITOR.get() else {
+            return true;
+        };
+        let asked = monitor.adapter.as_ref().and_then(query);
+        let (budget, usage) = resolve(asked, monitor.plan, crate::resource::resident_bytes());
+        has_room_for_read(budget, usage)
     }
 
     /// At most every [`SAMPLE_MS`]: samples budget and usage, logs them at
@@ -233,6 +253,18 @@ mod tests {
         ("8 GB", 8 * GB * 9 / 10 / 100 * 100),
         ("24 GB", 24 * GB * 9 / 10 / 100 * 100),
     ];
+
+    #[test]
+    fn read_textures_may_be_made_past_the_start_line_until_the_critical_one() {
+        for (name, budget) in MATRIX {
+            let at = |pct: u64| budget / 100 * pct;
+            assert!(!has_room(budget, at(START_PCT)), "{name}");
+            assert!(has_room_for_read(budget, at(START_PCT)), "{name}");
+            assert!(has_room_for_read(budget, at(CRITICAL_PCT - 1)), "{name}");
+            assert!(!has_room_for_read(budget, at(CRITICAL_PCT)), "{name}");
+        }
+        assert!(!has_room_for_read(0, 0), "a zero budget is full");
+    }
 
     #[test]
     fn nothing_is_lowered_below_the_start_line() {
