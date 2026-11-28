@@ -63,6 +63,10 @@ pub(crate) struct Shadow {
     /// video memory instead (diagnostics probe, `crate::vramcopy`).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     home: Option<ID3D12Resource>,
+    /// Whether a refresh has copied into it yet (diagnostics: page faults
+    /// on first touch).
+    #[cfg(feature = "diagnostics")]
+    refreshed: std::sync::atomic::AtomicBool,
 }
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
@@ -288,6 +292,8 @@ impl Shadow {
             pins: false,
             let_go: Default::default(),
             home,
+            #[cfg(feature = "diagnostics")]
+            refreshed: Default::default(),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -314,6 +320,8 @@ impl Shadow {
             pins: o.pins,
             let_go: Default::default(),
             home: None,
+            #[cfg(feature = "diagnostics")]
+            refreshed: Default::default(),
         })
     }
 
@@ -425,7 +433,7 @@ impl Shadow {
         let start = segments.get(first).filter(|_| first < last).map_or(from, |s| s.0.min(from));
         let end = segments[first..last].last().map_or(to, |(at, bytes)| (at + bytes.len()).max(to));
         #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SnapshotUs);
+        let _timed = crate::watch::Timed::new(crate::copystat::C::SnapshotUs);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::SnapshotBytes, (end - start) as u64);
         #[cfg(feature = "diagnostics")]
@@ -482,7 +490,7 @@ impl Shadow {
         {
             let before = &before[from - taken..to - taken];
             #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
+            let _timed = crate::watch::Timed::new(crate::copystat::C::CompareUs);
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission, title memory read only where the GPU wrote.
             const PIECE: usize = 64 << 10;
@@ -695,7 +703,7 @@ impl Shadow {
                 }
                 if e > a.max(at) {
                     #[cfg(feature = "diagnostics")]
-                    let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UpdateBusyUs);
+                    let _timed = crate::watch::Timed::new(crate::copystat::C::UpdateBusyUs);
                     bytes += self.update_busy(a.max(at), e);
                 }
                 at = at.max(e);
@@ -748,7 +756,7 @@ impl Shadow {
     /// memory is not tracked.
     fn update_free(&self, from: usize, to: usize) -> usize {
         #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UpdateFreeUs);
+        let _timed = crate::watch::Timed::new(crate::copystat::C::UpdateFreeUs);
         if let Some(t) = &self.tracked {
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
@@ -786,6 +794,33 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         // Diagnostics: which side of the copy faults, title memory (each
         // 4 KiB page read first) or the host copy (the copy after).
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::working_set_probe() {
+            use crate::copystat::{C, add, pages_out};
+            // Title pages seen in the working set at a refresh: one out of
+            // it later has left it since.
+            static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> = std::sync::LazyLock::new(Default::default);
+            let out = crate::copystat::out_pages(from, to);
+            let lazy = if out.is_empty() { Default::default() } else { crate::watch::lazy_pages(from, to - from) };
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut on_lazy, mut left) = (0, 0);
+            for &page in &out {
+                if lazy.contains(&(page & !(PAGE - 1))) {
+                    on_lazy += 1;
+                } else if seen.contains(&page) {
+                    left += 1;
+                }
+            }
+            add(C::CopyOutTitle, out.len() as u64);
+            add(C::CopyOutLazy, on_lazy);
+            add(C::CopyOutLeft, left);
+            add(C::CopyOutNever, out.len() as u64 - on_lazy - left);
+            let out: std::collections::HashSet<usize> = out.into_iter().collect();
+            seen.extend((from & !0xfff..to).step_by(0x1000).filter(|p| !out.contains(p)));
+            drop(seen);
+            let first = !self.refreshed.swap(true, std::sync::atomic::Ordering::Relaxed);
+            add(if first { C::CopyOutFirst } else { C::CopyOutLater }, pages_out(at as usize, at as usize + (to - from)));
+        }
         #[cfg(feature = "diagnostics")]
         let faults = {
             let before = crate::copystat::page_faults();
@@ -967,7 +1002,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
         return;
     };
     #[cfg(feature = "diagnostics")]
-    let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarkedUs);
+    let _timed = crate::watch::Timed::new(crate::copystat::C::MarkedUs);
     let words = (victory_shader::emit::VIEW_WRITE_BITS / 32) as usize;
     // SAFETY: the mapped bitmap; the GPU is done with it (one submission
     // runs at a time).

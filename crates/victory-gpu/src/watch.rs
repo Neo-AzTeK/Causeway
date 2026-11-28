@@ -656,6 +656,14 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
     true
 }
 
+/// The pages of `[at, at + len)` disk loads left without bytes, by
+/// address (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lazy_pages(at: usize, len: usize) -> std::collections::HashSet<usize> {
+    let g = guards();
+    g.lazy.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, _)| p * PAGE).collect()
+}
+
 /// The GPU writes `[at, at + len)` in place (past the guard): those
 /// pages are no longer their load's bytes (`Guards::filled`).
 pub(crate) fn gpu_writes(at: usize, len: usize) {
@@ -727,7 +735,7 @@ impl Tracked {
         }
         let pages: Vec<usize> = {
             #[cfg(feature = "diagnostics")]
-            let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
+            let waited = Timed::new(crate::copystat::C::GuardWaitUs);
             let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
             drop(waited);
@@ -744,13 +752,13 @@ impl Tracked {
         // Every address showing the same pages is guarded too. A write in
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
-        let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
+        let waited = Timed::new(crate::copystat::C::GuardWaitUs);
         let mut g = guards();
         let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         drop(waited);
         #[cfg(feature = "diagnostics")]
-        let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
+        let asked = Timed::new(crate::copystat::C::AliasUs);
         let others = aliases(&g, &whole);
         guard_aliases(&mut g, &others);
         #[cfg(feature = "diagnostics")]
@@ -947,7 +955,7 @@ fn protect(g: &mut Guards, pages: &[usize]) -> Vec<usize> {
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery,
     };
     #[cfg(feature = "diagnostics")]
-    let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
+    let _timed = Timed::new(crate::copystat::C::ProtectUs);
     let set = |from: usize, to: usize| {
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
@@ -1278,7 +1286,7 @@ fn install() {
         }
         let at = r.ExceptionInformation[1];
         #[cfg(feature = "diagnostics")]
-        let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);
+        let _timed = Timed::new(crate::copystat::C::HandlerUs);
         // Any access to a page a disk load left without bytes fills it; a
         // write then faults again on the guard as any other.
         if lazy_seen && fill_unlocked(at / PAGE) {
@@ -1345,15 +1353,28 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
-/// Adds the time since it was made to a counter when dropped (diagnostics).
+/// Adds the time since it was made to a counter when dropped, and the
+/// page faults meanwhile to that counter's faults (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) struct Timed(pub(crate) std::time::Instant, pub(crate) crate::copystat::C);
+pub(crate) struct Timed(std::time::Instant, crate::copystat::C, u64);
+
+#[cfg(feature = "diagnostics")]
+impl Timed {
+    pub(crate) fn new(c: crate::copystat::C) -> Self {
+        Self::since(std::time::Instant::now(), c)
+    }
+
+    /// Timed from `started`; faults from now.
+    pub(crate) fn since(started: std::time::Instant, c: crate::copystat::C) -> Self {
+        Self(started, c, crate::copystat::page_faults())
+    }
+}
 
 #[cfg(feature = "diagnostics")]
 impl Drop for Timed {
     fn drop(&mut self) {
-        let c = std::mem::replace(&mut self.1, crate::copystat::C::Submissions);
-        crate::copystat::add(c, self.0.elapsed().as_micros() as u64);
+        crate::copystat::add(self.1, self.0.elapsed().as_micros() as u64);
+        crate::copystat::add_faults(self.1, crate::copystat::page_faults().saturating_sub(self.2));
     }
 }
 

@@ -1026,7 +1026,7 @@ impl Host {
         // Descriptors the title copied into its heaps itself, before the
         // heaps' views are brought up to date below.
         #[cfg(feature = "diagnostics")]
-        let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
+        let syncing = crate::watch::Timed::new(crate::copystat::C::SyncHeapsUs);
         crate::descriptor::sync_heaps();
         #[cfg(feature = "diagnostics")]
         drop(syncing);
@@ -1046,7 +1046,7 @@ impl Host {
             })
             .collect();
         #[cfg(feature = "diagnostics")]
-        let uploading = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UploadsUs);
+        let uploading = crate::watch::Timed::new(crate::copystat::C::UploadsUs);
         let uploads = (!heaps.is_empty())
             .then(|| crate::bindless::uploads(&heaps))
             .flatten();
@@ -1095,14 +1095,14 @@ impl Host {
                 lists.push(converted.list.cast().ok());
             }
             #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::PreludeUs);
+            let _timed = crate::watch::Timed::new(crate::copystat::C::PreludeUs);
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
         }
         #[cfg(feature = "diagnostics")]
-        let flushing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::LastFlushUs);
+        let flushing = crate::watch::Timed::new(crate::copystat::C::LastFlushUs);
         batch.flush();
         #[cfg(feature = "diagnostics")]
         drop(flushing);
@@ -1111,7 +1111,7 @@ impl Host {
         // asks for, and a texture stamped before that could run at the
         // lowest priority.
         #[cfg(feature = "diagnostics")]
-        let touching = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::TouchUs);
+        let touching = crate::watch::Timed::new(crate::copystat::C::TouchUs);
         for list in runs {
             list.touch_textures();
         }
@@ -1120,7 +1120,7 @@ impl Host {
         // Last before the lists run: every texture they reach is raised by
         // now (`resource::residency`).
         #[cfg(feature = "diagnostics")]
-        let residing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::ResidentUs);
+        let residing = crate::watch::Timed::new(crate::copystat::C::ResidentUs);
         crate::resource::make_resident(&self.device);
         #[cfg(feature = "diagnostics")]
         drop(residing);
@@ -1145,7 +1145,7 @@ impl Host {
         }
         // Last: the written-pages bitmaps the lists marked, read back.
         #[cfg(feature = "diagnostics")]
-        let marking = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarksUs);
+        let marking = crate::watch::Timed::new(crate::copystat::C::MarksUs);
         let mut marks: Vec<MarkBits> = Vec::new();
         for list in runs {
             for m in &list.deferred().marks {
@@ -2177,7 +2177,7 @@ impl HostList {
         for step in &self.deferred().copies {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(
+            let _timed = crate::watch::Timed::since(
                 started,
                 match step {
                     Step::Refresh(..) => C::StepRefreshUs,
@@ -2330,7 +2330,7 @@ impl Batch {
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
         #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::FlushUs);
+        let _timed = crate::watch::Timed::new(crate::copystat::C::FlushUs);
         self.pending.clear();
         #[cfg(feature = "diagnostics")]
         if !self.refreshes.is_empty() {
@@ -2405,10 +2405,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The kernel writes the destination: it must not be guarded meanwhile.
     let _writing = title_dst.then(|| crate::watch::gpu_writing(dst as usize, len));
     #[cfg(feature = "diagnostics")]
-    let moved = std::time::Instant::now();
+    let moving = crate::watch::Timed::new(crate::copystat::C::MoveUs);
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    drop(moving);
     if whole {
         return;
     }
@@ -2449,7 +2449,11 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// before that page may have been copied). Pages disk loads left without
 /// bytes are read from their loads (`crate::lazy`).
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    read_kernel(src, dst, len) || crate::watch::read_lazy(src as usize, dst, len)
+    read_kernel(src, dst, len) || {
+        #[cfg(feature = "diagnostics")]
+        let _timed = crate::watch::Timed::new(crate::copystat::C::LazyReadUs);
+        crate::watch::read_lazy(src as usize, dst, len)
+    }
 }
 
 /// [`read`] of memory alone.

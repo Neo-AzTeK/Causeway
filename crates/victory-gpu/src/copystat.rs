@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum C {
     Submissions,
     Copies,
@@ -64,6 +65,21 @@ pub(crate) enum C {
     /// host copy). Other threads' faults meanwhile count too.
     CopyFaultsTitle,
     CopyFaultsCopy,
+    /// Of the 4 KiB pages refresh copies touch, those out of the working
+    /// set just before ([`pages_out`]): title memory read, the host copy
+    /// written on its first refresh, and on a later one.
+    CopyOutTitle,
+    /// Of those title pages: disk loads left them without bytes (read from
+    /// the load, no fault); in the working set at an earlier refresh (left
+    /// it since: trimmed or mapped again); never seen in it.
+    CopyOutLazy,
+    CopyOutLeft,
+    CopyOutNever,
+    CopyOutFirst,
+    CopyOutLater,
+    /// Time reading pages disk loads left without bytes from their loads
+    /// (`watch::read_lazy`), inside copies.
+    LazyReadUs,
     /// Pages marked changed because a write landed on another mapping of
     /// them.
     AliasMarks,
@@ -153,6 +169,17 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
+/// Page faults (every thread's) while each timer ran ([`crate::watch::Timed`]),
+/// by timer: which of our steps the faults coincide with.
+static FAULTS_IN: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+static FAULT_NAMES: [std::sync::OnceLock<C>; COUNTERS] = [const { std::sync::OnceLock::new() }; COUNTERS];
+
+pub(crate) fn add_faults(c: C, n: u64) {
+    FAULT_NAMES[c as usize].get_or_init(|| c);
+    FAULTS_IN[c as usize].fetch_add(n, Relaxed);
+}
+
 /// Recording on the title's threads (`list::with_state`): state calls, then
 /// draws and dispatches; each a count, nanoseconds, and of those the
 /// nanoseconds spent waiting for the list's state.
@@ -200,6 +227,13 @@ pub(crate) fn mode() -> u8 {
         Ok("none") => 2,
         _ => 0,
     })
+}
+
+/// `VICTORY_COPY_WORKING_SET=1`: refresh copies ask which of their pages are
+/// out of the working set ([`pages_out`]); it doubles preparing time.
+pub(crate) fn working_set_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COPY_WORKING_SET").is_ok_and(|v| v == "1"))
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
@@ -291,6 +325,38 @@ pub(crate) fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// The 4 KiB pages of `[from, to)` not in our working set now: a touch of
+/// each faults (zero-filled on first touch, or brought back from the
+/// standby or modified lists after a trim). Asked of the system for those
+/// pages alone, unlike [`page_faults`], which counts every thread's.
+pub(crate) fn pages_out(from: usize, to: usize) -> u64 {
+    out_pages(from, to).len() as u64
+}
+
+/// [`pages_out`]: their addresses.
+pub(crate) fn out_pages(from: usize, to: usize) -> Vec<usize> {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (address, attributes), attributes bit 0 the page is valid (resident
+    // in the working set).
+    let mut out = Vec::new();
+    let mut entries = [[0usize; 2]; 1024];
+    let mut page = from & !0xfff;
+    while page < to {
+        let n = ((to - page).div_ceil(0x1000)).min(entries.len());
+        for (i, e) in entries[..n].iter_mut().enumerate() {
+            *e = [page + i * 0x1000, 0];
+        }
+        // SAFETY: our own process and `n` entries of the documented layout.
+        let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(), (n * size_of::<[usize; 2]>()) as u32) };
+        if ok == 0 {
+            return out;
+        }
+        out.extend(entries[..n].iter().filter(|e| e[1] & 1 == 0).map(|e| e[0]));
+        page += n * 0x1000;
+    }
+    out
+}
 /// Logs the counters per frame over `frames` frames, and the ranges that
 /// took most bytes.
 pub(crate) fn log(frames: f64) {
@@ -308,7 +374,7 @@ pub(crate) fn log(frames: f64) {
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
-         changed, {:.1} MB hashed, {:.1} MB of them changed; watch time: kernel {:.1} ms, view queries {:.1} ms, protecting {:.1} ms; copied whole (not tracked) {:.1} MB in {:.1} ms; snapshots {:.1} MB in {:.1} ms; page faults {:.0} preparing ({:.0} reading title memory, {:.0} writing copies in refreshes), {:.0} copying back; {:.0} tracked pages marked through another mapping; \
+         changed, {:.1} MB hashed, {:.1} MB of them changed; watch time: kernel {:.1} ms, view queries {:.1} ms, protecting {:.1} ms; copied whole (not tracked) {:.1} MB in {:.1} ms; snapshots {:.1} MB in {:.1} ms; page faults {:.0} preparing ({:.0} reading title memory, {:.0} writing copies in refreshes; pages out of the working set: {:.0} of title memory ({:.0} left by loads without bytes, {:.0} in it at an earlier refresh, {:.0} never seen in it), {:.0} of copies on their first refresh, {:.0} later), {:.0} copying back; {:.0} tracked pages marked through another mapping; \
          guards: {:.2} ms in the handler, {:.0} protect calls for {:.0} pages, {:.0} pages opened; \
          {:.0} tracked pages written ({:.0} of them the frame before too); change checks: {:.1} ms \
          asking for other mappings, {:.1} ms waiting for the guard lock; preparing: {:.1} ms in \
@@ -350,6 +416,12 @@ pub(crate) fn log(frames: f64) {
         c[C::FaultsPrep as usize],
         c[C::CopyFaultsTitle as usize],
         c[C::CopyFaultsCopy as usize],
+        c[C::CopyOutTitle as usize],
+        c[C::CopyOutLazy as usize],
+        c[C::CopyOutLeft as usize],
+        c[C::CopyOutNever as usize],
+        c[C::CopyOutFirst as usize],
+        c[C::CopyOutLater as usize],
         c[C::FaultsBack as usize],
         c[C::AliasMarks as usize],
         ms(c[C::HandlerUs as usize]),
@@ -465,6 +537,16 @@ pub(crate) fn log(frames: f64) {
         c[C::PendingScanned as usize],
         ms(c[C::PendingUs as usize]),
     );
+    // Page faults by the timer running (nested timers both count them).
+    let mut during: Vec<(String, f64)> = FAULTS_IN
+        .iter()
+        .zip(&FAULT_NAMES)
+        .filter_map(|(n, c)| Some((format!("{:?}", c.get()?), n.swap(0, Relaxed) as f64 / frames)))
+        .filter(|&(_, n)| n >= 1.0)
+        .collect();
+    during.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let during: Vec<String> = during.iter().take(16).map(|(c, n)| format!("{c} {n:.0}")).collect();
+    tracing::info!("page faults per frame while our timers ran: {}", during.join(", "));
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
