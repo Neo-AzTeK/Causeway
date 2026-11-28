@@ -483,7 +483,9 @@ mod tests {
             stamps.stamp(&host.device, &list.list, k);
         }
         assert_eq!(stamps.chunks.len(), 2);
-        stamps.resolve(&list.list, n);
+        // `n - 1` commands and their end stamp.
+        assert_eq!(stamps.written(n - 1), n);
+        stamps.resolve(&list.list, stamps.written(n - 1));
         list.close();
         host.execute(&[&list]);
         let read = stamps.read(n).unwrap();
@@ -810,6 +812,12 @@ impl Stamps {
     /// How many stamps have slots.
     fn capacity(&self) -> usize {
         self.chunks.len() * STAMPS as usize
+    }
+
+    /// How many stamps a list of `commands` noted commands wrote: each
+    /// command's start stamp and the end stamp, as far as slots were made.
+    fn written(&self, commands: usize) -> usize {
+        (commands + 1).min(self.capacity())
     }
 
     /// Makes chunks until stamp `k` has a slot; whether it has one.
@@ -1764,15 +1772,15 @@ impl Host {
 
 impl HostList {
     /// The noted commands that took longest on the GPU, longest first, as
-    /// (milliseconds, text), and how many noted commands were not timed
-    /// (diagnostics, timing on, after the list ran).
+    /// (milliseconds, text), and how many noted commands were not timed for
+    /// lack of a timestamp slot (diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> (Vec<(f64, String)>, usize) {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
         let stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
-        let written = (notes.len() + 1).min(stamps.capacity());
-        let Some(read) = stamps.read(written) else {
-            return (Vec::new(), notes.len());
+        let Some(read) = stamps.read(stamps.written(notes.len())) else {
+            tracing::warn!("slow list: its timestamps could not be read back");
+            return (Vec::new(), 0);
         };
         let ticks = command_ticks(&read, notes.len());
         let untimed = notes.len() - ticks.len();
@@ -1816,8 +1824,7 @@ impl HostList {
             if let Some(end) = end_stamp(commands, stamps.capacity()) {
                 stamps.stamp(&host.device, &self.list, end);
             }
-            let written = (commands + 1).min(stamps.capacity());
-            stamps.resolve(&self.list, written);
+            stamps.resolve(&self.list, stamps.written(commands));
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
