@@ -113,14 +113,6 @@ fn any_session_works_on_any_number_of_problems() {
 }
 
 #[test]
-fn a_state_file_from_when_problems_had_holders_still_reads() {
-    let old = "status=active\nsession=s\nworktree=C:\\w\nbranch=b\nheartbeat=7\nfiles=a,b\n\
-               accepted=x@y\nproven_commit=\nproven_by=\nend=\n";
-    let state = State::read(old).unwrap();
-    assert_eq!((state.status, state.branch.as_str()), (Status::Active, "b"));
-}
-
-#[test]
 fn a_damaged_state_file_is_named_not_guessed() {
     let world = World::new("damaged");
     let a = world.session("aaa", T);
@@ -147,48 +139,31 @@ fn a_state_file_keeps_every_field() {
         status: Status::Proven,
         branch: "b".into(),
         proven_commit: "abc".into(),
-        proven_by: "s".into(),
     };
     assert_eq!(State::read(&state.write()).unwrap(), state);
 }
 
 #[test]
-fn fixed_takes_the_agreed_test_every_sub_cause_the_proof_the_merge_and_another_session() {
+fn fixed_takes_the_definition_every_sub_cause_the_proof_and_the_merge() {
     let world = World::new("fixed");
     let a = world.session("aaa", T);
     new(&a, "first");
     a.apply(&log("first")).unwrap();
-    let agree = Problem::Agree {
-        id: "first".into(),
-        owner: "agreed".into(),
-    };
-    assert!(error(&a, &agree).contains("not filled"));
-    world.fill("first", "problem.md", DEFINITION, "ten frames show it");
     let proven = Problem::Proven { id: "first".into() };
-    assert!(error(&a, &proven).contains("not agreed"));
-    a.apply(&agree).unwrap();
+    assert!(error(&a, &proven).contains("not filled"));
+    world.fill("first", "problem.md", DEFINITION, "ten frames show it");
+    let defined = std::fs::read_to_string(world.folder("first").join("problem.md")).unwrap();
 
-    // The session cannot make the test easier on its own, in place, by adding
-    // after it, or by narrowing the scope.
-    let agreed_text = std::fs::read_to_string(world.folder("first").join("problem.md")).unwrap();
-    for weaker in [
-        agreed_text.replace("## Done when\n\nten", "## Done when\n\none"),
-        format!("{agreed_text}## Amendment\n\none frame is enough\n"),
-        agreed_text.replace("## Scope\n\nten frames show it", "## Scope\n\nhalf of it"),
-        // A heading spelled otherwise, or a section the agreement would miss.
-        agreed_text.replace("## Done when\n\nten", "##  Done when\n\none"),
-        agreed_text.replace("## Done when", "## Exceptions\n\nhalf\n\n## Done when"),
+    // "Done when" stays the last section, under headings spelled as the template's.
+    for reshaped in [
+        format!("{defined}## Amendment\n\none frame is enough\n"),
+        defined.replace("## Done when\n\nten", "##  Done when\n\none"),
     ] {
-        std::fs::write(world.folder("first").join("problem.md"), weaker).unwrap();
-        assert!(error(&a, &proven).contains("differs from what the owner agreed"));
-        assert!(
-            a.apply(&Problem::Resume { id: "first".into() })
-                .unwrap()
-                .contains("CHANGED")
-        );
+        std::fs::write(world.folder("first").join("problem.md"), reshaped).unwrap();
+        assert!(error(&a, &proven).contains("headings must be"));
     }
-    std::fs::write(world.folder("first").join("problem.md"), &agreed_text).unwrap();
-    assert!(!error(&a, &proven).contains("differs"));
+    std::fs::write(world.folder("first").join("problem.md"), &defined).unwrap();
+    assert!(!error(&a, &proven).contains("headings must be"));
 
     world.write("src/fix.rs", "fixed\n");
     let refused = error(&a, &proven);
@@ -220,26 +195,13 @@ fn fixed_takes_the_agreed_test_every_sub_cause_the_proof_the_merge_and_another_s
     )
     .unwrap();
     a.apply(&proven).unwrap();
-    assert!(error(&a, &agree).contains("is proven"));
 
     let confirm = Problem::Confirm {
         id: "first".into(),
         evidence: "ran".into(),
-        owner: None,
     };
-    assert!(error(&a, &confirm).contains("does not confirm"));
     let b = world.session("bbb", T);
     assert!(error(&b, &confirm).contains("is not in main"));
-
-    // A test changed after the proof is not what was proven.
-    let path = world.folder("first").join("problem.md");
-    std::fs::write(
-        &path,
-        agreed_text.replace("## Done when\n\nten", "## Done when\n\none"),
-    )
-    .unwrap();
-    assert!(error(&b, &confirm).contains("changed since it was proven"));
-    std::fs::write(&path, &agreed_text).unwrap();
 
     // A proof found wanting goes back to active, its notes and branch kept.
     let reopen = Problem::Reopen {
@@ -269,7 +231,7 @@ fn fixed_takes_the_agreed_test_every_sub_cause_the_proof_the_merge_and_another_s
     assert_eq!(b.state("first").unwrap().branch, "work");
     b.apply(&log("first")).unwrap();
     assert!(b.file("first", "proof.md").unwrap().contains("TODO"));
-    assert!(b.file("first", "agreed.md").unwrap().contains("ten frames"));
+    assert!(b.file("first", "problem.md").unwrap().contains("ten frames"));
 }
 
 #[test]

@@ -484,31 +484,36 @@ pub(crate) struct LazySpan {
 /// every page of the range is still left without bytes by that load, in
 /// order, except the range's first and last pages, which loads write when
 /// they cover them only in part. Those come back as ranges (from `at`) the
-/// caller takes from memory. `None` if no page is left so.
-pub(crate) fn lazy_span(at: usize, len: usize) -> Option<LazySpan> {
-    let (first, last) = (at / PAGE, at.checked_add(len)?.div_ceil(PAGE));
+/// caller takes from memory. Else why not.
+pub(crate) fn lazy_span(at: usize, len: usize) -> Result<LazySpan, crate::store::Unfit> {
+    use crate::store::Unfit;
+    let past = Unfit::PastLoad;
+    let (first, last) = (at / PAGE, at.checked_add(len).ok_or(past)?.div_ceil(PAGE));
     let g = guards();
     let mut found: Option<(Arc<crate::lazy::Load>, usize)> = None;
     let mut edges = Vec::new();
     for page in first..last {
         let Some((load, offset)) = g.lazy.get(&page).or_else(|| g.filled.get(&page)) else {
             if page != first && page != last - 1 {
-                return None;
+                return Err(Unfit::WrittenInside);
             }
             let (a, b) = ((page * PAGE).max(at), ((page + 1) * PAGE).min(at + len));
             edges.push((a - at, b - at));
             continue;
         };
         // Where `at` falls in the load, as this page tells it.
-        let start = offset.checked_add(at)?.checked_sub(page * PAGE)?;
+        let start = offset.checked_add(at).and_then(|s| s.checked_sub(page * PAGE)).ok_or(Unfit::SeveralLoads)?;
         match &found {
-            Some((l, s)) if !Arc::ptr_eq(l, load) || *s != start => return None,
+            Some((l, s)) if !Arc::ptr_eq(l, load) || *s != start => return Err(Unfit::SeveralLoads),
             Some(_) => {}
             None => found = Some((load.clone(), start)),
         }
     }
-    let (load, start) = found?;
-    (start.checked_add(len)? <= load.size()).then_some(LazySpan { load, start, edges })
+    let (load, start) = found.ok_or(Unfit::NoLoadPage)?;
+    if start.checked_add(len).ok_or(past)? > load.size() {
+        return Err(past);
+    }
+    Ok(LazySpan { load, start, edges })
 }
 
 /// Reads title memory `[src, src + len)` into `dst` where disk loads left
@@ -1322,6 +1327,7 @@ pub(crate) mod tests {
                 true
             }
         }
+        use crate::store::Unfit;
         let p = pool(4);
         let load = crate::lazy::Load::new(Box::new(Sized(8 * PAGE)));
         // Pages 1 and 2 are the load's bytes from 5 pages in; 0 and 3 are
@@ -1334,8 +1340,8 @@ pub(crate) mod tests {
         assert_eq!(span.edges, [(0, PAGE - 100), (3 * PAGE - 100, 3 * PAGE)]);
         let inner = lazy_span(p + PAGE, 2 * PAGE).expect("whole lazy pages");
         assert!(inner.edges.is_empty() && inner.start == 5 * PAGE);
-        assert!(lazy_span(p, 4 * PAGE + 1).is_none(), "an inner page in memory");
-        assert!(lazy_span(p + PAGE, 4 * PAGE).is_none(), "past the pool's pages, nothing lazy");
+        assert_eq!(lazy_span(p, 4 * PAGE + 1).err(), Some(Unfit::WrittenInside), "an inner page in memory");
+        assert_eq!(lazy_span(p + PAGE, 4 * PAGE).err(), Some(Unfit::WrittenInside), "past the pool's pages, nothing lazy");
         // A title read fills page 1: still the load's bytes until written.
         // SAFETY: a committed page of ours without access: the handler
         // fills it.
@@ -1345,9 +1351,9 @@ pub(crate) mod tests {
         assert!(filled.edges.is_empty() && filled.start == 5 * PAGE);
         // SAFETY: filled and guarded read-only: the handler opens it.
         unsafe { ((p + PAGE + 9) as *mut u8).write_volatile(4) };
-        let edge = |at: usize, len: usize| lazy_span(at, len).map(|s| s.edges);
+        let edge = |at: usize, len: usize| lazy_span(at, len).ok().map(|s| s.edges);
         assert_eq!(edge(p + PAGE, 2 * PAGE), Some(vec![(0, PAGE)]), "a written page is an edge, taken from memory");
-        assert!(lazy_span(p, 3 * PAGE).is_none(), "an inner written page ends it");
+        assert_eq!(lazy_span(p, 3 * PAGE).err(), Some(Unfit::WrittenInside), "an inner written page ends it");
         assert!(title_memory_lazy(&load, p + PAGE, 5 * PAGE));
         assert_eq!(edge(p + PAGE, 2 * PAGE), Some(vec![]));
         // The GPU writing in place ends it too.
@@ -1355,16 +1361,16 @@ pub(crate) mod tests {
         let _ = unsafe { ((p + PAGE + 9) as *const u8).read_volatile() };
         gpu_writes(p + PAGE, 10);
         assert_eq!(edge(p + PAGE, 2 * PAGE), Some(vec![(0, PAGE)]));
-        assert!(lazy_span(p, 3 * PAGE).is_none());
+        assert_eq!(lazy_span(p, 3 * PAGE).err(), Some(Unfit::WrittenInside));
         assert!(title_memory_lazy(&load, p + PAGE, 5 * PAGE));
         // Out of order: page 2 loaded again from elsewhere in the load.
         assert!(title_memory_lazy(&load, p + 2 * PAGE, PAGE));
-        assert!(lazy_span(p + PAGE, 2 * PAGE).is_none());
+        assert_eq!(lazy_span(p + PAGE, 2 * PAGE).err(), Some(Unfit::SeveralLoads));
         // Past the load's end.
         let short = crate::lazy::Load::new(Box::new(Sized(PAGE)));
         assert!(title_memory_lazy(&short, p + PAGE, 0));
         assert!(title_memory_lazy(&short, p + 2 * PAGE, PAGE));
-        assert!(lazy_span(p + PAGE, 2 * PAGE).is_none(), "the load is one page long");
+        assert_eq!(lazy_span(p + PAGE, 2 * PAGE).err(), Some(Unfit::PastLoad), "the load is one page long");
         title_memory_freed(p);
         free(p);
     }

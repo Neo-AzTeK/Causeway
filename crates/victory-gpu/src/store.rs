@@ -376,6 +376,46 @@ pub(crate) fn fetch(recipe: &Recipe) -> Option<Vec<u8>> {
     }
 }
 
+/// Why a texture's upload could not be one load's bytes (no recipe), in
+/// [`UNFIT_NAMES`]' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unfit {
+    /// Its memory is not watched: the upload hashes it instead.
+    Untracked,
+    /// No page of it is left by a load (or filled from one) any more.
+    NoLoadPage,
+    /// A page inside it is in memory: written since its load, or loaded
+    /// in part.
+    WrittenInside,
+    /// Its pages come from more than one load, or out of a load's order.
+    SeveralLoads,
+    /// It runs past its load's end.
+    PastLoad,
+}
+
+const UNFIT_NAMES: [&str; 5] = ["memory not watched", "no load's page", "a page inside written", "several loads", "past its load"];
+/// Uploads and bytes per [`Unfit`] since the start.
+static UNFIT: [(AtomicU64, AtomicU64); 5] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 5];
+
+/// Counts an upload of `bytes` that could not come from the store.
+pub(crate) fn unfit(why: Unfit, bytes: usize) {
+    let (n, b) = &UNFIT[why as usize];
+    n.fetch_add(1, Relaxed);
+    b.fetch_add(bytes as u64, Relaxed);
+}
+
+/// Uploads not from the store by why, since the start.
+pub fn unfit_line() -> String {
+    let mut line = String::new();
+    for (name, (n, b)) in UNFIT_NAMES.iter().zip(&UNFIT) {
+        let (n, b) = (n.load(Relaxed), b.load(Relaxed));
+        if n > 0 {
+            line += &format!("{}{name} {n} ({:.0} MB)", if line.is_empty() { "" } else { ", " }, b as f64 / 1e6);
+        }
+    }
+    line
+}
+
 /// Uploads served from the store and recipes met without an entry, since
 /// the start.
 pub fn counts() -> (u64, u64) {

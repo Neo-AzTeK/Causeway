@@ -544,6 +544,7 @@ impl Staging {
         if last.hash == Some(hash) {
             return (size, false);
         }
+        crate::store::unfit(crate::store::Unfit::Untracked, size);
         let taken = use_it(Changed::Bytes(tiled), &mut last.read);
         last.hash = taken.then_some(hash);
         #[cfg(feature = "diagnostics")]
@@ -557,7 +558,7 @@ impl Staging {
     fn stored(&self) -> Option<Vec<u8>> {
         crate::store::store()?;
         let size = self.layout.size as usize;
-        let span = crate::watch::lazy_span(self.memory as usize, size)?;
+        let span = crate::watch::lazy_span(self.memory as usize, size).map_err(|why| crate::store::unfit(why, size)).ok()?;
         let source = span.load.key()?;
         // The edges are in memory: what a build from the file must match.
         let edges = span

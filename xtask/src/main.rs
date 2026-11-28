@@ -8,7 +8,6 @@ mod dumps;
 mod load;
 mod policy;
 mod problem;
-mod queue;
 mod report;
 mod setup;
 mod smoke;
@@ -37,7 +36,6 @@ enum Cmd {
     },
     /// Set up a clone: git hooks, `gh`'s default repository, and the ignored
     /// files naming the title's folder and this machine's GPUs.
-    #[command(alias = "install-hooks")]
     Setup {
         /// The title's folder, for a `victory.toml` not made yet.
         #[arg(long)]
@@ -61,9 +59,6 @@ enum Cmd {
     /// What a frame's dumped render targets hold (`VICTORY_DUMP_TARGETS=1`):
     /// list them, or measure one split by another under masks.
     Dumps(dumps::Dumps),
-    /// Smoke runs requested by many sessions, run one at a time by one runner:
-    /// `queue add`, `queue run`, `queue status`.
-    Queue(Box<queue::Queue>),
     /// Where the title's threads were in our code at each stack dump of a run
     /// (`VICTORY_STACKS`), and a tally of the functions they ran or waited in.
     Stacks(stacks::Stacks),
@@ -78,7 +73,6 @@ fn main() -> Result<()> {
         Cmd::Alone { command } => smoke::alone(&command),
         Cmd::Compare(args) => compare::run(&args),
         Cmd::Dumps(args) => dumps::run(&args),
-        Cmd::Queue(args) => queue::run(&root, &args),
         Cmd::Stacks(args) => stacks::run(&args),
         Cmd::Setup { game_dir } => setup::run(&root, game_dir.as_deref()),
     }

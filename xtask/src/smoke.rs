@@ -82,8 +82,8 @@ pub struct Smoke {
     /// A run whose timings count: refused while builds or tests run.
     #[arg(long, conflicts_with = "log")]
     quiet: bool,
-    /// The problem this run is for (docs/problem-sessions.md): this session
-    /// must hold it, and the run is written into its log.
+    /// The problem this run is for (docs/problem-sessions.md): the run is
+    /// written into its log.
     #[arg(long, conflicts_with = "log")]
     problem: Option<String>,
     /// An earlier run's report.json: the digest shows each metric against it.
@@ -140,15 +140,12 @@ pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     }
     let text = log.text(&areas);
     create(&args.out)?;
-    // The queue runner reads this file and marks the request `rerun`. A crash
-    // or a removed device is a failure, not a run to repeat.
+    // A crash or a removed device is a failure, not a run to repeat.
     if matches!(end, Some((End::NoWorld, _))) && !log.broke() {
-        let note = format!(
-            "no world line {NO_WORLD_CAP:.0} s after the story000 pack opened: stopped early; \
-             rerun if the digest says STARVED, else read the log\n"
+        println!(
+            "smoke: no world line {NO_WORLD_CAP:.0} s after the story000 pack opened: stopped \
+             early; rerun if the digest says STARVED, else read the log"
         );
-        std::fs::write(args.out.join(RERUN_FILE), &note).context("writing rerun.txt")?;
-        println!("smoke: {}", note.trim_end());
     }
 
     // The digest: pictures first, for the metrics hold their measure.
@@ -400,13 +397,8 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     Ok((log, end))
 }
 
-/// What `one_run` says when it fails: the queue runner puts a run back for it.
-pub(crate) const LOCK_BUSY: &str = "is not free";
-
-/// Whether no smoke run holds the machine's lock now.
-pub(crate) fn lock_free() -> bool {
-    one_run(&lock_path()).is_ok()
-}
+/// What `one_run` says when the machine's lock is held.
+const LOCK_BUSY: &str = "is not free";
 
 /// What runs beside this run, whose title's processes are `title`.
 fn others(title: &[u32]) -> Result<Others> {
@@ -733,10 +725,6 @@ impl Follow {
 /// stopped early (a starved boot gets this long: the pack opens ~30 s after the
 /// first line when quiet, 176 s and 264 s when starved).
 const NO_WORLD_CAP: f64 = 150.0;
-
-/// Written into the run's folder when the run was stopped for want of a world:
-/// the queue runner marks such a run `rerun`.
-pub(crate) const RERUN_FILE: &str = "rerun.txt";
 
 /// Whether a run has gone `NO_WORLD_CAP` seconds since the story000 pack opened
 /// without a world line (all times Unix seconds).
