@@ -656,6 +656,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::descriptor::create_uav(null, dst, null, &uav, slot(1));
         texture(slot(2));
         let heap_host = title_heap.host().expect("a host view heap");
+        // Made the first round, before any mark could name it.
+        heap_host.without_read_marks();
         let (root, pso) = compile();
         let list = host.new_list().unwrap();
         let (dst_bytes, _) = crate::resource::buffer_bytes(dst).unwrap();

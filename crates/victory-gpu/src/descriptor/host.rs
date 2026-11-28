@@ -52,6 +52,11 @@ pub(crate) struct HostHeap {
     /// [`crate::shadow::let_go_count`] when the slots over copies let go were
     /// last made again ([`HostHeap::remake_let_go`]).
     let_go_seen: std::sync::atomic::AtomicU64,
+    /// Whether its texture queue goes by read marks
+    /// (`crate::shader_cache::read_marks`): only slots shaders read are
+    /// made, and unread ones given back. Tests of the queue without marks
+    /// turn it off ([`HostHeap::without_read_marks`]).
+    by_reads: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, which are taken (by
     /// lists not yet reset, pairs, pool slots), and where the search from
     /// the range's top end down starts.
@@ -451,6 +456,7 @@ impl HostHeap {
             }),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
+            by_reads: std::sync::atomic::AtomicBool::new(crate::shader_cache::read_marks()),
             next: Mutex::new((0, vec![false; extra as usize], extra.saturating_sub(1))),
             pairs: Mutex::new((count + extra, Vec::new())),
             pairs_end: if sampler { total } else { total - NULL_VIEWS },
@@ -1249,7 +1255,7 @@ impl HostHeap {
             // newest write. With read marks, only slots shaders read: what
             // no shader picked is not made ahead (it is, one frame after a
             // shader first reads it).
-            let marks = crate::shader_cache::read_marks();
+            let marks = self.by_reads.load(std::sync::atomic::Ordering::Relaxed);
             let mut due: Vec<((bool, u64), u32, u64)> = made
                 .queue
                 .iter()
@@ -1263,7 +1269,7 @@ impl HostHeap {
             due.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
             due.into_iter().map(|((read, _), index, handle)| (index, handle, read)).collect()
         };
-        if crate::shader_cache::read_marks() && !picked.is_empty() && !crate::vram::room() {
+        if self.by_reads.load(std::sync::atomic::Ordering::Relaxed) && !picked.is_empty() && !crate::vram::room() {
             self.give_back_unread(frame);
         }
         // Read slots come first, up to their own line: a shader reads them
@@ -1455,6 +1461,13 @@ impl HostHeap {
             READS[1].fetch_add(null, Relaxed);
             READS[2].fetch_add(unknown, Relaxed);
         }
+    }
+
+    /// Its texture queue as without read marks: slots made newest write
+    /// first, read or not (tests of that order).
+    #[cfg(test)]
+    pub(crate) fn without_read_marks(&self) {
+        self.by_reads.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The postponed slots waiting in the queue ([`HostHeap::serve_textures`]).
@@ -2682,6 +2695,7 @@ mod tests {
         let made = || MADE.with(std::cell::Cell::get);
         let frame = crate::frame::current();
         let postponed = |i: usize| heap.made.lock().unwrap().postponed[i];
+        heap.without_read_marks();
 
         place(handle(1), 4);
         heap.sync(0, 4, handle);
