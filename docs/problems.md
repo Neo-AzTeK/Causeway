@@ -24,16 +24,13 @@ Each item names its problem in the ranked table below.
 - [ ] With in-place sections on, the title's code still writes half or f32
       infinities (empty bounding boxes, after two -1 quadwords) over its
       own objects, then reads a pointer or an index from them and faults
-      (`inplace-float-overwrite`): rb-h10-4 (c398ad7, GTX 1070, 300 s,
-      default switches) before the world, at +0x535a5f0, half floats over
-      0x50e9ac110; nothing was lent in that run, so it is not a list
-      recorded before a remap. The pages hit are held by no copy and never
-      written by the runtime (crash report trail and "held by" lines), so a
-      wrong value the GPU produced (or lost) steers the title's code. In-place
-      off: 7 of 8 runs clean, none of this family. Next: what in-place memory
-      the title reads before such a write (heap slots over in-place copies
-      used by heap-indexed shaders before they are made again, copy-queue
-      writes to section memory), compared with in-place off
+      (`inplace-float-overwrite`). Two in-place holes fixed and merged (H11,
+      H12, tests fail without), not sufficient: 4 of 6 runs crashed on them.
+      In-place off shows the family too (rb-ip0c-2, 1 of 3; 9 of 11 clean
+      off, about 5 of 11 on), so in-place is not the only source. No empty
+      bounds appeared during in-place GPU writes (`VICTORY_PROBE_EMPTY_BOUNDS`,
+      rb-eb-2). Next: who writes the title objects whose pointer fields hold
+      floats or -1 (all five faulting sites load one)
 - [ ] The title's code wrote to memory reserved but never committed and the
       run stopped (0xc0000005 in the title's image, one quiet run of `main`
       before the `descriptor-slots` merge; `image-uncommitted-write`). Not a
@@ -80,13 +77,16 @@ Each item names its problem in the ranked table below.
 - [ ] Remaining shader refusals with a lead (`untranslated-shaders`): lane mask
       read as data (the AMD fork's `d1f883e`; its switch must be in the shader
       cache key, or go), `v_permlanex16_b32` (`fxceless/victory-fork`)
-- [ ] Waves of 64 (`wave64-refusals`): 39 compute programs still require
-      them (22 an exchange in a block a branch skips, 13 in a loop, 2 a
-      barrier under a lane-derived branch, 2 no shared memory room). The 25
-      refused in world runs are 19 skipped-block, 5 loop, 1 shared memory:
-      start with those. The census reason should name the exchanging
-      instruction. Also the unmerged branch with several console waves per
-      group (needs the owner's OK to take it over)
+- [ ] Waves of 64 (`wave64-refusals`): census 0 programs require them
+      (2026-11-28). The last 2 (the triangle clipper's `CollectTriangles`,
+      whose LDS fills the host's 32 KiB) borrow the top of their own LDS for
+      the halves' slots, kept and put back around each exchange (3 more
+      barriers each). Their run as halves is not seen yet: neither was bound
+      in the gate run. Not shown by a test: that a wave that is on gets a
+      load's result after the code guarded for off waves (the new test's
+      load is unused). Left: "Done when" to agree with the owner. The
+      unmerged branch with several console waves per group is superseded by
+      `linear` on `main` (owner's call to drop it)
 - [ ] Refusals with no fix found yet (`untranslated-shaders`): structured
       buffer of unknown stride; a descriptor read as data (may need the
       descriptor heap's contents; that work is ours too)
@@ -230,7 +230,7 @@ measure what the picture loses.
 |------|----|--------|----------|
 | 1 | `scene-blocker` | which loss keeps the 3D scene from showing is unknown; the answer ranks the rest | unknown |
 | 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); on the problem's branch, read slots are made first and resident before written, unread heap-held textures given back: steady null reads ~40% to 4-12% (memory-bound on 8 GB) |
-| 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | census: 42 programs before, 39 on `main` since first-lane reads of console-wave-alike values (from the avatarmanz fork); the 3 gained (ray-tracing structure builder) are not refused in the usual world scene, which still refuses the same 25 pipelines; picture effect a guess |
+| 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | census 42 -> 0 programs (first-lane reads of console-wave-alike values; groups of several console waves run memory accesses where a wave is off; slots borrowed from a full LDS); world run: 25 refused pipelines -> 0, no dispatch dropped as refused (was 24 per frame), most of them the tiled shadow renderer; picture effect not seen (3D scene not shown yet) |
 | 4 | `descriptor-slots` | draws and dispatches dropped for lack of descriptor slots; a large share of drops | fixed in `main`, confirmed on the GTX 1070 (capped heap); an uncapped host (AMD) not run; picture effect a guess |
 | 5 | `mesh-pipeline-invalid` | a mesh pipeline the host rejects loses many indirect draws in some runs, almost none in others | cause unknown |
 | 6 | `gpu-long-dispatch` | evicting idle host textures that bindless shaders still write hung the GPU seconds into most world runs (fixed on main by fdc72fc: idle textures are lowered in priority, not evicted) | shown by 600 s runs: no such hang in 11 fix runs; main 0 of 2 past 11 s |
@@ -247,7 +247,7 @@ measure what the picture loses.
 | 17 | `image-uncommitted-write` | the title's code wrote to an address reserved but never committed and the run stopped with an access violation (rank not confirmed by the owner) | seen once on 2026-11-27, in a quiet run of `main`; a wild index in the title's interpreter, its source unknown; crash report extended to catch it |
 | 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | seven holes fixed (lazy fill order, stale page lists, slots over in-place memory after a remap, lists recorded before a remap or an unmap, a copy opened during an unmap, undeclared writes to remapped pages); the first three merged into main, then crashes again in 7 of 8 runs; the last four merged into main (273d94d): 7 of 9 default 300 s runs clean on them (1 of 8 before), the crash left is problem 20; in-place off 7 of 8 clean |
 | 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
-| 20 | `inplace-float-overwrite` | with in-place sections on, the title's code writes float infinities over its own objects and faults reading them; about 1 run of 6 on the fixes of problem 18 (rank not confirmed by the owner) | split from problem 18 after seven in-place holes were fixed; one crash before the world with nothing lent; in-place off clean in 7 of 8 runs |
+| 20 | `inplace-float-overwrite` | with in-place sections on, the title's code writes float infinities over its own objects and faults reading them; about 1 run of 6 on the fixes of problem 18 (rank not confirmed by the owner) | split from problem 18 after seven in-place holes were fixed. Merged into main: H11 (pages disk loads left without bytes filled for in-place copies, 126278a, 957b59d) and H12 (what shaders write in place is a write for trackers at the page's other mappings, 8725ea7, marked after copy-backs f35fa53, cost 453f641), tests fail without; not sufficient: 4 of 6 runs crashed on them (rb-h12b-*), and in-place off crashes the same way too (rb-ip0c-2: a pointer field holding floats), 9 of 11 clean off against about 5 of 11 on. All five sites disassembled load a pointer or index from a title object that holds floats or -1. Next: who writes those objects (scope wider than in-place, owner to rank); open perf: `Shadow::stale` in place takes the guard lock per copy (+60 ms preparing, rb-merge-1 vs rb-base-main-1) |
 
 ## Finding what keeps the 3D scene from showing
 
