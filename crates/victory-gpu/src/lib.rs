@@ -103,6 +103,6 @@ pub fn read_title_memory(src: *const u8, dst: &mut [u8]) -> bool {
 }
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, memory_kind, title_memory_aliased, title_memory_freed, title_memory_lazy, title_memory_lazy_part, title_memory_remapped,
+    Writing as KernelWrite, memory_kind, title_memory_aliased, title_memory_freed, title_memory_lazy, title_memory_lazy_part, title_memory_lazy_run, title_memory_remapped,
     kernel_will_write,
 };

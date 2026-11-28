@@ -413,36 +413,70 @@ fn settle(g: &mut Guards, page: usize) {
 /// caller writes it then. The runtime calls it for every address showing
 /// the page.
 pub fn title_memory_lazy(load: &Arc<crate::lazy::Load>, at: usize, offset: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, PAGE_NOACCESS};
-    if !at.is_multiple_of(PAGE) || !lazy_memory(at) {
-        return false;
+    title_memory_lazy_run(load, at, 1, offset) == 1
+}
+
+/// [`title_memory_lazy`] for `count` pages from `at`, the load's bytes from
+/// `offset` on, under one lock and with one discard and one protection
+/// change for the run where the system takes them whole (a run within one
+/// allocation). How many pages from `at` were left so: a run stops at its
+/// allocation's end or before a page that cannot be left, and the caller
+/// calls again from there (0: the page at `at` could not be left, and the
+/// caller writes it).
+pub fn title_memory_lazy_run(load: &Arc<crate::lazy::Load>, at: usize, count: usize, offset: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, PAGE_NOACCESS, VirtualProtect};
+    if !at.is_multiple_of(PAGE) || count == 0 {
+        return 0;
     }
-    // The handler fills it on access.
+    let first = at / PAGE;
+    // Asked once for the run, which stops where its allocation ends (what
+    // memory it is holds for the whole allocation).
+    let Some((end, private)) = allocation(at) else {
+        return 0;
+    };
+    if private && !runtime_memory(at, false) {
+        return 0;
+    }
+    let count = count.min((end - at) / PAGE);
+    // The handler fills them on access.
     install();
-    let page = at / PAGE;
     let mut g = guards();
-    if g.busy.iter().any(|&(a, b)| (a..b).contains(&page)) {
-        return false;
+    let mut n = (0..count).position(|k| g.busy.iter().any(|&(a, b)| (a..b).contains(&(first + k)))).unwrap_or(count);
+    if n == 0 {
+        return 0;
     }
     // Loaded over again: the older load's bytes are not wanted.
-    if g.lazy.remove(&page).is_some() {
+    let again: Vec<usize> = g.lazy.range(first..first + n).map(|(&p, _)| p).collect();
+    for page in again {
+        g.lazy.remove(&page);
         crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
     }
-    changed_here(&mut g, page, page + 1, true);
-    // What the page held goes back to the system; the protection below
-    // keeps it from being read before it is filled.
-    // SAFETY: a committed title page whose bytes are replaced.
-    unsafe { DiscardVirtualMemory(at as *mut _, PAGE) };
-    // Fails where nothing is committed: the caller writes it then.
-    if !set_protection(page, PAGE_NOACCESS) {
-        return false;
+    changed_here(&mut g, first, first + n, true);
+    // What the pages held goes back to the system; the protection below
+    // keeps them from being read before they are filled.
+    // SAFETY: committed title pages whose bytes are replaced.
+    if unsafe { DiscardVirtualMemory(at as *mut _, n * PAGE) } != 0 {
+        for k in 0..n {
+            // SAFETY: as above, one page.
+            unsafe { DiscardVirtualMemory((at + k * PAGE) as *mut _, PAGE) };
+        }
     }
-    g.protected.insert(page);
-    g.lazy.insert(page, crate::lazy::Page::whole(load.clone(), offset, PAGE));
-    #[cfg(feature = "diagnostics")]
-    crate::trail::step(page, "left without bytes", Some((load, offset)));
-    crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
-    true
+    let mut old = 0;
+    // SAFETY: title memory; only its protection changes (failing
+    // harmlessly where the run spans allocations or is not committed).
+    if unsafe { VirtualProtect(at as *const _, n * PAGE, PAGE_NOACCESS, &mut old) } == 0 {
+        // Fails where nothing is committed: the caller writes it then.
+        n = (0..n).position(|k| !set_protection(first + k, PAGE_NOACCESS)).unwrap_or(n);
+    }
+    for k in 0..n {
+        let page = first + k;
+        g.protected.insert(page);
+        g.lazy.insert(page, crate::lazy::Page::whole(load.clone(), offset + k * PAGE, PAGE));
+        #[cfg(feature = "diagnostics")]
+        crate::trail::step(page, "left without bytes", Some((load, offset + k * PAGE)));
+    }
+    crate::ledger::add(crate::ledger::Owner::LazyPages, (n * PAGE) as i64);
+    n
 }
 
 /// Whether disk loads may leave title memory at `at` without bytes: only
@@ -1579,6 +1613,50 @@ pub(crate) mod tests {
         assert!(title_memory_lazy(&load, p + PAGE, 0));
         title_memory_freed(p);
         assert!(!guards().lazy.range(p / PAGE..p / PAGE + 3).any(|_| true));
+        drop(t);
+        free(p);
+    }
+
+    /// A run of pages left in one call: each takes its own part of the
+    /// load, the run stops before a page under a write (none of it left)
+    /// and at its allocation's end, and the pages fill on access as one at
+    /// a time do.
+    #[test]
+    fn a_run_of_pages_is_left_in_one_call() {
+        struct Pattern;
+        impl crate::lazy::Source for Pattern {
+            fn size(&self) -> usize {
+                4 * PAGE
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, at: usize, out: &mut [u8]) -> bool {
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = ((at + i) % 251) as u8;
+                }
+                true
+            }
+        }
+        let byte = |at: usize| (at % 251) as u8;
+        let p = pool(4);
+        let t = track(p, 4 * PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)]);
+        let load = crate::lazy::Load::new(Box::new(Pattern));
+        let w = writing(p + 2 * PAGE, 1);
+        assert_eq!(title_memory_lazy_run(&load, p, 4, 0), 2, "stops before the page under a write");
+        assert!(!guards().lazy.contains_key(&(p / PAGE + 2)));
+        drop(w);
+        assert_eq!(title_memory_lazy_run(&load, p + 2 * PAGE, 8, 2 * PAGE), 2, "stops at the pool's end");
+        assert_eq!(t.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)], "every page changed");
+        assert_eq!(guards().lazy.range(p / PAGE..p / PAGE + 4).count(), 4);
+        for k in 0..4 {
+            // SAFETY: committed pages of ours without access: the handler
+            // fills each from its part of the load.
+            let v = unsafe { ((p + k * PAGE + 7) as *const u8).read_volatile() };
+            assert_eq!(v, byte(k * PAGE + 7), "page {k}");
+        }
+        assert!(!guards().lazy.range(p / PAGE..p / PAGE + 4).any(|_| true));
         drop(t);
         free(p);
     }

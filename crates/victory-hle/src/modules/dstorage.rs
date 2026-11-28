@@ -1095,17 +1095,36 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
             // written: the other addresses would not be left so.
             let mut aliases = Vec::new();
             super::xmem::aliases(page, PAGE, &mut aliases);
-            let lazy = aliases.is_empty()
-                && if p == page && to - p == PAGE {
-                    victory_gpu::title_memory_lazy(&load, p, p - d)
-                } else {
-                    victory_gpu::title_memory_lazy_part(&load, p, to - p, p - d)
-                };
-            if lazy {
-                leave(p - d, to - d, &mut now);
+            if !aliases.is_empty() {
+                p = to;
+                continue;
+            }
+            if p != page || to - p != PAGE {
+                if victory_gpu::title_memory_lazy_part(&load, p, to - p, p - d) {
+                    leave(p - d, to - d, &mut now);
+                    left = true;
+                }
+                p = to;
+                continue;
+            }
+            // Whole pages shown nowhere else, left in one call.
+            let mut run = 1;
+            while p + (run + 1) * PAGE <= end && {
+                aliases.clear();
+                super::xmem::aliases(p + run * PAGE, PAGE, &mut aliases);
+                aliases.is_empty()
+            } {
+                run += 1;
+            }
+            let n = victory_gpu::title_memory_lazy_run(&load, p, run, p - d);
+            if n > 0 {
+                leave(p - d, p + n * PAGE - d, &mut now);
                 left = true;
             }
-            p = to;
+            // A run stops at its allocation's end or at a page that could not
+            // be left: the next call starts there, and such a page is written
+            // with the rest.
+            p += n.max(1) * PAGE;
         }
         if !left {
             refused(victory_gpu::memory_kind(d), d, len, 0);
@@ -1134,12 +1153,26 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
         return None;
     }
     let shown = super::xmem::shown_each(pages);
-    for (k, addresses) in shown.iter().enumerate() {
-        let Some(start) = (k * PAGE).checked_sub(offset) else {
+    // Whole pages of the destination: from the first one the load starts,
+    // to the last it covers.
+    let (mut k, last) = (offset.div_ceil(PAGE), (offset + len) / PAGE);
+    while k < last {
+        let start = k * PAGE - offset;
+        let addresses = &shown[k];
+        if addresses.len() == 1 {
+            // Pages each shown at one address, at addresses in a row, are
+            // left in one call.
+            let at = addresses[0];
+            let run = 1 + (k + 1..last).take_while(|&j| shown[j].as_slice() == [at + (j - k) * PAGE]).count();
+            let n = victory_gpu::title_memory_lazy_run(&load, at, run, start);
+            if n > 0 {
+                leave(start, start + n * PAGE, &mut now);
+                left = true;
+            }
+            // As for a plain destination: the next call starts where the
+            // run stopped, and a page that could not be left is written.
+            k += n.max(1);
             continue;
-        };
-        if start + PAGE > len {
-            break;
         }
         // Left so where every address showing it is; a page shown nowhere
         // is written (nothing would fill it).
@@ -1147,6 +1180,7 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
             leave(start, start + PAGE, &mut now);
             left = true;
         }
+        k += 1;
     }
     if !left {
         refused("pages", pages.first().copied().unwrap_or(0), len, shown.iter().filter(|s| !s.is_empty()).count());
