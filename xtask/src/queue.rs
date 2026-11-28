@@ -103,6 +103,9 @@ struct Add {
     /// `smoke --keys`.
     #[arg(long)]
     keys: Option<String>,
+    /// `smoke --console`; smoke's default when not given.
+    #[arg(long, value_parser = CONSOLES)]
+    console: Option<String>,
     /// Wait for `<name>.done`; exit with an error unless the run exited 0.
     #[arg(long)]
     wait: bool,
@@ -162,12 +165,16 @@ struct Request {
     data_dir: Option<PathBuf>,
     data_from: Option<PathBuf>,
     keys: Option<String>,
+    console: Option<String>,
 }
 
 const FIELDS: &[&str] = &[
     "name", "worktree", "commit", "seconds", "world_lines", "env", "baseline", "requester", "data_dir",
-    "data_from", "keys",
+    "data_from", "keys", "console",
 ];
+
+/// The models `smoke --console` takes.
+const CONSOLES: [&str; 2] = ["series-x", "series-s"];
 
 /// Letters, digits and `._-`, not starting with a dot: a file name and a
 /// folder name that cannot leave their folder.
@@ -260,6 +267,10 @@ impl Request {
         if let Some(k) = &keys {
             ensure!(no_control(k) && k.len() <= 4000, "keys: too long, or a control character");
         }
+        let console = string("console")?;
+        if let Some(c) = &console {
+            ensure!(CONSOLES.contains(&c.as_str()), "console {c:?}: one of {}", CONSOLES.join(", "));
+        }
         Ok(Request {
             name,
             worktree: path("worktree")?.context("worktree is missing")?,
@@ -272,6 +283,7 @@ impl Request {
             data_dir: path("data_dir")?,
             data_from: path("data_from")?,
             keys,
+            console,
         })
     }
 
@@ -296,6 +308,7 @@ impl Request {
             ("data_dir", self.data_dir.as_ref().map(|p| p.display().to_string())),
             ("data_from", self.data_from.as_ref().map(|p| p.display().to_string())),
             ("keys", self.keys.clone()),
+            ("console", self.console.clone()),
         ] {
             if let Some(v) = value {
                 put(key, Str(v));
@@ -321,6 +334,9 @@ impl Request {
         }
         if let Some(k) = &self.keys {
             args.extend(["--keys".into(), k.into()]);
+        }
+        if let Some(c) = &self.console {
+            args.extend(["--console".into(), c.into()]);
         }
         if let Some(b) = &self.baseline {
             let json = if plain_name(b) { dirs.runs.join(b).join("report.json") } else { b.into() };
@@ -416,6 +432,7 @@ fn add_request(root: &Path, dirs: &Dirs, add: &Add) -> Result<()> {
         data_dir: add.data_dir.clone(),
         data_from: add.data_from.clone(),
         keys: add.keys.clone(),
+        console: add.console.clone(),
     };
     let text = request.to_toml();
     let request = Request::parse(&text)?;
@@ -1120,6 +1137,8 @@ requester = "local_d9f48aa8-e1b5-46aa-aeb1-92d20980a9a3"
         assert!(refused(&GOOD.replace("seconds = 420", "seconds = 90000")).contains("seconds"));
         assert!(refused(&GOOD.replace("env = [", "env = [1, ")).contains("env"));
         assert!(refused("not toml [").contains("TOML"));
+        assert!(refused(&with("console = \"series-z\"")).contains("console"));
+        assert_eq!(Request::parse(&with("console = \"series-x\"")).unwrap().console.as_deref(), Some("series-x"));
     }
 
     #[test]
@@ -1141,14 +1160,17 @@ requester = "local_d9f48aa8-e1b5-46aa-aeb1-92d20980a9a3"
         let mut r = Request::parse(GOOD).unwrap();
         r.keys = Some("8:Enter".into());
         r.data_dir = Some(PathBuf::from("D"));
+        r.console = Some("series-x".into());
         let args: Vec<String> =
             r.smoke_args(&dirs, Path::new("title.exe")).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(&args[..5], ["xtask", "smoke", "--exe", "title.exe", "--out"]);
         let flags: Vec<&str> = args.iter().filter(|a| a.starts_with("--")).map(String::as_str).collect();
         assert_eq!(
             flags,
-            ["--exe", "--out", "--seconds", "--data-dir", "--keys", "--baseline", "--env", "--env"]
+            ["--exe", "--out", "--seconds", "--data-dir", "--keys", "--console", "--baseline", "--env", "--env"]
         );
+        let console = args.iter().position(|a| a == "--console").unwrap();
+        assert_eq!(args[console + 1], "series-x");
         assert!(args.contains(&"VICTORY_SHADER_LOOP_LIMIT=64".to_owned()));
         let base = args.iter().position(|a| a == "--baseline").unwrap();
         assert!(args[base + 1].ends_with("report.json") && args[base + 1].contains("smoke-16"));
