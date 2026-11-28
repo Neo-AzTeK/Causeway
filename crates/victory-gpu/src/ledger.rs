@@ -16,6 +16,8 @@ pub enum Owner {
     SnapshotPool,
     /// Title pages left without bytes by disk loads, now.
     LazyPages,
+    /// Bytes kept aside of such pages that loads cover only in part.
+    LazyHeld,
     /// Bytes of such pages filled since start (title accesses and writes).
     LazyFilled,
     /// Of those, pages the title's CPU touched (faults).
@@ -42,7 +44,8 @@ pub enum Owner {
     TitleSections,
 }
 
-const N: usize = 15;
+/// One count per owner: the last one's number and one.
+const N: usize = Owner::TitleSections as usize + 1;
 static BYTES: [AtomicI64; N] = [const { AtomicI64::new(0) }; N];
 
 pub fn add(owner: Owner, n: i64) {
@@ -82,7 +85,7 @@ pub(crate) fn line() -> String {
     format!(
         "memory: host commit {:.0} of {:.0} MB; private {:.0} MB, working set {:.0} MB; title heap {:.0} MB, title virtual commits {:.0} MB since start, title sections {:.0} MB, buffer copies {:.0} MB, texture staging {:.0} MB, \
          snapshot pool {:.0} MB, pipeline library {:.0} MB, decode cache {:.0} MB; loads left without \
-         bytes {:.0} MB now, filled {:.0} MB ({:.0} MB by title accesses), read from sources {:.0} MB; loads written {:.0} MB ({:.0} MB from title memory, {:.0} MB shorter than a page)",
+         bytes {:.0} MB now ({:.0} MB held aside of pages loaded in part), filled {:.0} MB ({:.0} MB by title accesses), read from sources {:.0} MB; loads written {:.0} MB ({:.0} MB from title memory, {:.0} MB shorter than a page)",
         mb(p.CommitTotal as f64 * page),
         mb(p.CommitLimit as f64 * page),
         mb(c.PagefileUsage as f64),
@@ -96,6 +99,7 @@ pub(crate) fn line() -> String {
         mb(get(Owner::PipelineLibrary)),
         mb(get(Owner::DecodeCache)),
         mb(get(Owner::LazyPages)),
+        mb(get(Owner::LazyHeld)),
         mb(get(Owner::LazyFilled)),
         mb(get(Owner::LazyFaults)),
         mb(get(Owner::SourceRead)),

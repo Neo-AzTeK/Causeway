@@ -1,10 +1,10 @@
 //! `victory textures`: makes the texture store's entries
 //! (`victory_gpu::store`, `docs/memory-design.md` "Textures detiled once,
 //! kept on disk") that runs listed as wanted, from the game's files, with
-//! no title running. Each load is read and decoded once for all the
-//! textures in it; loads are shared out between worker threads.
+//! no title running. A texture is pieces of loads; each worker keeps the
+//! loads it read last, decoded, for the textures next to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -14,22 +14,21 @@ use victory_gpu::store::{Recipe, Store};
 
 /// Reasons a texture was not made, printed this many times each at most.
 const SAID: usize = 4;
+/// Recipes a worker takes at a time.
+const RUN: usize = 16;
+/// Decoded loads a worker keeps.
+const KEPT: usize = 64;
 
 pub fn run(jobs: Option<usize>) -> Result<()> {
     let store = Store::open(victory_core::Config::load()?.cache_subdir("textures")?)?;
     let wanted = store.wanted();
     let listed = wanted.len();
-    let mut loads: BTreeMap<Vec<u8>, Vec<Recipe>> = BTreeMap::new();
-    for recipe in wanted.into_iter().filter(|r| !store.has(r)) {
-        loads.entry(recipe.source.clone()).or_default().push(recipe);
-    }
-    let missing: usize = loads.values().map(Vec::len).sum();
-    println!(
-        "texture store {}: {listed} textures wanted, {missing} without an entry, in {} loads",
-        store.dir().display(),
-        loads.len()
-    );
-    let loads: Vec<(Vec<u8>, Vec<Recipe>)> = loads.into_iter().collect();
+    // In the order of their first load, so neighbours share a worker.
+    let mut recipes: Vec<Recipe> = wanted.into_iter().filter(|r| !store.has(r)).collect();
+    recipes.sort_by(|a, b| a.parts.first().map(|p| (&p.source, p.at)).cmp(&b.parts.first().map(|p| (&p.source, p.at))));
+    println!("texture store {}: {listed} textures wanted, {} without an entry", store.dir().display(), recipes.len());
+    // Contiguous runs of recipes per worker turn.
+    let runs: Vec<&[Recipe]> = recipes.chunks(RUN).collect();
     let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())).max(1);
     let started = Instant::now();
     let next = AtomicUsize::new(0);
@@ -45,16 +44,35 @@ pub fn run(jobs: Option<usize>) -> Result<()> {
         }
     };
     std::thread::scope(|s| {
-        for _ in 0..jobs.min(loads.len().max(1)) {
+        for _ in 0..jobs.min(runs.len().max(1)) {
             s.spawn(|| {
-                while let Some((key, recipes)) = loads.get(next.fetch_add(1, Relaxed)) {
-                    let Some(load) = victory_hle::modules::dstorage::read_again(key) else {
-                        gone.fetch_add(recipes.len() as u64, Relaxed);
-                        say("its file changed since, or does not read".into());
-                        continue;
-                    };
-                    for recipe in recipes {
-                        let put = Store::build(recipe, &load)
+                let mut kept: VecDeque<(Vec<u8>, Option<Vec<u8>>)> = VecDeque::new();
+                while let Some(run) = runs.get(next.fetch_add(1, Relaxed)) {
+                    for recipe in *run {
+                        let mut unread = false;
+                        let read = |key: &[u8], at: u64, out: &mut [u8]| {
+                            let i = match kept.iter().position(|(k, _)| k == key) {
+                                Some(i) => i,
+                                None => {
+                                    kept.push_front((key.to_vec(), victory_hle::modules::dstorage::read_again(key)));
+                                    kept.truncate(KEPT);
+                                    0
+                                }
+                            };
+                            let bytes = kept[i].1.as_deref().and_then(|b| b.get(at as usize..at as usize + out.len()));
+                            match bytes {
+                                Some(b) => out.copy_from_slice(b),
+                                None => unread = true,
+                            }
+                            bytes.is_some()
+                        };
+                        let built = Store::build(recipe, read);
+                        if unread {
+                            gone.fetch_add(1, Relaxed);
+                            say("a load's file changed since, or does not read".into());
+                            continue;
+                        }
+                        let put = built
                             .and_then(|bytes| store.put(recipe, &bytes, None).map(|n| (bytes.len(), n)).map_err(|e| e.to_string()));
                         match put {
                             Ok((host, disk)) => {

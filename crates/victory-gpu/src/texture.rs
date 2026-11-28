@@ -553,27 +553,25 @@ impl Staging {
     }
 
     /// The host's bytes from the store (`crate::store`), if the memory is
-    /// still one disk load's bytes and the store has their entry; a recipe
+    /// still disk loads' bytes and the store has their entry; a recipe
     /// without one goes to the store's `wanted` list.
     fn stored(&self) -> Option<Vec<u8>> {
         crate::store::store()?;
         let size = self.layout.size as usize;
-        let span = crate::watch::lazy_span(self.memory as usize, size).map_err(|why| crate::store::unfit(why, size)).ok()?;
-        let source = span.load.key()?;
-        // The edges are in memory: what a build from the file must match.
-        let edges = span
-            .edges
+        let unfit = |why| crate::store::unfit(why, size);
+        let span = crate::watch::lazy_span(self.memory as usize, size).map_err(unfit).ok()?;
+        let parts = span
             .iter()
-            .map(|&(a, b)| {
-                let mut held = vec![0u8; b - a];
-                crate::host::copy_mapped(held.as_mut_ptr(), self.memory.wrapping_add(a), b - a, false);
-                (a as u64, b as u64, *blake3::hash(&held).as_bytes())
+            .map(|p| {
+                Some(crate::store::Part { from: p.from as u64, to: p.to as u64, source: p.load.key()?, at: p.at as u64 })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>();
+        let Some(parts) = parts else {
+            unfit(crate::store::Unfit::Unkeyed);
+            return None;
+        };
         let recipe = crate::store::Recipe {
-            source,
-            at: span.start as u64,
-            edges,
+            parts,
             desc: self.layout.desc,
             format: self.format,
             mips: self.mips,

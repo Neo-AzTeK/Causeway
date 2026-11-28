@@ -25,7 +25,7 @@ use victory_pipeline::{Cache, CacheKey, Converter};
 
 /// The encoding of recipes and entries: a new one takes a new version,
 /// which is part of every entry's key.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Starts an entry.
 const MAGIC: &[u8; 4] = b"VTX1";
@@ -73,17 +73,23 @@ impl Footprint {
     }
 }
 
+/// Bytes `[from, to)` of a texture (from its start): a load's decoded
+/// bytes from `at` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub from: u64,
+    pub to: u64,
+    /// The load's key ([`crate::lazy::Source::key`]).
+    pub source: Vec<u8>,
+    pub at: u64,
+}
+
 /// What a texture's host bytes are made from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
-    /// The load's key ([`crate::lazy::Source::key`]).
-    pub source: Vec<u8>,
-    /// Where in the load's decoded bytes the texture starts.
-    pub at: u64,
-    /// Byte ranges of the texture (from its start) held in title memory,
-    /// not in lazy pages, with the hash of what memory held there: a build
-    /// from the file must find the same bytes.
-    pub edges: Vec<(u64, u64, [u8; 32])>,
+    /// Its console bytes, in order and whole: pieces of disk loads (the
+    /// title streams textures in many requests).
+    pub parts: Vec<Part>,
     /// The console layout.
     pub desc: Desc,
     /// The host texture's format (`DXGI_FORMAT`).
@@ -99,16 +105,16 @@ pub struct Recipe {
 impl Recipe {
     /// Our own little-endian encoding (in keys and in the `wanted` list).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128 + self.source.len() + self.footprints.len() * 28);
+        let sources: usize = self.parts.iter().map(|p| p.source.len() + 32).sum();
+        let mut out = Vec::with_capacity(128 + sources + self.footprints.len() * 48);
         let n = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
-        n(&mut out, self.source.len() as u64);
-        out.extend_from_slice(&self.source);
-        n(&mut out, self.at);
-        n(&mut out, self.edges.len() as u64);
-        for (a, b, hash) in &self.edges {
-            n(&mut out, *a);
-            n(&mut out, *b);
-            out.extend_from_slice(hash);
+        n(&mut out, self.parts.len() as u64);
+        for p in &self.parts {
+            n(&mut out, p.from);
+            n(&mut out, p.to);
+            n(&mut out, p.source.len() as u64);
+            out.extend_from_slice(&p.source);
+            n(&mut out, p.at);
         }
         let d = &self.desc;
         let dimension = match d.dimension {
@@ -134,10 +140,8 @@ impl Recipe {
     /// [`Recipe::encode`]'s bytes read back; `None` if they are not one.
     pub fn decode(bytes: &[u8]) -> Option<Recipe> {
         let mut r = Reader(bytes);
-        let source = r.bytes()?.to_vec();
-        let at = r.n()?;
-        let edges = (0..r.count(48)?)
-            .map(|_| Some((r.n()?, r.n()?, r.take(32)?.try_into().ok()?)))
+        let parts = (0..r.count(32)?)
+            .map(|_| Some(Part { from: r.n()?, to: r.n()?, source: r.bytes()?.to_vec(), at: r.n()? }))
             .collect::<Option<Vec<_>>>()?;
         let dimension = match r.n()? {
             1 => Dimension::Tex1d,
@@ -168,7 +172,7 @@ impl Recipe {
             footprints.push(Footprint { offset, width: v()?, height: v()?, depth: v()?, pitch: v()? });
             rows.push(v()?);
         }
-        r.0.is_empty().then_some(Recipe { source, at, edges, desc, format, mips, total, footprints, rows })
+        r.0.is_empty().then_some(Recipe { parts, desc, format, mips, total, footprints, rows })
     }
 
     fn key(&self) -> CacheKey {
@@ -299,20 +303,28 @@ impl Store {
         out
     }
 
-    /// Makes `recipe`'s host bytes from its load's decoded bytes (`load`):
-    /// the texture's tiled bytes from the recipe's place, detiled into the
-    /// footprints. Refused if the edges are not the bytes title memory
-    /// held, or the layout does not detile.
-    pub fn build(recipe: &Recipe, load: &[u8]) -> Result<Vec<u8>, String> {
+    /// Makes `recipe`'s host bytes: its console bytes from its loads
+    /// (`read` fills a buffer with a load's decoded bytes from an offset,
+    /// the load named by its key), detiled into the footprints. Refused if
+    /// the parts do not make the texture whole, a load does not read, or
+    /// the layout does not detile.
+    pub fn build(recipe: &Recipe, mut read: impl FnMut(&[u8], u64, &mut [u8]) -> bool) -> Result<Vec<u8>, String> {
         let layout = Layout::new(&recipe.desc).map_err(|e| format!("layout: {e:?}"))?;
-        let at = usize::try_from(recipe.at).map_err(|_| "offset")?;
-        let tiled = load.get(at..at + layout.size as usize).ok_or("the load is shorter than the texture")?;
-        for (a, b, hash) in &recipe.edges {
-            let edge = tiled.get(*a as usize..*b as usize).ok_or("an edge past the texture")?;
-            if blake3::hash(edge).as_bytes() != hash {
-                return Err("title memory held other bytes than the file at an edge".into());
+        let mut tiled = vec![0u8; layout.size as usize];
+        let mut next = 0;
+        for p in &recipe.parts {
+            if p.from != next || p.to <= p.from || p.to > layout.size {
+                return Err("its parts do not make the texture whole".into());
             }
+            if !read(&p.source, p.at, &mut tiled[p.from as usize..p.to as usize]) {
+                return Err("a load does not read (its file changed since?)".into());
+            }
+            next = p.to;
         }
+        if next != layout.size {
+            return Err("its parts do not make the texture whole".into());
+        }
+        let tiled = &tiled[..];
         let total = usize::try_from(recipe.total).map_err(|_| "size")?;
         let mut out = vec![0u8; total];
         for (i, (f, &rows)) in recipe.footprints.iter().zip(&recipe.rows).enumerate() {
@@ -376,7 +388,7 @@ pub(crate) fn fetch(recipe: &Recipe) -> Option<Vec<u8>> {
     }
 }
 
-/// Why a texture's upload could not be one load's bytes (no recipe), in
+/// Why a texture's upload could not be loads' bytes (no recipe), in
 /// [`UNFIT_NAMES`]' order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unfit {
@@ -384,18 +396,16 @@ pub(crate) enum Unfit {
     Untracked,
     /// No page of it is left by a load (or filled from one) any more.
     NoLoadPage,
-    /// A page inside it is in memory: written since its load, or loaded
-    /// in part.
+    /// A byte of it is in memory, no load's: written since its load, or
+    /// loaded in part.
     WrittenInside,
-    /// Its pages come from more than one load, or out of a load's order.
-    SeveralLoads,
-    /// It runs past its load's end.
-    PastLoad,
+    /// A load of it is not named across runs (a load from memory).
+    Unkeyed,
 }
 
-const UNFIT_NAMES: [&str; 5] = ["memory not watched", "no load's page", "a page inside written", "several loads", "past its load"];
+const UNFIT_NAMES: [&str; 4] = ["memory not watched", "no load's page", "a byte in memory", "a load without a name"];
 /// Uploads and bytes per [`Unfit`] since the start.
-static UNFIT: [(AtomicU64, AtomicU64); 5] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 5];
+static UNFIT: [(AtomicU64, AtomicU64); 4] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 4];
 
 /// Counts an upload of `bytes` that could not come from the store.
 pub(crate) fn unfit(why: Unfit, bytes: usize) {
@@ -428,9 +438,10 @@ mod tests {
 
     fn recipe() -> Recipe {
         Recipe {
-            source: b"a file, 7 numbers".to_vec(),
-            at: 4096,
-            edges: vec![(0, 100, [7; 32])],
+            parts: vec![
+                Part { from: 0, to: 4000, source: b"a file, 7 numbers".to_vec(), at: 4096 },
+                Part { from: 4000, to: 8192, source: b"another".to_vec(), at: 0 },
+            ],
             desc: Desc {
                 dimension: Dimension::Tex2d,
                 width: 64,
@@ -472,7 +483,8 @@ mod tests {
         let bytes: Vec<u8> = (0..r.total).map(|i| (i % 251) as u8).collect();
         store.put(&r, &bytes, None).unwrap();
         assert_eq!(store.get(&r).map(|e| e.bytes), Some(bytes));
-        let other = Recipe { at: 0, ..recipe() };
+        let mut other = recipe();
+        other.parts[1].at = 1;
         assert!(store.get(&other).is_none());
     }
 
@@ -482,14 +494,14 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         store.want(&recipe());
         store.want(&recipe());
-        store.want(&Recipe { at: 0, ..recipe() });
+        store.want(&Recipe { parts: recipe().parts[..1].to_vec(), ..recipe() });
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.wanted().len(), 2);
     }
 
     #[test]
-    fn a_linear_texture_builds_its_rows_and_refuses_changed_edges() {
+    fn a_linear_texture_builds_from_its_parts_and_only_whole() {
         let mut r = recipe();
         r.desc.mips = 1;
         r.mips = 1;
@@ -497,17 +509,25 @@ mod tests {
         r.rows.truncate(1);
         r.total = 256 * 31 + 64 * 4;
         let layout = Layout::new(&r.desc).unwrap();
-        let mut load = vec![0u8; r.at as usize + layout.size as usize];
-        for (i, b) in load.iter_mut().enumerate() {
-            *b = (i % 253) as u8;
-        }
-        let tiled = &load[r.at as usize..];
-        r.edges = vec![(0, 100, *blake3::hash(&tiled[..100]).as_bytes())];
-        let built = Store::build(&r, &load).unwrap();
+        let size = layout.size;
+        // Two loads, the texture's first bytes from 4096 into the first.
+        let loads: [Vec<u8>; 2] = [(0..9000u32).map(|i| (i % 253) as u8).collect(), (0..9000u32).map(|i| (i % 7) as u8).collect()];
+        r.parts[1].to = size;
+        let read = |key: &[u8], at: u64, out: &mut [u8]| {
+            let load = &loads[usize::from(key == b"another")];
+            out.copy_from_slice(&load[at as usize..at as usize + out.len()]);
+            true
+        };
+        let built = Store::build(&r, read).unwrap();
+        let mut tiled = loads[0][4096..4096 + 4000].to_vec();
+        tiled.extend_from_slice(&loads[1][..size as usize - 4000]);
         let mut want = vec![0u8; r.total as usize];
-        layout.detile(tiled, 0, 0, &mut want, 256, 256 * 32).unwrap();
+        layout.detile(&tiled, 0, 0, &mut want, 256, 256 * 32).unwrap();
         assert_eq!(built, want);
-        r.edges[0].2 = [0; 32];
-        assert!(Store::build(&r, &load).is_err());
+        r.parts[1].to = size - 1;
+        assert!(Store::build(&r, read).is_err(), "a byte short");
+        r.parts.swap(0, 1);
+        assert!(Store::build(&r, read).is_err(), "out of order");
+        assert!(Store::build(&recipe(), |_, _, _| false).is_err(), "a load that does not read");
     }
 }

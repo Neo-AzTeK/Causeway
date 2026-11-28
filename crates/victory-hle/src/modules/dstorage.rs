@@ -1036,25 +1036,35 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
     let mut now: Vec<(usize, usize)> = Vec::new();
     let mut left = false;
     let mut written_to = 0;
-    let mut leave = |start: usize, now: &mut Vec<(usize, usize)>| {
+    let mut leave = |start: usize, end: usize, now: &mut Vec<(usize, usize)>| {
         if written_to < start {
             now.push((written_to, start));
         }
-        written_to = start + PAGE;
+        written_to = end;
     };
     if request.options & PAGE_DESTINATION == 0 {
-        let d = request.destination as usize;
-        let mut p = d.next_multiple_of(PAGE);
-        while p + PAGE <= d + len {
+        let (d, end) = (request.destination as usize, request.destination as usize + len);
+        let mut p = d;
+        while p < end {
+            // Pages the load covers in part (off the page grid: the title
+            // streams textures in 64 KiB requests) are left in part: the
+            // rest of the page is put aside until other loads cover it.
+            let (page, to) = (p / PAGE * PAGE, ((p / PAGE + 1) * PAGE).min(end));
             // An address showing physical pages shown elsewhere too is
             // written: the other addresses would not be left so.
             let mut aliases = Vec::new();
-            super::xmem::aliases(p, PAGE, &mut aliases);
-            if aliases.is_empty() && victory_gpu::title_memory_lazy(&load, p, p - d) {
-                leave(p - d, &mut now);
+            super::xmem::aliases(page, PAGE, &mut aliases);
+            let lazy = aliases.is_empty()
+                && if p == page && to - p == PAGE {
+                    victory_gpu::title_memory_lazy(&load, p, p - d)
+                } else {
+                    victory_gpu::title_memory_lazy_part(&load, p, to - p, p - d)
+                };
+            if lazy {
+                leave(p - d, to - d, &mut now);
                 left = true;
             }
-            p += PAGE;
+            p = to;
         }
         if !left {
             refused(victory_gpu::memory_kind(d), d, len, 0);
@@ -1093,7 +1103,7 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
         // Left so where every address showing it is; a page shown nowhere
         // is written (nothing would fill it).
         if !addresses.is_empty() && addresses.iter().all(|&at| victory_gpu::title_memory_lazy(&load, at, start)) {
-            leave(start, &mut now);
+            leave(start, start + PAGE, &mut now);
             left = true;
         }
     }
