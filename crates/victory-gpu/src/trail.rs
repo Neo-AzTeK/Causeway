@@ -193,6 +193,51 @@ pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], wha
     noted
 }
 
+/// Copy-backs (`VICTORY_PROBE_EMPTY_BOUNDS`): `gpu` is what a host copy of
+/// title memory at `at` holds after a submission, `old` what it held
+/// before. Empty bounds among the quadwords the GPU changed are its own
+/// writes (unlike [`scan_new_empty_bounds`], whose hits a title thread may
+/// have written meanwhile): each becomes a write of the trail, here and
+/// where else the title shows the page, and the first few are logged with
+/// the copy (`copy`: its title address and length).
+pub(crate) fn gpu_wrote_empty_bounds(at: usize, gpu: &[u8], old: &[u8], copy: (u64, u64)) {
+    if !probe_empty_bounds() {
+        return;
+    }
+    let q = |b: &[u8], i: usize| b.get(8 * i..8 * i + 8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")));
+    let n = gpu.len().min(old.len()) / 8;
+    let mut last_page = None;
+    for i in 0..n {
+        if q(gpu, i) != Some(u64::MAX) || q(old, i) == Some(u64::MAX) {
+            continue;
+        }
+        let beside = |j: usize| q(gpu, j).is_some_and(infinities);
+        if !(beside(i + 1) || (i > 0 && beside(i - 1))) {
+            continue;
+        }
+        let hit = at + 8 * i;
+        if last_page == Some(hit / PAGE) {
+            continue;
+        }
+        last_page = Some(hit / PAGE);
+        const WHAT: &str = "the GPU's own bytes: -1 beside infinities (empty bounds), written back";
+        wrote(hit, 16, WHAT, Some(copy));
+        let others = crate::watch::shown_elsewhere(hit);
+        for &other in &others {
+            wrote(other + hit % PAGE, 16, WHAT, Some(copy));
+        }
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            tracing::warn!(
+                hit = format_args!("{hit:#x}"),
+                copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
+                shown_also = ?others.iter().map(|p| format!("{:#x}", p + hit % PAGE)).collect::<Vec<_>>(),
+                "GPU work wrote empty bounds into title memory (its own bytes, written back)"
+            );
+        }
+    }
+}
+
 /// The addresses in `[at, at + len)` (pages [`wrote`] keeps at most), in
 /// order, of each quadword of -1 beside one of infinities.
 pub(crate) fn empty_bounds(at: usize, len: usize) -> Vec<usize> {

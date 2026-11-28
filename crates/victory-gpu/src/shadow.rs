@@ -232,6 +232,8 @@ impl Shadow {
         if !crate::host::read_into(from as *const u8, &mut title) || title == host {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::trail::gpu_wrote_empty_bounds(from, host, &title, (self.start, self.len));
         {
             let _writing = crate::watch::gpu_writing(from, n);
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
@@ -536,6 +538,8 @@ impl Shadow {
                     add(C::BackDiffBytes, n as u64);
                 }
                 if readable {
+                    #[cfg(feature = "diagnostics")]
+                    crate::trail::gpu_wrote_empty_bounds(start + at, host, old, (self.start, self.len));
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
                     #[cfg(feature = "diagnostics")]
@@ -631,6 +635,11 @@ impl Shadow {
         let mut title = vec![0u8; n];
         if !crate::host::read_into(from as *const u8, &mut title) {
             return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let before = saved.as_ref().map_or(&title[..], |b| &b[from - page..to - page]);
+            crate::trail::gpu_wrote_empty_bounds(from, host, before, (self.start, self.len));
         }
         let written = match &saved {
             // The title's bytes are the copy's from before: what differs is
