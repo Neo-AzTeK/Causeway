@@ -61,11 +61,11 @@ Each item names its problem in the ranked table below.
       holding any host texture that shaders and tables stopped reading are
       given back (~2.8 GB of unread heap-held textures before); the read line
       discounts only textures lowering took down, and stays under the
-      budget. GTX 1070, 300 s: null reads ~40% to 0-4% on steady lines,
-      detail 0.09 to 0.93, no regression against the branch before. Left:
-      warm-up and bursts of new textures read null above 5% for a few lines
-      (one-frame lag, 256 made a frame); the owner decides whether the
-      steady lines meet "Done when"
+      budget. GTX 1070, 300 s, steady world lines (owner: "Steady lines
+      only"): null reads ~40% before, 4.3-11.6% after (sums over the lines;
+      memory-bound: what shaders and tables read fills 90% of the budget the
+      OS gives, 7.3-7.6 GB), no regression against the branch before. Not
+      met yet: at most 5%
 - [ ] Owner decides how the original project's later updates come in: one
       commit at a time, or squashed; cleaned either way
 - [ ] Game run that includes the newest shader fix (lane mask joined with data)
@@ -229,7 +229,7 @@ measure what the picture loses.
 | rank | id | effect | how sure |
 |------|----|--------|----------|
 | 1 | `scene-blocker` | which loss keeps the 3D scene from showing is unknown; the answer ranks the rest | unknown |
-| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); on the problem's branch, read slots are made first and resident before written, unread heap-held textures given back: null reads ~40% to 0-4% steady; warm-up and bursts above 5% |
+| 2 | `placed-texture-slots` | heap-indexing shaders read an empty slot where the title placed a texture: most 3D surfaces have no base colour | causal by white substitution (main-pass black 65% to 39%, 49% to 10%); on the problem's branch, read slots are made first and resident before written, unread heap-held textures given back: steady null reads ~40% to 4-12% (memory-bound on 8 GB) |
 | 3 | `wave64-refusals` | compute needing waves of 64 is refused: most refused pipelines in world runs | census: 42 programs before, 39 on `main` since first-lane reads of console-wave-alike values (from the avatarmanz fork); the 3 gained (ray-tracing structure builder) are not refused in the usual world scene, which still refuses the same 25 pipelines; picture effect a guess |
 | 4 | `descriptor-slots` | draws and dispatches dropped for lack of descriptor slots; a large share of drops | fixed in `main`, confirmed on the GTX 1070 (capped heap); an uncapped host (AMD) not run; picture effect a guess |
 | 5 | `mesh-pipeline-invalid` | a mesh pipeline the host rejects loses many indirect draws in some runs, almost none in others | cause unknown |
