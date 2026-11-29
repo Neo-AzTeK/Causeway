@@ -2168,7 +2168,11 @@ impl Host {
             .filter(|b| !b.3)
             .map(|(s, a, n, _)| (s.clone(), *a, *n))
             .collect();
-        crate::shadow::copy_back_marks(&withheld);
+        #[cfg(feature = "diagnostics")]
+        crate::vramcopy::begin_back();
+        let marked = crate::shadow::take_marks(&withheld);
+        crate::shadow::bring_back_due(&marked, &back);
+        crate::shadow::copy_back_marked_pages(&marked);
         crate::descriptor::host::note_reads(crate::shadow::take_reads());
         for (shadow, address, len, goes_back) in &back {
             let (address, len) = (*address, *len);

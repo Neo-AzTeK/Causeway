@@ -718,6 +718,7 @@ fn copy_loop_timing() {
         min_lod_clamp: false,
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         view_marks: false,
         view_reads: false,
     })
@@ -739,6 +740,7 @@ fn copy_loop_timing() {
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     // One copy: the source, then the destination right after it.
     let pages = (2 * bytes / 0x1_0000) as usize;

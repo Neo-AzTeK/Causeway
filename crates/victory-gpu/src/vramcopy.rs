@@ -154,7 +154,7 @@ pub(crate) fn list(device: &ID3D12Device) -> Option<ID3D12CommandList> {
         })
     };
     r.running = due;
-    COPIED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    COPIED.fetch_add(bytes, Relaxed);
     match recorded {
         Ok(()) => windows::core::Interface::cast(&r.list).ok(),
         Err(e) => {
@@ -179,13 +179,41 @@ unsafe impl Send for Fetcher {}
 
 static FETCHER: Mutex<Option<Fetcher>> = Mutex::new(None);
 
+use crate::shadow::Back;
+
+/// One range to bring back: (system buffer, video-memory buffer, offset,
+/// bytes, what for).
+pub(crate) type Part<'a> = (&'a ID3D12Resource, &'a ID3D12Resource, u64, u64, Back);
+
+/// Copy-backs of one submission so far: a copy brings back a byte once per
+/// copy-back (`Shadow::bring_back`), since its system buffer takes the
+/// title's bytes after the first.
+static BACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Before a submission's copy-backs: what copies brought back before is
+/// due again.
+pub(crate) fn begin_back() {
+    BACKS.fetch_add(1, Relaxed);
+}
+
+/// The current copy-back, as [`begin_back`] counts them.
+pub(crate) fn backs() -> u64 {
+    BACKS.load(Relaxed)
+}
+
 /// After a submission ran, before its copy-backs read a copy's system
 /// buffer: brings `n` bytes at `offset` of `from` (video memory, where its
 /// shaders wrote) into `to` (the system buffer `data` maps), and waits.
 /// False when it could not (the system buffer keeps its older bytes).
-/// shortcut: one wait per call; the copy-backs call it per page or range.
+#[cfg(test)]
 pub(crate) fn fetch(to: &ID3D12Resource, from: &ID3D12Resource, offset: u64, n: u64) -> bool {
+    fetch_all(&[(to, from, offset, n, Back::Range)])
+}
+
+/// [`fetch`] for every part, in one list and one wait.
+pub(crate) fn fetch_all(parts: &[Part<'_>]) -> bool {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let n: u64 = parts.iter().map(|p| p.3).sum();
     if n == 0 {
         return true;
     }
@@ -221,14 +249,18 @@ pub(crate) fn fetch(to: &ID3D12Resource, from: &ID3D12Resource, offset: u64, n: 
     };
     f.value += 1;
     // SAFETY: the last fetch was waited for; both buffers are buffers in
-    // the common state between submissions (they decay to it), the range
+    // the common state between submissions (they decay to it), the ranges
     // inside both (the copy's).
     let done = unsafe {
         f.allocator
             .Reset()
             .and_then(|()| f.list.Reset(&f.allocator, None))
             .and_then(|()| {
-                f.list.CopyBufferRegion(to, offset, from, offset, n);
+                for &(to, from, offset, n, _) in parts {
+                    if n > 0 {
+                        f.list.CopyBufferRegion(to, offset, from, offset, n);
+                    }
+                }
                 f.list.Close()
             })
             .and_then(|()| windows::core::Interface::cast::<ID3D12CommandList>(&f.list))
@@ -241,7 +273,10 @@ pub(crate) fn fetch(to: &ID3D12Resource, from: &ID3D12Resource, offset: u64, n: 
     };
     match done {
         Ok(_) => {
-            FETCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            for &(.., n, kind) in parts {
+                FETCHED[kind as usize].fetch_add(n, Relaxed);
+            }
+            WAITS.fetch_add(1, Relaxed);
             true
         }
         Err(e) => {
@@ -251,21 +286,33 @@ pub(crate) fn fetch(to: &ID3D12Resource, from: &ID3D12Resource, offset: u64, n: 
     }
 }
 
-/// Bytes [`fetch`] brought back since the last [`log`].
-static FETCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Bytes [`fetch_all`] brought back since the last [`log`], by [`Back`].
+static FETCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Lists [`fetch_all`] ran and waited for since the last [`log`].
+static WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes copied to video memory since the last [`log`].
-static COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPIED: AtomicU64 = AtomicU64::new(0);
 
-/// Logs the bytes copied to video memory per frame over `frames`.
+/// Logs the bytes copied to video memory and brought back per frame over
+/// `frames`.
 pub(crate) fn log(frames: f64) {
-    let bytes = COPIED.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let back = FETCHED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let bytes = COPIED.swap(0, Relaxed);
+    let back = FETCHED.each_ref().map(|f| f.swap(0, Relaxed));
+    let waits = WAITS.swap(0, Relaxed);
     if wanted() && frames > 0.0 {
+        let mb = |b: u64| b as f64 / frames / 1e6;
         tracing::info!(
-            "video-memory copies (probe): {:.1} MB copied per frame, {:.1} MB of shader writes brought back",
-            bytes as f64 / frames / 1e6,
-            back as f64 / frames / 1e6
+            "video-memory copies (probe): {:.1} MB copied per frame, {:.1} MB of shader writes brought back              ({:.1} declared ranges, {:.1} view-marked pages, {:.1} page-table pages) in {:.1} waits",
+            mb(bytes),
+            mb(back.iter().sum()),
+            mb(back[Back::Range as usize]),
+            mb(back[Back::Marked as usize]),
+            mb(back[Back::Page as usize]),
+            waits as f64 / frames
         );
     }
 }
