@@ -15,13 +15,22 @@ their writes go back.
       buffer over the whole section, as the console's page table does, but
       only with `VICTORY_PROBE_INPLACE_WRITES=1`: with writes there dropped,
       reads are real but stale and a copy program loops for seconds a frame.
-- [ ] With writes let through the title still crashes reading -1. Copying
-      every title buffer before tables are written (on with that switch)
-      does not change it. The byte probe shows what lands on the title's
-      object: a reset record (indices -1, empty bounds) a program writes
-      through the title's own GPU alias of that physical page. Like
-      `inplace-float-overwrite`, but not its cause: that program runs no
-      thread-count dispatch, and it bounds its lanes by a count it loads
-      from memory. Next: where that count and its record addresses come
-      from, and whether a pass that should fill the records is missing
-      (untranslated programs).
+- [ ] With writes let through, the title crashes on a CPU object the BVH
+      programs overwrite; with those two skipped
+      (`VICTORY_SKIP_PIPELINES`) it reaches the world and runs to the end.
+      The refit program writes at a negative 32-bit offset from its header
+      buffer, which wraps to base + 4 GiB (as on the console), into the
+      title's own linear view of its physical pages. So its input data is
+      wrong, not the addressing. Next: take the header's later fields and
+      the node-index buffer for that dispatch (`VICTORY_PROBE_WINDOW`, or
+      widen `VICTORY_PROBE_COUNT` past 16 bytes) and find which one goes
+      negative.
+- [ ] The same dispatch reads two diverging versions of its inputs: the
+      header lives only in a host copy that GPU passes wrote (never copied
+      back), while views into a large title buffer show data in title
+      memory and zeros in its host copy. Find which side the page table
+      gives the GPU for each, and why they differ. This is likely the bad
+      input above.
+- [ ] Ruled out: freed physical pages reused by our allocator (never), and
+      the title's page-mapping copies (flags 0, no skip ranges, none at the
+      overwritten address; `VICTORY_PROBE_PAGE_MAPPINGS=1`).
