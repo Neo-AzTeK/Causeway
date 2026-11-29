@@ -3,8 +3,8 @@
 
 use super::host::{Host, Stride, View};
 use super::image_tests::{
-    build, check, run, run_on, translate, translate_group, translate_halves, translate_together,
-    translate_with,
+    build, check, run, run_counted, run_on, translate, translate_counted, translate_group, translate_halves,
+    translate_together, translate_with,
 };
 use crate::native::ResourceType;
 
@@ -858,6 +858,90 @@ fn the_group_size_is_read_from_the_container() {
     for (wave64, threads) in [(true, 64u32), (true, 48), (false, 32)] {
         let shader = translate_group(&words, (ResourceType::Srv, 8, 0), wave64, threads, 0).unwrap();
         assert_eq!(super::group_threads(&shader.dxil), Some([threads, 1, 1]), "{threads} threads");
+    }
+}
+
+/// What each of a group's `threads` lanes stored when a dispatch counted in
+/// threads launched only its first `launched` (`None` where the host cannot
+/// run the program: lane counts and lane reads need a fixed wave of 32,
+/// which WARP does not run).
+fn stored_when_launched(body: &[u32], group: (bool, u32, u32), launched: u32) -> Option<Vec<u32>> {
+    let threads = group.1;
+    let words = [&STORE_SETUP[..], body, &STORE[..]].concat();
+    // A host with waves of 64 gets its own form: translated and validated
+    // here (this machine may not run it).
+    check(&translate_counted(&words, group, true).unwrap());
+    let shader = translate_counted(&words, group, false).unwrap();
+    check(&shader);
+    if !Host::new(false).is_ok_and(|h| h.has_waves_of(32)) {
+        return None;
+    }
+    let dummy = [[0.0f32; 4]];
+    let views = [View::Texture(1, 1, &dummy), View::RawUav(threads)];
+    let mut out = run_counted(&shader, &views, &[("hardware", false)], [launched, 1, 1]);
+    assert!(!out.is_empty());
+    Some(out.remove(0).1.remove(0))
+}
+
+/// A dispatch counted in threads launches only the threads within its
+/// counts: a lane past them counts in no lane mask and stores nothing (the
+/// ray-tracing builder's refits number their records by the lanes counted).
+#[test]
+fn lanes_past_a_dispatchs_thread_count_are_in_no_mask() {
+    // s_bcnt1_i32_b32 s10, exec_lo / s_bcnt1_i32_b64 s10, exec; v_mov_b32 v8, s10
+    for (wave64, threads, launched, count) in [(false, 32u32, 20u32, 0xBE8A_0F7E), (true, 64, 40, 0xBE8A_107E)] {
+        let Some(got) = stored_when_launched(&[count, 0x7E10_020A], (wave64, threads, 0), launched) else {
+            continue;
+        };
+        let want: Vec<u32> = (0..threads).map(|t| if t < launched { launched } else { 0 }).collect();
+        assert_eq!(got, want, "{threads} threads, {launched} launched");
+    }
+}
+
+/// A whole-wave section seeded from the saved mask sums the launched lanes
+/// only: the lanes past the count are turned on, read 0 and store nothing.
+#[test]
+fn a_whole_wave_sum_sees_only_the_launched_lanes() {
+    let mut body = vec![
+        0xBE96_25C1, // s_or_saveexec_b64 s[22:23], -1
+        0xD501_0001,
+        0x005A_0080, // v_cndmask_b32 v1, 0, v0, s[22:23]
+        0x7E10_0280, // v_mov_b32 v8, 0
+    ];
+    for k in 0..64 {
+        body.extend([
+            0xD760_0004,
+            0x101 | (128 + k) << 9, // v_readlane_b32 s4, v1, k
+            0x4A10_1004,            // v_add_nc_u32 v8, s4, v8
+        ]);
+    }
+    body.push(0xBEFE_0416); // s_mov_b64 exec, s[22:23]
+    if let Some(got) = stored_when_launched(&body, (true, 64, 0), 40) {
+        let want: Vec<u32> = (0..64).map(|t| if t < 40 { (0..40).sum() } else { 0 }).collect();
+        assert_eq!(got, want);
+    }
+}
+
+/// A loop the console's wave leaves when no lane wants another pass: a lane
+/// past the dispatch's count has no say. With the upper half not launched,
+/// the lower lanes' limit of one pass ends it; launched, the upper lanes'
+/// three do. (An exchange between the halves in each pass makes them follow
+/// the console's wave together, where the wave decides the loop.)
+#[test]
+fn a_loop_the_wave_leaves_hears_only_the_launched_lanes() {
+    let pass = [
+        0xD834_0000,
+        0x0000_0110, // ds_write_b32 v16, v1
+        0xD8D8_0000,
+        0x0300_0011, // ds_read_b32 v3, v17
+        0x4A10_1081, // v_add_nc_u32 v8, 1, v8
+    ];
+    let body = [&[0x7E02_0300][..], &partner(64), &uneven_loop(&pass)].concat(); // v_mov_b32 v1, v0
+    for (launched, passes) in [(64u32, 3u32), (32, 1)] {
+        if let Some(got) = stored_when_launched(&body, (true, 64, 1), launched) {
+            let want: Vec<u32> = (0..64).map(|t| if t < launched { passes } else { 0 }).collect();
+            assert_eq!(got, want, "{launched} launched");
+        }
     }
 }
 

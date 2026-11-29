@@ -64,6 +64,10 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A compute program's form for dispatches counted in threads, made on
+    /// the first such dispatch that needs it (`crate::list`'s `DispatchX`).
+    #[cfg(windows)]
+    counted: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -94,6 +98,8 @@ impl Shader {
             container: bytes.to_vec(),
             #[cfg(windows)]
             translated: OnceLock::new(),
+            #[cfg(windows)]
+            counted: OnceLock::new(),
         }
     }
 }
@@ -114,36 +120,48 @@ impl Shader {
             .get_or_init(|| {
                 #[cfg(feature = "diagnostics")]
                 self.dump();
-                let (started, cpu) = (std::time::Instant::now(), thread_cpu());
-                let (done, cached) = translate(&self.container);
-                let ms = started.elapsed().as_millis() as u64;
-                let (user_ms, kernel_ms) = thread_cpu_since(cpu);
-                match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        cached,
-                        ms,
-                        user_ms,
-                        kernel_ms,
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        cached,
-                        ms,
-                        user_ms,
-                        kernel_ms,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
-                }
-                done.ok()
+                self.translate(false)
             })
             .as_ref()
+    }
+
+    /// The translation for dispatches counted in threads
+    /// (`victory_shader::emit::Options::thread_totals`), made on first use.
+    pub(crate) fn counted(&self) -> Option<&Translated> {
+        self.counted.get_or_init(|| self.translate(true)).as_ref()
+    }
+
+    fn translate(&self, thread_totals: bool) -> Option<Translated> {
+        let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+        let (done, cached) = translate(&self.container, thread_totals);
+        let ms = started.elapsed().as_millis() as u64;
+        let (user_ms, kernel_ms) = thread_cpu_since(cpu);
+        match &done {
+            Ok(t) => tracing::info!(
+                stage = self.stage,
+                hash = %self.hash,
+                user_data = t.host.user_data.len(),
+                samplers = t.host.samplers.len(),
+                thread_totals,
+                cached,
+                ms,
+                user_ms,
+                kernel_ms,
+                "shader translated"
+            ),
+            Err(e) => tracing::warn!(
+                stage = self.stage,
+                hash = %self.hash,
+                error = %e,
+                thread_totals,
+                cached,
+                ms,
+                user_ms,
+                kernel_ms,
+                "shader does not translate; its pipelines' draws are dropped"
+            ),
+        }
+        done.ok()
     }
 }
 
@@ -273,16 +291,19 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
-fn translate(container: &[u8]) -> (Result<Translated, String>, bool) {
+fn translate(container: &[u8], thread_totals: bool) -> (Result<Translated, String>, bool) {
     let (host, cached) = crate::shader_cache::host_shader_for(
         container,
-        crate::host::host().is_some_and(|h| crate::caps::min_lod_clamp(&h.caps)),
-        crate::host::host().is_some_and(|h| !crate::caps::mesh_shaders(&h.caps)),
-        crate::host::host().is_some_and(|h| crate::caps::wave64_native(&h.caps)),
+        (
+            crate::host::host().is_some_and(|h| crate::caps::min_lod_clamp(&h.caps)),
+            crate::host::host().is_some_and(|h| !crate::caps::mesh_shaders(&h.caps)),
+            crate::host::host().is_some_and(|h| crate::caps::wave64_native(&h.caps)),
+        ),
         crate::host::host().map_or_else(Default::default, |h| crate::shader_cache::Lacks {
             doubles: !crate::caps::doubles(&h.caps),
             barycentrics: !crate::caps::barycentrics(&h.caps),
         }),
+        thread_totals,
     );
     (host.and_then(|host| with_resources(container, host)), cached)
 }
@@ -359,6 +380,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The compute pipeline of a title pipeline for dispatches counted in
+/// threads whose last group is not whole (`list`'s `DispatchX`); `None`
+/// where it does not translate or the host refuses it.
+#[cfg(windows)]
+pub(crate) fn counted_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::counted(&pipeline(this).host)
 }
 
 /// Host pipelines queued and not made yet.

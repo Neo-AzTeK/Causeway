@@ -124,6 +124,7 @@ pub fn mesh_vertex_shader(container: &[u8]) -> Result<MeshVertexShader, ShaderEr
             heap_writes: false,
             view_marks: false,
             wave64_why: None,
+            thread_totals: None,
         },
         stride,
     })

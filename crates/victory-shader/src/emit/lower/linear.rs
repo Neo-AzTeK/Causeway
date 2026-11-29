@@ -442,7 +442,7 @@ impl Lower<'_> {
                 not_taken,
             } => {
                 let at = self.cur;
-                let mut c = self.boolean(when, at).map_err(|w| unsupported(offset, w))?;
+                let mut c = self.mask_bit(when, at).map_err(|w| unsupported(offset, w))?;
                 if self.wave_decides_branch(when) {
                     c = self
                         .wave_decision(b, c)

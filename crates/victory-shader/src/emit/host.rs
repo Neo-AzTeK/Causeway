@@ -955,6 +955,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         min_lod_clamp: false,
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         view_marks: false,
         view_reads: false,
     })?;
@@ -974,6 +975,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     })
 }
 
@@ -1074,6 +1076,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         heap_writes: false,
         view_marks: false,
         wave64_why: None,
+        thread_totals: None,
     }
 }
 

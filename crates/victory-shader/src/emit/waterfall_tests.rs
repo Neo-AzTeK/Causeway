@@ -62,6 +62,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let lowered = lower::lower(&lower::Parts {
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         native: &native,
         p: &p,
         st: &st,
@@ -95,6 +96,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

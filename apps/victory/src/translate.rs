@@ -75,6 +75,9 @@ struct Tally {
     /// Emitted compute programs written for waves of 64 that ask for no more
     /// than 32 lanes: run as two halves where `halves` allows.
     cs_halves: usize,
+    /// Emitted compute programs whose form for dispatches counted in threads
+    /// (`emit::Options::thread_totals`) is refused.
+    cs_counted_refused: usize,
     /// Why the `cs_wave64` ones ask for waves of 64.
     wave64_why: BTreeMap<String, usize>,
     /// The same for mesh programs.
@@ -141,6 +144,7 @@ impl Tally {
         self.cs_pipelines += other.cs_pipelines;
         self.cs_wave64 += other.cs_wave64;
         self.cs_halves += other.cs_halves;
+        self.cs_counted_refused += other.cs_counted_refused;
         for (k, n) in other.wave64_why {
             *self.wave64_why.entry(k).or_default() += n;
         }
@@ -321,6 +325,10 @@ pub fn run(
     println!(
         "             {} wave64 compute programs run on waves of 32 (two halves or fewer lanes)",
         t.cs_halves
+    );
+    println!(
+        "             {} emitted compute programs refused in their form for dispatches counted in threads",
+        t.cs_counted_refused
     );
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
@@ -660,7 +668,7 @@ fn translate(
                     // (`VICTORY_PAIRS`).
                     let label = || format!("{} {:?} {hash}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    let marks = emit::Options { view_marks: true, view_reads: true, min_lod_clamp: MIN_LOD_CLAMP, mesh_as_compute: false, wave64_native: false };
+                    let marks = emit::Options { view_marks: true, view_reads: true, min_lod_clamp: MIN_LOD_CLAMP, mesh_as_compute: false, wave64_native: false, thread_totals: false };
                     match emit::emit_with(&container, &p, &program, &s, &i, &r, marks) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
@@ -670,6 +678,17 @@ fn translate(
                                     .is_none_or(|(least, _)| least <= 32)
                             {
                                 t.cs_halves += 1;
+                            }
+                            // The form a dispatch counted in threads with a
+                            // part group runs (`victory-gpu`'s `DispatchX`).
+                            if shader.stage == HwStage::Cs {
+                                let counted = emit::Options { thread_totals: true, ..marks };
+                                if let Err(e) = emit::emit_with(&container, &p, &program, &s, &i, &r, counted) {
+                                    t.cs_counted_refused += 1;
+                                    if t.list {
+                                        t.lines.push(format!("{}  counted in threads refused: {e}", label()));
+                                    }
+                                }
                             }
                             if shader.stage == HwStage::Cs
                                 && emit::required_waves(&shader.dxil)

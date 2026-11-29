@@ -151,6 +151,7 @@ fn build_waves(words: &[u32], wave64: bool, threads: u32) -> Result<HostShader, 
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     })
 }
 
@@ -163,6 +164,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
     lower::lower(&lower::Parts {
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         native,
         p: &p,
         st,

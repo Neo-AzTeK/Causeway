@@ -133,6 +133,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
     let lowered = lower::lower(&lower::Parts {
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         native: &native,
         p: &p,
         st: &st,
@@ -163,6 +164,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1223,6 +1225,7 @@ fn lower_cs32(words: &[u32], used: &[(u8, ResourceType, u32, u8)], validate: boo
     let lowered = lower::lower(&lower::Parts {
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1253,6 +1256,7 @@ fn lower_cs32(words: &[u32], used: &[(u8, ResourceType, u32, u8)], validate: boo
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     if let (true, Ok(mut v)) = (
         validate,

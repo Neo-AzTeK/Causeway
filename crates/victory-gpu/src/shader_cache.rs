@@ -109,33 +109,39 @@ pub struct Lacks {
 
 /// [`host_shader_for`] a device that lacks nothing.
 pub fn host_shader(container: &[u8], min_lod_clamp: bool, mesh_as_compute: bool, wave64_native: bool) -> (Result<HostShader, String>, bool) {
-    host_shader_for(container, min_lod_clamp, mesh_as_compute, wave64_native, Lacks::default())
+    host_shader_for(container, (min_lod_clamp, mesh_as_compute, wave64_native), Lacks::default(), false)
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there. `mesh_as_compute`: mesh
 /// programs are made as compute (hosts without mesh shaders).
 /// `wave64_native`: a console wave of 64 is asked for as such (hosts without
-/// waves of 32). `lacks`: what the device cannot run.
+/// waves of 32). `lacks`: what the device cannot run. `thread_totals`: made
+/// for dispatches counted in threads (`victory_shader::emit::Options`).
 pub fn host_shader_for(
     container: &[u8],
-    min_lod_clamp: bool,
-    mesh_as_compute: bool,
-    wave64_native: bool,
+    (min_lod_clamp, mesh_as_compute, wave64_native): (bool, bool, bool),
     lacks: Lacks,
+    thread_totals: bool,
 ) -> (Result<HostShader, String>, bool) {
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`). Heap slots shaders pick by index
     // are marked read where [`read_marks`] says: the texture queue makes those first
     // (`descriptor::host::note_reads`).
-    let options =
-        victory_shader::emit::Options { view_marks: true, view_reads: read_marks(), min_lod_clamp, mesh_as_compute, wave64_native };
+    let options = victory_shader::emit::Options {
+        view_marks: true,
+        view_reads: read_marks(),
+        min_lod_clamp,
+        mesh_as_compute,
+        wave64_native,
+        thread_totals,
+    };
     let translate = |c: &[u8]| {
         let shader = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string())?;
         runs_here(shader, lacks)
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, build(), (min_lod_clamp, mesh_as_compute, wave64_native, lacks), container, translate),
+        Some(cache) => cached(cache, build(), (options, lacks), container, translate),
         None => (translate(container), false),
     }
 }
@@ -182,14 +188,16 @@ fn device_key(min_lod_clamp: bool, mesh_as_compute: bool, wave64_native: bool) -
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
-    (min_lod_clamp, mesh_as_compute, wave64_native, lacks): (bool, bool, bool, Lacks),
+    (options, lacks): (victory_shader::emit::Options, Lacks),
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
-    // The device's capability changes what translates: it is part of the key.
-    let device = device_key(min_lod_clamp, mesh_as_compute, wave64_native)
+    // The device's capability changes what translates: it is part of the
+    // key, and so is the form made for dispatches counted in threads.
+    let device = device_key(options.min_lod_clamp, options.mesh_as_compute, options.wave64_native)
         | u8::from(lacks.doubles) << 3
-        | u8::from(lacks.barycentrics) << 4;
+        | u8::from(lacks.barycentrics) << 4
+        | u8::from(options.thread_totals) << 5;
     let input = [&build[..], &[device], container].concat();
     let converter = Translate {
         translate,
@@ -284,6 +292,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         heap_writes,
         view_marks,
         wave64_why,
+        thread_totals,
     } = s;
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
@@ -338,6 +347,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
     let why = wave64_why.as_deref().unwrap_or_default().as_bytes();
     word(&mut out, why.len() as u32);
     out.extend(why);
+    word(&mut out, thread_totals.unwrap_or(u32::MAX));
     out
 }
 
@@ -400,6 +410,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     let root_uavs = r.list()?;
     let memory = r.word()?;
     let why = String::from_utf8(r.list()?).ok()?;
+    let thread_totals = Some(r.word()?).filter(|&at| at != u32::MAX);
     r.0.is_empty().then_some(Ok(HostShader {
         stage,
         dxil,
@@ -416,6 +427,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
         wave64_why: (!why.is_empty()).then_some(why),
+        thread_totals,
     }))
 }
 
@@ -450,6 +462,7 @@ mod tests {
             heap_writes: true,
             view_marks: true,
             wave64_why: Some("why it needs waves of 64".into()),
+            thread_totals: Some(12),
         }
     }
 
@@ -457,9 +470,35 @@ mod tests {
     fn a_translation_without_a_wave64_reason_comes_back() {
         let plain = Ok(HostShader {
             wave64_why: None,
+            thread_totals: None,
             ..shader()
         });
         assert_eq!(decode(&encode(&plain)), Some(plain));
+    }
+
+    /// Translation options: least-level clamp, mesh as compute, waves of 64.
+    fn opts(min_lod_clamp: bool, mesh_as_compute: bool, wave64_native: bool) -> victory_shader::emit::Options {
+        victory_shader::emit::Options { min_lod_clamp, mesh_as_compute, wave64_native, ..Default::default() }
+    }
+
+    /// The form made for dispatches counted in threads is its own entry: it
+    /// reads the counts, the other does not.
+    #[test]
+    fn thread_totals_are_part_of_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = b"a console container".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let counted = victory_shader::emit::Options { thread_totals: true, ..opts(false, false, false) };
+        assert!(!cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate).1);
+        assert!(!cached(&cache, &build, (counted, Lacks::default()), container, translate).1);
+        assert!(cached(&cache, &build, (counted, Lacks::default()), container, translate).1);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 
     /// A translation made with mesh programs as compute is its own entry:
@@ -475,13 +514,13 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        assert!(!cached(&cache, &build, (false, false, false, Lacks::default()), container, translate).1);
-        assert!(!cached(&cache, &build, (false, true, false, Lacks::default()), container, translate).1);
-        assert!(!cached(&cache, &build, (true, true, false, Lacks::default()), container, translate).1);
-        assert!(!cached(&cache, &build, (true, true, false, Lacks { doubles: true, barycentrics: false }), container, translate).1);
+        assert!(!cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate).1);
+        assert!(!cached(&cache, &build, (opts(false, true, false), Lacks::default()), container, translate).1);
+        assert!(!cached(&cache, &build, (opts(true, true, false), Lacks::default()), container, translate).1);
+        assert!(!cached(&cache, &build, (opts(true, true, false), Lacks { doubles: true, barycentrics: false }), container, translate).1);
         assert_eq!(runs.load(Ordering::Relaxed), 4, "four keys, four translations");
-        assert!(cached(&cache, &build, (false, true, false, Lacks::default()), container, translate).1);
-        assert!(cached(&cache, &build, (false, false, false, Lacks::default()), container, translate).1);
+        assert!(cached(&cache, &build, (opts(false, true, false), Lacks::default()), container, translate).1);
+        assert!(cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate).1);
         assert_eq!(runs.load(Ordering::Relaxed), 4);
     }
 
@@ -507,10 +546,10 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        assert!(!cached(&cache, &build, (false, false, false, Lacks::default()), container, translate).1);
-        assert!(!cached(&cache, &build, (false, false, true, Lacks::default()), container, translate).1);
-        assert!(cached(&cache, &build, (false, false, true, Lacks::default()), container, translate).1);
-        assert!(cached(&cache, &build, (false, false, false, Lacks::default()), container, translate).1);
+        assert!(!cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate).1);
+        assert!(!cached(&cache, &build, (opts(false, false, true), Lacks::default()), container, translate).1);
+        assert!(cached(&cache, &build, (opts(false, false, true), Lacks::default()), container, translate).1);
+        assert!(cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate).1);
         assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 
@@ -526,18 +565,18 @@ mod tests {
             Ok(shader())
         };
         assert_eq!(
-            cached(&cache, &build, (false, false, false, Lacks::default()), container, translate),
+            cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate),
             (Ok(shader()), false)
         );
         assert_eq!(
-            cached(&cache, &build, (false, false, false, Lacks::default()), container, translate),
+            cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate),
             (Ok(shader()), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
         assert_eq!(
-            cached(&cache, &[8; 32], (false, false, false, Lacks::default()), container, translate).0,
+            cached(&cache, &[8; 32], (opts(false, false, false), Lacks::default()), container, translate).0,
             Ok(shader())
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
@@ -547,12 +586,12 @@ mod tests {
             std::fs::write(e, b"VSH1 broken").unwrap();
         }
         assert_eq!(
-            cached(&cache, &build, (false, false, false, Lacks::default()), container, translate),
+            cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate),
             (Ok(shader()), false)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
         assert_eq!(
-            cached(&cache, &build, (false, false, false, Lacks::default()), container, translate),
+            cached(&cache, &build, (opts(false, false, false), Lacks::default()), container, translate),
             (Ok(shader()), true)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 3);
@@ -564,8 +603,8 @@ mod tests {
             Err::<HostShader, _>("unsupported".to_owned())
         };
         let refused = (Err("unsupported".to_owned()), false);
-        assert_eq!(cached(&cache, &build, (false, false, false, Lacks::default()), b"other", fail), refused);
-        assert_eq!(cached(&cache, &build, (false, false, false, Lacks::default()), b"other", fail), (refused.0, true));
+        assert_eq!(cached(&cache, &build, (opts(false, false, false), Lacks::default()), b"other", fail), refused);
+        assert_eq!(cached(&cache, &build, (opts(false, false, false), Lacks::default()), b"other", fail), (refused.0, true));
         assert_eq!(fails.load(Ordering::Relaxed), 1);
     }
 

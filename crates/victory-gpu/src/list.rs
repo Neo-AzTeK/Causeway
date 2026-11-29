@@ -1075,19 +1075,25 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 const THREAD_DIMENSIONS: u32 = 0x20;
 
 /// Groups of `group` threads that cover `threads` in each dimension.
-fn thread_groups(threads: [u32; 3], group: [u32; 3]) -> [u32; 3] {
+pub(crate) fn thread_groups(threads: [u32; 3], group: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|k| threads[k].div_ceil(group[k].max(1)))
+}
+
+/// Whether those groups hold threads past the counts: the last group in
+/// some dimension is not whole.
+pub(crate) fn part_group(threads: [u32; 3], group: [u32; 3]) -> bool {
+    (0..3).any(|k| !threads[k].is_multiple_of(group[k].max(1)))
 }
 
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags. The
 /// ray-tracing builder dispatches this way, with its counts in threads
 /// ([`THREAD_DIMENSIONS`]): taken as groups, a count of 1606 threads ran
 /// 1606 groups of 64, and their nodes went megabytes past the structure,
-/// over other memory. Other flags tune the console's wave launch and caches.
-/// shortcut: the last group runs whole, its threads past the count
-/// included; the console launches only those within it (programs that
-/// count their lanes, `s_bcnt1 exec`, or write one record each without a
-/// test, see more than the console's).
+/// over other memory. The groups covering the counts run; where the last
+/// is not whole, the console launches only the threads within the counts
+/// (programs count their lanes, `s_bcnt1 exec`, and write one record per
+/// lane), and so does the host (`draw::State::dispatch_threads`). Other
+/// flags tune the console's wave launch and caches.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     // Diagnostics: the flags and counts, the first few of each flag set,
     // then every 4096th call.
@@ -1119,21 +1125,18 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     }
     #[cfg(windows)]
     {
-        let [x, y, z] = if flags & THREAD_DIMENSIONS != 0 {
-            let mut group = None;
+        let mut group = None;
+        if flags & THREAD_DIMENSIONS != 0 {
             with_state(this, |_, state| group = state.compute_group());
-            match group {
-                Some(group) => thread_groups([x, y, z], group),
-                None => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| tracing::warn!("a dispatch counted in threads without a compute pipeline's group size: counts taken as groups"));
-                    [x, y, z]
-                }
+            if group.is_none() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a dispatch counted in threads without a compute pipeline's group size: counts taken as groups"));
             }
-        } else {
-            [x, y, z]
-        };
-        state::dispatch(this, x, y, z);
+        }
+        match group {
+            Some(group) => state::dispatch_threads(this, [x, y, z], group),
+            None => state::dispatch(this, x, y, z),
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1542,6 +1545,11 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
         with_draw_state(this, |list, s| s.dispatch(list, x, y, z));
+    }
+    /// A dispatch counted in threads, in groups of `group` threads.
+    pub(super) fn dispatch_threads(this: This, threads: [u32; 3], group: [u32; 3]) {
+        super::count_dispatch();
+        with_draw_state(this, |list, s| s.dispatch_threads(list, threads, group));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2023,6 +2031,17 @@ pub(crate) mod tests {
         assert_eq!(thread_groups([64, 9, 2], [64, 4, 1]), [1, 3, 2]);
         assert_eq!(thread_groups([0, 1, 1], [32, 1, 1]), [0, 1, 1]);
         assert_eq!(thread_groups([5, 1, 1], [0, 1, 1]), [5, 1, 1], "a group size of 0 counts as 1");
+    }
+
+    /// Only a dispatch whose last group is not whole needs the pipeline that
+    /// leaves the threads past its counts out.
+    #[test]
+    fn a_part_group_is_one_the_counts_end_inside() {
+        assert!(part_group([1606, 1, 1], [64, 1, 1]));
+        assert!(part_group([1, 1, 1], [64, 1, 1]));
+        assert!(part_group([64, 9, 2], [64, 4, 1]), "y ends inside its third group");
+        assert!(!part_group([128, 8, 2], [64, 4, 1]));
+        assert!(!part_group([0, 1, 1], [32, 1, 1]), "no thread, no group");
     }
 
     /// The title's pipeline syncs (top and bottom of the pipe) order shader

@@ -224,6 +224,20 @@
 //!   console's wave, not the host's lane. Every primitive slot is culled
 //!   first and indices past the group's vertices are clamped, so the draw
 //!   never reads a vertex outside the dispatch's scratch.
+//! * **Dispatches counted in threads** ([`Options::thread_totals`]): the
+//!   console runs only the threads within such a dispatch's counts, so its
+//!   last group may launch fewer lanes than it holds; programs count the
+//!   lanes they have (`s_bcnt1 exec`) and write one record per lane. The
+//!   host runs whole groups, so the compute shader reads the counts x, y, z
+//!   from user-data dwords [`HostShader::thread_totals`] on, and a lane
+//!   whose thread (group id times group size plus its id in the group) lies
+//!   past them writes no memory (stores, atomics, exports), and no lane
+//!   mask read as a value (a lane count, a ballot, a reduction's lanes, a
+//!   select or carry by a mask) holds it. Otherwise it runs as a launched
+//!   lane: it loads, computes and branches on its own values, so its loops
+//!   end as they would, and a whole-wave section that turns every lane on
+//!   reads the value it seeded from the saved mask (none). A branch the
+//!   whole wave decides gives it no say.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -389,6 +403,10 @@ pub struct HostShader {
     /// Why a compute program asks the host for waves of 64: what stops it
     /// running as two halves (`emit/halves.rs`). For logs and the census.
     pub wave64_why: Option<String>,
+    /// Made with [`Options::thread_totals`]: the user-data dword from which
+    /// the host puts the dispatch's thread counts x, y and z (module notes,
+    /// "Dispatches counted in threads").
+    pub thread_totals: Option<u32>,
 }
 
 impl HostShader {
@@ -399,11 +417,16 @@ impl HostShader {
             .user_data
             .iter()
             .map(|u| u.index + 1)
+            .chain(self.thread_totals.map(|at| at + THREAD_TOTALS))
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
 }
+
+/// Dwords of a dispatch's thread counts in the user data
+/// ([`HostShader::thread_totals`]): x, y, z.
+pub const THREAD_TOTALS: u32 = 3;
 
 /// [`UserData::dword`] of a root descriptor's entry that takes the heap
 /// index of the host's raw SRV of it (module notes, "Root SRVs and root
@@ -455,6 +478,9 @@ pub struct Options {
     /// two waves of 32, which a host without waves of 64 needs and any host
     /// with 32 runs.
     pub wave64_native: bool,
+    /// A compute program is made for dispatches counted in threads (module
+    /// notes, "Dispatches counted in threads"); other stages are unchanged.
+    pub thread_totals: bool,
 }
 
 /// Whether the host shader `dxil` computes in double precision, which a host
@@ -681,6 +707,7 @@ fn emit_once(
                 min_lod_clamp: options.min_lod_clamp,
                 mesh_compute,
                 wave64_native: options.wave64_native,
+                thread_totals: options.thread_totals,
             })
         };
         match with(st, res) {
@@ -732,6 +759,7 @@ fn emit_once(
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
         wave64_why: l.wave64_why,
+        thread_totals: l.thread_totals,
     })
 }
 
@@ -1175,6 +1203,7 @@ mod tests {
             heap_writes: false,
             view_marks: false,
             wave64_why: None,
+            thread_totals: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1193,6 +1222,7 @@ mod tests {
                 heap_writes: false,
                 view_marks: false,
                 wave64_why: None,
+                thread_totals: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);

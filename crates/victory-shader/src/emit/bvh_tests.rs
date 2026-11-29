@@ -595,6 +595,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         min_lod_clamp: false,
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         view_marks: false,
         view_reads: false,
     })
@@ -615,6 +616,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
