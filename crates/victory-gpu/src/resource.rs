@@ -276,8 +276,15 @@ fn active_stand_ins() -> &'static [(u32, u32)] {
                 let support = crate::caps::per_resource::format_support(&host.device, DXGI_FORMAT(f as i32));
                 flags_the_format_takes(support, both)
             };
-            return stand_ins_needed(&STAND_INS, takes);
+            let needed = stand_ins_needed(&STAND_INS, takes);
+            // Which formats the host renders to or writes (1 rendering,
+            // 4 unordered access) decides the frame's final colour on some
+            // adapters: said once.
+            let kept: Vec<(u32, u32, u32)> = STAND_INS.iter().map(|&(f, s)| (f, takes(f), takes(s))).collect();
+            tracing::info!(?needed, ?kept, "writable stand-ins (format, its uses, the stand-in's uses)");
+            return needed;
         }
+        tracing::warn!("writable stand-ins asked before the host device: none");
         Vec::new()
     })
 }
