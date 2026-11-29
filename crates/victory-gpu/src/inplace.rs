@@ -228,7 +228,10 @@ pub(crate) fn physical(at: u64) -> Option<String> {
 
 /// The runtime mapped `[at, at + len)` of title memory from `offset` of a
 /// section of `size` bytes (`handle`, which it may close later; `section`
-/// names it while it lives). Called after the mapping.
+/// names it, never reused for another in the process: the registry keeps a
+/// section, its handle and heap, for the process's life, so a handle value,
+/// which the system gives out again once closed, is no name). Called after
+/// the mapping.
 pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize, size: u64, offset: u64) {
     if !sections_wanted() || len == 0 {
         return;
@@ -953,7 +956,7 @@ fn refused(e: &windows::core::Error, start: u64, len: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::core::Interface;
@@ -1163,12 +1166,21 @@ mod tests {
         }
     }
 
+    /// A section name for [`super::title_memory_section`] no other test
+    /// has, as the runtime numbers its sections.
+    pub(crate) fn section_number() -> usize {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Title memory as the runtime makes physical pages (`victory_hle`
     /// xmem): a section of `n` 64 KiB pages, page `k` filled with
     /// `0x11 * (k + 1)`, and `n` title addresses in one placeholder, each
     /// mapped and unmapped page by page in xmem's order of notices.
     struct Pages {
         section: windows_sys::Win32::Foundation::HANDLE,
+        /// The name [`super::title_memory_section`] knows it by.
+        number: usize,
         own: *mut u8,
         at: *mut core::ffi::c_void,
         n: usize,
@@ -1200,7 +1212,7 @@ mod tests {
                 VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 0x01, std::ptr::null_mut(), 0)
             };
             assert!(!at.is_null());
-            Pages { section, own, at, n }
+            Pages { section, number: section_number(), own, at, n }
         }
 
         /// The title address of slot `k`.
@@ -1234,7 +1246,7 @@ mod tests {
             assert_eq!(v.Value, base);
             crate::watch::title_memory_remapped(base as usize, Self::P);
             let size = (self.n * Self::P) as u64;
-            super::title_memory_section(base as usize, Self::P, self.section as usize, self.section as isize, size, (page * Self::P) as u64);
+            super::title_memory_section(base as usize, Self::P, self.number, self.section as isize, size, (page * Self::P) as u64);
         }
 
         /// Unmaps slot `k`, with the notice of xmem's `unmap` first.
@@ -1440,6 +1452,32 @@ mod tests {
         assert_eq!(pages.slot_byte(1, 256), 0x44, "the other address shows the write");
         assert_eq!(t.take(other, other + p), [(other, other + p)], "and its tracker sees it");
         drop(t);
+    }
+
+    /// Sections made and closed one after another, the next often given
+    /// the handle value of the last: a list over a page of each reads that
+    /// section's bytes, not an earlier one's.
+    #[test]
+    fn a_new_section_is_not_taken_for_a_closed_one() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let mut handles = Vec::new();
+        for round in 0..8u8 {
+            let pages = Pages::new(1);
+            handles.push(pages.section as usize);
+            // SAFETY: inside our view.
+            unsafe { std::ptr::write_bytes(pages.own, 0x80 + round, Pages::P) };
+            pages.map(0, 0);
+            let Some((list, _copy, _out, out_data, _src)) = record_over(host, &pages, &[0], &[]) else {
+                eprintln!("skipped: the device does not open sections in place");
+                return;
+            };
+            host.execute(&[&list]);
+            // SAFETY: inside the host buffer; the GPU finished.
+            assert_eq!(unsafe { *out_data }, 0x80 + round, "round {round} (handles {handles:x?}): read this section's page");
+        }
     }
 
     /// A disk load's bytes, all `0x77`.

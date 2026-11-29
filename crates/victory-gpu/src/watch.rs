@@ -2326,7 +2326,8 @@ pub(crate) mod tests {
         assert_ne!(a, 0);
         // SAFETY: our view; the page's old bytes, not the load's.
         unsafe { std::ptr::write_bytes((a + PAGE) as *mut u8, 0x11, PAGE) };
-        crate::inplace::title_memory_section(a, len, 0x7e57_f111, section as isize, len as u64, 0);
+        let number = crate::inplace::tests::section_number();
+        crate::inplace::title_memory_section(a, len, number, section as isize, len as u64, 0);
         let load = crate::lazy::Load::new(Box::new(Sevens));
         assert!(title_memory_lazy(&load, a + PAGE, 0));
         drop(writing(a + PAGE + 1, 1));

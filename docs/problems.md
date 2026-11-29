@@ -30,12 +30,6 @@ Each item names its problem in the ranked table below.
       host copies in system memory (`VICTORY_PROBE_VRAM_COPIES=1`: 0.75 ms
       a turn, the same)
 
-- [ ] `inplace` tests fail now and then in the whole `victory-gpu` run
-      (`a_write_in_place_is_seen_where_else_the_page_is_shown`,
-      `a_page_loaded_after_the_list_was_recorded_is_filled_before_it_runs`,
-      one in about two runs on 2026-11-29 at 57c990d); each passes alone
-      (5 of 5): another test's submission touches their pages?
-
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
       manager's eviction (a failed page lock). Resets stopped: none in 56
