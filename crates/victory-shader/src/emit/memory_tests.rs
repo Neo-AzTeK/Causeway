@@ -638,3 +638,168 @@ fn writes_through_views_mark_their_pages() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+/// Benchmark (ignored; `cargo test -p victory-shader --all-features
+/// copy_loop_timing -- --ignored --nocapture`): a copy loop shaped like the
+/// title's buffer copies (`docs/frame-cost.md`, c42a3195): 128 groups of 32
+/// lanes, each lane 16 bytes a turn, 64 KiB apart, through title memory at
+/// addresses from root constants. Checks the copy and prints the GPU time
+/// per dispatch and per turn.
+#[test]
+#[ignore]
+fn copy_loop_timing() {
+    const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        op << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | src0 as u32
+    }
+    const fn vopc(op: u32, src0: u16, vsrc1: u8) -> u32 {
+        0x7C00_0000 | op << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn sopp(op: u32, simm: i16) -> u32 {
+        0xBF80_0000 | op << 16 | simm as u16 as u32
+    }
+    const V_LSHLREV_B32: u32 = 0x1A;
+    const V_ADD_NC_U32: u32 = 0x25;
+    const V_CMPX_GT_U32: u32 = 0xD4;
+    const GROUPS: u32 = 128;
+    const LANES: u32 = 32;
+    const TURNS: u32 = 64;
+    let stride = GROUPS * LANES * 16;
+    let bytes = stride * TURNS;
+    let w = {
+        let mut w = vec![
+            v_mov_b32(1, 6),                 // v1 = group
+            vop2(V_LSHLREV_B32, 1, 128 + 5, 1), // v1 <<= 5
+            vop2(V_ADD_NC_U32, 1, 256, 1),   // v1 += lane
+            vop2(V_LSHLREV_B32, 1, 128 + 4, 1), // v1 <<= 4: the lane's first byte
+            vopc(V_CMPX_GT_U32, 4, 1),       // 4: lanes with bytes left stay
+            sopp(8, 7),                      // s_cbranch_execz to the end
+        ];
+        w.extend(global(14, 2, 1, 0, 0, 0)); // global_load_dwordx4 v[2:5], v1, s[0:1]
+        w.push(S_WAITCNT_ALL);
+        w.extend(global(30, 0, 1, 2, 2, 0)); // global_store_dwordx4 v1, v[2:5], s[2:3]
+        w.push(vop2(V_ADD_NC_U32, 1, 5, 1)); // v1 += the stride
+        w.push(sopp(2, -9)); // s_branch back to the compare
+        w.push(S_ENDPGM);
+        w
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 6,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 6,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 6 << 1 | 1 << 7,
+            threads: [LANES, 1, 1],
+        }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        min_lod_clamp: false,
+        mesh_compute: false,
+        wave64_native: false,
+        view_marks: false,
+        view_reads: false,
+    })
+    .expect("lower");
+    assert!(l.memory && l.memory_writes, "title memory");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        memory: l.memory,
+        memory_writes: l.memory_writes,
+        view_addresses: l.view_addresses,
+        heap: l.heap,
+        heap_writes: l.heap_writes,
+        view_marks: l.view_marks,
+        wave64_why: None,
+    };
+    // One copy: the source, then the destination right after it.
+    let pages = (2 * bytes / 0x1_0000) as usize;
+    let page0 = (TITLE as u32 >> 16 & 0xFFF) as usize;
+    let mut table = vec![0u32; 4096];
+    let (hi, lo) = ((TITLE >> 32) as u32, TITLE as u32);
+    table[(hi << 4 | lo >> 28) as usize] = 1;
+    for _ in 0..2 * 4096 {
+        table.extend([2, 0]);
+    }
+    for p in 0..pages {
+        let entry = 4096 + 2 * (4096 + page0 + p);
+        table[entry..entry + 2].copy_from_slice(&[0, lo]);
+    }
+    let words = (bytes / 4) as usize;
+    let memory: Vec<u32> = (0..2 * words as u32).map(|k| if (k as usize) < words { k } else { 0 }).collect();
+    let dst = TITLE + u64::from(bytes);
+    let constants = [TITLE as u32, (TITLE >> 32) as u32, dst as u32, (dst >> 32) as u32, bytes, stride];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+    let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+    for u in &shader.user_data {
+        if u.root == RootType::Constants {
+            ud[u.index as usize] = constants[u.dword as usize];
+        }
+    }
+    let places = [
+        ("video memory", View::Memory(&memory)),
+        ("system memory, write-back", View::SystemMemory { data: &memory, combine: false }),
+        ("system memory, write-combined", View::SystemMemory { data: &memory, combine: true }),
+    ];
+    for (place, view) in places {
+        let views = [view, View::Pair, View::NullPair, View::Pair];
+        let (out, ms) = host
+            .dispatch_timed(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud.clone())),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                        (2, Root::Uav(2 * 4096 / 32)),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [GROUPS, 1, 1],
+                },
+                20,
+            )
+            .expect("dispatch");
+        assert!(out[0][words..] == memory[..words], "{place}: the copy");
+        println!(
+            "title memory copy in {place}: {ms:.3} ms a dispatch, {:.4} ms a turn ({TURNS} turns of {} KiB)",
+            ms / f64::from(TURNS),
+            stride / 1024
+        );
+    }
+}

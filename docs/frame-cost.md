@@ -313,6 +313,40 @@ translated program (a load and a store at addresses read from memory, each
 through the title-memory page table), not in the bytes. In the world it
 averages 11 turns a dispatch; 22 of 958 dispatches need more than 64 (up
 to ~8 MB), which `VICTORY_SHADER_LOOP_LIMIT=64` cuts short.
+A turn of its DXIL (`VICTORY_DUMP_SHADERS` writes `<hash>.dxil`): two
+page-table lookups of four loads each, a 16-byte load and store through
+heap handles taken per lane (`nonUniformIndex`), and two written-page
+atomics, all lanes on one bitmap dword. Ruled out, one 150 s run each:
+where the memory is (in place off and 2,048 copies in video memory: 0.65
+ms a turn) and the atomics (one per wave for lanes on one dword: 0.91 ms;
+reverted).
+**Found, 2026-11-29: system memory.** The same loop on the test host
+(`copy_loop_timing`, ignored test in `victory-shader`, `--ignored
+--nocapture`; GTX 1070) costs 0.0064 ms a turn with title memory in video
+memory, 0.76 ms in a write-back custom heap (as the host's copies) and
+0.64 ms write-combined: the title's 0.74-0.77, ~170 ns per 16-byte access.
+Its memory (`VICTORY_PROBE_COUNT` names the copies holding each root
+view) is mostly loose 4 MiB windows (memory outside any buffer object)
+and one 40 MiB title buffer, which the video-memory probe left in system
+memory: copies move only while the budget has room, and host textures
+fill it before the world. Forced past the budget
+(`VICTORY_PROBE_VRAM_COPIES=force`, one 150 s run): every copy holding it
+in video memory, and c42a3195 left the 15 costliest programs (from ~190
+ms a frame to under ~12). But 8,192 copies, 5.6 GB, overran the budget
+(8.9 GB used of 7.5, host textures paged out), the two wave-64 programs
+cost more per dispatch and timed GPU work per frame did not fall. The fix
+is the memory design's step 4 (`docs/memory-design.md`): memory only
+shaders use in video memory, chosen within the budget, not 4 MiB windows
+around every address shaders touch.
+The two wave-64 programs also reach their root UAVs through title memory
+(75 and 58 per-lane page-table handles in their DXIL), held by the same
+40 MiB buffer, loose windows and in-place sections, all in system memory
+by default (`holders-w64-1`). Not shown bus-bound: in the forced run they
+cost ~1.0-2.0 ms a dispatch from its first world window against 0.24-1.1
+by default, while c42a3195 fell; that run reached the world with video
+memory nearly full (7.2 of 7.46 GB, host textures resident 2.0 GB against
+3.3), so it does not settle them. Next for them: H6.3, their cross-lane
+work in waves of 64 on a host of 32.
 Time per dispatch grows over a run (0.42 ms in the first 7 windows of
 caa78b8c, 0.69 over 19): compare runs over the same windows.
 

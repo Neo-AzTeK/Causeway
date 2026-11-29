@@ -1528,6 +1528,10 @@ pub enum View<'a> {
     /// its index and a UAV at the next (whose entry is [`View::Pair`]),
     /// read back like the UAVs.
     Memory(&'a [u32]),
+    /// As [`View::Memory`], the buffer in system memory (a custom heap, L0):
+    /// write-back, cached by the CPU as the host's copies of title memory
+    /// are, or with `combine` write-combined.
+    SystemMemory { data: &'a [u32], combine: bool },
     /// Null raw SRV and UAV at this index and the next ([`View::Pair`]).
     NullPair,
     /// The second slot of a [`View::Memory`] or [`View::NullPair`].
@@ -1573,6 +1577,20 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_timed(root, pso, d, 1).map(|(out, _)| out)
+    }
+
+    /// As [`Host::dispatch`], the dispatch recorded `times` times (each
+    /// after a barrier on every UAV write, so they run one after another),
+    /// with the GPU milliseconds per dispatch between two timestamps. The
+    /// UAVs read back hold what the last one left.
+    pub fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        times: u32,
+    ) -> Result<(Vec<Vec<u32>>, f64), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1981,12 +1999,39 @@ impl Host {
                         dev.CreateShaderResourceView(&b, Some(&desc), at);
                         keep.push(b);
                     }
-                    View::Memory(_) | View::NullPair => {
+                    View::Memory(_) | View::SystemMemory { .. } | View::NullPair => {
                         let n = match *v {
-                            View::Memory(data) => data.len() as u32,
+                            View::Memory(data) | View::SystemMemory { data, .. } => data.len() as u32,
                             _ => 0,
                         };
-                        let b = if let View::Memory(data) = *v {
+                        let b = if let View::SystemMemory { data, combine } = *v {
+                            let bytes = u64::from(n) * 4;
+                            let mut b: Option<ID3D12Resource> = None;
+                            dev.CreateCommittedResource(
+                                &D3D12_HEAP_PROPERTIES {
+                                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                                    CPUPageProperty: if combine {
+                                        D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
+                                    } else {
+                                        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                                    },
+                                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                                    ..Default::default()
+                                },
+                                D3D12_HEAP_FLAG_NONE,
+                                &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut b,
+                            )
+                            .map_err(err)?;
+                            let b = b.ok_or("no system-memory buffer")?;
+                            let mut p = std::ptr::null_mut();
+                            b.Map(0, None, Some(&mut p)).map_err(err)?;
+                            std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u32>(), data.len());
+                            b.Unmap(0, None);
+                            Some(b)
+                        } else if let View::Memory(data) = *v {
                             let bytes = u64::from(n) * 4;
                             let b = make(
                                 D3D12_HEAP_TYPE_DEFAULT,
@@ -2134,7 +2179,42 @@ impl Host {
                 keep.push(b);
             }
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            let mut stamps: Option<ID3D12QueryHeap> = None;
+            dev.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2,
+                    NodeMask: 0,
+                },
+                &mut stamps,
+            )
+            .map_err(err)?;
+            let stamps = stamps.ok_or("no query heap")?;
+            let stamps_back = make(
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer(16, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            // Everything recorded before (uploads, copies) done first.
+            let all_writes = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            list.ResourceBarrier(std::slice::from_ref(&all_writes));
+            list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for k in 0..times.max(1) {
+                if k > 0 {
+                    list.ResourceBarrier(std::slice::from_ref(&all_writes));
+                }
+                list.Dispatch(x, y, z);
+            }
+            list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps_back, 0);
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -2187,8 +2267,15 @@ impl Host {
                 rb.Unmap(0, None);
                 out.push(words);
             }
+            let mut p = std::ptr::null_mut();
+            stamps_back.Map(0, None, Some(&mut p)).map_err(err)?;
+            let ticks = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+            let ticks = ticks[1].saturating_sub(ticks[0]);
+            stamps_back.Unmap(0, None);
+            let per_second = queue.GetTimestampFrequency().map_err(err)?;
+            let ms = ticks as f64 * 1000.0 / per_second.max(1) as f64 / f64::from(times.max(1));
             drop(keep);
-            Ok(out)
+            Ok((out, ms))
         }
     }
 }

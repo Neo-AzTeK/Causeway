@@ -136,6 +136,10 @@ impl Shader {
         let (done, cached) = translate(&self.container, thread_totals);
         let ms = started.elapsed().as_millis() as u64;
         let (user_ms, kernel_ms) = thread_cpu_since(cpu);
+        #[cfg(feature = "diagnostics")]
+        if let Ok(t) = &done {
+            self.dump_dxil(&t.host.dxil);
+        }
         match &done {
             Ok(t) => tracing::info!(
                 stage = self.stage,
@@ -173,14 +177,9 @@ impl Shader {
     /// from the title: keep the folder outside the repository.
     fn dump(&self) {
         use std::fmt::Write as _;
-        let Some(dir) = std::env::var_os("VICTORY_DUMP_SHADERS") else {
+        let Some(dir) = self.dump_dir() else {
             return;
         };
-        if let Ok(only) = std::env::var("VICTORY_DUMP_HASHES")
-            && !only.split(',').any(|h| h.trim() == self.hash)
-        {
-            return;
-        }
         let Some(program) = victory_shader::Container::parse(&self.container)
             .ok()
             .and_then(|c| {
@@ -210,7 +209,26 @@ impl Shader {
                 let _ = writeln!(text, "undecodable: {e}");
             }
         }
-        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.txt", self.hash)), text);
+        let _ = std::fs::write(dir.join(format!("{}.txt", self.hash)), text);
+    }
+
+    /// With [`Shader::dump`]'s variables: the translated DXIL container as
+    /// `<hash>.dxil` (`dxc -dumpbin` disassembles it).
+    fn dump_dxil(&self, dxil: &[u8]) {
+        if let Some(dir) = self.dump_dir() {
+            let _ = std::fs::write(dir.join(format!("{}.dxil", self.hash)), dxil);
+        }
+    }
+
+    /// The folder this shader's dumps go to, if it is dumped.
+    fn dump_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("VICTORY_DUMP_SHADERS")?;
+        if let Ok(only) = std::env::var("VICTORY_DUMP_HASHES")
+            && !only.split(',').any(|h| h.trim() == self.hash)
+        {
+            return None;
+        }
+        Some(dir.into())
     }
 }
 
