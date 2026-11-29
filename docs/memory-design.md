@@ -199,6 +199,16 @@ frames), title memory sees GPU results (tests: a shader write to a copy in
 video memory reaches title memory), and GPU time per world frame falls by
 about c42a3195's share.
 
+Item 1 built (3cda037, probe only: `VICTORY_PROBE_VRAM_COPIES`,
+diagnostics builds). One 150 s run each on one binary, GTX 1070, Series S,
+copies forced past the budget (`=force`) against none: timed GPU work 900
+ms a frame against 1,374 (first 7 world windows 518 against 835),
+c42a3195 out of the costliest; median frame 1,833 ms (247 preparing, 1,255
+GPU, 293 copying back) against 1,967 (327, 1,571, 47); no black frames,
+no device removal. Copying back grew because a declared range comes back
+whole from video memory (1.2-2.1 GB a frame): next, bring back only pages
+shaders wrote (the marks), in one list per submission, then items 2 and 3.
+
 ## Unknowns that decide the order
 
 - How much of the 52% loaded memory is textures, and how much buffers.

@@ -29,10 +29,13 @@ Each item names its problem in the ranked table below.
       turn in video memory, 0.76 in a write-back heap (`copy_loop_timing`).
       Its memory is loose 4 MiB windows and a 40 MiB buffer the budget
       left in system memory; forced into video memory it costs under ~12
-      ms a frame, but 5.6 GB of copies overran the budget. Next: the
-      memory design's step 4 (GPU-only memory in video memory, within the
-      budget, `docs/memory-design.md`); check whether the two wave-64
-      programs are bus-bound the same way; later a correct sub-dword store
+      ms a frame, but 5.6 GB of copies overran the budget. Step 4's first
+      part (`docs/memory-design.md`): copies in video memory now hand
+      shader writes back (3cda037); forced there, timed GPU 900 ms a frame
+      against 1,374, frame 1,833 against 1,967 ms, copying back up from 47
+      to 293 ms. Next: bring back only marked pages, in one list; then the
+      budget and smaller loose windows; H6.3 for the wave-64 programs;
+      later a correct sub-dword store
 
 - [ ] `inplace` tests fail now and then in the whole `victory-gpu` run
       (`a_write_in_place_is_seen_where_else_the_page_is_shown`,
