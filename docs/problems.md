@@ -48,6 +48,9 @@ Each item names its problem in the ranked table below.
       cost ~300 ms a frame. This blocks shrinking loose windows (step 4
       item 3): pages views do not ask for (half of the loose copies' 3.1
       GB, run loose-use-1) may be what page-table reads need
+- [ ] `trail::tests::a_note_tells_the_steps_and_where_memory_and_load_differ`
+      (diagnostics) fails about one run in four, alone or with the rest,
+      on `0d5cede` too: shared trail state (guess)
 - [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`
       fails about one run in five beside the other `shadow::` tests (a
       mark bit left set in the shared bitmap, never alone): another test's

@@ -2113,7 +2113,8 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
 /// The copies page tables name (`crate::memory`): [`all`], and the section
 /// views the GPU uses in place, which hold loose memory as well as title
 /// buffers (memory in a view outside any buffer the title used is reached
-/// only through them). Views the runtime let go are gone from them.
+/// only through them). No copy the runtime let go: a buffer's entry may
+/// take one a lookup found just before [`let_go`] cleared the entries.
 pub(crate) fn for_tables() -> Vec<Arc<Shadow>> {
     let mut out = all();
     let named: std::collections::HashSet<usize> = out.iter().map(|s| Arc::as_ptr(s) as usize).collect();
@@ -2121,9 +2122,10 @@ pub(crate) fn for_tables() -> Vec<Arc<Shadow>> {
         OPEN.lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|s| !s.is_let_go() && !named.contains(&(Arc::as_ptr(s) as usize)))
+            .filter(|s| !named.contains(&(Arc::as_ptr(s) as usize)))
             .cloned(),
     );
+    out.retain(|s| !s.is_let_go());
     out
 }
 
