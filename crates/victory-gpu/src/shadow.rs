@@ -275,6 +275,8 @@ impl Shadow {
             // The GPU wrote title memory itself: copies of the page
             // elsewhere (views, textures) take it again.
             drop(crate::watch::gpu_writing(from, to - from));
+            #[cfg(feature = "diagnostics")]
+            crate::trail::wrote(from, to - from, "written by the GPU in place (page table)", Some((self.start, self.len)));
             return 0;
         }
         #[cfg(feature = "diagnostics")]
