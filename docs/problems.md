@@ -241,10 +241,13 @@ Each item names its problem in the ranked table below.
       and 1125. F crashed at a title address not seen before
       (`+0x469627`) after 16 world lines, F2 ran through: two runs, not
       yet "safe". Heap texture uploads are ~half of preparing: ~250 MB of
-      changed textures detiled a frame at ~0.5 GB/s, ~4 µs per texture
-      looked at (~140,000 a frame), not served by the store (memory the
-      title wrote since its load). Next: upload only textures a read mark
-      reached (the owner's idea, to decide), then more spread runs.
+      changed textures a frame, ~140,000 textures looked at a frame. The
+      slow part is reading title memory (likely lazy pages decoded again: 8.5 GB in G), not
+      detiling (smoke-tilesG: GPU way 52 s for 22 GB, CPU way 1.9 s for
+      5.9 GB). The store serves none: no page is a load's any more, with
+      title code writing only 4 MB of those pages (why: open). Next: the
+      proposed design in `docs/memory-design.md`, "Textures built from
+      loads, tile by tile", starting with its two measurements.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,

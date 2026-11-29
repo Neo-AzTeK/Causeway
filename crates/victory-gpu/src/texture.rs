@@ -132,8 +132,24 @@ type Uploaded = (u64, u64, u64, bool);
 static UPLOADS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploaded>>> =
     std::sync::Mutex::new(None);
 
+/// Texture uploads that took a change since the last [`log_uploads`], per
+/// way (the CPU detiles, the GPU does): microseconds, and bytes of title
+/// memory read (diagnostics).
+#[cfg(feature = "diagnostics")]
+static WAYS: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// Of tracked uploads, pages by who wrote them since the start
+/// (`memclass::writers_of`, with `VICTORY_PROBE_CLASSES=1`), since the last
+/// [`log_uploads`] (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+static WRITTEN_BY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 #[cfg(feature = "diagnostics")]
 fn note_upload(memory: usize, size: usize, dirty: usize, gpu: bool) {
+    #[cfg(windows)]
+    for (n, pages) in WRITTEN_BY.iter().zip(crate::memclass::writers_of(memory, size)) {
+        n.fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut u = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     let e = u.get_or_insert_with(Default::default).entry(memory).or_insert((0, 0, 0, gpu));
     e.0 += 1;
@@ -164,6 +180,26 @@ pub(crate) fn log_uploads() {
         mb(bytes),
         mb(dirty),
         top.join(", ")
+    );
+    use std::sync::atomic::Ordering::Relaxed;
+    let [cpu, gpu] = [0, 1].map(|w| (WAYS[w][0].swap(0, Relaxed) as f64 / 1e3, mb(WAYS[w][1].swap(0, Relaxed))));
+    #[cfg(windows)]
+    let by: Vec<String> = WRITTEN_BY
+        .iter()
+        .enumerate()
+        .map(|(mask, n)| (mask, n.swap(0, Relaxed)))
+        .filter(|&(_, n)| n > 0)
+        .map(|(mask, n)| format!("w{mask} {:.0} MB", mb(n * crate::watch::PAGE as u64)))
+        .collect();
+    #[cfg(not(windows))]
+    let by: Vec<String> = Vec::new();
+    tracing::info!(
+        "texture uploads by way since the last line: CPU detiled {:.0} ms {:.0} MB, GPU detiled {:.0} ms {:.0} MB; tracked uploads' pages by writer since the start (1 title code, 2 kernel, 4 GPU, 0 none seen; VICTORY_PROBE_CLASSES=1): {}",
+        cpu.0,
+        cpu.1,
+        gpu.0,
+        gpu.1,
+        by.join(", ")
     );
 }
 
@@ -698,8 +734,15 @@ impl Staging {
         let started = std::time::Instant::now();
         let (read, changed) = work(&mut self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        preparing[2].fetch_add(us, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if changed {
+            let way = usize::from(self.on_gpu());
+            WAYS[way][0].fetch_add(us, Relaxed);
+            WAYS[way][1].fetch_add(read as u64, Relaxed);
+        }
         changed
     }
 

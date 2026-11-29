@@ -137,6 +137,86 @@ What this makes possible: a texture that can be made again cheaply can
 have its video memory given up when idle, not only lowered in priority
 (next step below).
 
+### Textures built from loads, tile by tile (proposed 2026-11-29)
+
+Not built. Proposed to replace the per-submission heap texture uploads,
+which are about half of preparing.
+
+**Why textures cost time now** (smoke-tilesD/G, Series X, world):
+
+- Every submission asks each texture its heaps view whether its memory
+  changed: ~140,000 a frame (`bindless::uploads`).
+- A changed texture is uploaded whole, even when one level arrived, and
+  levels stream in one at a time: 500-1,200 MB uploaded per 5 s for
+  160-430 MB changed.
+- Reading its memory is the slow part, not detiling: the GPU way (the
+  CPU copies tiled bytes, a shader detiles) took 52 s for 22 GB in a
+  run (~0.4 GB/s), the CPU way 1.9 s for 5.9 GB. The memory is mostly
+  lazy pages, so each read decodes the disk load again (8.5 GB read
+  from sources in a run, through a 100 MB decode cache).
+
+**How the console loads textures**, as we understand it: a DirectStorage
+load is decompressed (zlib, then BCPack, then an optional shuffle) on
+the way to memory and lands in the GPU's tiled layout; nothing touches
+it afterwards. Textures are packaged so that 64 KiB pages, or whole
+levels, load and drop on their own. In the 64 KiB swizzle modes each
+64 KiB block is one rectangle of texels, sized by bytes per element, and
+the levels smaller than a block share one block at offset 0. D3D12's
+64 KiB tiles follow the same sizing, so one console block is one host
+tile (checked per texture against `GetResourceTiling`).
+
+**The design:**
+
+1. **The unit is a 64 KiB block, one host tile.** Host textures are
+   reserved (`tiles.rs`): a tile is backed when its block holds data.
+2. **Built when loaded, not when drawn.** A finished DirectStorage
+   request is decoded once on a worker, into an upload buffer; a compute
+   queue of ours detiles each block into its tile. The title's pages
+   stay lazy. Sources are kept per physical page, so a texture placed or
+   mapped over those pages later finds them.
+3. **Changes are events, not polls.** Texture bytes change only through a
+   load, a title CPU write (the guard sees it), a copy on a title list,
+   or a remap; each marks its tiles dirty. No scan of the heaps.
+4. **A submission drains a ready list:** it writes the heap slots whose
+   tiles are done (by our queue's fence), work in proportion to what
+   changed. A list binding a texture not ready yet waits for it on the
+   GPU, not the CPU.
+5. **The store holds decoded console blocks**, deflated (GDeflate), named
+   by the load's source, so an entry does not depend on the host GPU.
+   With an entry, PC DirectStorage reads it and the GPU decompresses it
+   into an upload buffer for the detile shader: no CPU work per byte.
+   The first run writes entries for what it decodes; `victory textures`
+   makes them offline from the game's files. Loads from memory, with no
+   file, are named by a hash of their bytes.
+6. **Eviction is cheap:** a tile is made again by a GPU decompress and a
+   detile, so idle tiles can be dropped and video memory stays bounded.
+
+What it should show: heap texture uploads near 0 ms of preparing (~550
+by default, 125-240 with `VICTORY_SPREAD_UPLOADS=1`); each load decoded
+once per run, none with an entry; textures ready before their first
+read in most cases, since titles load ahead of drawing.
+
+**Kept on the current path:** swizzle modes whose pipe XOR spans blocks
+(not uploaded today); the 256 B, 4 KiB and linear modes, detiled per level
+but still by events; textures the GPU writes, depth, 3D and MSAA.
+
+**To measure before building:**
+
+- Which swizzle modes sampled textures use, by bytes: the share the
+  block-per-tile path covers (a count where textures are made).
+- Where the pages of uploaded textures with no writer seen come from
+  (19.8 GB of upload pages in smoke-tilesG, against 9.7 GB written by
+  the kernel and 4 MB by title code): DirectStorage into physical pages,
+  or in-place sections whose writes we do not see. It decides whether
+  loads cover nearly all texture bytes.
+- PC DirectStorage as a dependency (redistributable; GPU decompression on
+  any D3D12 GPU, with a CPU fallback): the owner's decision.
+
+**Order:** the two measurements; dirty tiles by events with no scan
+(reuses `detile::Plan`, one dispatch per tile); building at load time
+on workers and our queue; the decoded-block store read through PC
+DirectStorage.
+
 ### CPU-written memory stays in RAM
 
 The ~3% the title's CPU writes keeps today's path: the GPU uses it in place
