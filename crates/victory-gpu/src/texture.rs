@@ -1381,6 +1381,10 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     });
     *held = Some(s.clone());
     STAGED.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize, Arc::downgrade(&s));
+    STAGED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((memory as usize, resource as usize), layout_size);
     Some(s)
 }
 
@@ -1433,6 +1437,43 @@ pub(crate) fn keep_ready(texture: usize) {
 /// title resource's address: what the worker may reach.
 static STAGED: Mutex<std::collections::BTreeMap<usize, std::sync::Weak<Staging>>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// Where the staged textures' memory lies: (address, title resource) and
+/// its size, to find the textures a load covers.
+static STAGED_AT: Mutex<std::collections::BTreeMap<(usize, usize), usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// A disk load finished into title memory `[at, at + len)`: the staged
+/// textures it overlaps are read ahead now by the worker (`builder`), so the
+/// load's pages are decoded once, when it is done, not when drawn.
+pub fn loaded(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let hit: Vec<usize> = {
+        let mut staged = STAGED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut dead, mut hit) = (Vec::new(), Vec::new());
+        for (&(from, key), &size) in staged.range(..(end, 0)) {
+            if from.saturating_add(size) <= at {
+                continue;
+            }
+            match alive.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(s) if s.memory as usize == from => hit.push(key),
+                // Gone or placed elsewhere now: leaves the index when seen.
+                _ => dead.push((from, key)),
+            }
+        }
+        for d in dead {
+            staged.remove(&d);
+        }
+        hit
+    };
+    for key in hit {
+        mark_ready(key);
+    }
+}
 
 /// The textures the worker is to look at, and its wake-up.
 static BUILD: (Mutex<std::collections::BTreeSet<usize>>, std::sync::Condvar) =

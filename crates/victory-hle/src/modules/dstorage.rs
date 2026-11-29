@@ -826,8 +826,18 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Reads, inflates and/or unpacks, and writes one request.
+/// Reads, inflates and/or unpacks, and writes one request; once done, the
+/// textures over its memory are built from it on a worker
+/// (`victory_gpu::title_memory_loaded`).
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    let done = execute_request(request);
+    if done.is_ok() && request.options & PAGE_DESTINATION == 0 {
+        victory_gpu::title_memory_loaded(request.destination as usize, request.destination_size as usize);
+    }
+    done
+}
+
+fn execute_request(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(

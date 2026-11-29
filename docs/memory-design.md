@@ -151,9 +151,11 @@ of GPU-way textures ahead, so a load's pages are decoded once there; the
 GPU way's detile and copy on a compute queue of ours (`copyqueue::Kind`,
 `detile::Plan::record`). Switches `VICTORY_OFF=ready,build,detile_queue`.
 Not built: reserved tiles per block, sources kept per physical page, the
-tile store through PC DirectStorage; the worker reads at page events, not
-yet at the end of a DirectStorage request, and detiling still waits for the
-next submission to be recorded.
+tile store through PC DirectStorage. The worker is woken by page events and
+by the end of each DirectStorage request (`title_memory_loaded`); the
+compute queue runs inside the submission's GPU timeline (it needs the
+main queue's texture states, so it is recorded with the submission), not on
+its own clock.
 
 **Why textures cost time now** (smoke-tilesD/G, Series X, world):
 

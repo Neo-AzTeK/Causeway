@@ -19,20 +19,18 @@
 #[cfg(windows)]
 mod bindless;
 #[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
-pub mod caps;
-pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod wsfaults;
-#[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
+pub mod caps;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod capture;
+pub mod console;
 #[cfg(windows)]
 mod copyqueue;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod copystat;
+pub mod descriptor;
 #[cfg(windows)]
 mod detile;
-pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
@@ -51,6 +49,8 @@ mod inplace;
 pub mod lazy;
 #[cfg(windows)]
 pub mod ledger;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod levels;
 pub mod list;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod memclass;
@@ -60,13 +60,13 @@ mod mesh;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
+mod pool;
+#[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
 pub mod resource;
 pub mod root;
-#[cfg(windows)]
-mod pool;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
@@ -75,28 +75,28 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+pub mod signature;
 #[cfg(windows)]
 pub mod store;
-pub mod signature;
 mod switch;
 #[cfg(windows)]
 mod tdr;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod levels;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod tiles;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod trail;
 #[cfg(windows)]
 mod twin;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod vram;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod vramcopy;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub mod trail;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod wsfaults;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -111,7 +111,10 @@ pub fn read_title_memory(src: *const u8, dst: &mut [u8]) -> bool {
     host::read_into(src, dst)
 }
 #[cfg(windows)]
+pub use texture::loaded as title_memory_loaded;
+#[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, memory_kind, title_memory_aliased, title_memory_freed, title_memory_lazy, title_memory_lazy_part, title_memory_lazy_run, title_memory_remapped,
-    kernel_will_write,
+    Writing as KernelWrite, kernel_will_write, memory_kind, title_memory_aliased,
+    title_memory_freed, title_memory_lazy, title_memory_lazy_part, title_memory_lazy_run,
+    title_memory_remapped,
 };
