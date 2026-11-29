@@ -1,7 +1,11 @@
 //! Hashes everything a translation is compiled from into
 //! `VICTORY_SHADER_BUILD_HASH` (`victory_shader::BUILD_HASH`): the crate's
 //! source, the manifests and the lock file (dependency versions), the
-//! compiler, and the target, features and profile it compiles with.
+//! compiler, and the target, features and profile it compiles with. Line
+//! endings do not count.
+
+#[path = "src/line_endings.rs"]
+mod line_endings;
 
 use std::path::{Path, PathBuf};
 
@@ -26,7 +30,7 @@ fn main() {
     for file in &files {
         let bytes = std::fs::read(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         field(&mut h, file.as_bytes());
-        field(&mut h, &bytes);
+        field(&mut h, &line_endings::lf(&bytes));
         println!("cargo:rerun-if-changed={file}");
     }
     // A file added or removed.
