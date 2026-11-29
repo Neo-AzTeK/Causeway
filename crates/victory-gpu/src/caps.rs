@@ -37,7 +37,7 @@ mod tests;
 pub use planner::{
     BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryPlan, WaveNeed, WavePlan, aniso_point_mip,
     atomics64_heap, barycentrics, binding_plan, doubles, format_choice, heap_indexing, memory_plan, mesh_shaders,
-    min_lod_clamp, wave64_native, wave_plan,
+    min_lod_clamp, reserved_textures, wave64_native, wave_plan,
 };
 
 use std::collections::BTreeMap;

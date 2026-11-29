@@ -25,15 +25,23 @@ the only place for those results; `docs/problems.md` names the next one.
 
 | part | ms/frame | where |
 |------|----------|-------|
-| preparing, in all | ~500-700 | submitting thread |
-| of it, refresh batches (title memory copied into host copies) | ~300 | submitting thread |
-| of it, descriptor heap sync | ~55 | submitting thread |
-| of it, texture uploads for bindless heaps | ~30 | submitting thread |
-| GPU | ~550 | GPU |
-| copy-back, including pages shaders marked (~40) | 50-110 | submitting thread |
-| recording draws, summed over title threads | ~1,170 for ~6,500 draws | title threads, parallel |
+| preparing, in all | ~1,075 | submitting thread |
+| of it, texture refreshes and uploads (`textures` in the frame line) | ~455 | submitting thread |
+| of it, buffer copies (`copies` in the frame line) | ~90 | submitting thread |
+| of it, refresh batches (title memory copied into host copies) | ~70 | submitting thread |
+| of it, descriptor heap sync | ~20 | submitting thread |
+| GPU | ~855 | GPU |
+| copy-back, including pages shaders marked | ~105 | submitting thread |
+| recording draws, summed over title threads | ~4,900 for ~10,000 draws and dispatches | title threads, parallel |
 
-The host waits for the GPU after each of ~40 submissions per frame, holding the
+Measured 2026-11-29 on main 43d4751 (after merging origin and the GPU
+timing branch), Series X, RTX 2060 SUPER, warm caches, quiet: medians of
+30 world lines, frame ~2,175 ms, ~34 submissions (run smoke-x4). Before
+those merges the same scene ran at ~1,000 ms (smoke-mem0): textures ~30 ms
+then; refreshes 9.2k a frame (8.5 GB), now 12.4k (13.1 GB), with 25
+programs of waves of 64 that ran refused before now running.
+
+The host waits for the GPU after each of ~34 submissions per frame, holding the
 submission lock, so a frame is about preparing + GPU + copy-back. Dropped work
 (below) makes all of these smaller than the full frame would be.
 
@@ -427,6 +435,10 @@ the bytes they touch, not by measured savings.
 
 ## Tried
 
+- **Lossy host textures** (sampled RGBA made in BC7 on the CPU at upload,
+  opt-in, removed 2026-11-29): this title's textures are almost all block
+  formats already, so one run made 83 textures, 92 MB in RGBA in 25 MB:
+  0.6% of ~10.4 GB of host textures, for ~47 ms a frame more making them.
 - **Title memory used by the GPU in place.** It serves H0.1 from the other
   side. Opening the runtime's 64 KiB views by address (`VICTORY_IN_PLACE=1`)
   pins them, so Windows refused the title's unmaps and the title crashed.

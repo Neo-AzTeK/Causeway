@@ -29,6 +29,30 @@ pub(crate) fn on() -> bool {
 }
 
 /// The copy queue and the fence between it and the main queue.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Kind {
+    /// The copy queue: the CPU way's copies.
+    Copy,
+    /// A compute queue: the GPU way's detiling and copies (`crate::detile`),
+    /// built when loaded.
+    Compute,
+}
+
+impl Kind {
+    fn list_type(self) -> D3D12_COMMAND_LIST_TYPE {
+        match self {
+            Kind::Copy => D3D12_COMMAND_LIST_TYPE_COPY,
+            Kind::Compute => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        }
+    }
+}
+
+/// Whether the GPU way's detiling runs on a compute queue of ours: on
+/// unless `VICTORY_OFF` lists `detile_queue`.
+pub(crate) fn compute_on() -> bool {
+    crate::switch::kept("detile_queue")
+}
+
 struct Queue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -42,15 +66,15 @@ unsafe impl Sync for Queue {}
 
 /// Made at first use; `None` if the device would not make one (copies then
 /// stay on the main queue).
-fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
-    static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
-    QUEUE
+fn queue(device: &ID3D12Device, kind: Kind) -> Option<&'static Queue> {
+    static QUEUES: [OnceLock<Option<Queue>>; 2] = [OnceLock::new(), OnceLock::new()];
+    QUEUES[kind as usize]
         .get_or_init(|| {
             // SAFETY: plain object creation.
             let made = unsafe {
                 device
                     .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        Type: kind.list_type(),
                         ..Default::default()
                     })
                     .and_then(|queue| {
@@ -62,7 +86,7 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
                         })
                     })
             };
-            made.map_err(|e| tracing::warn!(error = %e, "no copy queue; texture copies stay on the main queue"))
+            made.map_err(|e| tracing::warn!(error = %e, ?kind, "no queue of ours; texture work stays on the main queue"))
                 .ok()
         })
         .as_ref()
@@ -75,6 +99,7 @@ pub(crate) struct Copies {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     queue: &'static Queue,
+    kind: Kind,
     /// Copies recorded.
     count: usize,
 }
@@ -84,28 +109,37 @@ unsafe impl Send for Copies {}
 
 /// The copy list between submissions: one submission prepares at a time,
 /// after the last one completed, so it is here when taken.
-static FREE: Mutex<Option<Copies>> = Mutex::new(None);
+static FREE: [Mutex<Option<Copies>>; 2] = [Mutex::new(None), Mutex::new(None)];
 
 impl Copies {
     /// An open, empty copy list, if copies go to the copy queue.
     pub(crate) fn take(device: &ID3D12Device) -> Option<Copies> {
-        if !on() {
-            return None;
-        }
-        if let Some(copies) = FREE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        on().then(|| Copies::take_kind(device, Kind::Copy)).flatten()
+    }
+
+    /// An open, empty list for the compute queue, if detiling goes there.
+    pub(crate) fn take_compute(device: &ID3D12Device) -> Option<Copies> {
+        compute_on().then(|| Copies::take_kind(device, Kind::Compute)).flatten()
+    }
+
+    fn take_kind(device: &ID3D12Device, kind: Kind) -> Option<Copies> {
+        if let Some(copies) = FREE[kind as usize].lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Some(copies);
         }
-        let queue = queue(device)?;
+        let queue = queue(device, kind)?;
         // SAFETY: plain object creation; the list is made open.
         unsafe {
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(kind.list_type())
+                .ok()?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, kind.list_type(), &allocator, None)
+                .ok()?;
             Some(Copies {
                 allocator,
                 list,
                 queue,
+                kind,
                 count: 0,
             })
         }
@@ -170,7 +204,9 @@ impl Drop for Copies {
                 // Possibly still open: closed first, so it can be reset.
                 let _ = self.list.Close();
             }
-            self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None))
+            self.allocator
+                .Reset()
+                .and_then(|()| self.list.Reset(&self.allocator, None))
         };
         if let Err(e) = reset {
             tracing::warn!(error = %e, "a copy list did not reset; a new one is made next time");
@@ -181,9 +217,10 @@ impl Drop for Copies {
             allocator: self.allocator.clone(),
             list: self.list.clone(),
             queue: self.queue,
+            kind: self.kind,
             count: 0,
         };
-        *FREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(copies);
+        *FREE[self.kind as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(copies);
     }
 }
 

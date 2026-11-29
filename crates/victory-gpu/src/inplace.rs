@@ -226,6 +226,12 @@ pub(crate) fn physical(at: u64) -> Option<String> {
     history::note(at, now, PAGE)
 }
 
+/// Whether title address `at` shows a page of a section now (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn in_section(at: u64) -> bool {
+    shown_now(&sections().views, at).is_some()
+}
+
 /// The runtime mapped `[at, at + len)` of title memory from `offset` of a
 /// section of `size` bytes (`handle`, which it may close later; `section`
 /// names it, never reused for another in the process: the registry keeps a
@@ -1829,7 +1835,7 @@ pub(crate) mod tests {
 
     /// A committed pagefile view of `len` bytes, as the runtime maps the
     /// title's physical pages.
-    fn view(len: usize) -> usize {
+    pub(crate) fn view(len: usize) -> usize {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         // SAFETY: a pagefile section mapped once; the view keeps it.
@@ -1844,7 +1850,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn unmap(at: usize) -> bool {
+    pub(crate) fn unmap(at: usize) -> bool {
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         // SAFETY: a view of ours.
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) != 0 }
@@ -1855,6 +1861,30 @@ pub(crate) mod tests {
     /// refreshed or copied back; the GPU's copy lands in title memory; and
     /// once let go (the runtime is about to unmap), the view unmaps. Both
     /// forms (sized, and whole allocations).
+    /// Loose memory of a view the GPU uses in place, with no title buffer
+    /// in it, is named by page tables: shaders reaching it through the
+    /// page table read it instead of missing (problem `memory-misses`).
+    #[test]
+    fn loose_memory_of_a_view_is_in_page_tables() {
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 2 * MIB;
+        let at = view(len);
+        FORM.set(Some(ExistingHeaps::Part));
+        let copy = crate::shadow::cover((at + MIB) as u64, 1 << 16).expect("a copy");
+        FORM.set(None);
+        assert!(copy.in_place());
+        let has = |all: Vec<std::sync::Arc<crate::shadow::Shadow>>| all.iter().any(|c| std::sync::Arc::ptr_eq(c, &copy));
+        assert!(!has(crate::shadow::all()), "no title buffer holds it");
+        assert!(has(crate::shadow::for_tables()));
+        crate::shadow::let_go(at as u64, len as u64);
+        assert!(!has(crate::shadow::for_tables()), "let go: no longer named");
+        drop(copy);
+        assert!(unmap(at), "the view unmaps once its copy let go");
+    }
+
     #[test]
     fn a_buffer_in_a_view_is_used_in_place() {
         for form in [ExistingHeaps::Part, ExistingHeaps::Whole] {

@@ -12,35 +12,7 @@ use std::sync::Mutex;
 
 use victory_formats::texture::Layout;
 
-/// Byte spans `[start, end)` of each mip level inside one slice of
-/// `layout`. Levels sharing a block (the mip tail) share its span.
-pub(crate) fn spans(layout: &Layout) -> Vec<(u64, u64)> {
-    let mut starts: Vec<u64> = layout.mips.iter().map(|m| m.offset).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    layout
-        .mips
-        .iter()
-        .map(|m| {
-            let end = starts.iter().copied().find(|&s| s > m.offset).unwrap_or(layout.slice_size);
-            (m.offset, end.max(m.offset))
-        })
-        .collect()
-}
-
-/// Per level of `layout` placed at `memory`: whether its memory is mapped
-/// and readable in every slice.
-pub(crate) fn held(memory: *const u8, layout: &Layout) -> Vec<bool> {
-    spans(layout)
-        .iter()
-        .map(|&(start, end)| {
-            (0..layout.slices.max(1)).all(|s| {
-                let at = s as u64 * layout.slice_size + start;
-                crate::texture::committed(memory.wrapping_add(at as usize), (end - start) as usize)
-            })
-        })
-        .collect()
-}
+use crate::tiles::{held, spans};
 
 /// Totals for one moment: textures, console bytes, console bytes not
 /// held, host bytes, host bytes in the share not held.
@@ -148,63 +120,3 @@ pub(crate) fn sample() {
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use victory_formats::texture::{Desc, Dimension, Swizzle};
-
-    fn layout(swizzle: u32, mips: u32) -> Layout {
-        Layout::new(&Desc {
-            dimension: Dimension::Tex2d,
-            width: 512,
-            height: 512,
-            depth: 1,
-            mips,
-            element_bytes: 4,
-            block: 1,
-            samples: 1,
-            swizzle: Swizzle(swizzle),
-        })
-        .expect("a valid layout")
-    }
-
-    #[test]
-    fn level_spans_cover_the_slice_without_overlap() {
-        // 64 KiB standard swizzle (mode 9) and 4 KiB (mode 5).
-        for swizzle in [9, 5] {
-            let l = layout(swizzle, 10);
-            let spans = spans(&l);
-            assert_eq!(spans.len(), 10);
-            let mut distinct: Vec<_> = spans.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            let covered: u64 = distinct.iter().map(|(s, e)| e - s).sum();
-            assert_eq!(covered, l.slice_size, "mode {swizzle}");
-            for w in distinct.windows(2) {
-                assert!(w[0].1 <= w[1].0, "mode {swizzle}: {w:?}");
-            }
-            // The largest level is the largest span.
-            let biggest = spans.iter().map(|(s, e)| e - s).max();
-            assert_eq!(Some(spans[0].1 - spans[0].0), biggest, "mode {swizzle}");
-        }
-    }
-
-    #[test]
-    fn a_level_counts_held_only_where_its_memory_is_mapped() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-        let l = layout(9, 10);
-        let spans = spans(&l);
-        // SAFETY: a reserved range for the test, freed below.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), l.slice_size as usize, MEM_RESERVE, PAGE_READWRITE) };
-        assert!(!base.is_null());
-        // Commit everything but the largest level.
-        // SAFETY: inside the reservation.
-        let c = unsafe { VirtualAlloc(base, spans[0].0 as usize, MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!c.is_null());
-        let held = held(base.cast(), &l);
-        assert!(!held[0]);
-        assert!(held[1..].iter().all(|&h| h), "{held:?}");
-        // SAFETY: freeing the reservation above.
-        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
-    }
-}

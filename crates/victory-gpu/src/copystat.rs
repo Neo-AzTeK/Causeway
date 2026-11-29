@@ -198,8 +198,22 @@ pub(crate) enum C {
     HeapRangeBytes,
     /// With `VICTORY_MERGE=1`: title lists held back to run with the next.
     MergedLists,
+    /// Copy-back, the parts outside marked pages: declared ranges copied
+    /// back or kept, writes in place told to trackers (time, pages), and the
+    /// lists' work after it (time).
+    BackRangesUs,
+    InPlaceUs,
+    InPlacePages,
+    BackAfterUs,
+    /// Marked pages by kind: shown by several copies marked together,
+    /// merged with the title's writes, in a pool of the runtime's, and left
+    /// owing with no protection change (this copy owed them already).
+    MarkedShared,
+    MarkedMerged,
+    MarkedPool,
+    OwedAgain,
 }
-const COUNTERS: usize = C::MergedLists as usize + 1;
+const COUNTERS: usize = C::OwedAgain as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -560,6 +574,18 @@ pub(crate) fn log(frames: f64) {
         c[C::OwedFilled as usize],
         c[C::FillsBeside as usize],
         c[C::FillsInPlace as usize],
+    );
+    tracing::info!(
+        "copy-back split per frame: declared ranges {:.1} ms, in place {:.1} ms for {:.0} pages, after {:.1} ms; \
+         marked pages: {:.0} shared by copies, {:.0} merged, {:.0} in pools, {:.0} owed again",
+        ms(c[C::BackRangesUs as usize]),
+        ms(c[C::InPlaceUs as usize]),
+        c[C::InPlacePages as usize],
+        ms(c[C::BackAfterUs as usize]),
+        c[C::MarkedShared as usize],
+        c[C::MarkedMerged as usize],
+        c[C::MarkedPool as usize],
+        c[C::OwedAgain as usize],
     );
     tracing::info!(
         "heaps step per frame: {:.0} heaps walked again in {:.1} ms; {:.0} ranges added, {:.1} MB",

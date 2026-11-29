@@ -1,7 +1,8 @@
 # Memory moves: cutting preparing and copy-back
 
-Goal: preparing + copy-back (about 311 ms a world frame, run smoke-cutsA4)
-under 33 ms, and frame time toward the GPU's own (~520 ms) until GPU work
+Goal: preparing + copy-back (about 1,180 ms a world frame on main 43d4751,
+Series X, run smoke-x4; 311 ms before the 2026-11-29 merges, smoke-cutsA4)
+under 33 ms, and frame time toward the GPU's own (~855 ms; ~520 before) until GPU work
 takes over. Builds on `docs/memory-design.md` (steps) and
 `docs/frame-cost.md` (hypotheses); results go there, state in
 `docs/problems.md`.
@@ -79,7 +80,8 @@ Target: uploads 22 → 1–3 ms on the path.
 
 | after | preparing + copy-back | frame |
 |-------|-----------------------|-------|
-| now | ~311 ms | ~833 ms |
+| 2026-11-28 (smoke-cutsA4) | ~311 ms | ~833 ms |
+| 2026-11-29, after the merges (smoke-x4) | ~1,180 ms | ~2,175 ms |
 | 1 | ~250 | ~780 |
 | 2 | ~200 | ~740 |
 | 3 | behind the GPU | ~540–600 |
@@ -128,8 +130,8 @@ Target: uploads 22 → 1–3 ms on the path.
   default): the 22 ms of heap texture uploads is CPU time, copying title
   memory into upload buffers one texture after another. While uploads
   record, the GPU way's copies are queued (`texture::Deferred`) and run
-  together on the pool once all are recorded, and the CPU way's (lossy,
-  unplanned layouts) detiling is spread the same way; heaps stay locked
+  together on the pool once all are recorded, and the CPU way's (unplanned
+  layouts) detiling is spread the same way; heaps stay locked
   until then. Not built: a copy queue. It would move GPU copy time, which
   no count shows as a cost, and a second queue breaks the one-queue order
   the mesh scratch and `vramcopy` rely on. Unit test: heap textures read
@@ -145,7 +147,7 @@ Target: uploads 22 → 1–3 ms on the path.
   submission. Not yet run.
 - Phase 5 copy queue built (`VICTORY_COPY_QUEUE=1`, off by default,
   combines with spreading): the CPU way's copies of changed heap textures
-  (lossy textures, layouts with no detile plan) go into a copy list of
+  (layouts with no detile plan) go into a copy list of
   ours (`copyqueue`). The upload list's prelude leaves those textures
   common; the main queue signals, the copy queue waits, copies, signals,
   and the main queue waits in the GPU before the upload list moves them
@@ -167,3 +169,30 @@ Target: uploads 22 → 1–3 ms on the path.
   again. Unit tests: a pool opened whole and pinned, its release held
   while the copy lives and done once it is gone; the pool window. Not yet
   run.
+- Runs 2026-11-29, Series X (Series S is black on this adapter). Every
+  run with spread uploads or the copy queue crashed at `+0x23cf683` near
+  world entry: `bindless::uploads` keeps each heap's lock to the end on
+  those paths, and a heap two lists of a submission bind came twice, so
+  the submitting thread waited on its own lock; after ~31 s with no log
+  line the title crashed itself. Thread stacks of a hung run
+  (`VICTORY_STACKS`) showed the submitter in `uploads`, waiting on a
+  mutex, and title threads waiting on the heaps. Fixed in 47c66be (each
+  heap once, in address order; unit test). After it, spread uploads and
+  the copy queue each ran past that point and then crashed at other title
+  addresses, as default runs also do (title-crash family). Their speed
+  is not judged yet: too few world lines.
+- The default frame after the merges (~2,175 ms, textures ~455 ms) is
+  mostly textures that were never made before: the texture queue used to
+  serve nothing while video memory was short, so shaders read null slots.
+  Now read slots are served past the budget line: ~256 a frame, ~400
+  uploads a frame, ~135 ms a frame making them resident. Cutting that
+  cost (residency in batches, fewer slots given back and made again) is
+  the next texture step.
+- The ~135 ms a frame of residency is `MakeResident` paging: ~13 GB of
+  host textures made for an 8 GB adapter, so each one made resident
+  pushes another out. Lossy BC7 (smoke-x-lossy) did not help and is removed:
+  it covered 0.6% of the bytes; that run's residency (~520 ms) came with
+  a lower, moving budget (likely the cause, not shown). The cut needs less
+  texture memory per frame
+  (the Series S build this adapter should run, black here so far; or
+  `docs/memory-design.md` streaming), not a faster call.

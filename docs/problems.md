@@ -31,11 +31,34 @@ Each item names its problem in the ranked table below.
       left in system memory; forced into video memory it costs under ~12
       ms a frame, but 5.6 GB of copies overran the budget. Step 4's first
       part (`docs/memory-design.md`): copies in video memory now hand
-      shader writes back (3cda037); forced there, timed GPU 900 ms a frame
-      against 1,374, frame 1,833 against 1,967 ms, copying back up from 47
-      to 293 ms. Next: bring back only marked pages, in one list; then the
-      budget and smaller loose windows; H6.3 for the wave-64 programs;
-      later a correct sub-dword store
+      shader writes back (3cda037), in one list per submission and each
+      byte once (8dcb8ba). Forced there, on one binary with `main`'s
+      thread-count fix: timed GPU 716 ms a frame against 1,112, frame
+      1,267 against 1,699 ms, copying back 68 against 41 ms (293 before
+      the one list). Within the budget (3dfa789, `=1`): timed GPU 797 ms,
+      frame 1,199 ms, video memory under the budget, 1.65 GB of copies
+      kept in system memory. Next: smaller loose windows (so more fits),
+      blocked by `memory-misses`; H6.3 for the wave-64 programs; later a
+      correct sub-dword store
+- [ ] Page-table misses withhold every list's writes (`memory-misses`).
+      Fixed so far: misses of memory the title never committed no longer
+      withhold (the console GPU reads unmapped pages without faulting);
+      committed missed pages get copies of their runs for the next
+      submission (on by default); page tables name in-place section views
+      (they were left out: most committed misses). Writing those views
+      through the page table broke the title (a program that still read
+      zeros, one submission before its copy existed, wrote over a CPU
+      object), so in-place views are read-only in tables and such a write
+      withholds its list: stable, but 0 pages copied back. Next: memory
+      the GPU may reach gets a copy or view before any list runs, so first
+      reads are not zeros; then let in-place writes through
+- [ ] `trail::tests::a_note_tells_the_steps_and_where_memory_and_load_differ`
+      (diagnostics) fails about one run in four, alone or with the rest,
+      on `0d5cede` too: shared trail state (guess)
+- [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`
+      fails about one run in five beside the other `shadow::` tests (a
+      mark bit left set in the shared bitmap, never alone): another test's
+      marks land in its words. Seen on the branch's base too
 
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
@@ -79,7 +102,13 @@ Each item names its problem in the ranked table below.
       only"): null reads ~40% before, 4.3-11.6% after (sums over the lines;
       memory-bound: what shaders and tables read fills 90% of the budget the
       OS gives, 7.3-7.6 GB), no regression against the branch before. Not
-      met yet: at most 5%
+      met yet: at most 5%. Branch `texture-levels-async` (2026-11-29,
+      Series X): textures back only the levels the title maps (reserved,
+      `tiles.rs`), residency and the queue's texture making no longer
+      block. A/B on one build: null reads 12.0% against 14.8%, video memory
+      5.9 of 7.0 GB against 7.2 of 7.3 GB (figures in
+      `docs/memory-design.md`). Next: why preparing rose ~90 ms; the store
+      had no entry in these runs (`victory textures` not run for this data)
 - [ ] Owner decides how the original project's later updates come in: one
       commit at a time, or squashed; cleaned either way
 - [ ] Game run that includes the newest shader fix (lane mask joined with data)
@@ -183,14 +212,34 @@ Each item names its problem in the ranked table below.
       dispatch whose reads leave the run's copies, and which input differs
 - [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
       likely when a snapshot stalls the submitting thread for seconds
-      (9 recordings, no other run); being fixed on its own branch
+      (9 recordings, no other run); being fixed on its own branch. The
+      address is the title crashing itself after ~30 s with its threads
+      stalled: the memory-move runs below that hit it logged nothing for
+      31 s first, and their thread stacks showed the stall
+      (`VICTORY_STACKS`).
 - [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28.
-      First runs, 2026-11-29 (smoke-mem0..3): default clean for 300 s;
-      every run with switches crashed at `+0x23cf683` (write to 0, the
-      recording-run crash above) 100-130 s in, near world entry, before
-      any world line: all seven on; async, write watch, spread uploads and
-      copy queue; write watch, spread uploads and copy queue. Next: one
-      switch at a time among those three. Runs to make, each against a default run
+      The switch crash is fixed (47c66be): with spread uploads or the copy
+      queue, `bindless::uploads` keeps every heap's lock to the end, and a
+      heap two lists bound came twice, so the submitting thread waited on
+      its own lock; ~31 s later the title crashed at `+0x23cf683`. Seen in
+      smoke-mem1..3 and smoke-x-spread / -copyq, pinned by thread stacks;
+      unit test. After the fix both ran past it (smoke-x-spread2,
+      -copyq2, to frame 2808), then crashed at other title addresses, as
+      default runs do (smoke-x1, -x3: the title-crash family, problem
+      18). After the 2026-11-29 merges the default Series X frame is
+      ~2,175 ms against ~1,000 (smoke-x4, `docs/frame-cost.md`), textures
+      ~455 ms a frame (was ~30): that is new picture work, not lost speed.
+      Before, the texture queue served no slot while video memory was
+      short (smoke-mem0: served 0, ~3 textures uploaded a frame, 3,600
+      host textures), so shaders read those slots null. Now read slots
+      are served past the budget line (`vram::room_for_read`): ~256 a
+      frame, ~400 uploads a frame, host textures growing to ~14,000,
+      ~135 ms a frame making them resident and ~40 ms making them. Give-back
+      also returns up to ~265 slots a frame then, which are made again
+      once read. Series S shows a black frame from the first on the RTX
+      2060 SUPER on every build, so runs here use Series X. Next: judge the
+      switches' speed on runs that last in the world (copyq2 had 2 world
+      lines). Runs to make, each against a default run
       of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
       pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
@@ -204,6 +253,21 @@ Each item names its problem in the ranked table below.
       `VICTORY_IN_PLACE_POOLS=1` (CPU-written pools used in place; watch
       the log for "pool release held" and for pools refused), all off by
       default.
+      Spread uploads, 2026-11-29 (build c24bc64, Series X, world lines
+      only, median ms/frame of heap texture uploading, line "heap texture
+      uploads per frame"): smoke-tilesD 547 (default) against
+      smoke-tilesF 125 and -F2 240 (spread); preparing 1359 against 959
+      and 1125. F crashed at a title address not seen before
+      (`+0x469627`) after 16 world lines, F2 ran through: two runs, not
+      yet "safe". Heap texture uploads are ~half of preparing: ~250 MB of
+      changed textures a frame, ~140,000 textures looked at a frame. The
+      slow part is reading title memory (likely lazy pages decoded again: 8.5 GB in G), not
+      detiling (smoke-tilesG: GPU way 52 s for 22 GB, CPU way 1.9 s for
+      5.9 GB). The store serves none: no page is a load's any more, with
+      title code writing only 4 MB of those pages (why: open). Next: the
+      design the owner chose on 2026-11-29, `docs/memory-design.md`,
+      "Textures built from loads, tile by tile", in its order (events
+      first); its measurements (smoke-tilesH2) are there.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,
@@ -214,9 +278,7 @@ Each item names its problem in the ranked table below.
       section "Textures detiled once"); idle host textures nothing else
       holds are evicted (one run: 42-76 MB, while 2.3 GB of idle ones stay
       held: every idle resident texture has 1-4+ references beyond its
-      own, diagnostics line "idle resident host textures by references");
-      lossy BC7, opt-in (one run: 75 textures, 95 MB in RGBA made in 26 MB,
-      112 copies into them dropped). Potential upgrade, not now (owner
+      own, diagnostics line "idle resident host textures by references"). Potential upgrade, not now (owner
       2026-11-28): find what holds idle textures
       (heap slots of CPU-only heaps, retired lists, kept references), so
       eviction can free them. Eviction alone frees no RAM: the driver
@@ -231,7 +293,7 @@ Each item names its problem in the ranked table below.
       Draws are not the cost (2026-11-28, quiet, `VICTORY_PROFILE` world
       medians): default 1067 ms (preparing 338, GPU 398, ~3400 draws, ~3700
       dispatches); with `VICTORY_DRAW_BUDGET_MS=33` (32 draws drawn) 834 ms,
-      preparing 361, GPU 352; `+VICTORY_LOSSY=1` 867 ms. GPU time is the
+      preparing 361, GPU 352. GPU time is the
       dispatches, preparing is per submission, not per draw. With the budget
       the smoke judge counts only drawn draws and stops the run at 150 s.
       Built before: sections
@@ -302,6 +364,7 @@ measure what the picture loses.
 | 20 | `inplace-float-overwrite` | the title's code read a pointer or index from its own object holding floats, -1 or empty bounds and faulted | fixed: confirmed on `main` 6bb6418 (rb-main-1..6, 6 of 6 quiet 300 s runs clean; `origin/main` 35cb281 crashed in the family): `DispatchX` thread counts were run as groups, and a part last group's lanes past the count wrote nodes |
 | 21 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
 | 22 | `series-s-device-removal` | in Series S runs the host GPU is removed before the world, after one list of the same six compute programs each time (rank not confirmed by the owner) | 2 of 5 Series S runs on the GTX 1070 (2026-11-28); the list ran for half a second, not the timeout; the NVIDIA driver logged event 153; the same list runs cleanly in the other runs |
+| 23 | `memory-misses` | every list using title memory through the page table reaches pages no copy holds, so none of its page-table writes and none of its declared ranges go back into title memory (rank not confirmed by the owner) | measured, Series S world runs on the GTX 1070 (2026-11-29): 0 pages copied back in 150 s, tens to ~16,000 pages and up to ~90 256 MiB regions missed a frame, 0.2-1.9 GB a frame of views kept; with copies made for missed pages (`VICTORY_COVER_MISSES=1`) up to ~2,900 a window are pages the title never committed, mostly in one address band, some far off (bad pointers?) |
 
 ## Finding what keeps the 3D scene from showing
 

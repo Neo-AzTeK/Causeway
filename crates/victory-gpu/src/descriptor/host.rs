@@ -144,6 +144,12 @@ struct Made {
     /// (null, waiting again) once shaders stop reading them, if no table read
     /// them, and memory is short ([`HostHeap::give_back_unread`]).
     textures_made: std::collections::BTreeMap<u32, u64>,
+    /// Slots the queue picked whose textures were asked to be made resident
+    /// ([`crate::resource::make_resident_now`]), by the fence value that says
+    /// they are: written once it is reached ([`HostHeap::write_resident`]),
+    /// left out of the picking until then. The textures are held meanwhile.
+    residing: Vec<Residing>,
+    residing_slots: std::collections::HashSet<u32>,
 }
 
 /// Frames without a read (read marks or a table) after which a slot made
@@ -153,6 +159,10 @@ struct Made {
 const UNREAD_FRAMES: u32 = 30;
 /// Slots given back in one frame at most.
 const GIVEN_BACK_PER_FRAME: usize = 1024;
+
+/// A batch of [`Made::residing`]: the fence value, its slots (index, handle,
+/// read) and their textures.
+type Residing = (u64, Vec<(u32, u64, bool)>, Vec<std::sync::Arc<crate::resource::HostTexture>>);
 
 /// A postponed slot in [`Made::queue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +483,8 @@ impl HostHeap {
                 served: 0,
                 read_at: vec![0; title_count as usize],
                 textures_made: Default::default(),
+                residing: Vec::new(),
+                residing_slots: Default::default(),
             }),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
@@ -969,6 +981,22 @@ impl HostHeap {
         self.set_mark(index + 1, None);
     }
 
+    /// Slot `index` of a pair made by [`Self::raw_pair_at`] becomes a null
+    /// raw UAV (writes through it are dropped).
+    pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        // SAFETY: a slot of our heap; a null view.
+        unsafe { host.device.CreateUnorderedAccessView(None, None, Some(&uav), self.cpu(index)) };
+        self.keep(index, None);
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
@@ -1268,6 +1296,58 @@ impl HostHeap {
     /// then uploaded with the others its heap views (`crate::bindless`).
     /// Returns how many were made.
     pub(crate) fn serve_textures(&self, frame: u64) -> usize {
+        let written = self.write_resident();
+        written + self.pick_textures(frame)
+    }
+
+    /// Writes the slots of batches whose textures are now resident
+    /// ([`Made::residing`]), those still waiting with the handle picked
+    /// (one the title wrote again or a draw made since is left as it is).
+    /// Returns how many were made.
+    fn write_resident(&self) -> usize {
+        // Their textures are let go of after the slots are written, outside the lock.
+        let mut held = Vec::new();
+        let done: Vec<(u32, u64, bool)> = {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.residing.is_empty() {
+                return 0;
+            }
+            let (done, left): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut made.residing).into_iter().partition(|(v, _, _)| crate::resource::resident_by(*v));
+            made.residing = left;
+            let done: Vec<(u32, u64, bool)> = done
+                .into_iter()
+                .flat_map(|(_, b, t)| {
+                    held.push(t);
+                    b
+                })
+                .collect();
+            for &(index, _, _) in &done {
+                made.residing_slots.remove(&index);
+            }
+            done.into_iter().filter(|&(index, handle, _)| made.queue.get(&index).is_some_and(|w| w.handle == handle)).collect()
+        };
+        for &(index, handle, read) in &done {
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = read;
+            #[cfg(feature = "diagnostics")]
+            if read {
+                if let Some(View::Placed(_, resource, _)) = super::view(handle) {
+                    read_kinds::note(&resource);
+                }
+                READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Made as for a draw: the slot leaves the queue there.
+            self.make_slot(index, handle, true, false);
+        }
+        drop(held);
+        done.len()
+    }
+
+    /// The picking half of [`HostHeap::serve_textures`]: slots due, their
+    /// textures asked to be made resident, their slots written then, or
+    /// later once resident ([`HostHeap::write_resident`]).
+    fn pick_textures(&self, frame: u64) -> usize {
         let picked: Vec<(u32, u64, bool)> = {
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             if made.served == frame + 1 {
@@ -1287,7 +1367,7 @@ impl HostHeap {
             let mut due: Vec<((bool, u64), u32, u64)> = made
                 .queue
                 .iter()
-                .filter(|(_, w)| w.due <= frame && (w.read || !marks))
+                .filter(|(index, w)| w.due <= frame && (w.read || !marks) && !made.residing_slots.contains(index))
                 // Read slots of kinds the switch leaves out wait, before the
                 // frame's share is cut (diagnostics).
                 .filter(|(_, w)| read_kinds::allowed_slot(w))
@@ -1324,9 +1404,9 @@ impl HostHeap {
             // resident and made resident only before the next submission
             // (`crate::resource`): a shader of the running one reading it
             // there hung the GPU.
-            let textures: Vec<_> = batch
+            let found: Vec<_> = batch
                 .iter()
-                .filter_map(|&(_, handle, _)| {
+                .map(|&(_, handle, _)| {
                     // A placed texture's view, or a shader view (a slot given
                     // back, [`HostHeap::give_back_unread`]).
                     let view = super::view(handle)?;
@@ -1334,7 +1414,30 @@ impl HostHeap {
                     crate::resource::host_copy(texture as crate::object::This)
                 })
                 .collect();
-            crate::resource::make_resident_now(&textures);
+            // Textures not made yet are made by the texture makers; their
+            // slots wait in the queue meanwhile and are picked once made.
+            let (batch, textures): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .zip(found)
+                .filter(|(_, t)| t.as_ref().is_none_or(crate::resource::made_or_later))
+                .unzip();
+            let textures: Vec<_> = textures.into_iter().flatten().collect();
+            if batch.is_empty() {
+                continue;
+            }
+            // Asked for, not waited for: a batch not resident yet is written
+            // on a later call, and shaders read its slots null until then.
+            match crate::resource::make_resident_now(&textures) {
+                Some(0) => {}
+                Some(value) => {
+                    let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                    made.residing_slots.extend(batch.iter().map(|b| b.0));
+                    made.residing.push((value, batch, textures));
+                    continue;
+                }
+                // Not made resident: left waiting, tried again next frame.
+                None => break,
+            }
             for &(index, handle, read) in &batch {
                 #[cfg(not(feature = "diagnostics"))]
                 let _ = read;
@@ -2483,17 +2586,6 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 let mut desc = desc.as_ref().map(srv_desc);
                 if desc.is_none() && !default_view(resource) {
                     return None;
-                }
-                // A lossy texture (`crate::lossy`) is read in the BC7 format
-                // of the view's RGBA one; a view in another format reads null.
-                if copy.lossy
-                    && let Some(d) = desc.as_mut()
-                {
-                    let Some(bc7) = crate::lossy::view_format(d.Format.0 as u32) else {
-                        once!(format = d.Format.0, "a view of a lossy (BC7) texture in a format it cannot be read in");
-                        return None;
-                    };
-                    d.Format = DXGI_FORMAT(bc7 as i32);
                 }
                 if !fits(texture, copy.castable(), desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
