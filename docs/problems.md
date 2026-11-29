@@ -23,8 +23,10 @@ Each item names its problem in the ranked table below.
       (`VICTORY_GPU_TIMING=1`, ranked in `docs/frame-cost.md`). Sub-dword
       buffer stores as two atomics are not the main cost of the two
       wave-64 programs: plain stores (probe, racy) took 23-32% off their
-      time per dispatch, ~140 ms a frame. Next: c42a3195 (~6 ms a
-      dispatch, ~190 ms a frame), then decide on a correct sub-dword store
+      time per dispatch, ~140 ms a frame. c42a3195 (~190 ms a frame) is
+      a buffer copy at 0.74 ms per 64 KiB loop turn: next, what one turn
+      of a load and store through the title-memory page table lowers to;
+      then decide on a correct sub-dword store
 
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
