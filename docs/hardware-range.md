@@ -1,7 +1,7 @@
 # Hardware range: how a fix holds on other GPUs
 
 Rule (CLAUDE.md): a fix must hold on other GPUs, vendors and drivers, not only
-the primary dev GPU (NVIDIA, wave32 only; `docs/adapters.md`). This page is how. The code
+the primary dev GPU (NVIDIA, wave32 only). This page is how. The code
 is `crates/victory-gpu/src/caps.rs` (`Caps`, the planners, `reference`).
 
 ## The mechanism in four lines
@@ -105,10 +105,6 @@ creation can still fail, and that failure must end as a clean refusal too
 anything derived from the old caps (pipelines, heaps sized from limits).
 `Caps::generation` rises with each probe so a holder can tell. Do not keep a
 planner result in a `static`/`OnceLock`; that is stale after the first loss.
-
-## Review checklist
-
-`docs/gpu-review-checklist.md`; answer it in the commit message or the review.
 
 ## Who may ask the device
 

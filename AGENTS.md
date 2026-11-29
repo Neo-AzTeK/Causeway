@@ -20,9 +20,7 @@ or PRs; say what an implementation follows in your own words.
 - No subagents unless the owner asks.
 - Fix the earliest missing or wrong step first, then speed. Judge a change by
   dumps and counts from a run of the stable scene, not by guesses from logs.
-- Live state and todo only in `docs/problems.md`. A problem's notes only in
-  `cargo xtask problem`: `resume <id>` before working on it, and again after
-  compaction or a pause.
+- Live state and todo only in `docs/problems.md`.
 - Commit what is verified before a long step; say what is unverified.
 - `target/**` reads are denied on purpose.
 

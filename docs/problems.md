@@ -5,7 +5,7 @@ ends:** tick or drop what is done, add what was found, and move what comes next
 to the top. Measured figures, run folders and shader hashes stay on the
 developer's machine, never here (rule #1).
 
-Goal: **one correct frame** (`docs/agent-workflow.md`).
+Goal: **one correct frame**.
 
 ## Todo, next first
 
@@ -172,8 +172,7 @@ Each item names its problem in the ranked table below.
 - [ ] Reach one fixed test scene that every run can repeat (`scene-blocker`)
 - [ ] When shader changes stop: make pipelines ahead of time again, with the
       same build that plays (`compile-backlog`)
-- [ ] Frame replay matches the run (branch `frame-record`, not merged;
-      `docs/frame-replay.md`). Now on the replay: descriptors translated,
+- [ ] Frame replay matches the run (branch `frame-record`, not merged). Now on the replay: descriptors translated,
       compute-written textures and base colour on people come through,
       GPU-written counters start as in the run, the run's host copies of
       title memory are made. Still wrong: no world geometry (emulated mesh
@@ -264,90 +263,12 @@ Each item names its problem in the ranked table below.
       title addresses then need their section offset, contiguous only where
       the title maps pages in order
 
-## Done lately
-
-Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
-
-- [x] A smoke run from a git worktree had no `victory.toml` (git ignores
-      it), ran on defaults without the PC upscaler and took another path
-      (untranslated compute 15 not 10, GPU ~1300 ms not ~960 ms a frame:
-      `plib-control-1`, `plib-fix-3`; likely `series-s-nort-1`,
-      `gpu-timing-1080p-1` too). `cargo xtask smoke` now refuses a run
-      whose config is missing or has no `[paths]`, naming the main
-      checkout's file, and `run.txt` and the digest say which config a
-      run used (`docs/debugging.md`, smoke runs).
-- [x] The title's code read a pointer or index from its own object holding
-      floats, -1 or empty bounds (`inplace-float-overwrite`, fixed:
-      confirmed on `main` 6bb6418 by rb-main-1..6, 6 of 6 quiet 300 s runs
-      clean): the ray-tracing builder's
-      `DispatchX` counts threads (flag 0x20); taken as groups, its refit
-      programs wrote empty nodes megabytes past each structure, and in a
-      part last group the lanes past the count still counted themselves
-      and wrote. Now the groups covering the threads run and those lanes
-      write nothing (a counted translation and pipeline; 1a8631f, 54ce36c,
-      1e85977), with three smaller fixes (pipeline syncs as barriers, lazy
-      fills before the page opens, late DirectStorage page lists). 6 of 6
-      quiet 300 s runs clean (rb-pg-2..7); `origin/main` crashed in the
-      family on the same command (rb-pg-base-1). Watch: one black frame at
-      world arrival in 4 of those 6 and 5 of the 6 on `main`. The counted
-      pipelines, and every host pipeline made after a run's first
-      seconds, were compiled again every run (a save waited a second per
-      MiB of the 1.7 GB library; smoke kills runs before their end's
-      save): the library is now kept in layers, and only the pipelines
-      stored since the newest are saved during play. Runs then made 0-1
-      instead of ~155, the counted ones loading in 3-137 ms (plib-fix-4,
-      5; 300 s within noise of rb-main-1..6)
-
-- [x] Series S's final colour shows on NVIDIA: textures the title renders to
-      or writes in R9G9B9E5 are made in R11G11B10 where the host cannot
-      write R9G9B9E5 (before: every write lost, a flat frame; the PC
-      upscaler refused to run). The frame now shows the street, washed out
-
-- [x] Pointers of all ones read from loaded resources (`title-read-minus-one`):
-      seven holes fixed, each with a test (lazy pages opened before their
-      bytes were written, DirectStorage reads started on unwritten page
-      lists, heap slots over in-place memory kept after a remap, lists
-      recorded before a remap or an unmap, a copy opened during an unmap,
-      undeclared writes to remapped pages); all merged into main (273d94d),
-      7 of 9 default 300 s runs clean on them (1 of 8 before). The crash
-      left is problem 20 (`inplace-float-overwrite`)
-- [x] In-place sections left their size charged to system commit after
-      exit (`inplace-commit-leak`): a section opened for the GPU by handle
-      stays charged (probe `inplace::tests::section_commit_after_exit`);
-      section heaps are opened by address over a view of our own (e28cfd7,
-      merged); two title runs left system commit flat
-- [x] `descriptor-slots` confirmed on `main`: two quiet world runs lose no
-      draw for lack of slots, and the merge did not raise refusals (problem
-      notes, "Confirm: refusal shift")
-- [x] `victory-shader` barycentrics test skips on a host without them
-      (5ce24f1, `Host::has_barycentrics`)
-- [x] Forks `avatarmanz/VIctory-7900XTX` and `DexNom/VIctory` scanned
-      (2026-11-27): leads in the developer's `fork-scan.md`; x7900's
-      `431cab5` ported and merged into `main` (`wave64-refusals`)
-- [x] GPU timing times every command of long lists (`gpu-timing-stamps`):
-      timestamps in chunks of 4,096 made as a list notes more commands; a
-      command left without an end stamp is counted as not timed, never
-      charged with the rest of the list
-- [x] With `VICTORY_PROBE_VRAM_COPIES=1`, slow-list warnings and "removed
-      while list N ran alone" named the list before the one that ran: the
-      probe's copy is submission group 0 (`host::run_of_group`, unit test)
-- [x] Loop limits by shader stage (`gpu-long-dispatch`)
-- [x] Shader flag for UAVs outside pixel and compute (validator refusals)
-- [x] Compute shaders with implicit derivatives pass the validator
-- [x] Lane mask joined with data at a uniform join
-- [x] Render-target dumps no longer stop the game: a submission kept the
-      lock of the GPU detiling's lists while the dumps at its end submitted
-      again (it stopped the title at the first captured frame since
-      `a69a361`); one game run with dumps ran its full time
-
 ## Ranked problems
 
 Ranked by effect on the picture, then stability, then speed. One row is one
-overall problem; any session may work on any number of them
-(`docs/problem-sessions.md`). `cargo xtask problem list` adds each one's state
-and branch on this machine. Ids and ranks change only when the owner re-ranks, or a diff adds,
-splits or closes a problem; `cargo xtask problem` reads this table, so keep its
-first two columns and number the rows from 1.
+overall problem; any session may work on any number of them. Ids and ranks
+change only when the owner re-ranks, or a diff adds, splits or closes a
+problem.
 
 Picture before speed: speed problems (`compile-backlog`,
 `frame-preparing-cost`, `texture-refresh-menus`) wait until one world frame is
@@ -392,7 +313,7 @@ the owner accepts, not a visible scene.
    in one does not prove the other.
 2. Capture it with all its render targets (`VICTORY_CAPTURE_FRAMES`,
    `VICTORY_DUMP_TARGETS=1`; dumps stay outside the repository). Once the
-   frame replay exists (`docs/frame-replay.md`), record it once and do steps
+   frame replay works (branch `frame-record`), record it once and do steps
    3 to 5 on the replay.
 3. Walk back from the presented image to the earliest target that is flat or
    wrong although the title writes it. Whether the log can say which draws and

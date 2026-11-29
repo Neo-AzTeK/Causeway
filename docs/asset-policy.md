@@ -38,9 +38,8 @@ accepted.
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
 user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\victory\cache`). Problem-session notes, which cite
-runs and the title's hashes and addresses, live in
-`%USERPROFILE%\.causeway\problems` (`docs/problem-sessions.md`).
+(default `%LOCALAPPDATA%\victory\cache`). Run notes that cite the title's
+hashes and addresses stay outside the repository too.
 
 ## Enforcement
 

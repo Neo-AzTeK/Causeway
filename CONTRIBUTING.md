@@ -30,6 +30,9 @@ GPUs; run it again after a hardware or driver change).
   `// SAFETY:` on `unsafe` blocks.
 - A new dependency needs a measured gain or a correctness reason, and a
   GPL-3.0-compatible licence.
+- From a related project (`Marvisak/VIctory` and its forks): one commit at a
+  time with `cherry-pick -x`, its message and comments rewritten first, since
+  they can name the title's shaders (rule #1). Never merge such a history.
 - Before asking to merge, review your own diff: each changed function read
   whole, with its callers and tests. Report what was not verified and which
   GPU adapter ran.

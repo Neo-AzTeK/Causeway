@@ -32,7 +32,7 @@ const KINDS: [Kind; 3] = [
     Kind {
         name: "dated comments",
         fix: "a date or a run goes stale: say the rule and why; measured figures go in \
-              docs/adapters.md or run notes outside the repository",
+              run notes outside the repository",
         count: dated,
     },
     Kind {
