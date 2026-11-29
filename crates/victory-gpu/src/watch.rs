@@ -1417,68 +1417,6 @@ pub(crate) fn gpu_writing(at: usize, len: usize) -> Writing {
     w
 }
 
-/// [`gpu_writing`] of many ranges, for writes several threads make at
-/// once: the guard lock is taken once to open them all and once (when the
-/// result is dropped) to close them, not twice per range by every thread.
-/// Pages disk loads left without bytes are filled first, as there.
-pub(crate) fn gpu_writing_many(ranges: &[(usize, usize)]) -> Writings {
-    #[cfg(feature = "diagnostics")]
-    for &(at, len) in ranges {
-        crate::memclass::wrote(crate::memclass::Writer::Gpu, at, len);
-        crate::trail::step_if_seen(at / PAGE, at.saturating_add(len).div_ceil(PAGE), "written by GPU work");
-    }
-    let pages: Vec<(usize, usize)> =
-        ranges.iter().map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE))).collect();
-    if crate::ledger::bytes(crate::ledger::Owner::LazyPages) > 0 {
-        let lazy: Vec<usize> = {
-            let g = guards();
-            pages.iter().flat_map(|&(a, b)| g.lazy.range(a..b).map(|(&p, _)| p)).collect()
-        };
-        for page in lazy {
-            fill_unlocked(page);
-        }
-    }
-    let mut g = guards();
-    for &(first, last) in &pages {
-        g.busy.push((first, last));
-        changed(&mut g, first, last, true);
-    }
-    drop(g);
-    Writings {
-        pages,
-        #[cfg(feature = "diagnostics")]
-        scan: ranges.to_vec(),
-    }
-}
-
-/// Writes under way, as [`Writing`] for each of its ranges.
-#[must_use = "the writes must happen while this lives"]
-pub(crate) struct Writings {
-    pages: Vec<(usize, usize)>,
-    #[cfg(feature = "diagnostics")]
-    scan: Vec<(usize, usize)>,
-}
-
-impl Drop for Writings {
-    fn drop(&mut self) {
-        {
-            let mut g = guards();
-            for &(first, last) in &self.pages {
-                if let Some(i) = g.busy.iter().rposition(|&r| r == (first, last)) {
-                    g.busy.swap_remove(i);
-                }
-                changed(&mut g, first, last, false);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        if crate::trail::probe_empty_bounds() {
-            for &(at, len) in &self.scan {
-                crate::trail::scan_empty_bounds(at, len, "GPU work wrote -1 beside infinities (empty bounds)");
-            }
-        }
-    }
-}
-
 /// After GPU work wrote `[at, at + len)` where it lies (copies used in
 /// place, `crate::inplace`): trackers of those pages and of the other
 /// addresses showing them (`alias_of`) see a write. Unlike [`gpu_writing`]

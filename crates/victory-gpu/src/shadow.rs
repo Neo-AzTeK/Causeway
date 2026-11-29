@@ -1326,59 +1326,28 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
             _ => groups.push(i..i + 1),
         }
     }
-    let (alone, shared): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g.len() == 1);
+    let alone: Vec<bool> = groups.iter().map(|g| g.len() == 1).collect();
     #[cfg(feature = "diagnostics")]
     {
         crate::copystat::add(crate::copystat::C::MarkedPages, pages.len() as u64);
-        crate::copystat::add(crate::copystat::C::MarkedShared, shared.iter().map(|g| g.len() as u64).sum());
+        let shared: usize = groups.iter().filter(|g| g.len() > 1).map(|g| g.len()).sum();
+        crate::copystat::add(crate::copystat::C::MarkedShared, shared as u64);
     }
-    // A page several copies show: one copy after another, each write
-    // landed before the next reads the page.
-    crate::pool::for_each(shared.len(), &|g| {
-        for (copy, page) in &pages[shared[g].clone()] {
-            let written = copy.copy_back_marked(*page, false);
+    // Each page read, written and taken in one go, not in a batch: from the
+    // write's opening of the page to its take, a title write there lands
+    // unseen and the take drops it from the copy, so that time must stay
+    // one page's write. A batch (0abc8c2) made it the whole batch's; its
+    // three runs (smoke-cb0, -cb-probe, -cb-lazy) crashed in their first
+    // world lines.
+    crate::pool::for_each(groups.len(), &|g| {
+        for (copy, page) in &pages[groups[g].clone()] {
+            let written = copy.copy_back_marked(*page, alone[g]);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
             #[cfg(not(feature = "diagnostics"))]
             let _ = written;
         }
     });
-    // Pages of one copy each: worked out on the pool, then written under
-    // one guard take for them all (each write's own two takes queued the
-    // pool's threads on the guard lock).
-    let backs: Vec<Option<MarkedBack>> = {
-        let out: Vec<Mutex<Option<MarkedBack>>> = (0..alone.len()).map(|_| Mutex::new(None)).collect();
-        crate::pool::for_each(alone.len(), &|i| {
-            let (copy, page) = &pages[alone[i].start];
-            *out[i].lock().unwrap_or_else(|e| e.into_inner()) = copy.marked_back(*page, true);
-        });
-        out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
-    };
-    let to_write: Vec<usize> = (0..backs.len()).filter(|&i| backs[i].as_ref().is_some_and(|b| b.written)).collect();
-    if !to_write.is_empty() {
-        let ranges: Vec<(usize, usize)> = to_write
-            .iter()
-            .map(|&i| backs[i].as_ref().map(|b| (b.from, b.to - b.from)).expect("written"))
-            .collect();
-        #[cfg(feature = "diagnostics")]
-        let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
-        let _writing = crate::watch::gpu_writing_many(&ranges);
-        crate::pool::for_each(to_write.len(), &|k| {
-            let i = to_write[k];
-            if let Some(b) = &backs[i] {
-                pages[alone[i].start].0.put_back(b);
-            }
-        });
-    }
-    for (i, back) in backs.iter().enumerate() {
-        if let Some(b) = back {
-            let written = pages[alone[i].start].0.end_back(b);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = written;
-        }
-    }
 }
 
 struct Entry {
