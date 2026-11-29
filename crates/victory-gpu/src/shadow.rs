@@ -270,6 +270,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        self.bring_back(from, to - from);
         if let Some(t) = &self.tracked
             && t.changed(page / PAGE)
         {
@@ -534,6 +535,22 @@ impl Shadow {
     /// putting back the copy's older bytes there broke the title's own
     /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
     /// written.
+    /// Where shaders use the copy in video memory (`crate::vramcopy`): its
+    /// bytes in `[address, address + len)` (cut to the copy) into the system
+    /// buffer the CPU side reads, before a copy-back compares them.
+    fn bring_back(&self, address: usize, len: usize) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(home) = &self.home {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+            if from < to {
+                crate::vramcopy::fetch(home, &self.buffer, (from - start) as u64, (to - from) as u64);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (address, len);
+    }
+
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
         self.copy_back_or_not(address, len, true)
     }
@@ -555,6 +572,7 @@ impl Shadow {
             crate::trail::wrote(address, len, "written by the GPU in place", Some((self.start, self.len)));
             return 0;
         }
+        self.bring_back(address, len);
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let (segments, compared) = &mut *snapshot;
         let mut written = 0;
@@ -692,6 +710,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        self.bring_back(from, to - from);
         #[cfg(feature = "diagnostics")]
         let watching = crate::watch::Timed::new(crate::copystat::C::BackWatchUs);
         // Our own write below must not save the page for this copy again.
@@ -2245,6 +2264,77 @@ pub(crate) mod tests {
         let title = |at: usize| unsafe { (at as *const u8).read_volatile() };
         assert_eq!([title(p + 20), title(p + 21), title(p + 22), title(p + PAGE + 5)], [1, 2, 3, 9]);
         assert_eq!(bytes(&copy), 0, "the snapshot goes with the last range");
+        unregister(p, p as u64);
+    }
+
+    /// A copy shaders use in video memory (`crate::vramcopy`): what they
+    /// wrote there reaches title memory through both copy-backs, a declared
+    /// range's and a marked page's; bytes they did not write keep the
+    /// title's.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn shader_writes_in_video_memory_reach_title_memory() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let p = crate::watch::tests::pool(2);
+        let len = 2 * PAGE;
+        // SAFETY: our pool.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0x5A, len) };
+        crate::vramcopy::tests::TWIN_HERE.set(true);
+        register(p, p as u64, len as u64);
+        let copy = find(p as u64, len as u64);
+        crate::vramcopy::tests::TWIN_HERE.set(false);
+        let (Some(copy), Some(host)) = (copy, crate::host::host()) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let home = copy.home.clone().expect("a copy in video memory");
+        copy.update(p, len);
+        // Video memory takes the title's bytes, as the probe's list does.
+        assert!(crate::vramcopy::fetch(&copy.buffer, &home, 0, len as u64));
+        copy.writing(p + 16, 64, false);
+        // The GPU writes video memory only: from an upload buffer laid out
+        // as the copy, at the same offsets.
+        let mut upload: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: plain creation and a mapped write inside it.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut upload,
+                )
+                .expect("upload buffer");
+            let upload = upload.as_ref().unwrap();
+            let mut m = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut m)).expect("map");
+            m.cast::<u8>().add(20).copy_from_nonoverlapping([1u8, 2, 3].as_ptr(), 3);
+            m.cast::<u8>().add(PAGE + 7).write(9);
+            upload.Unmap(0, None);
+        }
+        let upload = upload.unwrap();
+        assert!(crate::vramcopy::fetch(&copy.buffer, &upload, 20, 3));
+        assert!(crate::vramcopy::fetch(&copy.buffer, &upload, (PAGE + 7) as u64, 1));
+        // The system buffer has not seen them: a copy-back brings them.
+        assert_eq!(copy.copy_back(p + 16, 64), 64, "the declared range");
+        copy.copy_back_page(p + PAGE);
+        // SAFETY: our pool.
+        let title = |at: usize| unsafe { (at as *const u8).read_volatile() };
+        assert_eq!([title(p + 20), title(p + 21), title(p + 22), title(p + PAGE + 7)], [1, 2, 3, 9]);
+        assert_eq!([title(p + 16), title(p + 23), title(p + PAGE + 6)], [0x5A; 3], "the title's bytes elsewhere");
+        drop(copy);
         unregister(p, p as u64);
     }
 

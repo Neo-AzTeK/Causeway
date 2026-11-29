@@ -7,11 +7,9 @@
 //! buffer in video memory that every view and address of it uses. Its system
 //! memory buffer stays the CPU's side: refreshes write there as before, and
 //! each range they write is copied to video memory by one list that runs
-//! first in the submission. What shaders write stays in video memory: copy-
-//! back compares title memory with the system buffer, finds no change and
-//! writes nothing back. So the title never sees GPU results, a page the title
-//! and shaders both wrote gets the title's older bytes, and the picture may
-//! be wrong: this measures GPU time, it is not a fix. Copies of single views
+//! first in the submission. What shaders write comes back before a copy-
+//! back reads the system buffer ([`fetch`], from `Shadow::bring_back`), so
+//! copy-back works as for any copy. Copies of single views
 //! (`shadow::exact`) stay in system memory.
 
 use std::sync::{Mutex, OnceLock};
@@ -39,6 +37,9 @@ pub(crate) fn wanted() -> bool {
 /// the budget has no room (unless `force`: the system pages host textures
 /// out instead) or the host refuses.
 pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
+    #[cfg(test)]
+    let (on, force) = if tests::TWIN_HERE.get() { (true, true) } else { mode() };
+    #[cfg(not(test))]
     let (on, force) = mode();
     if !on || !(force || crate::vram::room()) {
         return None;
@@ -163,13 +164,117 @@ pub(crate) fn list(device: &ID3D12Device) -> Option<ID3D12CommandList> {
     }
 }
 
+/// A copy queue, list and fence for [`fetch`].
+struct Fetcher {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+    event: windows::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: D3D12 objects and an event handle; used under the mutex only.
+unsafe impl Send for Fetcher {}
+
+static FETCHER: Mutex<Option<Fetcher>> = Mutex::new(None);
+
+/// After a submission ran, before its copy-backs read a copy's system
+/// buffer: brings `n` bytes at `offset` of `from` (video memory, where its
+/// shaders wrote) into `to` (the system buffer `data` maps), and waits.
+/// False when it could not (the system buffer keeps its older bytes).
+/// shortcut: one wait per call; the copy-backs call it per page or range.
+pub(crate) fn fetch(to: &ID3D12Resource, from: &ID3D12Resource, offset: u64, n: u64) -> bool {
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    if n == 0 {
+        return true;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let mut fetcher = FETCHER.lock().unwrap_or_else(|e| e.into_inner());
+    if fetcher.is_none() {
+        // SAFETY: plain creation; the list is closed until recorded.
+        let made = unsafe {
+            (|| -> windows::core::Result<Fetcher> {
+                let kind = D3D12_COMMAND_LIST_TYPE_COPY;
+                let queue: ID3D12CommandQueue =
+                    host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
+                list.Close()?;
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                let event = CreateEventW(None, false, false, None)?;
+                Ok(Fetcher { queue, allocator, list, fence, value: 0, event })
+            })()
+        };
+        match made {
+            Ok(f) => *fetcher = Some(f),
+            Err(e) => {
+                tracing::warn!(error = %e, "no queue to bring shader writes back from video memory");
+                return false;
+            }
+        }
+    }
+    let Some(f) = fetcher.as_mut() else {
+        return false;
+    };
+    f.value += 1;
+    // SAFETY: the last fetch was waited for; both buffers are buffers in
+    // the common state between submissions (they decay to it), the range
+    // inside both (the copy's).
+    let done = unsafe {
+        f.allocator
+            .Reset()
+            .and_then(|()| f.list.Reset(&f.allocator, None))
+            .and_then(|()| {
+                f.list.CopyBufferRegion(to, offset, from, offset, n);
+                f.list.Close()
+            })
+            .and_then(|()| windows::core::Interface::cast::<ID3D12CommandList>(&f.list))
+            .and_then(|list| {
+                f.queue.ExecuteCommandLists(&[Some(list)]);
+                f.queue.Signal(&f.fence, f.value)
+            })
+            .and_then(|()| f.fence.SetEventOnCompletion(f.value, f.event))
+            .map(|()| WaitForSingleObject(f.event, INFINITE))
+    };
+    match done {
+        Ok(_) => {
+            FETCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, n, "shader writes not brought back from video memory");
+            false
+        }
+    }
+}
+
+/// Bytes [`fetch`] brought back since the last [`log`].
+static FETCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Bytes copied to video memory since the last [`log`].
 static COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Logs the bytes copied to video memory per frame over `frames`.
 pub(crate) fn log(frames: f64) {
     let bytes = COPIED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let back = FETCHED.swap(0, std::sync::atomic::Ordering::Relaxed);
     if wanted() && frames > 0.0 {
-        tracing::info!("video-memory copies (probe): {:.1} MB copied per frame", bytes as f64 / frames / 1e6);
+        tracing::info!(
+            "video-memory copies (probe): {:.1} MB copied per frame, {:.1} MB of shader writes brought back",
+            bytes as f64 / frames / 1e6,
+            back as f64 / frames / 1e6
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    thread_local! {
+        /// Copies made on this thread get a buffer in video memory, past
+        /// the budget (tests only: other tests' threads keep theirs).
+        pub(crate) static TWIN_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }

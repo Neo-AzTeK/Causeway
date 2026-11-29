@@ -170,6 +170,35 @@ per change.
   (95 MB in RGBA made in 26 MB); the title's textures are mostly block
   formats already.
 
+## Step 4, first part: copies shaders use in video memory, written back
+
+Why first: one compute program (c42a3195, `docs/frame-cost.md`) costs
+~190 ms a frame because its memory (loose 4 MiB windows, a 40 MiB title
+buffer) is in system memory, ~170 ns per 16-byte access over the bus; in
+video memory it costs under ~12 ms. The probe that moves copies there
+(`VICTORY_PROBE_VRAM_COPIES`, `vramcopy.rs`) already copies what the CPU
+wrote into video memory before each submission, but leaves what shaders
+wrote there: the title never sees GPU results. This part keeps today's
+model (a host copy per title range, compared and written back) and fixes
+only where the GPU's bytes are:
+
+1. **Written back.** After a submission, before any copy-back, the pages
+   that will be copied back from copies in video memory (each list's
+   page-table marks, the view-write marks, the declared `GpuWrite` ranges)
+   are copied from video memory to the copy's system buffer in one list,
+   waited for; copy-back then runs unchanged.
+2. **Within the budget.** A copy goes to video memory only where the budget
+   has room, first the copies shaders write, and host textures are lowered
+   or evicted before buffers fall to system memory (principle 6).
+3. **Smaller windows.** Loose copies are 4 MiB windows around any address
+   shaders touch: 5.6 GB in one run when all went to video memory. They
+   need to shrink to what shaders use before step 2 can hold them.
+
+Must show: the picture is not worse (same frames, no new black or flat
+frames), title memory sees GPU results (tests: a shader write to a copy in
+video memory reaches title memory), and GPU time per world frame falls by
+about c42a3195's share.
+
 ## Unknowns that decide the order
 
 - How much of the 52% loaded memory is textures, and how much buffers.
