@@ -147,6 +147,22 @@ fn lazy_back_from(value: Option<&str>) -> LazyBack {
     }
 }
 
+/// A page shaders marked, worked out before its write-back
+/// ([`Shadow::marked_back`]): title memory `[from, to)` of the 64 KiB page
+/// at `page` is to hold `merged` (or the copy's bytes, without it) where it
+/// differs from `title`, what it held when read; nothing where `written` is
+/// false.
+struct MarkedBack {
+    page: usize,
+    from: usize,
+    to: usize,
+    title: Vec<u8>,
+    merged: Option<Vec<u8>>,
+    written: bool,
+    /// Left owing as well once written (`LazyBack::Probe`).
+    probe: bool,
+}
+
 /// What shaders wrote into a host copy, as title memory is to hold it until
 /// it takes it: the bytes a page left owing reads (`crate::lazy`).
 struct Owed(Arc<Shadow>);
@@ -684,13 +700,27 @@ impl Shadow {
     /// `alone`: no other copy of the page was marked with it; only then may
     /// the page be left owing the copy's bytes ([`lazy_back`]).
     pub(crate) fn copy_back_marked(self: &Arc<Self>, page: usize, alone: bool) -> usize {
-        let Some(t) = &self.tracked else {
+        let Some(back) = self.marked_back(page, alone) else {
             return 0;
         };
+        if back.written {
+            #[cfg(feature = "diagnostics")]
+            let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
+            let _writing = crate::watch::gpu_writing(back.from, back.to - back.from);
+            self.put_back(&back);
+        }
+        self.end_back(&back)
+    }
+
+    /// [`Shadow::copy_back_marked`] up to the write: what title memory is to
+    /// hold, worked out; `None` where nothing is to be written (the page is
+    /// not this copy's, kept the title's, left owing, or unreadable).
+    fn marked_back(self: &Arc<Self>, page: usize, alone: bool) -> Option<MarkedBack> {
+        let t = self.tracked.as_ref()?;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (page.max(start), (page + PAGE).min(end));
         if from >= to {
-            return 0;
+            return None;
         }
         #[cfg(feature = "diagnostics")]
         let watching = crate::watch::Timed::new(crate::copystat::C::BackWatchUs);
@@ -702,36 +732,37 @@ impl Shadow {
         if saved.is_none() && t.changed(page / PAGE) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::MarkedKept, 1);
-            return 0;
+            return None;
         }
         let mode = if alone { lazy_back() } else { LazyBack::Off };
         // Nothing written now: whatever touches the page takes the copy's
         // bytes then. Not over the title's writes since (those merge now).
         if mode == LazyBack::On && saved.is_none() && self.owe(t, from, to) {
-            return 0;
+            return None;
         }
         let n = to - from;
-        // SAFETY: inside the mapping; only the submitting thread writes it.
+        // SAFETY: inside the mapping; only the submitting thread writes it
+        // (and the pool threads of its copy-back, each its own pages).
         let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
-        // A page at a time on each pool thread: kept, not allocated per page.
-        thread_local! {
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let mut title = TITLE.take();
-        title.resize(n, 0);
+        let mut title = vec![0u8; n];
         #[cfg(feature = "diagnostics")]
         let reading = crate::watch::Timed::new(crate::copystat::C::BackReadUs);
         let read = crate::host::read_into(from as *const u8, &mut title);
         #[cfg(feature = "diagnostics")]
         drop(reading);
         if !read {
-            TITLE.set(title);
-            return 0;
+            return None;
         }
         #[cfg(feature = "diagnostics")]
         {
             let before = saved.as_ref().map_or(&title[..], |b| &b[from - page..to - page]);
             crate::trail::gpu_wrote_empty_bounds(from, host, before, (self.start, self.len));
+            if saved.is_some() {
+                crate::copystat::add(crate::copystat::C::MarkedMerged, 1);
+            }
+            if crate::watch::is_pool(from) {
+                crate::copystat::add(crate::copystat::C::MarkedPool, 1);
+            }
         }
         #[cfg(feature = "diagnostics")]
         let comparing = crate::watch::Timed::new(crate::copystat::C::BackCompareUs);
@@ -759,45 +790,62 @@ impl Shadow {
         };
         #[cfg(feature = "diagnostics")]
         drop(comparing);
-        if written {
-            let now: &[u8] = merged.as_deref().unwrap_or(&*host);
-            #[cfg(feature = "diagnostics")]
-            let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
-            let _writing = crate::watch::gpu_writing(from, n);
-            if crate::safecopy::on() {
-                // Only the dwords that differ from what was read: the
-                // title's threads may write the rest meanwhile, and a whole
-                // page put back undid their writes. A page it cannot write
-                // (unmapped since): 4 KiB at a time, the others still go.
-                let put = |a: usize, b: usize| {
-                    // SAFETY: title memory; a page that faults fails the put.
-                    unsafe { crate::safecopy::put_changed((from + a) as *mut u8, &title[a..b], &now[a..b]) }
-                };
-                if !put(0, n) {
-                    let mut a = 0;
-                    while a < n {
-                        let b = ((from + a) / 4096 * 4096 + 4096 - from).min(n);
-                        put(a, b);
-                        a = b;
-                    }
+        if !written {
+            title = Vec::new();
+        }
+        Some(MarkedBack { page, from, to, title, merged, written, probe: mode == LazyBack::Probe })
+    }
+
+    /// Writes a worked-out page into title memory, within a
+    /// [`crate::watch::gpu_writing`] of it.
+    fn put_back(&self, back: &MarkedBack) {
+        let (from, n) = (back.from, back.to - back.from);
+        let now: &[u8] = match &back.merged {
+            Some(m) => m,
+            // SAFETY: inside the mapping; written by nothing meanwhile.
+            None => unsafe { std::slice::from_raw_parts(self.data.add(from - self.start as usize), n) },
+        };
+        let title = &back.title;
+        if crate::safecopy::on() {
+            // Only the dwords that differ from what was read: the
+            // title's threads may write the rest meanwhile, and a whole
+            // page put back undid their writes. A page it cannot write
+            // (unmapped since): 4 KiB at a time, the others still go.
+            let put = |a: usize, b: usize| {
+                // SAFETY: title memory; a page that faults fails the put.
+                unsafe { crate::safecopy::put_changed((from + a) as *mut u8, &title[a..b], &now[a..b]) }
+            };
+            if !put(0, n) {
+                let mut a = 0;
+                while a < n {
+                    let b = ((from + a) / 4096 * 4096 + 4096 - from).min(n);
+                    put(a, b);
+                    a = b;
                 }
-            } else {
-                crate::host::write_mapped(from as *mut u8, now.as_ptr(), n);
             }
-            #[cfg(feature = "diagnostics")]
-            crate::trail::wrote(from, n, "written back (marked page)", Some((self.start, self.len)));
-            #[cfg(feature = "diagnostics")]
-            note_write_back(self, from as u64);
+        } else {
+            crate::host::write_mapped(from as *mut u8, now.as_ptr(), n);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::trail::wrote(from, n, "written back (marked page)", Some((self.start, self.len)));
+        #[cfg(feature = "diagnostics")]
+        note_write_back(self, from as u64);
+    }
+
+    /// After the write (if any): the copy takes the page, equal to title
+    /// memory now; returns the bytes written.
+    fn end_back(self: &Arc<Self>, back: &MarkedBack) -> usize {
+        let Some(t) = &self.tracked else {
+            return 0;
+        };
         // Equal to title memory now: taken, unless it holds the page in part.
-        if from == page && to == page + PAGE {
-            t.taken(&[page / PAGE]);
+        if back.from == back.page && back.to == back.page + PAGE {
+            t.taken(&[back.page / PAGE]);
         }
-        if mode == LazyBack::Probe {
-            self.owe(t, from, to);
+        if back.probe {
+            self.owe(t, back.from, back.to);
         }
-        TITLE.set(title);
-        if written { n } else { 0 }
+        if back.written { back.to - back.from } else { 0 }
     }
 
     /// Leaves title memory `[from, to)` (within one page) owing this copy's
@@ -1278,19 +1326,59 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
             _ => groups.push(i..i + 1),
         }
     }
-    crate::pool::for_each(groups.len(), &|g| {
-        let alone = groups[g].len() == 1;
-        for (copy, page) in &pages[groups[g].clone()] {
-            let written = copy.copy_back_marked(*page, alone);
+    let (alone, shared): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g.len() == 1);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::copystat::add(crate::copystat::C::MarkedPages, pages.len() as u64);
+        crate::copystat::add(crate::copystat::C::MarkedShared, shared.iter().map(|g| g.len() as u64).sum());
+    }
+    // A page several copies show: one copy after another, each write
+    // landed before the next reads the page.
+    crate::pool::for_each(shared.len(), &|g| {
+        for (copy, page) in &pages[shared[g].clone()] {
+            let written = copy.copy_back_marked(*page, false);
             #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::add(crate::copystat::C::MarkedPages, 1);
-                crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
-            }
+            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
             #[cfg(not(feature = "diagnostics"))]
             let _ = written;
         }
     });
+    // Pages of one copy each: worked out on the pool, then written under
+    // one guard take for them all (each write's own two takes queued the
+    // pool's threads on the guard lock).
+    let backs: Vec<Option<MarkedBack>> = {
+        let out: Vec<Mutex<Option<MarkedBack>>> = (0..alone.len()).map(|_| Mutex::new(None)).collect();
+        crate::pool::for_each(alone.len(), &|i| {
+            let (copy, page) = &pages[alone[i].start];
+            *out[i].lock().unwrap_or_else(|e| e.into_inner()) = copy.marked_back(*page, true);
+        });
+        out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    };
+    let to_write: Vec<usize> = (0..backs.len()).filter(|&i| backs[i].as_ref().is_some_and(|b| b.written)).collect();
+    if !to_write.is_empty() {
+        let ranges: Vec<(usize, usize)> = to_write
+            .iter()
+            .map(|&i| backs[i].as_ref().map(|b| (b.from, b.to - b.from)).expect("written"))
+            .collect();
+        #[cfg(feature = "diagnostics")]
+        let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
+        let _writing = crate::watch::gpu_writing_many(&ranges);
+        crate::pool::for_each(to_write.len(), &|k| {
+            let i = to_write[k];
+            if let Some(b) = &backs[i] {
+                pages[alone[i].start].0.put_back(b);
+            }
+        });
+    }
+    for (i, back) in backs.iter().enumerate() {
+        if let Some(b) = back {
+            let written = pages[alone[i].start].0.end_back(b);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = written;
+        }
+    }
 }
 
 struct Entry {

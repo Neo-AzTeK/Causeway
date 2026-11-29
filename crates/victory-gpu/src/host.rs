@@ -2119,6 +2119,8 @@ impl Host {
             .collect();
         crate::shadow::copy_back_marks(&withheld);
         crate::descriptor::host::note_reads(crate::shadow::take_reads());
+        #[cfg(feature = "diagnostics")]
+        let ranges_timed = crate::watch::Timed::new(crate::copystat::C::BackRangesUs);
         for (shadow, address, len, goes_back) in &back {
             let (address, len) = (*address, *len);
             if *goes_back {
@@ -2129,6 +2131,10 @@ impl Host {
                 crate::memory::note_withheld(len as u64);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        drop(ranges_timed);
+        #[cfg(feature = "diagnostics")]
+        let after_timed = crate::watch::Timed::new(crate::copystat::C::BackAfterUs);
         for list in runs {
             for work in &list.deferred().after {
                 work();
@@ -2146,9 +2152,19 @@ impl Host {
         // its bytes over the shaders', and the declared ranges (up to a whole
         // copy) cover pages the copies' shaders wrote. Each range once,
         // outside the list locks.
+        #[cfg(feature = "diagnostics")]
+        drop(after_timed);
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
         for (i, &(at, len)) in written_in_place.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            let in_place_timed = crate::watch::Timed::new(crate::copystat::C::InPlaceUs);
             crate::watch::gpu_wrote(at as usize, len as usize);
+            #[cfg(feature = "diagnostics")]
+            {
+                drop(in_place_timed);
+                let pages = (at + len).div_ceil(crate::watch::PAGE as u64) - at / crate::watch::PAGE as u64;
+                crate::copystat::add(crate::copystat::C::InPlacePages, pages);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(before) = bounds_before.get(i) {
                 let new = crate::trail::scan_new_empty_bounds(

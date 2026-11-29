@@ -649,6 +649,23 @@ pub(crate) fn title_memory_owed(load: &Arc<crate::lazy::Load>, at: usize, len: u
         return false;
     }
     let (from, to) = (at % PAGE, at % PAGE + len);
+    // Owed so already by every address (the GPU wrote the page again): its
+    // entries stay, the other trackers learn it changed again.
+    if pages.iter().all(|p| g.lazy.get(p).is_some_and(|e| e.owes(copy, from, to, offset))) {
+        for &p in &pages {
+            mark_holders(&mut g, p, p + 1, false);
+        }
+        // Under the guard lock, as below: a title write meanwhile must not
+        // be taken away.
+        let mut set = owner.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&page);
+        owner.changed.taken(page);
+        owner.changed.count(&set);
+        drop(set);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::OwedAgain, 1);
+        return true;
+    }
     // One entry for every address, so that filling one fills them all
     // (`fill_from`): filled apart, a later fill of an alias would put the
     // copy's bytes over what the title wrote at the page since.
@@ -1398,6 +1415,68 @@ pub(crate) fn gpu_writing(at: usize, len: usize) -> Writing {
         w.scan = (at, len, "GPU work wrote -1 beside infinities (empty bounds)");
     }
     w
+}
+
+/// [`gpu_writing`] of many ranges, for writes several threads make at
+/// once: the guard lock is taken once to open them all and once (when the
+/// result is dropped) to close them, not twice per range by every thread.
+/// Pages disk loads left without bytes are filled first, as there.
+pub(crate) fn gpu_writing_many(ranges: &[(usize, usize)]) -> Writings {
+    #[cfg(feature = "diagnostics")]
+    for &(at, len) in ranges {
+        crate::memclass::wrote(crate::memclass::Writer::Gpu, at, len);
+        crate::trail::step_if_seen(at / PAGE, at.saturating_add(len).div_ceil(PAGE), "written by GPU work");
+    }
+    let pages: Vec<(usize, usize)> =
+        ranges.iter().map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE))).collect();
+    if crate::ledger::bytes(crate::ledger::Owner::LazyPages) > 0 {
+        let lazy: Vec<usize> = {
+            let g = guards();
+            pages.iter().flat_map(|&(a, b)| g.lazy.range(a..b).map(|(&p, _)| p)).collect()
+        };
+        for page in lazy {
+            fill_unlocked(page);
+        }
+    }
+    let mut g = guards();
+    for &(first, last) in &pages {
+        g.busy.push((first, last));
+        changed(&mut g, first, last, true);
+    }
+    drop(g);
+    Writings {
+        pages,
+        #[cfg(feature = "diagnostics")]
+        scan: ranges.to_vec(),
+    }
+}
+
+/// Writes under way, as [`Writing`] for each of its ranges.
+#[must_use = "the writes must happen while this lives"]
+pub(crate) struct Writings {
+    pages: Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")]
+    scan: Vec<(usize, usize)>,
+}
+
+impl Drop for Writings {
+    fn drop(&mut self) {
+        {
+            let mut g = guards();
+            for &(first, last) in &self.pages {
+                if let Some(i) = g.busy.iter().rposition(|&r| r == (first, last)) {
+                    g.busy.swap_remove(i);
+                }
+                changed(&mut g, first, last, false);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::trail::probe_empty_bounds() {
+            for &(at, len) in &self.scan {
+                crate::trail::scan_empty_bounds(at, len, "GPU work wrote -1 beside infinities (empty bounds)");
+            }
+        }
+    }
 }
 
 /// After GPU work wrote `[at, at + len)` where it lies (copies used in
