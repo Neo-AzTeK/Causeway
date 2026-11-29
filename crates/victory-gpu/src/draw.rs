@@ -1871,6 +1871,12 @@ impl State {
         };
         // An indirect dispatch's records: title memory when recorded.
         let records = indirect.map(|(at, len)| (at, len, head(at, len.clamp(16, 256) / 4 * 4)));
+        // `VICTORY_PROBE_FOLLOW`: pointers in records of a root view, to follow.
+        let follow: Vec<(u64, u64, Vec<u64>, u64)> = follows()
+            .iter()
+            .filter(|f| f.hash == stage.shader.hash)
+            .filter_map(|f| views.get(f.view).map(|(at, _)| (*at, f.stride, f.dwords.clone(), f.records)))
+            .collect();
         list.defer_after(move || {
             let mut text = who.clone();
             use std::fmt::Write as _;
@@ -1893,6 +1899,22 @@ impl State {
                     head(*address, bytes),
                     crate::shadow::holding(*address).unwrap_or_else(|| "held by no copy".to_owned())
                 );
+            }
+            for (base, stride, dwords, records) in &follow {
+                for r in 0..*records {
+                    for &d in dwords {
+                        let at = base + r * stride + 4 * d;
+                        let mut p = [0u8; 8];
+                        if !crate::host::read_into(at as *const u8, &mut p) {
+                            continue;
+                        }
+                        let pointer = u64::from_le_bytes(p) & 0xFFFF_FFFF_FFFF;
+                        let _ = write!(text, " | record {r} dword {d} -> {pointer:#x} title {:x?}", head(pointer, bytes));
+                        for (what, b) in crate::shadow::peek_every(pointer, bytes) {
+                            let _ = write!(text, "; {what}: {:x?}", words(&b));
+                        }
+                    }
+                }
             }
             tracing::info!(target: "victory_gpu::trace", "count {text}");
         });
@@ -2552,8 +2574,55 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
+/// One `VICTORY_PROBE_FOLLOW` entry: in dispatches of program `hash`, the
+/// pointers at `dwords` of each of the first `records` records, `stride`
+/// bytes apart, from root view `view` (in root order) on.
+#[cfg(feature = "diagnostics")]
+struct Follow {
+    hash: String,
+    view: usize,
+    stride: u64,
+    dwords: Vec<u64>,
+    records: u64,
+}
+
+/// `VICTORY_PROBE_FOLLOW=<hash>:<view>:<stride>:<dword>[+<dword>…][:<records>][,…]`
+/// (records default 2): with `VICTORY_PROBE_COUNT` on that program, its
+/// line also gives the bytes each such pointer reaches, as title memory and
+/// in every copy holding them (`shadow::peek_every`).
+#[cfg(feature = "diagnostics")]
+fn follows() -> &'static [Follow] {
+    static SPEC: std::sync::OnceLock<Vec<Follow>> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| {
+        std::env::var("VICTORY_PROBE_FOLLOW").map_or_else(|_| Vec::new(), |v| parse_follows(&v))
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+fn parse_follows(spec: &str) -> Vec<Follow> {
+    spec.split(',')
+        .filter_map(|e| {
+            let mut parts = e.trim().split(':');
+            let hash = parts.next()?.to_owned();
+            let view = parts.next()?.parse().ok()?;
+            let stride = parts.next()?.parse().ok()?;
+            let dwords = parts.next()?.split('+').map(str::parse).collect::<Result<Vec<u64>, _>>().ok()?;
+            let records = parts.next().map_or(Some(2), |r| r.parse().ok())?.min(16);
+            Some(Follow { hash, view, stride, dwords, records })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn follow_entries_parse_and_bad_ones_are_left_out() {
+        let f = super::parse_follows("abc:4:32:0+2, def:1:8:3:5,bad:x:1:0, ghi:0:4:1:99");
+        let got: Vec<_> = f.iter().map(|f| (f.hash.as_str(), f.view, f.stride, f.dwords.clone(), f.records)).collect();
+        assert_eq!(got, [("abc", 4, 32, vec![0, 2], 2), ("def", 1, 8, vec![3], 5), ("ghi", 0, 4, vec![1], 16)]);
+    }
     /// A shader reading a root parameter as a root view takes the address
     /// of the root view the title set there, not root constants (see
     /// `Root::address`); the mesh pass reads the graphics ones.

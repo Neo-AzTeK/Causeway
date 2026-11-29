@@ -1859,6 +1859,46 @@ pub(crate) fn holding(at: u64) -> Option<String> {
     (!out.is_empty()).then(|| format!("held by: {}", out.join("; ")))
 }
 
+/// Diagnostics: each copy holding `[at, at + len)` (as [`holding`] names
+/// them) and its bytes there, so that a probe tells which copy serves
+/// what. Maps another thread holds are left out.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn peek_every(at: u64, len: u64) -> Vec<(String, Vec<u8>)> {
+    let kind = |s: &Shadow| match (&s.in_place, s.place) {
+        (None, _) => "host copy",
+        (Some(_), Some(_)) => "in place on its section",
+        (Some(_), None) => "in place by address",
+    };
+    let mut copies: Vec<(String, Arc<Shadow>)> = Vec::new();
+    let holds = |s: &Shadow| s.start <= at && at + len <= s.start + s.len;
+    if let Ok(map) = BUFFERS.try_lock() {
+        for ((start, _), e) in map.range(..=(at, usize::MAX)).rev().take(64) {
+            if at < e.end
+                && let Some(s) = e.shadow.as_ref().filter(|s| holds(s))
+            {
+                copies.push((format!("buffer {start:#x}'s {}", kind(s)), s.clone()));
+            }
+        }
+    }
+    if let Ok(map) = OPEN.try_lock() {
+        copies.extend(map.values().filter(|s| holds(s)).map(|s| (kind(s).to_owned(), s.clone())));
+    }
+    if let Ok(map) = LOOSE.try_lock() {
+        copies.extend(map.values().filter(|s| holds(s)).map(|s| (format!("loose {}", kind(s)), s.clone())));
+    }
+    if let Ok(map) = EXACT.try_lock() {
+        let live = map.1.values().filter_map(std::sync::Weak::upgrade);
+        copies.extend(live.filter(|s| holds(s)).map(|s| (format!("a single view's {}", kind(&s)), s)));
+    }
+    copies
+        .into_iter()
+        .filter_map(|(what, s)| {
+            let bytes = s.peek_bytes(at, len)?;
+            Some((format!("{what} {:#x}+{:#x}", s.start, s.len), bytes))
+        })
+        .collect()
+}
+
 fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     #[cfg(feature = "diagnostics")]
     loose_use::asked(address, end);
