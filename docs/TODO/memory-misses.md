@@ -24,14 +24,17 @@ their writes go back.
       not the addressing.
 - [ ] The bad input: the largest BVH builds have headers whose scene
       bounds are all zero (small builds have real ones). Their bounds pass
-      (a direct dispatch that folds a wave reduction into the header with
-      float atomic min/max) runs, yet the header stays zero; its scratch
-      holds NaN. Our float atomic min/max is integer min/max on the bits, so
-      a NaN value wins where the hardware keeps the other operand. Next: a
-      GPU test of that reduction and of `global_atomic_fmin/fmax` with NaN
-      and mixed signs against hardware semantics; then why the header stays
-      zero (atomics landing on another copy, or the build pass overwriting
-      bounds from position views that read zero).
+      (a direct dispatch) folds a wave reduction with float atomic min/max
+      into a bounds record (its first root view, not the header), which
+      stays exactly zero: every position it read was zero, from a copy, not
+      a miss. Its geometry records point at vertex and index buffers in a
+      title buffer used in place. Next: for one zero-bounds build, read those
+      vertex bytes as title memory and as each copy holding them (a probe
+      that follows the geometry records), to see which copy serves zeros.
+- [x] Float atomic min/max stored a NaN operand (integer min/max on the
+      bits); the hardware keeps the other operand. Fixed, with a GPU test.
+      With the fix the crashing configuration reached the world once before
+      the same overwrite: it was not the zero bounds' cause.
 - [ ] The same dispatches read two diverging versions of their inputs: a
       header only in a host copy that GPU passes wrote (never copied back),
       and a large title buffer with data in title memory and zeros in its
