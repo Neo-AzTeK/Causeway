@@ -1819,7 +1819,8 @@ impl State {
 
     /// With `VICTORY_PROBE_COUNT=<hash>[,<hash>…]`, for each dispatch of those
     /// programs: the group count, the root constants, and the first 16 bytes
-    /// of each root view as title memory when recorded, and as title memory
+    /// (`VICTORY_PROBE_COUNT_BYTES`, up to 256) of each root view as title
+    /// memory when recorded, and as title memory
     /// and as its host copy once the list has run (what the GPU read, unless
     /// a later command in the list wrote it). Tests whether a program that
     /// loops over a count it reads from memory got a sane count
@@ -1837,8 +1838,16 @@ impl State {
         fn words(bytes: &[u8]) -> Vec<u32> {
             bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
         }
-        fn head(address: u64) -> Option<Vec<u32>> {
-            let mut b = [0u8; 16];
+        // `VICTORY_PROBE_COUNT_BYTES=<n>`: bytes shown per view (16 to 256).
+        static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let bytes = *BYTES.get_or_init(|| {
+            std::env::var("VICTORY_PROBE_COUNT_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(16, |n| n.clamp(16, 256) / 4 * 4)
+        });
+        fn head(address: u64, bytes: u64) -> Option<Vec<u32>> {
+            let mut b = vec![0u8; bytes as usize];
             crate::host::read_into(address as *const u8, &mut b).then(|| words(&b))
         }
         let mut constants = Vec::new();
@@ -1846,7 +1855,7 @@ impl State {
         for root in self.roots_ref(true) {
             match root {
                 Root::Constants(c) => constants.push(c.iter().take(8).copied().collect::<Vec<_>>()),
-                Root::View(address) => views.push((*address, head(*address))),
+                Root::View(address) => views.push((*address, head(*address, bytes))),
                 _ => {}
             }
         }
@@ -1858,12 +1867,12 @@ impl State {
         list.defer_after(move || {
             let mut text = who.clone();
             for (address, recorded) in &views {
-                let copy = crate::shadow::find(*address, 16).and_then(|s| s.peek_bytes(*address, 16)).map(|b| words(&b));
+                let copy = crate::shadow::find(*address, 16).and_then(|s| s.peek_bytes(*address, bytes)).map(|b| words(&b));
                 use std::fmt::Write as _;
                 let _ = write!(
                     text,
                     " | view {address:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
-                    head(*address),
+                    head(*address, bytes),
                     crate::shadow::holding(*address).unwrap_or_else(|| "held by no copy".to_owned())
                 );
             }
