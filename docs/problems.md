@@ -82,7 +82,13 @@ Each item names its problem in the ranked table below.
       only"): null reads ~40% before, 4.3-11.6% after (sums over the lines;
       memory-bound: what shaders and tables read fills 90% of the budget the
       OS gives, 7.3-7.6 GB), no regression against the branch before. Not
-      met yet: at most 5%
+      met yet: at most 5%. Branch `texture-levels-async` (2026-11-29,
+      Series X): textures back only the levels the title maps (reserved,
+      `tiles.rs`), residency and the queue's texture making no longer
+      block. A/B on one build: null reads 12.0% against 14.8%, video memory
+      5.9 of 7.0 GB against 7.2 of 7.3 GB (figures in
+      `docs/memory-design.md`). Next: why preparing rose ~90 ms; the store
+      had no entry in these runs (`victory textures` not run for this data)
 - [ ] Owner decides how the original project's later updates come in: one
       commit at a time, or squashed; cleaned either way
 - [ ] Game run that includes the newest shader fix (lane mask joined with data)

@@ -95,6 +95,20 @@ the next frame from its source; a texture no shader read for a while is
 evicted and its slot made empty again. Over budget, textures go to system
 memory instead of being left out.
 
+A texture takes only the levels the title holds. The title places a
+texture's whole chain of levels and maps some (streaming): when host
+textures are made, about three quarters of their bytes are levels it has
+not mapped; of those resident, about a third. Where the host allows it
+(tiled tier 2: a tile not mapped reads zeros), such a texture is reserved
+and its levels are backed by heaps of its own as the title maps them
+(`tiles.rs`); residency moves those heaps.
+
+Nothing waits for a texture. Residency is asked for on the GPU's timeline
+(`EnqueueMakeResident`; the lists that may reach it wait on the GPU), and
+textures the slot queue makes are made on threads of their own: a slot
+stays empty until its texture is made and resident, so a frame may draw
+without a texture that the next has.
+
 ### Textures detiled once, kept on disk
 
 A texture's host bytes depend only on where its tiled bytes come from and
@@ -158,6 +172,16 @@ per change.
   next use makes it resident before its submission. One world run: 76 MB
   evicted while 2.3 GB of idle textures stayed held by other references;
   making textures resident cost 0.2-0.6 ms per frame.
+- **Reserved textures and residency without waiting** (`tiles.rs`,
+  `resource.rs`, `descriptor/host.rs`; off with
+  `VICTORY_RESERVED_TEXTURES=0 VICTORY_TEXTURES_WAIT=1`). A/B on one build,
+  Series X, 20 steady world lines each (smoke-tilesA against
+  smoke-tilesB2): 952 textures reserved, 530 MB backed of 1995 MB whole;
+  host textures resident 4.9 GB against 6.0 GB, video memory 5.9 of 7.0 GB
+  against 7.2 of 7.3 GB; residency 6 ms per frame against 81; slots read
+  null 12.0% against 14.8%; median world frame 2066 ms against 2164 (GPU
+  874 against 1032, preparing 1038 against 947: the rise not explained
+  yet).
 
 ## Unknowns that decide the order
 
