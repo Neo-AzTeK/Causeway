@@ -1205,6 +1205,8 @@ impl State {
         self.probe_window(list);
         #[cfg(feature = "diagnostics")]
         self.probe_count(list, [x, y, z], None);
+        #[cfg(feature = "diagnostics")]
+        self.probe_writers(list);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -1920,6 +1922,83 @@ impl State {
         });
     }
 
+    /// With `VICTORY_PROBE_WRITERS=<start>:<len>` (hex): notes this
+    /// dispatch's program for [`probe_writers_flush`], with every pointer
+    /// near the range it was given (root views, root constant pairs, table
+    /// view words, the first 256 bytes of each root view as title memory
+    /// and in every copy holding them, read once the list has run). Names
+    /// the program that writes a range when nothing in its views says so
+    /// (writes through pointers in records).
+    #[cfg(feature = "diagnostics")]
+    fn probe_writers(&self, list: &HostList) {
+        let Some((start, len)) = writers_range() else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let Some(stage) = p.stages.first() else { return };
+        let hash = stage.shader.hash.clone();
+        // Pointers this far below the range may be bases of views over it.
+        const BELOW: u64 = 0x100_0000;
+        let near = move |p: u64| p.wrapping_add(BELOW).wrapping_sub(start) < BELOW + len;
+        let pairs = |w: &[u32]| -> Vec<u64> {
+            w.windows(2).map(|p| (u64::from(p[0]) | u64::from(p[1]) << 32) & 0xFFFF_FFFF_FFFF).collect()
+        };
+        let mut found: Vec<String> = Vec::new();
+        let mut views = Vec::new();
+        for (slot, root) in self.roots_ref(true).iter().enumerate() {
+            match root {
+                Root::View(a) => {
+                    if near(*a) {
+                        found.push(format!("root view {slot} {a:#x}"));
+                    }
+                    views.push((slot, *a));
+                }
+                Root::Constants(c) => {
+                    found.extend(pairs(c).into_iter().filter(|a| near(*a)).map(|a| format!("constants {slot} {a:#x}")));
+                }
+                Root::Table(_) | Root::None => {}
+            }
+        }
+        for u in &stage.translated().used {
+            let (RootType::Table, Some(Root::Table(table))) = (u.root, self.compute.get(usize::from(u.slot))) else {
+                continue;
+            };
+            let words: Vec<u32> = match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                Some(View::Placed(_, r, d)) => r.iter().chain(&d).copied().collect(),
+                Some(View::Shader(_, Some(w)) | View::Unordered(_, _, Some(w))) => w.to_vec(),
+                Some(View::Constant(a, _)) => vec![a as u32, (a >> 32) as u32],
+                _ => continue,
+            };
+            found.extend(pairs(&words).into_iter().filter(|a| near(*a)).map(|a| format!("table {}+{} {a:#x}", u.slot, u.table_offset_dwords)));
+        }
+        list.defer_after(move || {
+            let mut found = found.clone();
+            for (slot, at) in &views {
+                let mut title = vec![0u8; 256];
+                let mut seen: Vec<(String, Vec<u8>)> = Vec::new();
+                if crate::host::read_into(*at as *const u8, &mut title) {
+                    seen.push(("title".to_owned(), title));
+                }
+                seen.extend(crate::shadow::peek_every(*at, 256));
+                for (what, bytes) in &seen {
+                    let w: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    for (i, a) in pairs(&w).into_iter().enumerate() {
+                        if near(a) {
+                            found.push(format!("view {slot} +{:#x} ({what}) {a:#x}", 4 * i));
+                        }
+                    }
+                }
+            }
+            found.dedup();
+            let mut state = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+            let e = state.programs.entry(hash.clone()).or_default();
+            e.0 += 1;
+            for f in found {
+                if e.1.len() < 8 && !e.1.contains(&f) {
+                    e.1.push(f);
+                }
+            }
+        });
+    }
+
     /// In a listed frame, right after a dispatch: each 1D or 3D texture it
     /// writes through a table, read back in the list itself (what the
     /// dispatch left there, before anything later in the frame).
@@ -2341,6 +2420,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if kind == DISPATCH {
             self.probe_count(list, [0; 3], Some((arguments, len)));
+            self.probe_writers(list);
         }
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
@@ -2574,6 +2654,89 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
+/// `VICTORY_PROBE_WRITERS=<start>:<len>` (hex, `len` at most 1 MiB): the
+/// watched range.
+#[cfg(feature = "diagnostics")]
+fn writers_range() -> Option<(u64, u64)> {
+    static SPEC: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *SPEC.get_or_init(|| std::env::var("VICTORY_PROBE_WRITERS").ok().and_then(|v| parse_range(&v)))
+}
+
+#[cfg(feature = "diagnostics")]
+fn parse_range(spec: &str) -> Option<(u64, u64)> {
+    let (s, l) = spec.trim().split_once(':')?;
+    let hex = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+    let len = hex(l)?.clamp(4, 0x10_0000) / 4 * 4;
+    Some((hex(s)?, len))
+}
+
+/// What `VICTORY_PROBE_WRITERS` saw since the range last changed.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Writers {
+    /// The range's bytes after the last submission, per holder (title
+    /// memory, then each copy holding all of it).
+    last: Vec<(String, Vec<u8>)>,
+    /// Per program the submission dispatched: dispatches, pointers near the
+    /// range.
+    programs: std::collections::BTreeMap<String, (u64, Vec<String>)>,
+}
+
+#[cfg(feature = "diagnostics")]
+static WRITERS: std::sync::Mutex<Writers> = std::sync::Mutex::new(Writers {
+    last: Vec::new(),
+    programs: std::collections::BTreeMap::new(),
+});
+
+/// After a submission's lists ran (and their `defer_after` work):
+/// with `VICTORY_PROBE_WRITERS`, when the range's bytes changed in title
+/// memory or any copy holding it since the last submission, one line with
+/// what changed and the programs the submission dispatched, with the
+/// pointers near the range they were given (a change by the title's own
+/// code between submissions shows there too).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probe_writers_flush() {
+    let Some((start, len)) = writers_range() else { return };
+    let mut now: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut title = vec![0u8; len as usize];
+    if crate::host::read_into(start as *const u8, &mut title) {
+        now.push(("title".to_owned(), title));
+    }
+    now.extend(crate::shadow::peek_every(start, len));
+    let mut state = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if now == state.last {
+        state.programs.clear();
+        return;
+    }
+    let mut text = format!("writers {start:#x}+{len:#x} frame {}:", crate::queue::presented() + 1);
+    use std::fmt::Write as _;
+    for (what, bytes) in &now {
+        let before = state.last.iter().find(|(w, _)| w == what).map(|(_, b)| b);
+        let w = |b: &[u8]| b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();
+        let words = w(bytes);
+        let set = words.iter().filter(|&&x| x != 0).count();
+        let changed = before.map_or(words.len(), |b| w(b).iter().zip(&words).filter(|(a, b)| a != b).count());
+        let first = words.iter().position(|&x| x != 0);
+        let _ = write!(
+            text,
+            " | {what}: {set}/{} dwords set, {changed} changed{}, first set {first:x?} {:x?}",
+            words.len(),
+            if before.is_none() { " (new holder)" } else { "" },
+            first.map(|i| &words[i..(i + 4).min(words.len())])
+        );
+    }
+    let gone: Vec<&str> = state.last.iter().filter(|(w, _)| !now.iter().any(|(n, _)| n == w)).map(|(w, _)| w.as_str()).collect();
+    if !gone.is_empty() {
+        let _ = write!(text, " | gone: {gone:?}");
+    }
+    let near: Vec<String> = state.programs.iter().filter(|(_, (_, f))| !f.is_empty()).map(|(h, (n, f))| format!("{h} x{n} {f:?}")).collect();
+    let others: Vec<String> = state.programs.iter().filter(|(_, (_, f))| f.is_empty()).map(|(h, (n, _))| format!("{h} x{n}")).collect();
+    let _ = write!(text, " | given pointers near: {near:?} | others: {others:?}");
+    tracing::info!(target: "victory_gpu::trace", "{text}");
+    state.last = now;
+    state.programs.clear();
+}
+
 /// One `VICTORY_PROBE_FOLLOW` entry: in dispatches of program `hash`, the
 /// pointers at `dwords` of each of the first `records` records, `stride`
 /// bytes apart, from root view `view` (in root order) on.
@@ -2622,6 +2785,15 @@ mod tests {
         let f = super::parse_follows("abc:4:32:0+2, def:1:8:3:5,bad:x:1:0, ghi:0:4:1:99");
         let got: Vec<_> = f.iter().map(|f| (f.hash.as_str(), f.view, f.stride, f.dwords.clone(), f.records)).collect();
         assert_eq!(got, [("abc", 4, 32, vec![0, 2], 2), ("def", 1, 8, vec![3], 5), ("ghi", 0, 4, vec![1], 16)]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_writers_range_is_hex_and_at_most_a_mebibyte() {
+        assert_eq!(super::parse_range("0xaf4e70000:0x10000"), Some((0xaf4e7_0000, 0x10000)));
+        assert_eq!(super::parse_range("af4e70000:ffffffff"), Some((0xaf4e7_0000, 0x10_0000)));
+        assert_eq!(super::parse_range("af4e70000"), None);
+        assert_eq!(super::parse_range("zz:10"), None);
     }
     /// A shader reading a root parameter as a root view takes the address
     /// of the root view the title set there, not root constants (see

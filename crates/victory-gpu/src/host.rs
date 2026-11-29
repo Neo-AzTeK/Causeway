@@ -2381,6 +2381,8 @@ impl Host {
                 work();
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::draw::probe_writers_flush();
         for list in runs {
             for work in &list.deferred().read_back {
                 work();
