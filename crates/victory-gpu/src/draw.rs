@@ -2675,7 +2675,7 @@ fn parse_range(spec: &str) -> Option<(u64, u64)> {
 #[derive(Default)]
 struct Writers {
     /// The range's bytes after the last submission, per holder (title
-    /// memory, then each copy holding all of it).
+    /// memory, then each copy ever seen holding all of it).
     last: Vec<(String, Vec<u8>)>,
     /// Per program the submission dispatched: dispatches, pointers near the
     /// range.
@@ -2702,38 +2702,47 @@ pub(crate) fn probe_writers_flush() {
     if crate::host::read_into(start as *const u8, &mut title) {
         now.push(("title".to_owned(), title));
     }
-    now.extend(crate::shadow::peek_every(start, len));
+    now.extend(crate::shadow::peek_every_whole(start, len));
+    let words = |b: &[u8]| b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();
     let mut state = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-    if now == state.last {
+    // Per holder: dwords changed since its last bytes (a holder seen for
+    // the first time: its set dwords; copies come and go with their views).
+    let changes: Vec<(usize, bool)> = now
+        .iter()
+        .map(|(what, bytes)| match state.last.iter().find(|(w, _)| w == what) {
+            Some((_, before)) => (words(before).iter().zip(words(bytes)).filter(|(a, b)| **a != *b).count(), false),
+            None => (words(bytes).iter().filter(|&&x| x != 0).count(), true),
+        })
+        .collect();
+    for (what, bytes) in &now {
+        match state.last.iter_mut().find(|(w, _)| w == what) {
+            Some((_, before)) => before.clone_from(bytes),
+            None => state.last.push((what.clone(), bytes.clone())),
+        }
+    }
+    if changes.iter().all(|(n, _)| *n == 0) {
         state.programs.clear();
         return;
     }
     let mut text = format!("writers {start:#x}+{len:#x} frame {}:", crate::queue::presented() + 1);
     use std::fmt::Write as _;
-    for (what, bytes) in &now {
-        let before = state.last.iter().find(|(w, _)| w == what).map(|(_, b)| b);
-        let w = |b: &[u8]| b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();
-        let words = w(bytes);
-        let set = words.iter().filter(|&&x| x != 0).count();
-        let changed = before.map_or(words.len(), |b| w(b).iter().zip(&words).filter(|(a, b)| a != b).count());
-        let first = words.iter().position(|&x| x != 0);
+    for ((what, bytes), (changed, new)) in now.iter().zip(&changes) {
+        let w = words(bytes);
+        let set = w.iter().filter(|&&x| x != 0).count();
+        let first = w.iter().position(|&x| x != 0);
         let _ = write!(
             text,
-            " | {what}: {set}/{} dwords set, {changed} changed{}, first set {first:x?} {:x?}",
-            words.len(),
-            if before.is_none() { " (new holder)" } else { "" },
-            first.map(|i| &words[i..(i + 4).min(words.len())])
+            " | {what}: {set}/{} dwords set, {changed} {}, first set at {:x?} {:x?}",
+            w.len(),
+            if *new { "set (first seen)" } else { "changed" },
+            first.map(|i| 4 * i),
+            first.map(|i| &w[i..(i + 4).min(w.len())])
         );
-    }
-    let gone: Vec<&str> = state.last.iter().filter(|(w, _)| !now.iter().any(|(n, _)| n == w)).map(|(w, _)| w.as_str()).collect();
-    if !gone.is_empty() {
-        let _ = write!(text, " | gone: {gone:?}");
     }
     let near: Vec<String> = state.programs.iter().filter(|(_, (_, f))| !f.is_empty()).map(|(h, (n, f))| format!("{h} x{n} {f:?}")).collect();
     let others: Vec<String> = state.programs.iter().filter(|(_, (_, f))| f.is_empty()).map(|(h, (n, _))| format!("{h} x{n}")).collect();
     let _ = write!(text, " | given pointers near: {near:?} | others: {others:?}");
     tracing::info!(target: "victory_gpu::trace", "{text}");
-    state.last = now;
     state.programs.clear();
 }
 
@@ -2790,8 +2799,8 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_writers_range_is_hex_and_at_most_a_mebibyte() {
-        assert_eq!(super::parse_range("0xaf4e70000:0x10000"), Some((0xaf4e7_0000, 0x10000)));
-        assert_eq!(super::parse_range("af4e70000:ffffffff"), Some((0xaf4e7_0000, 0x10_0000)));
+        assert_eq!(super::parse_range("0xaf4e70000:0x10000"), Some((0xa_f4e7_0000, 0x10000)));
+        assert_eq!(super::parse_range("af4e70000:ffffffff"), Some((0xa_f4e7_0000, 0x10_0000)));
         assert_eq!(super::parse_range("af4e70000"), None);
         assert_eq!(super::parse_range("zz:10"), None);
     }

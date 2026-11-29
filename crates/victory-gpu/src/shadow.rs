@@ -237,8 +237,14 @@ impl Shadow {
     /// past its end; `None` before its start (diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn peek_bytes(&self, address: u64, len: u64) -> Option<Vec<u8>> {
+        self.peek_up_to(address, len, 256)
+    }
+
+    /// As [`Shadow::peek_bytes`], up to `most` bytes.
+    #[cfg(feature = "diagnostics")]
+    fn peek_up_to(&self, address: u64, len: u64, most: u64) -> Option<Vec<u8>> {
         let at = address.checked_sub(self.start)? as usize;
-        let mut out = vec![0u8; len.min(256) as usize];
+        let mut out = vec![0u8; len.min(most) as usize];
         let n = out.len().min((self.len as usize).saturating_sub(at));
         if n > 0 {
             // SAFETY: `at + n` is inside the mapping (`n > 0` bounds `at`); a
@@ -1860,10 +1866,21 @@ pub(crate) fn holding(at: u64) -> Option<String> {
 }
 
 /// Diagnostics: each copy holding `[at, at + len)` (as [`holding`] names
-/// them) and its bytes there, so that a probe tells which copy serves
-/// what. Maps another thread holds are left out.
+/// them) and its first 256 bytes there, so that a probe tells which copy
+/// serves what. Maps another thread holds are left out.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn peek_every(at: u64, len: u64) -> Vec<(String, Vec<u8>)> {
+    peek_every_up_to(at, len, 256)
+}
+
+/// As [`peek_every`], with all `len` bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn peek_every_whole(at: u64, len: u64) -> Vec<(String, Vec<u8>)> {
+    peek_every_up_to(at, len, len)
+}
+
+#[cfg(feature = "diagnostics")]
+fn peek_every_up_to(at: u64, len: u64, most: u64) -> Vec<(String, Vec<u8>)> {
     let kind = |s: &Shadow| match (&s.in_place, s.place) {
         (None, _) => "host copy",
         (Some(_), Some(_)) => "in place on its section",
@@ -1893,7 +1910,7 @@ pub(crate) fn peek_every(at: u64, len: u64) -> Vec<(String, Vec<u8>)> {
     copies
         .into_iter()
         .filter_map(|(what, s)| {
-            let bytes = s.peek_bytes(at, len)?;
+            let bytes = s.peek_up_to(at, len, most)?;
             Some((format!("{what} {:#x}+{:#x}", s.start, s.len), bytes))
         })
         .collect()
