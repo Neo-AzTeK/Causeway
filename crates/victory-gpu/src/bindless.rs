@@ -297,7 +297,7 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     // every texture the heaps view, as before).
     let listed = crate::switch::kept("ready");
     let mut wanted = if listed {
-        crate::texture::take_ready()
+        crate::texture::ready_now()
     } else {
         Default::default()
     };
@@ -320,39 +320,55 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                 continue;
             }
             wanted.remove(&r);
-            looked.push(r);
-            // Asking for it stamps it used and makes it resident again if
-            // eviction took it: a shader may pick it by index in this
-            // submission, and no list tracks it (`crate::resource`).
-            let reaching = std::time::Instant::now();
-            let reached = crate::resource::host_resource(r as This);
-            SPLIT[0].fetch_add(1, Relaxed);
-            SPLIT[1].fetch_add(reaching.elapsed().as_micros() as u64, Relaxed);
-            let Some(texture) = reached else {
-                continue;
-            };
-            if !crate::texture::title_written(texture) {
-                continue;
-            }
-            if apart {
-                match crate::texture::upload_way(r as This, texture) {
-                    crate::texture::UploadWay::Nothing => continue,
-                    crate::texture::UploadWay::Cpu(staging) => {
-                        cpu.push((r as This, texture.clone()));
-                        stagings.push(staging);
-                        continue;
+            // Off the list before the look: a change after it lists it again.
+            crate::texture::unready(r);
+            // False for what takes no title memory: never looked at again.
+            let mut again = true;
+            'look: {
+                // Asking for it stamps it used and makes it resident again if
+                // eviction took it: a shader may pick it by index in this
+                // submission, and no list tracks it (`crate::resource`).
+                let reaching = std::time::Instant::now();
+                let reached = crate::resource::host_resource(r as This);
+                SPLIT[0].fetch_add(1, Relaxed);
+                SPLIT[1].fetch_add(reaching.elapsed().as_micros() as u64, Relaxed);
+                let Some(texture) = reached else {
+                    again = false;
+                    break 'look;
+                };
+                if !crate::texture::title_written(texture) {
+                    again = false;
+                    break 'look;
+                }
+                if apart {
+                    match crate::texture::upload_way(r as This, texture) {
+                        crate::texture::UploadWay::Nothing => break 'look,
+                        crate::texture::UploadWay::Cpu(staging) => {
+                            cpu.push((r as This, texture.clone()));
+                            stagings.push(staging);
+                            break 'look;
+                        }
+                        crate::texture::UploadWay::Gpu => {}
                     }
-                    crate::texture::UploadWay::Gpu => {}
+                }
+                let uploading = std::time::Instant::now();
+                let changed = crate::texture::upload_changed(list, r as This, texture);
+                SPLIT[2].fetch_add(uploading.elapsed().as_micros() as u64, Relaxed);
+                if changed {
+                    crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
+                    recorded = true;
+                    #[cfg(feature = "diagnostics")]
+                    UPLOADED.fetch_add(1, Relaxed);
                 }
             }
-            let uploading = std::time::Instant::now();
-            let changed = crate::texture::upload_changed(list, r as This, texture);
-            SPLIT[2].fetch_add(uploading.elapsed().as_micros() as u64, Relaxed);
-            if changed {
-                crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
-                recorded = true;
-                #[cfg(feature = "diagnostics")]
-                UPLOADED.fetch_add(1, Relaxed);
+            // Asked while the heap is held: the title releasing a texture
+            // waits in `forget`. Apart, once the refreshes are done.
+            if listed && again {
+                if apart {
+                    looked.push(r);
+                } else if crate::texture::needs_look(r as This) {
+                    crate::texture::keep_ready(r);
+                }
             }
         }
         if apart {
@@ -391,14 +407,11 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         }
     }
     if listed {
-        // Not viewed by these heaps: for a later submission. Looked at, with
-        // a change left or no event to tell of one: the next one looks again.
-        for r in wanted {
-            crate::texture::mark_ready(r);
-        }
+        // Looked at while the heaps were held, apart: a change left, or no
+        // event to tell of one, and the next submission looks again.
         for r in looked {
             if crate::texture::needs_look(r as This) {
-                crate::texture::mark_ready(r);
+                crate::texture::keep_ready(r);
             }
         }
     }
