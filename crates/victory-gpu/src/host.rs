@@ -492,6 +492,7 @@ mod tests {
         assert_eq!(a, "dispatch [compute 8080af82aaac33df]");
         assert_eq!(a, b);
         assert_eq!(program_key("copy resource 0x1 to 0x2"), "copy");
+        assert_eq!(program_key("barrier (the title's)"), "barrier");
         assert_eq!(program_key(""), "");
     }
 
@@ -2292,6 +2293,16 @@ impl HostList {
             },
             None,
         );
+    }
+
+    /// A marker right before a title barrier, only with `VICTORY_GPU_TIMING`:
+    /// a barrier waits for the work before it, and without its own stamp
+    /// that wait is charged to the command before it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_barrier(&self, what: &'static str) {
+        if timing() {
+            self.note(|| what.to_owned(), None);
+        }
     }
 
     #[cfg(feature = "diagnostics")]
