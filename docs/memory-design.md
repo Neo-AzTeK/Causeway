@@ -139,9 +139,21 @@ have its video memory given up when idle, not only lowered in priority
 
 ### Textures built from loads, tile by tile (decided 2026-11-29)
 
-Not built yet. The owner chose it on 2026-11-29 to replace the
-per-submission heap texture uploads, which are about half of preparing,
-with PC DirectStorage as a dependency and the store below.
+The owner chose it on 2026-11-29 to replace the per-submission heap
+texture uploads, which are about half of preparing, with PC DirectStorage
+as a dependency and the store below.
+
+**Built so far (2026-11-29, tested on the host GPU, not yet compared on a
+title run):** the ready list (`texture::mark_ready`, `bindless::uploads`:
+events list a texture, a submission looks only at those); a worker
+(`texture::builder`, `Staging::build`) that reads the changed tiled pages
+of GPU-way textures ahead, so a load's pages are decoded once there; the
+GPU way's detile and copy on a compute queue of ours (`copyqueue::Kind`,
+`detile::Plan::record`). Switches `VICTORY_OFF=ready,build,detile_queue`.
+Not built: reserved tiles per block, sources kept per physical page, the
+tile store through PC DirectStorage; the worker reads at page events, not
+yet at the end of a DirectStorage request, and detiling still waits for the
+next submission to be recorded.
 
 **Why textures cost time now** (smoke-tilesD/G, Series X, world):
 
