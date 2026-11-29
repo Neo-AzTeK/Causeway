@@ -1575,6 +1575,18 @@ pub(crate) fn let_go(at: u64, len: u64) {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    find_in(address, len, WINDOW)
+}
+
+/// [`find`] for memory shaders reached through a page table with no copy
+/// (`crate::memory`): outside title buffers, a copy of the 64 KiB pages
+/// holding the range, not of 4 MiB windows.
+pub(crate) fn cover(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    find_in(address, len, PAGE as u64)
+}
+
+/// [`find`], loose memory copied in aligned pieces of `window` bytes.
+fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let mut map = buffers();
     let key = map
@@ -1585,7 +1597,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end);
+        return loose(address, end, window);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -1737,11 +1749,11 @@ pub(crate) fn holding(at: u64) -> Option<String> {
     (!out.is_empty()).then(|| format!("held by: {}", out.join("; ")))
 }
 
-fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     #[cfg(feature = "diagnostics")]
     loose_use::asked(address, end);
-    let start = address & !(WINDOW - 1);
-    let len = end.next_multiple_of(WINDOW) - start;
+    let start = address & !(window - 1);
+    let len = end.next_multiple_of(window) - start;
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());

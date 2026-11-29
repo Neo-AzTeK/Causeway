@@ -29,7 +29,8 @@
 //! bounds-checked); shaders mark such pages (or 256 MiB regions with no
 //! block) in the bitmap and [`log_frame`] counts them. With
 //! `VICTORY_COVER_MISSES=1`, a missed page the title has committed gets a
-//! copy before the next submission's table
+//! copy (of the run of missed pages it is in) before the next submission's
+//! table
 //! ([`cover_missed`]), a missed region a block of its own, so that its
 //! next miss names the page: a frame or two late, as textures shaders pick
 //! by index (`docs/memory-design.md`, principle 5).
@@ -542,12 +543,23 @@ fn cover_missed() {
         return;
     }
     let (mut covered, mut uncommitted) = (0, 0);
+    // Runs of committed pages, at most 4 MiB each, one copy per run.
+    let mut runs: Vec<(u64, u64)> = Vec::new();
     for page in pages {
-        let at = page << 16;
-        if committed(at) && crate::shadow::find(at, 1 << 16).is_some() {
-            covered += 1;
-        } else {
+        if !committed(page << 16) {
             uncommitted += 1;
+            continue;
+        }
+        match runs.last_mut() {
+            Some((first, n)) if *first + *n == page && *n < 64 => *n += 1,
+            _ => runs.push((page, 1)),
+        }
+    }
+    for (first, n) in runs {
+        if crate::shadow::cover(first << 16, n << 16).is_some() {
+            covered += n;
+        } else {
+            uncommitted += n;
         }
     }
     if !regions.is_empty() {
