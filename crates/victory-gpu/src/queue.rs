@@ -432,12 +432,16 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
+    #[cfg(feature = "diagnostics")]
+    mapping_probe::call(_flags);
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
         }
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        #[cfg(feature = "diagnostics")]
+        mapping_probe::batch(b.destination, ranges);
         let mut at = b.destination;
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
@@ -458,6 +462,104 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// `VICTORY_PROBE_PAGE_MAPPINGS=1`: what the title's page-mapping copies
+/// ask for (flags, range kinds, skip ranges with ranges after them in their
+/// batch), tallied and logged every 5 s, the first few batches holding a
+/// skip range in full. For problem `memory-misses`: a tiled-heap address
+/// still showing a page the title has since used for something else.
+#[cfg(feature = "diagnostics")]
+mod mapping_probe {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    use super::{PAGE, PageRange};
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PROBE_PAGE_MAPPINGS"))
+    }
+
+    #[derive(Default)]
+    struct Tally {
+        calls: u64,
+        flags: u32,
+        flagged: u64,
+        batches: u64,
+        ranges: [u64; 5],
+        pages: [u64; 5],
+        /// Skip ranges followed by another range in their batch: where a
+        /// skip's length moves the destination or not matters.
+        skips_before_more: u64,
+        lowest: u64,
+        highest: u64,
+        shown: u32,
+    }
+
+    static TALLY: Mutex<Option<(Instant, Tally)>> = Mutex::new(None);
+
+    fn with(f: impl FnOnce(&mut Tally)) {
+        let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, tally) = t.get_or_insert_with(|| (Instant::now(), Tally { lowest: u64::MAX, ..Tally::default() }));
+        f(tally);
+        if since.elapsed().as_secs() >= 5 {
+            tracing::info!(
+                calls = tally.calls,
+                flags = format_args!("{:#x}", tally.flags),
+                flagged = tally.flagged,
+                batches = tally.batches,
+                ranges = ?tally.ranges,
+                pages = ?tally.pages,
+                skips_before_more = tally.skips_before_more,
+                destinations = format_args!("{:#x}..{:#x}", tally.lowest, tally.highest),
+                "page mappings (probe): ranges and pages by kind (incrementing, constant, null, skip, other)"
+            );
+            *since = Instant::now();
+            let shown = tally.shown;
+            *tally = Tally { lowest: u64::MAX, shown, ..Tally::default() };
+        }
+    }
+
+    pub(super) fn call(flags: u32) {
+        if !on() {
+            return;
+        }
+        with(|t| {
+            t.calls += 1;
+            t.flags |= flags;
+            t.flagged += u64::from(flags != 0);
+        });
+    }
+
+    pub(super) fn batch(destination: u64, ranges: &[PageRange]) {
+        if !on() {
+            return;
+        }
+        let skip_inside = ranges.iter().rev().skip(1).any(|r| r.kind == 3);
+        with(|t| {
+            t.batches += 1;
+            let mut end = destination;
+            for r in ranges {
+                let k = (r.kind as usize).min(4);
+                t.ranges[k] += 1;
+                t.pages[k] += u64::from(r.count);
+                end += u64::from(r.count) * PAGE;
+            }
+            t.skips_before_more += ranges.iter().rev().skip(1).filter(|r| r.kind == 3).count() as u64;
+            t.lowest = t.lowest.min(destination);
+            t.highest = t.highest.max(end);
+            if skip_inside && t.shown < 8 {
+                t.shown += 1;
+                let list: Vec<(u32, u32, u32)> = ranges.iter().take(16).map(|r| (r.kind, r.start, r.count)).collect();
+                tracing::info!(
+                    destination = format_args!("{destination:#x}"),
+                    ranges = ranges.len(),
+                    "page mappings (probe): a batch with a skip range before others (kind, start, count): {list:?}"
+                );
+            }
+        });
+    }
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
