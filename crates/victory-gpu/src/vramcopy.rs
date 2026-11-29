@@ -19,17 +19,28 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Whether the probe is on (read once).
+/// Whether the probe is on, and whether past the budget (`force`), read once.
+fn mode() -> (bool, bool) {
+    static ON: OnceLock<(bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
+        Ok("1") => (true, false),
+        Ok("force") => (true, true),
+        _ => (false, false),
+    })
+}
+
+/// Whether the probe is on.
 pub(crate) fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PROBE_VRAM_COPIES").is_ok_and(|v| v == "1"))
+    mode().0
 }
 
 /// A buffer of `size` bytes in video memory that shaders read and write,
 /// for a copy whose system buffer is as large; none when the probe is off,
-/// the budget has no room or the host refuses.
+/// the budget has no room (unless `force`: the system pages host textures
+/// out instead) or the host refuses.
 pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
-    if !wanted() || !crate::vram::room() {
+    let (on, force) = mode();
+    if !on || !(force || crate::vram::room()) {
         return None;
     }
     let host = crate::host::host()?;

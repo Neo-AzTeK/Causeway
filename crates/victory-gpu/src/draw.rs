@@ -1788,8 +1788,9 @@ impl State {
                 use std::fmt::Write as _;
                 let _ = write!(
                     text,
-                    " | view {address:#x} recorded {recorded:x?} title {:x?} copy {copy:x?}",
-                    head(*address)
+                    " | view {address:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
+                    head(*address),
+                    crate::shadow::holding(*address).unwrap_or_else(|| "held by no copy".to_owned())
                 );
             }
             tracing::info!(target: "victory_gpu::trace", "count {text}");

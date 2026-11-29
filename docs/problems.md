@@ -27,10 +27,12 @@ Each item names its problem in the ranked table below.
       a buffer copy at 0.74 ms per 64 KiB loop turn because its memory is
       in system memory: the same loop on the test host takes 0.0064 ms a
       turn in video memory, 0.76 in a write-back heap (`copy_loop_timing`).
-      Next: which host copy (or in-place range) holds its addresses and
-      why the video-memory probe did not move it; then memory only shaders
-      use in video memory (`docs/memory-design.md`); later a correct
-      sub-dword store
+      Its memory is loose 4 MiB windows and a 40 MiB buffer the budget
+      left in system memory; forced into video memory it costs under ~12
+      ms a frame, but 5.6 GB of copies overran the budget. Next: the
+      memory design's step 4 (GPU-only memory in video memory, within the
+      budget, `docs/memory-design.md`); check whether the two wave-64
+      programs are bus-bound the same way; later a correct sub-dword store
 
 - [ ] `inplace` tests fail now and then in the whole `victory-gpu` run
       (`a_write_in_place_is_seen_where_else_the_page_is_shown`,

@@ -325,10 +325,19 @@ reverted).
 --nocapture`; GTX 1070) costs 0.0064 ms a turn with title memory in video
 memory, 0.76 ms in a write-back custom heap (as the host's copies) and
 0.64 ms write-combined: the title's 0.74-0.77, ~170 ns per 16-byte access.
-So the in-place-off, video-memory-copies run left this program's memory in
-system memory (its copies not among those moved, or not copies: to check
-which holds its addresses). The fix is the memory design's step: memory
-only shaders use in video memory (`docs/memory-design.md`).
+Its memory (`VICTORY_PROBE_COUNT` names the copies holding each root
+view) is mostly loose 4 MiB windows (memory outside any buffer object)
+and one 40 MiB title buffer, which the video-memory probe left in system
+memory: copies move only while the budget has room, and host textures
+fill it before the world. Forced past the budget
+(`VICTORY_PROBE_VRAM_COPIES=force`, one 150 s run): every copy holding it
+in video memory, and c42a3195 left the 15 costliest programs (from ~190
+ms a frame to under ~12). But 8,192 copies, 5.6 GB, overran the budget
+(8.9 GB used of 7.5, host textures paged out), the two wave-64 programs
+cost more per dispatch and timed GPU work per frame did not fall. The fix
+is the memory design's step 4 (`docs/memory-design.md`): memory only
+shaders use in video memory, chosen within the budget, not 4 MiB windows
+around every address shaders touch.
 Time per dispatch grows over a run (0.42 ms in the first 7 windows of
 caa78b8c, 0.69 over 19): compare runs over the same windows.
 

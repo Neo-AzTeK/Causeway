@@ -1492,7 +1492,8 @@ pub(crate) fn holding(at: u64) -> Option<String> {
             (Some(_), None) => "in place by address",
         };
         let gone = if s.is_let_go() { ", let go" } else { "" };
-        format!("{kind} of {:#x}+{:#x}{gone}", s.start, s.len)
+        let vram = if s.home.is_some() { ", in video memory (probe)" } else { "" };
+        format!("{kind} of {:#x}+{:#x}{gone}{vram}", s.start, s.len)
     };
     let holds = |s: &Shadow| s.start <= at && at < s.start + s.len;
     let mut out = Vec::new();
@@ -1509,6 +1510,10 @@ pub(crate) fn holding(at: u64) -> Option<String> {
     }
     if let Ok(map) = LOOSE.try_lock() {
         out.extend(map.values().filter(|s| holds(s)).map(|s| describe(s)));
+    }
+    if let Ok(map) = EXACT.try_lock() {
+        let live = map.1.values().filter_map(std::sync::Weak::upgrade);
+        out.extend(live.filter(|s| holds(s)).map(|s| format!("{} (a single view's)", describe(&s))));
     }
     (!out.is_empty()).then(|| format!("held by: {}", out.join("; ")))
 }
