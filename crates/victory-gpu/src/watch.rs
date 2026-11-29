@@ -531,7 +531,7 @@ pub fn title_memory_lazy_run(load: &Arc<crate::lazy::Load>, at: usize, count: us
         g.lazy.remove(&page);
         crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
     }
-    changed_here(&mut g, first, first + n, true);
+    changed_here(&mut g, first, first + n, true, true);
     // What the pages held goes back to the system; the protection below
     // keeps them from being read before they are filled.
     // SAFETY: committed title pages whose bytes are replaced.
@@ -597,7 +597,7 @@ pub fn title_memory_lazy_part(load: &Arc<crate::lazy::Load>, at: usize, len: usi
     }
     // Filled from loads and unwritten since: those pieces stay theirs.
     let was = g.filled.get(&page).cloned();
-    changed_here(&mut g, page, page + 1, true);
+    changed_here(&mut g, page, page + 1, true, true);
     // Its memory stays: what it holds outside the load is still there
     // when it is filled. Fails where nothing is committed: the caller
     // writes it then.
@@ -840,6 +840,15 @@ pub(crate) fn gpu_writes(at: usize, len: usize) {
         // hold it.
         settle(&mut g, page);
     }
+}
+
+/// Whether a page of `[at, at + len)` is one a disk load left without
+/// bytes (not filled yet).
+pub(crate) fn lazy_within(at: usize, len: usize) -> bool {
+    if crate::ledger::bytes(crate::ledger::Owner::LazyPages) <= 0 {
+        return false;
+    }
+    guards().lazy.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).next().is_some()
 }
 
 /// Fills the pages of `[at, at + len)` disk loads left without bytes: the
@@ -1239,7 +1248,15 @@ fn protect(g: &mut Guards, pages: &[usize]) -> Vec<usize> {
 /// in every tracker holding them. True if one of `[first, last)` was
 /// guarded.
 fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
-    let guarded = changed_here(g, first, last, save);
+    changed_in(g, first, last, save, true)
+}
+
+/// [`changed`]; with `open_guarded` false, guarded pages stay guarded: a
+/// write that has landed already (GPU work in place) needs no access, and
+/// the title's next write faults and marks them again, so the guard and
+/// the tracker's next take need no protection change.
+fn changed_in(g: &mut Guards, first: usize, last: usize, save: bool, open_guarded: bool) -> bool {
+    let guarded = changed_here(g, first, last, save, open_guarded);
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
@@ -1247,21 +1264,23 @@ fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
         crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
     }
     for page in others {
-        changed_here(g, page, page + 1, save);
+        changed_here(g, page, page + 1, save, open_guarded);
     }
     guarded
 }
 
-/// [`changed`] of `[first, last)` alone. With `save`, before the write
+/// [`changed_in`] of `[first, last)` alone. With `save`, before the write
 /// lands: trackers armed for a page they had taken keep its bytes.
-fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
+fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guarded: bool) -> bool {
     let filled: Vec<usize> = g.filled.range(first..last).map(|(&p, _)| p).collect();
     for page in filled {
         g.filled.remove(&page);
     }
     let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
-    for &page in &guarded {
-        open(g, page);
+    if open_guarded {
+        for &page in &guarded {
+            open(g, page);
+        }
     }
     mark_holders(g, first, last, save);
     !guarded.is_empty()
@@ -1312,15 +1331,25 @@ pub(crate) fn frame_done() {
 pub struct Writing {
     first: usize,
     last: usize,
+    /// Diagnostics: the bytes written, scanned once written for the empty
+    /// bounds the title faulted on, and what to call a hit in the trail.
+    #[cfg(feature = "diagnostics")]
+    scan: (usize, usize, &'static str),
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        let mut g = guards();
-        if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
-            g.busy.swap_remove(i);
+        {
+            let mut g = guards();
+            if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
+                g.busy.swap_remove(i);
+            }
+            changed(&mut g, self.first, self.last, false);
         }
-        changed(&mut g, self.first, self.last, false);
+        #[cfg(feature = "diagnostics")]
+        if crate::trail::probe_empty_bounds() {
+            crate::trail::scan_empty_bounds(self.scan.0, self.scan.1, self.scan.2);
+        }
     }
 }
 
@@ -1335,7 +1364,15 @@ pub fn kernel_will_write(at: usize, len: usize) -> Writing {
     crate::memclass::wrote(crate::memclass::Writer::Kernel, at, len);
     #[cfg(feature = "diagnostics")]
     crate::trail::step_if_seen(at / PAGE, at.saturating_add(len).div_ceil(PAGE), "written by the runtime or the kernel");
-    writing(at, len)
+    #[cfg(feature = "diagnostics")]
+    crate::trail::wrote(at, len, "written by the runtime or the kernel", None);
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+    let mut w = writing(at, len);
+    #[cfg(feature = "diagnostics")]
+    {
+        w.scan = (at, len, "the runtime or the kernel wrote -1 beside infinities (empty bounds)");
+    }
+    w
 }
 
 /// [`writing`] for what GPU work wrote: write-backs of host copies, and
@@ -1345,7 +1382,57 @@ pub(crate) fn gpu_writing(at: usize, len: usize) -> Writing {
     crate::memclass::wrote(crate::memclass::Writer::Gpu, at, len);
     #[cfg(feature = "diagnostics")]
     crate::trail::step_if_seen(at / PAGE, at.saturating_add(len).div_ceil(PAGE), "written by GPU work");
-    writing(at, len)
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+    let mut w = writing(at, len);
+    #[cfg(feature = "diagnostics")]
+    {
+        w.scan = (at, len, "GPU work wrote -1 beside infinities (empty bounds)");
+    }
+    w
+}
+
+/// After GPU work wrote `[at, at + len)` where it lies (copies used in
+/// place, `crate::inplace`): trackers of those pages and of the other
+/// addresses showing them (`alias_of`) see a write. Unlike [`gpu_writing`]
+/// it saves nothing and opens no guard: the write has landed. Without it a
+/// host copy or a texture over another mapping of the pages keeps the
+/// bytes from before the GPU's. Called after the submission's copy-backs,
+/// which read a changed page as the title's write.
+pub(crate) fn gpu_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // The ranges are what lists declare (up to a whole copy), most of it
+    // not written; diagnostics keep as much as a root view declares
+    // (1 MiB): whole ranges cost ~80 ms of copying back a world frame
+    // (rb-h12b-3).
+    #[cfg(feature = "diagnostics")]
+    {
+        let kept = len.min(1 << 20);
+        crate::memclass::wrote(crate::memclass::Writer::Gpu, at, len);
+        crate::trail::step_if_seen(first, last, "written by GPU work in place");
+        crate::trail::wrote(at, kept, "written by GPU work in place", None);
+    }
+    // Opening their guarded pages cost ~6000 protection changes a world
+    // frame (rb-h12-1).
+    changed_in(&mut guards(), first, last, false, false);
+}
+
+/// Diagnostics: the other addresses (page starts) the title shows the page
+/// holding `at` at (`alias_of`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shown_elsewhere(at: usize) -> Vec<usize> {
+    guards().alias_of.get(&(at / PAGE)).map_or_else(Vec::new, |o| o.iter().map(|p| p * PAGE).collect())
+}
+
+/// Diagnostics, for the crash report: [`shown_elsewhere`] without waiting
+/// for the lock (`None` while another thread holds it: a crash there would
+/// wait forever).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn try_shown_elsewhere(at: usize) -> Option<Vec<usize>> {
+    let g = GUARDS.try_lock().ok()?;
+    Some(g.alias_of.get(&(at / PAGE)).map_or_else(Vec::new, |o| o.iter().map(|p| p * PAGE).collect()))
 }
 
 /// What [`kernel_will_write`] and [`gpu_writing`] do.
@@ -1358,7 +1445,12 @@ fn writing(at: usize, len: usize) -> Writing {
     let mut g = guards();
     g.busy.push((first, last));
     changed(&mut g, first, last, true);
-    Writing { first, last }
+    Writing {
+        first,
+        last,
+        #[cfg(feature = "diagnostics")]
+        scan: (at, 0, ""),
+    }
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -1366,12 +1458,13 @@ fn writing(at: usize, len: usize) -> Writing {
 pub fn title_memory_remapped(at: usize, len: usize) {
     // Copies the GPU uses in place go first, before the runtime unmaps:
     // those opened by address pin the pages, and the addresses will show
-    // other memory.
+    // other memory. Their section views are forgotten with them.
     crate::shadow::let_go(at as u64, len as u64);
-    crate::inplace::forget(at as u64, len as u64);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     #[cfg(feature = "diagnostics")]
     crate::trail::step_if_seen(first, last, "mapped or unmapped");
+    #[cfg(feature = "diagnostics")]
+    crate::trail::wrote(at, len, "mapped or unmapped", None);
     // A page a disk load left without bytes that another address still
     // shows, left so by the same load, keeps its bytes there; the others
     // are filled before they go: the physical page may be mapped again
@@ -1382,7 +1475,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     if crate::ledger::bytes(crate::ledger::Owner::LazyPages) > 0 {
         let fill: Vec<usize> = {
             let g = guards();
-            g.lazy.range(first..last).filter(|&(&p, e)| !shown_elsewhere(&g, p, e, first, last)).map(|(&p, _)| p).collect()
+            g.lazy.range(first..last).filter(|&(&p, e)| !load_shown_elsewhere(&g, p, e, first, last)).map(|(&p, _)| p).collect()
         };
         for page in fill {
             fill_unlocked(page);
@@ -1403,7 +1496,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let lazy: Vec<usize> = g.lazy.range(first..last).map(|(&p, _)| p).collect();
     for page in lazy {
         let entry = g.lazy[&page].clone();
-        if shown_elsewhere(&g, page, &entry, first, last) {
+        if load_shown_elsewhere(&g, page, &entry, first, last) {
             #[cfg(feature = "diagnostics")]
             crate::trail::step(page, "unmapped without a fill: shown at another address", entry.a_load());
             g.lazy.remove(&page);
@@ -1414,7 +1507,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // What it showed is gone already: nothing to keep. Only here: another
     // address showing the same page shows what it showed before (marking
     // it would also fill it under the lock if a load left it without bytes).
-    changed_here(&mut g, first, last, false);
+    changed_here(&mut g, first, last, false, true);
     #[cfg(feature = "diagnostics")]
     let marked = started.elapsed();
     // What it showed is not what it shows now: its links go, both ways.
@@ -1448,7 +1541,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// Whether page `page`, which load `entry` left without bytes, is shown
 /// outside `[first, last)` by an address the same load left so.
-fn shown_elsewhere(g: &Guards, page: usize, entry: &crate::lazy::Page, first: usize, last: usize) -> bool {
+fn load_shown_elsewhere(g: &Guards, page: usize, entry: &crate::lazy::Page, first: usize, last: usize) -> bool {
     g.alias_of.get(&page).is_some_and(|others| {
         others.iter().any(|o| !(first..last).contains(o) && g.lazy.get(o).is_some_and(|e| e.same(entry)))
     })
@@ -1554,6 +1647,8 @@ pub(crate) fn install() {
             crate::memclass::wrote(crate::memclass::Writer::Cpu, at, 1);
             #[cfg(feature = "diagnostics")]
             crate::trail::step_if_seen(at / PAGE, at / PAGE + 1, "written by the title");
+            #[cfg(feature = "diagnostics")]
+            crate::trail::wrote(at, 1, "written by the title", None);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {

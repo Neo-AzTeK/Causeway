@@ -112,6 +112,20 @@ struct Left {
     removed_in: Option<usize>,
     started: Instant,
     prepared: Instant,
+    /// Remapped pages lent to the lists, given back once they ran.
+    lending: crate::inplace::Lending,
+    /// The ranges the lists' shaders write in place, each once.
+    written_in_place: Vec<(u64, u64)>,
+    /// Diagnostics: the empty-bounds probe's ranges and what they held before.
+    #[cfg(feature = "diagnostics")]
+    probe: EmptyBoundsProbe,
+}
+
+#[cfg(feature = "diagnostics")]
+struct EmptyBoundsProbe {
+    bounds_before: Vec<Vec<usize>>,
+    only_read: Vec<(u64, u64)>,
+    read_before: Vec<Vec<usize>>,
 }
 // SAFETY: D3D12 objects are free-threaded; the lists are touched by one
 // submission at a time, the completer's while it is left running.
@@ -533,6 +547,75 @@ mod tests {
         assert_eq!(key("indirect kind max at 0xd72"), "indirect kind max at 0xd72");
     }
 
+    /// Groups put before the runs' own (the probe's video-memory copy)
+    /// shift every run by one: group 0 is no run, and the last run's group
+    /// comes before the read-back of the marks, which is no run either.
+    #[test]
+    fn groups_name_their_runs() {
+        use super::run_of_group;
+        // No group before the runs: group i is run i; the marks' group after.
+        assert_eq!((0..4).map(|g| run_of_group(g, 0, 3)).collect::<Vec<_>>(), [Some(0), Some(1), Some(2), None]);
+        // The probe's copy first: group i is run i - 1.
+        assert_eq!(
+            (0..5).map(|g| run_of_group(g, 1, 3)).collect::<Vec<_>>(),
+            [None, Some(0), Some(1), Some(2), None]
+        );
+    }
+
+    /// A list noting more commands than one chunk has slots: each command
+    /// is timed from its own stamp to the next, and where a slot is
+    /// missing the end stamp is not put on an earlier slot, which would
+    /// charge the rest of the list to the command there.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_long_list_times_each_command_and_charges_none_with_the_rest() {
+        use super::{STAMPS, command_ticks, end_stamp};
+        let (one, commands) = (STAMPS as usize, STAMPS as usize + 904);
+        let stamps: Vec<u64> = (0..=commands as u64).map(|i| 1000 + i * 10 + i % 7).collect();
+        // Every chunk made: the end stamp follows the last command's start.
+        assert_eq!(end_stamp(commands, 2 * one), Some(commands));
+        let ticks = command_ticks(&stamps, commands);
+        assert_eq!(ticks.len(), commands);
+        assert!(ticks.iter().all(|&(i, t)| t == stamps[i + 1] - stamps[i]));
+        // Only one chunk made: stamp `one - 1` is a command's start, not
+        // the end; that command and the later ones are not timed.
+        assert_eq!(end_stamp(commands, one), None);
+        let ticks = command_ticks(&stamps[..one], commands);
+        assert_eq!(ticks.len(), one - 1);
+        assert_eq!(ticks.last(), Some(&(one - 2, stamps[one - 1] - stamps[one - 2])));
+        // Lists that fit one chunk end as before.
+        assert_eq!(end_stamp(10, one), Some(10));
+        assert_eq!(end_stamp(one - 1, one), Some(one - 1));
+        assert_eq!(command_ticks(&stamps[..11], 10).len(), 10);
+    }
+
+    /// Stamps past one chunk land in the next one and every one is read
+    /// back, in order.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_list_stamps_past_one_chunk_and_reads_each_stamp_back() {
+        use super::{STAMPS, Stamps, host};
+        let Some(host) = host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let n = STAMPS as usize + 904;
+        let mut stamps = Stamps::default();
+        for k in 0..n {
+            stamps.stamp(&host.device, &list.list, k);
+        }
+        assert_eq!(stamps.chunks.len(), 2);
+        stamps.resolve(&list.list, n);
+        list.close();
+        host.execute(&[&list]);
+        let read = stamps.read(n).unwrap();
+        assert_eq!(read.len(), n);
+        assert!(read[0] > 0, "the first stamp was resolved");
+        let back = read.windows(2).position(|w| w[0] > w[1]);
+        assert_eq!(back, None, "stamps go back at that index (chunk boundary at {})", STAMPS - 1);
+    }
+
     #[test]
     fn the_switch_echo_lists_only_ours_sorted_upper_case_and_cut() {
         let vars = [
@@ -921,12 +1004,156 @@ pub(crate) struct HostList {
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
-    stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    stamps: Mutex<Stamps>,
 }
 
-/// Timestamps per list (diagnostics); commands past them are not timed.
+/// Timestamps per chunk of a list's [`Stamps`] (diagnostics).
 #[cfg(feature = "diagnostics")]
 const STAMPS: u32 = 4096;
+
+/// A list's GPU timestamps (diagnostics, `VICTORY_GPU_TIMING`): stamp `k`
+/// is slot `k % STAMPS` of chunk `k / STAMPS`. Chunks are made as the list
+/// notes more commands and kept for its next recordings, so a list of any
+/// length times every command. Stamps are written in order from 0; once a
+/// chunk cannot be made, no later stamp is written, and a command whose end
+/// stamp is missing is not timed rather than charged with the rest of the
+/// list ([`command_ticks`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Stamps {
+    /// Each chunk's query heap and its read-back buffer.
+    chunks: Vec<(ID3D12QueryHeap, ID3D12Resource)>,
+    /// A chunk could not be made: no more are tried.
+    failed: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Stamps {
+    /// How many stamps have slots.
+    fn capacity(&self) -> usize {
+        self.chunks.len() * STAMPS as usize
+    }
+
+    /// Makes chunks until stamp `k` has a slot; whether it has one.
+    fn reach(&mut self, device: &ID3D12Device, k: usize) -> bool {
+        while k >= self.capacity() && !self.failed {
+            match stamp_chunk(device) {
+                Some(chunk) => self.chunks.push(chunk),
+                None => self.failed = true,
+            }
+        }
+        k < self.capacity()
+    }
+
+    /// Records stamp `k` into `list` (stamps `0..k` written before it).
+    fn stamp(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, k: usize) {
+        if self.reach(device, k) {
+            let (heap, _) = &self.chunks[k / STAMPS as usize];
+            // SAFETY: an open list and our query heap; the slot is in it.
+            unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, (k % STAMPS as usize) as u32) };
+        }
+    }
+
+    /// Stamps `0..written` of chunk `c`, as a range of its slots.
+    fn in_chunk(c: usize, written: usize) -> usize {
+        written.saturating_sub(c * STAMPS as usize).min(STAMPS as usize)
+    }
+
+    /// Records the copy of the first `written` stamps into the read-back
+    /// buffers, at the end of `list`.
+    fn resolve(&self, list: &ID3D12GraphicsCommandList, written: usize) {
+        for (c, (heap, back)) in self.chunks.iter().enumerate() {
+            let n = Self::in_chunk(c, written);
+            if n > 0 {
+                // SAFETY: an open list, our heap and read-back buffer;
+                // slots `0..n` of this chunk were written.
+                unsafe { list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, back, 0) };
+            }
+        }
+    }
+
+    /// The first `written` stamps, after the list that resolved them ran.
+    fn read(&self, written: usize) -> Option<Vec<u64>> {
+        let mut stamps = Vec::with_capacity(written);
+        for (c, (_, back)) in self.chunks.iter().enumerate() {
+            let n = Self::in_chunk(c, written);
+            if n == 0 {
+                break;
+            }
+            let mut data = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+            // SAFETY: a read-back buffer the finished list resolved `n`
+            // stamps into.
+            unsafe {
+                back.Map(0, Some(&range), Some(&mut data)).ok()?;
+                stamps.extend_from_slice(std::slice::from_raw_parts(data.cast::<u64>(), n));
+                back.Unmap(0, None);
+            }
+        }
+        Some(stamps)
+    }
+}
+
+/// One chunk of [`Stamps`]: a timestamp query heap of `STAMPS` slots and a
+/// read-back buffer for them.
+#[cfg(feature = "diagnostics")]
+fn stamp_chunk(device: &ID3D12Device) -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(STAMPS) * 8,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    // SAFETY: plain object creation.
+    unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
+                &mut heap,
+            )
+            .ok()?;
+        device
+            .CreateCommittedResource(
+                &readback,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut back,
+            )
+            .ok()?;
+    }
+    Some((heap?, back?))
+}
+
+/// Where a list of `commands` noted commands puts its end stamp, given
+/// slots for `capacity` stamps (stamp `i` is written before command `i`):
+/// right after the last command's start stamp, or nowhere when that slot
+/// is missing. Never on an earlier slot, which would end a command where
+/// it did not end.
+#[cfg(feature = "diagnostics")]
+fn end_stamp(commands: usize, capacity: usize) -> Option<usize> {
+    (commands < capacity).then_some(commands)
+}
+
+/// Each timed command's index and GPU ticks, from the stamps written for a
+/// list of `commands` noted commands: command `i` runs from stamp `i` to
+/// stamp `i + 1` (the next command's start, or the end stamp). A command
+/// whose end stamp was not written is not timed.
+#[cfg(feature = "diagnostics")]
+fn command_ticks(stamps: &[u64], commands: usize) -> Vec<(usize, u64)> {
+    (0..commands)
+        .take_while(|&i| i + 1 < stamps.len())
+        .map(|i| (i, stamps[i + 1].saturating_sub(stamps[i])))
+        .collect()
+}
 
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -1133,6 +1360,9 @@ enum Step {
     Memory(usize),
 }
 
+/// An in-place copy a list holds and the ranges it uses there.
+type InPlaceUse = (std::sync::Arc<crate::shadow::Shadow>, std::collections::HashSet<(u64, u64)>);
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -1170,9 +1400,20 @@ struct Deferred {
     /// Written-pages bitmaps the list's shaders mark: read back and zeroed
     /// after each submission of the list (`Host::read_marks`).
     marks: Vec<MarkBits>,
-    /// Copies the GPU uses in place that the list reads, by address: held
-    /// until the list is reset, with nothing to refresh.
-    in_place: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Copies the GPU uses in place that the list reads, by address, and the
+    /// ranges it uses there (address, bytes): held until the list is reset,
+    /// with nothing to refresh (`crate::inplace::lend` reads the ranges).
+    in_place: std::collections::HashMap<usize, InPlaceUse>,
+    /// Of those, the ranges its shaders write (address, bytes): marked
+    /// written once it has run ([`crate::watch::gpu_wrote`]).
+    in_place_written: std::collections::BTreeSet<(u64, u64)>,
+    /// Diagnostics (`VICTORY_PROBE_EMPTY_BOUNDS`): the draw or dispatch
+    /// being bound ([`HostList::note_writer`]), and the ones that declared
+    /// each range of `in_place_written` (a few each).
+    #[cfg(feature = "diagnostics")]
+    writer: Option<std::sync::Arc<str>>,
+    #[cfg(feature = "diagnostics")]
+    in_place_writers: std::collections::BTreeMap<(u64, u64), Vec<std::sync::Arc<str>>>,
 }
 
 impl Host {
@@ -1218,7 +1459,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 targets: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
-                stamps: OnceLock::new(),
+                stamps: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 _live: crate::ledger::Live::new(&crate::ledger::LIVE_LISTS),
             })
@@ -1414,6 +1655,84 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         drop(touching);
+        // Remapped pages lists reach through in-place copies recorded before
+        // the remap take the bytes their addresses show, after the steps
+        // above wrote title memory (given back once the GPU is done). One
+        // list's lock at a time: a submission may name a list twice.
+        let lending = {
+            let mut let_go: Vec<InPlaceUse> = Vec::new();
+            // Each range once: lists declare overlapping views many times.
+            let mut used: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+            for list in runs {
+                let deferred = list.deferred();
+                let_go.extend(deferred.in_place.values().filter(|(s, _)| s.is_let_go()).cloned());
+                used.extend(deferred.in_place.values().flat_map(|(s, ranges)| {
+                    ranges.iter().map(|&(at, n)| (at as usize, n.min(s.left(at)) as usize))
+                }));
+            }
+            // Pages of the in-place ranges the lists use that disk loads
+            // left without bytes since the lists were recorded (filled then,
+            // `Shadow::refresh`) take their bytes, as host copies read them
+            // at submission: the GPU reads such a page without faulting.
+            // Outside the list locks: a fill may read the disk.
+            for (at, n) in used {
+                crate::watch::fill_lazy(at, n);
+            }
+            crate::inplace::lend(let_go.iter().map(|(s, r)| (&**s, r)))
+        };
+        // The ranges the lists' shaders write in place, each once
+        // (marked written once they have run).
+        let written_in_place: Vec<(u64, u64)> = runs
+            .iter()
+            .flat_map(|l| l.deferred().in_place_written.iter().copied().collect::<Vec<_>>())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Diagnostics (`VICTORY_PROBE_EMPTY_BOUNDS`): the empty bounds those
+        // ranges hold before the lists run; those found after and not
+        // before appeared while they ran.
+        #[cfg(feature = "diagnostics")]
+        let bounds_before: Vec<Vec<usize>> = if crate::trail::probe_empty_bounds() {
+            written_in_place.iter().map(|&(at, len)| crate::trail::empty_bounds(at as usize, (len as usize).min(1 << 20))).collect()
+        } else {
+            Vec::new()
+        };
+        // The control: in-place ranges the lists only read (up to 64), on no
+        // page the written ranges reach (at any address showing it). Bounds
+        // appearing there are mostly a title thread's (or written back by a
+        // lend or a copy-back meanwhile, which read after `lend` also
+        // counts); as often as in the written ranges, those are mostly not
+        // the GPU's in-place writes either.
+        #[cfg(feature = "diagnostics")]
+        let only_read: Vec<(u64, u64)> = if crate::trail::probe_empty_bounds() {
+            let mut read = std::collections::BTreeSet::new();
+            for list in runs {
+                let deferred = list.deferred();
+                read.extend(
+                    deferred
+                        .in_place
+                        .values()
+                        .flat_map(|(s, ranges)| ranges.iter().map(|&(at, n)| (at, n.min(s.left(at))))),
+                );
+            }
+            let page = crate::watch::PAGE as u64;
+            let mut written: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            for &(b, m) in &written_in_place {
+                for p in (b / page..(b + m).div_ceil(page)).take(16) {
+                    written.insert(p);
+                    written.extend(crate::watch::shown_elsewhere((p * page) as usize).into_iter().map(|o| o as u64 / page));
+                }
+            }
+            read.into_iter()
+                .filter(|&(a, n)| (a / page..(a + n).div_ceil(page)).all(|p| !written.contains(&p)))
+                .take(64)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "diagnostics")]
+        let read_before: Vec<Vec<usize>> =
+            only_read.iter().map(|&(at, len)| crate::trail::empty_bounds(at as usize, (len as usize).min(1 << 20))).collect();
         // Last before the lists run: every texture they reach is raised by
         // now (`resource::residency`).
         #[cfg(feature = "diagnostics")]
@@ -1437,7 +1756,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let to_video = [crate::vramcopy::list(&self.device)];
         #[cfg(feature = "diagnostics")]
-        if to_video[0].is_some() {
+        let lead = usize::from(to_video[0].is_some());
+        #[cfg(not(feature = "diagnostics"))]
+        let lead = 0;
+        #[cfg(feature = "diagnostics")]
+        if lead > 0 {
             groups.insert(0, &to_video);
         }
         // Last: the written-pages bitmaps the lists marked, read back.
@@ -1523,24 +1846,29 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
+            let run = run_of_group(i, lead, runs.len());
             #[cfg(feature = "diagnostics")]
-            if each && i < runs.len() {
+            if let Some(r) = run.filter(|_| each) {
                 // SAFETY: a plain query.
-                runs[i].add_gpu_times(unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1));
+                runs[r].add_gpu_times(unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1));
             }
             #[cfg(feature = "diagnostics")]
-            if each && i < runs.len() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if let Some(r) = run.filter(|_| each && started.elapsed() > std::time::Duration::from_millis(50)) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let commands = runs[r].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
-                for (ms, op) in runs[i].slowest(frequency, 6) {
+                let (slowest, untimed) = runs[r].slowest(frequency, 6);
+                for (ms, op) in slowest {
                     tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                }
+                if untimed > 0 {
+                    tracing::warn!(untimed, "slow list: commands not timed (no timestamp slot could be made)");
                 }
             }
             // SAFETY: a plain query.
-            if groups.len() > 1 && i < runs.len() && removed_in.is_none() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                removed_in = Some(i);
+            if groups.len() > 1 && run.is_some() && removed_in.is_none() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                removed_in = run;
             }
             let _ = (i, started);
         }
@@ -1572,6 +1900,10 @@ impl Host {
             removed_in,
             started,
             prepared,
+            lending,
+            written_in_place,
+            #[cfg(feature = "diagnostics")]
+            probe: EmptyBoundsProbe { bounds_before, only_read, read_before },
         };
         if leaving {
             self.leave(left);
@@ -1694,6 +2026,10 @@ impl Host {
             removed_in,
             started,
             prepared,
+            lending,
+            written_in_place,
+            #[cfg(feature = "diagnostics")]
+            probe: EmptyBoundsProbe { bounds_before, only_read, read_before },
         } = left;
         // SAFETY: the lists a submission names stay put until it is
         // complete: resetting or releasing one waits for that (`settle`).
@@ -1740,6 +2076,7 @@ impl Host {
         let copying = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
+        lending.give_back();
         // One list's lock at a time: a submission may name a list twice.
         let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)> = Vec::new();
         let mut index: std::collections::HashMap<(usize, usize, usize), usize> = std::collections::HashMap::new();
@@ -1789,6 +2126,62 @@ impl Host {
         for list in runs {
             for work in &list.deferred().read_back {
                 work();
+            }
+        }
+        // What shaders wrote in place is written for trackers too, at the
+        // addresses and wherever else the title shows those pages (a host
+        // copy or a texture over another mapping of them). After the
+        // copy-backs: they read a changed page as the title's write and keep
+        // its bytes over the shaders', and the declared ranges (up to a whole
+        // copy) cover pages the copies' shaders wrote. Each range once,
+        // outside the list locks.
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        for (i, &(at, len)) in written_in_place.iter().enumerate() {
+            crate::watch::gpu_wrote(at as usize, len as usize);
+            #[cfg(feature = "diagnostics")]
+            if let Some(before) = bounds_before.get(i) {
+                let new = crate::trail::scan_new_empty_bounds(
+                    at as usize,
+                    (len as usize).min(1 << 20),
+                    before,
+                    "-1 beside infinities (empty bounds) appeared while GPU work wrote in place",
+                );
+                crate::trail::probe_count(true, !new.is_empty());
+                // The first few hundred: a run may see thousands.
+                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if let Some(&hit) = new.first()
+                    && LOGGED.fetch_add(1, Ordering::Relaxed) < 300
+                {
+                    let writers: Vec<String> =
+                        runs.iter().flat_map(|l| l.in_place_writers((at, len))).map(|w| w.to_string()).collect();
+                    tracing::warn!(
+                        hit = format_args!("{hit:#x}"),
+                        range = format_args!("{at:#x}+{len:#x}"),
+                        shown_also = ?crate::watch::shown_elsewhere(hit).iter().map(|p| format!("{:#x}", p + hit % crate::watch::PAGE)).collect::<Vec<_>>(),
+                        "empty bounds appeared in a range written in place by: {}",
+                        writers.join(" || ")
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        for (&(at, len), before) in only_read.iter().zip(&read_before) {
+            let new = crate::trail::scan_new_empty_bounds(
+                at as usize,
+                (len as usize).min(1 << 20),
+                before,
+                "-1 beside infinities (empty bounds) appeared while GPU work only read in place",
+            );
+            crate::trail::probe_count(false, !new.is_empty());
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if let Some(&hit) = new.first()
+                && LOGGED.fetch_add(1, Ordering::Relaxed) < 300
+            {
+                tracing::warn!(
+                    hit = format_args!("{hit:#x}"),
+                    range = format_args!("{at:#x}+{len:#x}"),
+                    "empty bounds appeared in a range only read in place (the control)"
+                );
             }
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2041,58 +2434,13 @@ impl Host {
 }
 
 impl HostList {
-    /// The timestamp heap and its read-back buffer (diagnostics, timing on).
-    #[cfg(feature = "diagnostics")]
-    fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
-        if !timing() {
-            return None;
-        }
-        self.stamps
-            .get_or_init(|| {
-                let device = &host()?.device;
-                let mut heap: Option<ID3D12QueryHeap> = None;
-                let mut back: Option<ID3D12Resource> = None;
-                let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: u64::from(STAMPS) * 8,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                };
-                // SAFETY: plain object creation.
-                unsafe {
-                    device
-                        .CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
-                            &mut heap,
-                        )
-                        .ok()?;
-                    device
-                        .CreateCommittedResource(
-                            &readback,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            None,
-                            &mut back,
-                        )
-                        .ok()?;
-                }
-                Some((heap?, back?))
-            })
-            .as_ref()
-    }
-
-    /// Adds the GPU time of each noted command to its pipeline's
+    /// Adds the GPU time of each timed command to its pipeline's
     /// ([`log_gpu_by_pipeline`]; diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
     fn add_gpu_times(&self, frequency: u64) {
-        for (ms, text) in self.slowest(frequency, usize::MAX) {
-            let mut by = GPU_BY_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
+        let (times, _untimed) = self.slowest(frequency, usize::MAX);
+        let mut by = GPU_BY_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
+        for (ms, text) in times {
             let entry = by.entry(pipeline_key(&text)).or_default();
             entry.0 += ms;
             entry.1 += 1;
@@ -2100,33 +2448,25 @@ impl HostList {
     }
 
     /// The noted commands that took longest on the GPU, longest first, as
-    /// (milliseconds, text) (diagnostics, timing on, after the list ran).
+    /// (milliseconds, text), and how many noted commands were not timed
+    /// (diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
-    fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
+    fn slowest(&self, frequency: u64, n: usize) -> (Vec<(f64, String)>, usize) {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
-            return Vec::new();
+        let stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        let written = (notes.len() + 1).min(stamps.capacity());
+        let Some(read) = stamps.read(written) else {
+            return (Vec::new(), notes.len());
         };
-        let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
-        // SAFETY: a read-back buffer the finished list resolved into.
-        let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
-                return Vec::new();
-            }
-            let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
-            back.Unmap(0, None);
-            s
-        };
-        let mut times: Vec<(f64, String)> = (0..count)
-            .map(|i| {
-                let ticks = stamps[i + 1].saturating_sub(stamps[i]);
-                (ticks as f64 * 1e3 / frequency.max(1) as f64, notes[i].0.chars().take(300).collect())
-            })
+        let ticks = command_ticks(&read, notes.len());
+        let untimed = notes.len() - ticks.len();
+        let mut times: Vec<(f64, String)> = ticks
+            .into_iter()
+            .map(|(i, t)| (t as f64 * 1e3 / frequency.max(1) as f64, notes[i].0.chars().take(300).collect()))
             .collect();
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
         times.truncate(n);
-        times
+        (times, untimed)
     }
 
     /// Whether `node` of the device-removed data (its breadcrumbs) is this
@@ -2153,13 +2493,15 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+        if timing() && let Some(host) = host() {
+            let commands = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let mut stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+            stamps.reach(&host.device, commands);
+            if let Some(end) = end_stamp(commands, stamps.capacity()) {
+                stamps.stamp(&host.device, &self.list, end);
             }
+            let written = (commands + 1).min(stamps.capacity());
+            stamps.resolve(&self.list, written);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -2390,10 +2732,9 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if dred_on() {
-            let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
-                // SAFETY: an open list and our query heap.
-                unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+            let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if timing() && let Some(host) = host() {
+                self.stamps.lock().unwrap_or_else(|e| e.into_inner()).stamp(&host.device, &self.list, at);
             }
             let what = what();
             traced(&what);
@@ -2448,9 +2789,54 @@ impl HostList {
             .push(Step::Fill(dst as usize, src as usize, len));
     }
 
-    /// The list reads a copy the GPU uses in place: held until the reset.
-    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        self.deferred().in_place.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
+    /// The list uses `[address, address + len)` of a copy the GPU uses in
+    /// place: held until the reset.
+    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) {
+        self.deferred()
+            .in_place
+            .entry(std::sync::Arc::as_ptr(shadow) as usize)
+            .or_insert_with(|| (shadow.clone(), Default::default()))
+            .1
+            .insert((address, len));
+    }
+
+    /// The list's shaders write `[address, address + len)` of a copy the
+    /// GPU uses in place ([`HostList::keep_in_place`] too).
+    pub(crate) fn keep_in_place_write(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) {
+        self.keep_in_place(shadow, address, len);
+        let range = (address, len.min(shadow.left(address)));
+        let mut deferred = self.deferred();
+        deferred.in_place_written.insert(range);
+        #[cfg(feature = "diagnostics")]
+        if let Some(who) = deferred.writer.clone() {
+            let writers = deferred.in_place_writers.entry(range).or_default();
+            if writers.len() < 4 && !writers.contains(&who) {
+                writers.push(who);
+            }
+        }
+    }
+
+    /// Diagnostics (`VICTORY_PROBE_EMPTY_BOUNDS`): the draw or dispatch
+    /// whose views are bound next, named where empty bounds appear in a
+    /// range it declared written in place.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_writer(&self, who: impl FnOnce() -> String) {
+        if crate::trail::probe_empty_bounds() {
+            self.deferred().writer = Some(who().into());
+        }
+    }
+
+    /// Diagnostics: who declared in-place range `range` written.
+    #[cfg(feature = "diagnostics")]
+    fn in_place_writers(&self, range: (u64, u64)) -> Vec<std::sync::Arc<str>> {
+        self.deferred().in_place_writers.get(&range).cloned().unwrap_or_default()
+    }
+
+    /// Tests: the list's shaders write `[address, address + len)` in place,
+    /// as [`HostList::keep_in_place_write`] declares, without a copy.
+    #[cfg(test)]
+    pub(crate) fn declare_in_place_write(&self, address: u64, len: u64) {
+        self.deferred().in_place_written.insert((address, len));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -2651,11 +3037,12 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
-        // A list recorded before a remap reads the old pages through the
-        // in-place copies it holds (`crate::shadow::let_go`): how often.
+        // A list recorded before a remap holds in-place copies let go
+        // (`crate::shadow::let_go`; `crate::inplace::lend` gives it the new
+        // pages): how often.
         #[cfg(feature = "diagnostics")]
         {
-            let stale = self.deferred().in_place.values().filter(|s| s.is_let_go()).count();
+            let stale = self.deferred().in_place.values().filter(|(s, _)| s.is_let_go()).count();
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if stale > 0 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                 tracing::info!(stale, "a list submitted holds in-place copies let go since it was recorded");
@@ -2899,6 +3286,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // The kernel writes the destination: it must not be guarded meanwhile.
     let _writing = title_dst.then(|| crate::watch::gpu_writing(dst as usize, len));
+    #[cfg(feature = "diagnostics")]
+    if title_dst {
+        crate::trail::wrote(dst as usize, len, "copied by a title list", None);
+    }
     #[cfg(feature = "diagnostics")]
     let moving = crate::watch::Timed::new(crate::copystat::C::MoveUs);
     let whole = read(src, dst, len);
@@ -3870,6 +4261,13 @@ fn traced(what: &str) {
     if hashes.iter().any(|h| what.contains(h.as_str())) && LOGGED.fetch_add(1, Ordering::Relaxed) < 500 {
         tracing::info!("traced command: {what}");
     }
+}
+
+/// The run whose lists submission group `group` holds, when `lead` groups
+/// that are no run go before the runs' own (the probe's video-memory copy)
+/// and others may follow them (the read-back of the marks).
+fn run_of_group(group: usize, lead: usize, runs: usize) -> Option<usize> {
+    group.checked_sub(lead).filter(|&run| run < runs)
 }
 
 /// Diagnostics, `VICTORY_GPU_TIMING`: every command of the list during

@@ -3,7 +3,10 @@
 //! that reads a bad pointer from such a page shows whether the page holds
 //! its load's bytes there (the load itself, or where it was read from, is
 //! wrong), or other bytes (something wrote it after, or it was filled from
-//! another load), and every step that page went through.
+//! another load), and every step that page went through. For every page,
+//! also the last writes the title's code did not make itself (write-backs
+//! of host copies, kernel reads) and remaps: who last wrote memory a bad
+//! pointer came from.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,12 +96,253 @@ pub(crate) fn step_if_seen(first: usize, last: usize, what: &'static str) {
     }
 }
 
-/// For the crash report: the trail of the page holding `at`, and, for the
-/// newest step naming a load, the eight quadwords at `at` in memory and in
-/// that load. `None` if the page has no trail (no disk load ever left it
-/// without bytes), or another thread holds the trail (a crash on several
-/// threads at once).
+/// Writes kept per page, newest last.
+const WRITES: usize = 4;
+
+/// Pages one write is kept for at most: a title's lengths may be saturated
+/// (`fread`'s size times count).
+const WRITE_PAGES: usize = 1024;
+
+/// A write into title memory that the title's own code did not make, or a
+/// change of what an address shows.
+struct Write {
+    at: f32,
+    what: &'static str,
+    /// Where in the page, and how many bytes there.
+    from: u32,
+    len: u32,
+    /// The host copy whose bytes went there: its title address and length.
+    copy: Option<(u64, u64)>,
+}
+
+/// Every page's last writes, whether or not a disk load left it: a title
+/// that reads a bad pointer shows who last wrote the memory it came from.
+static WRITTEN: Mutex<Option<HashMap<usize, Vec<Write>>>> = Mutex::new(None);
+
+/// `what` wrote `[at, at + len)` of title memory (from host copy `copy`
+/// where given), or changed what it shows.
+pub(crate) fn wrote(at: usize, len: usize, what: &'static str, copy: Option<(u64, u64)>) {
+    let now = seconds();
+    let end = at.saturating_add(len);
+    let first = at / PAGE;
+    let last = end.div_ceil(PAGE).min(first + WRITE_PAGES);
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let written = written.get_or_insert_with(HashMap::new);
+    for page in first..last {
+        let from = at.max(page * PAGE);
+        let to = end.min((page + 1).saturating_mul(PAGE));
+        let writes = written.entry(page).or_default();
+        if writes.len() == WRITES {
+            writes.remove(0);
+        }
+        writes.push(Write {
+            at: now,
+            what,
+            from: (from - page * PAGE) as u32,
+            len: (to - from) as u32,
+            copy,
+        });
+    }
+}
+
+/// Whether quadword `q` holds only infinities: four halves or two floats,
+/// each `+inf` or `-inf` (an empty box's corners).
+fn infinities(q: u64) -> bool {
+    let halves = (0..4).all(|k| matches!((q >> (16 * k)) as u16, 0x7c00 | 0xfc00));
+    let floats = (0..2).all(|k| matches!((q >> (32 * k)) as u32, 0x7f80_0000 | 0xff80_0000));
+    halves || floats
+}
+
+/// Whether writes the guards do not see ([`crate::watch::Writing`]) and
+/// ranges GPU work may have written in place are scanned for empty bounds
+/// (`VICTORY_PROBE_EMPTY_BOUNDS=1`; a scan reads up to 64 MiB a write).
+/// Each in-place range is read before and after every submission; bounds
+/// found only after appeared while the lists ran (written by the GPU, or
+/// by a title thread meanwhile).
+pub(crate) fn probe_empty_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PROBE_EMPTY_BOUNDS").is_ok_and(|v| v == "1"))
+}
+
+/// After a write that `what` names into `[at, at + len)` (pages [`wrote`]
+/// keeps at most): the first quadword of -1 beside one of infinities in
+/// each page, the empty bounds the title faulted on reading as a pointer,
+/// becomes a write of the page's trail, so that a crash report tells
+/// whether that write brought them.
+pub(crate) fn scan_empty_bounds(at: usize, len: usize, what: &'static str) {
+    scan_new_empty_bounds(at, len, &[], what);
+}
+
+/// [`scan_empty_bounds`], leaving out the bounds at `before` (addresses
+/// [`empty_bounds`] gave before the write): what is left appeared since.
+/// Returns the bounds noted (the first new ones of each page).
+pub(crate) fn scan_new_empty_bounds(at: usize, len: usize, before: &[usize], what: &'static str) -> Vec<usize> {
+    let mut noted = Vec::new();
+    for hit in empty_bounds(at, len) {
+        if noted.last().is_some_and(|&n: &usize| n / PAGE == hit / PAGE) || before.binary_search(&hit).is_ok() {
+            continue;
+        }
+        noted.push(hit);
+        wrote(hit, 16, what, None);
+        // Also where else the title shows the page: the address its code
+        // reads may be another mapping of it.
+        for other in crate::watch::shown_elsewhere(hit) {
+            wrote(other + hit % PAGE, 16, what, None);
+        }
+    }
+    noted
+}
+
+/// In-place ranges scanned before and after a submission, and those where
+/// empty bounds appeared: [written, only read] x [scanned, with a hit].
+static PROBED: [[std::sync::atomic::AtomicU64; 2]; 2] = [
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+];
+
+/// Counts one in-place range scanned (`written` by the lists, or only read)
+/// and whether empty bounds appeared in it; every 20000 ranges the totals
+/// are logged: hits in ranges only read are mostly a title thread's (the
+/// control, `Host::execute`), so a like share in written ranges says those
+/// are mostly not the GPU's either.
+pub(crate) fn probe_count(written: bool, hit: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = usize::from(!written);
+    let n = PROBED[k][0].fetch_add(1, Relaxed) + 1;
+    if hit {
+        PROBED[k][1].fetch_add(1, Relaxed);
+    }
+    let all = n + PROBED[1 - k][0].load(Relaxed);
+    if all.is_multiple_of(20000) {
+        let g = |i: usize, j: usize| PROBED[i][j].load(Relaxed);
+        tracing::info!(
+            "empty-bounds probe: written in place {} ranges, {} with bounds appeared; only read {} ranges, {} with bounds appeared",
+            g(0, 0), g(0, 1), g(1, 0), g(1, 1)
+        );
+    }
+}
+
+/// The title addresses (the first of each page) of quadwords of -1 beside
+/// one of infinities in `gpu`, the bytes of title memory at `at`, where
+/// `old` held no -1: aligned to 8 in title memory, as [`empty_bounds`].
+fn own_empty_bounds(at: usize, gpu: &[u8], old: &[u8]) -> Vec<usize> {
+    let skip = at.wrapping_neg() & 7;
+    let (at, gpu, old) = (at + skip, gpu.get(skip..).unwrap_or(&[]), old.get(skip..).unwrap_or(&[]));
+    let q = |b: &[u8], i: usize| b.get(8 * i..8 * i + 8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")));
+    let n = gpu.len().min(old.len()) / 8;
+    let mut hits: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if q(gpu, i) != Some(u64::MAX) || q(old, i) == Some(u64::MAX) {
+            continue;
+        }
+        let beside = |j: usize| j < n && q(gpu, j).is_some_and(infinities);
+        if !(beside(i + 1) || (i > 0 && beside(i - 1))) {
+            continue;
+        }
+        let hit = at + 8 * i;
+        if hits.last().is_some_and(|&h| h / PAGE == hit / PAGE) {
+            continue;
+        }
+        hits.push(hit);
+    }
+    hits
+}
+
+/// Copy-backs (`VICTORY_PROBE_EMPTY_BOUNDS`): `gpu` is what a host copy of
+/// title memory at `at` holds after a submission, `old` what it held
+/// before. Empty bounds among the quadwords the GPU changed are its own
+/// writes (unlike [`scan_new_empty_bounds`], whose hits a title thread may
+/// have written meanwhile): each becomes a write of the trail, here and
+/// where else the title shows the page, and the first few are logged with
+/// the copy (`copy`: its title address and length).
+pub(crate) fn gpu_wrote_empty_bounds(at: usize, gpu: &[u8], old: &[u8], copy: (u64, u64)) {
+    if !probe_empty_bounds() {
+        return;
+    }
+    for hit in own_empty_bounds(at, gpu, old) {
+        const WHAT: &str = "the GPU's own bytes: -1 beside infinities (empty bounds), written back";
+        wrote(hit, 16, WHAT, Some(copy));
+        let others = crate::watch::shown_elsewhere(hit);
+        for &other in &others {
+            wrote(other + hit % PAGE, 16, WHAT, Some(copy));
+        }
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            tracing::warn!(
+                hit = format_args!("{hit:#x}"),
+                copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
+                shown_also = ?others.iter().map(|p| format!("{:#x}", p + hit % PAGE)).collect::<Vec<_>>(),
+                "GPU work wrote empty bounds into title memory (its own bytes, written back)"
+            );
+        }
+    }
+}
+
+/// The addresses in `[at, at + len)` (pages [`wrote`] keeps at most), in
+/// order, of each quadword of -1 beside one of infinities.
+pub(crate) fn empty_bounds(at: usize, len: usize) -> Vec<usize> {
+    let end = at.saturating_add(len).min((at / PAGE * PAGE).saturating_add(WRITE_PAGES * PAGE));
+    let mut hits = Vec::new();
+    let mut page = at / PAGE * PAGE;
+    while page < end {
+        let (from, to) = (at.max(page) & !7, end.min(page.saturating_add(PAGE)));
+        let n = to.saturating_sub(from) / 8;
+        let mut q = vec![0u64; n];
+        if n >= 2 && crate::host::read_kernel(from as *const u8, q.as_mut_ptr().cast(), 8 * n) {
+            hits.extend((0..n).filter(|&i| {
+                q[i] == u64::MAX && (q.get(i + 1).is_some_and(|&b| infinities(b)) || (i > 0 && infinities(q[i - 1])))
+            }).map(|i| from + 8 * i));
+        }
+        let Some(next) = page.checked_add(PAGE) else { break };
+        page = next;
+    }
+    hits
+}
+
+/// The last writes of the page holding `at` ([`wrote`]), oldest first.
+fn writes(at: usize) -> Option<String> {
+    let written = WRITTEN.try_lock().ok()?;
+    let writes = written.as_ref()?.get(&(at / PAGE))?;
+    let now = seconds();
+    let text: Vec<String> = writes
+        .iter()
+        .map(|w| {
+            let copy = w.copy.map_or(String::new(), |(a, l)| format!(" from the copy of {a:#x}+{l:#x}"));
+            format!(
+                "{:.1}s ago {} +{:#x}..+{:#x}{copy}",
+                now - w.at,
+                w.what,
+                w.from,
+                w.from + w.len
+            )
+        })
+        .collect();
+    Some(format!("page {:#x} last written: {}", at / PAGE * PAGE, text.join("; ")))
+}
+
+/// For the crash report: [`loaded`] and [`writes`] of the page holding
+/// `at`, and the GPU copies holding it (`crate::shadow::holding`). `None`
+/// if it has none, or another thread holds them (a crash on several threads
+/// at once).
 pub fn note(at: u64) -> Option<String> {
+    let mut parts: Vec<String> =
+        [loaded(at), writes(at as usize), crate::shadow::holding(at), crate::inplace::physical(at)].into_iter().flatten().collect();
+    // The same physical page at other addresses: GPU work writing there
+    // lands here (empty bounds seen there are noted on this page too,
+    // [`scan_new_empty_bounds`]).
+    for other in crate::watch::try_shown_elsewhere(at as usize).unwrap_or_default() {
+        let there = other as u64 + at % PAGE as u64;
+        let what: Vec<String> = [writes(there as usize), crate::shadow::holding(there)].into_iter().flatten().collect();
+        let what = if what.is_empty() { "no writes kept".to_string() } else { what.join("; ") };
+        parts.push(format!("shown also at {there:#x}: {what}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n    "))
+}
+
+/// The trail of the page holding `at`, and, for the newest step naming a
+/// load, the eight quadwords at `at` in memory and in that load. `None` if
+/// the page has no trail (no disk load ever left it without bytes).
+fn loaded(at: u64) -> Option<String> {
     let at = at as usize;
     let page = at / PAGE;
     let (steps, load) = {
@@ -209,5 +453,89 @@ mod tests {
         );
         assert!(note((page + PAGE) as u64).is_none());
         drop(memory);
+    }
+
+    #[test]
+    fn a_write_of_empty_bounds_is_noted() {
+        // Only read: plain host memory will do.
+        let mut mem = vec![0u64; 3 * PAGE / 8];
+        let base = mem.as_ptr() as usize;
+        let page = base.next_multiple_of(PAGE);
+        let at = |offset: usize| (page + offset - base) / 8;
+        mem[at(0x50)] = u64::MAX;
+        mem[at(0x58)] = 0x7f80_0000_ff80_0000;
+        mem[at(PAGE + 0x100)] = 0xfc00_fc00_7c00_7c00;
+        mem[at(PAGE + 0x108)] = u64::MAX;
+        mem[at(PAGE + 0x200)] = u64::MAX;
+        scan_empty_bounds(page + 8, 2 * PAGE - 64, "test: empty bounds");
+        let n = note((page + 0x50) as u64).expect("a note");
+        assert!(n.contains("test: empty bounds +0x50..+0x60"), "floats after -1: {n}");
+        let n = note((page + PAGE) as u64).expect("a note");
+        assert!(n.contains("test: empty bounds +0x108..+0x118"), "halves before -1: {n}");
+        assert!(!n.contains("+0x200"), "-1 alone is not one: {n}");
+        drop(mem);
+    }
+
+    #[test]
+    fn only_empty_bounds_that_appeared_are_noted() {
+        // Only read: plain host memory will do.
+        let mut mem = vec![0u64; 2 * PAGE / 8];
+        let base = mem.as_ptr() as usize;
+        let page = base.next_multiple_of(PAGE);
+        let at = |offset: usize| (page + offset - base) / 8;
+        mem[at(0x40)] = u64::MAX;
+        mem[at(0x48)] = 0x7f80_0000_7f80_0000;
+        let before = empty_bounds(page, PAGE);
+        assert_eq!(before, [page + 0x40]);
+        mem[at(0x300)] = u64::MAX;
+        mem[at(0x308)] = 0xff80_0000_ff80_0000;
+        let new = scan_new_empty_bounds(page, PAGE, &before, "test: appeared");
+        assert_eq!(new, [page + 0x300], "the new one only");
+        let n = note((page + 0x40) as u64).expect("a note");
+        assert!(n.contains("test: appeared +0x300..+0x310"), "the new one: {n}");
+        assert!(!n.contains("+0x40..+0x50"), "not the one there before: {n}");
+        drop(mem);
+    }
+
+    #[test]
+    fn only_empty_bounds_the_gpu_changed_are_its_own() {
+        // An address no test maps: only numbers are compared.
+        let at = 0x7_2340_0000usize;
+        let mut old = vec![0u8; PAGE + 64];
+        let put = |b: &mut [u8], offset: usize, q: u64| b[offset..offset + 8].copy_from_slice(&q.to_le_bytes());
+        // There before: not the GPU's.
+        put(&mut old, 0x40, u64::MAX);
+        put(&mut old, 0x48, 0x7f80_0000_7f80_0000);
+        let mut gpu = old.clone();
+        // Written by the GPU: the first of the page counts, then the next page's.
+        put(&mut gpu, 0x100, u64::MAX);
+        put(&mut gpu, 0x108, 0xff80_0000_ff80_0000);
+        put(&mut gpu, 0x200, u64::MAX);
+        put(&mut gpu, 0x1f8, 0x7c00_fc00_7c00_7c00);
+        put(&mut gpu, PAGE + 8, u64::MAX);
+        put(&mut gpu, PAGE + 16, 0x7f80_0000_ff80_0000);
+        // -1 beside no infinities: not bounds.
+        put(&mut gpu, 0x400, u64::MAX);
+        assert_eq!(own_empty_bounds(at, &gpu, &old), [at + 0x100, at + PAGE + 8]);
+        // From an address 4 bytes past a quadword: the same quadwords of
+        // title memory.
+        assert_eq!(own_empty_bounds(at - 4, &[&[0u8; 4][..], &gpu].concat(), &[&[0u8; 4][..], &old].concat()), [at + 0x100, at + PAGE + 8]);
+    }
+
+    #[test]
+    fn a_note_tells_the_last_writes_of_any_page() {
+        // An address no test maps: the trail only keeps numbers.
+        let page = 0x7_1234_0000usize;
+        for k in 0..WRITES + 1 {
+            wrote(page + 0x100 * k, 0x10, "written by GPU work", Some((0x7_1230_0000, 0x8_0000)));
+        }
+        wrote(page + PAGE - 8, 16, "written by the runtime or the kernel", None);
+        let n = note((page + 0x40) as u64).expect("writes");
+        assert!(!n.contains("+0x0..+0x10 "), "the oldest write went: {n}");
+        assert!(n.contains("written by GPU work +0x400..+0x410 from the copy of 0x712300000+0x80000"), "{n}");
+        assert!(n.contains("written by the runtime or the kernel +0xfff8..+0x10000"), "{n}");
+        let next = note((page + PAGE) as u64).expect("the write's second page");
+        assert!(next.contains("+0x0..+0x8"), "{next}");
+        assert_eq!(n.matches("ago").count(), WRITES);
     }
 }

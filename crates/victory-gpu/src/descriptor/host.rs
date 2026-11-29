@@ -52,6 +52,11 @@ pub(crate) struct HostHeap {
     /// [`crate::shadow::let_go_count`] when the slots over copies let go were
     /// last made again ([`HostHeap::remake_let_go`]).
     let_go_seen: std::sync::atomic::AtomicU64,
+    /// Whether its texture queue goes by read marks
+    /// (`crate::shader_cache::read_marks`): only slots shaders read are
+    /// made, and unread ones given back. Tests of the queue without marks
+    /// turn it off ([`HostHeap::without_read_marks`]).
+    by_reads: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, which are taken (by
     /// lists not yet reset, pairs, pool slots), and where the search from
     /// the range's top end down starts.
@@ -133,15 +138,19 @@ struct Made {
     /// Per title slot, the frame (plus one; 0: never) shaders last read it
     /// by index (read marks), wrapping.
     read_at: Vec<u32>,
-    /// Slots the queue made, by title slot, with their records: given back (null, waiting
-    /// again) once shaders stop reading them and memory is short
-    /// ([`HostHeap::give_back_unread`]).
-    from_queue: std::collections::BTreeMap<u32, u64>,
+    /// Slots made with a view of a host texture ([`holds_texture`]: one the
+    /// title placed, by the queue or for a table, or one it made with its
+    /// memory, when written), by title slot, with their records: given back
+    /// (null, waiting again) once shaders stop reading them, if no table read
+    /// them, and memory is short ([`HostHeap::give_back_unread`]).
+    textures_made: std::collections::BTreeMap<u32, u64>,
 }
 
-/// Frames without a read (read marks) after which a slot the queue made may
-/// be given back when video memory is short.
-const UNREAD_FRAMES: u32 = 120;
+/// Frames without a read (read marks or a table) after which a slot made
+/// with a placed texture's view may be given back when video memory is
+/// short: given back too soon, a slot read now and then reads null for a
+/// frame and is made again ([`HostHeap::give_back_unread`]).
+const UNREAD_FRAMES: u32 = 30;
 /// Slots given back in one frame at most.
 const GIVEN_BACK_PER_FRAME: usize = 1024;
 
@@ -175,10 +184,97 @@ fn lately(stamp: u32, frame: u64) -> bool {
 /// Slots the queue makes in one frame at most, per heap: making a host
 /// texture and uploading it costs time in the frame that does it.
 const SERVED_PER_FRAME: usize = 256;
+/// Slots the queue makes between two looks at the memory line.
+const SERVED_BATCH: usize = 32;
 /// Frames a slot the queue could not make waits before it is tried again:
 /// long enough that a texture the host has no memory for does not take the
 /// frame's share every frame.
 const RETRY_FRAMES: u64 = 30;
+
+/// Longest wait between two texture queue lines (diagnostics), in ms.
+#[cfg(feature = "diagnostics")]
+const QUEUE_LINE_MS: u128 = 5_000;
+
+/// Whether the queue served in `frame` logs its line: every 64th frame, or
+/// [`QUEUE_LINE_MS`] after the last line.
+#[cfg(feature = "diagnostics")]
+fn queue_line_due(frame: u64) -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let due = frame.is_multiple_of(64) || last.is_none_or(|t| now.duration_since(t).as_millis() >= QUEUE_LINE_MS);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// The textures of slots the queue made for being read, by kind
+/// (diagnostics): which kinds a GPU hang follows (problem
+/// placed-texture-slots), and `VICTORY_READ_MAKE_DIMS=<d>,...` to make
+/// only read slots of those resource dimensions (D3D12: 2 one, 3 two,
+/// 4 three dimensions).
+#[cfg(feature = "diagnostics")]
+mod read_kinds {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Dimension, format, width, height, depth and levels.
+    type Kind = (u32, u32, u64, u32, u32);
+
+    /// Slots made, by kind.
+    static MADE: Mutex<BTreeMap<Kind, u32>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn allowed(dimension: u32) -> bool {
+        static DIMS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+        DIMS.get_or_init(|| {
+            let dims = std::env::var("VICTORY_READ_MAKE_DIMS").ok()?;
+            let dims: Vec<u32> = dims.split(',').filter_map(|d| d.trim().parse().ok()).collect();
+            tracing::warn!(?dims, "VICTORY_READ_MAKE_DIMS: read slots made only of these resource dimensions");
+            Some(dims)
+        })
+        .as_ref()
+        .is_none_or(|d| d.contains(&dimension))
+    }
+
+    /// Whether the queue may make `w` now: not a read slot of a kind the
+    /// switch leaves out.
+    pub(super) fn allowed_slot(w: &super::Waiting) -> bool {
+        match super::super::view(w.handle) {
+            Some(super::View::Placed(_, resource, _)) if w.read => allowed(resource[0]),
+            _ => true,
+        }
+    }
+
+    pub(super) fn note(resource: &[u32; 14]) {
+        let kind = (resource[0], resource[8], u64::from(resource[4]) | u64::from(resource[5]) << 32, resource[6], resource[7]);
+        *MADE.lock().unwrap_or_else(|e| e.into_inner()).entry(kind).or_insert(0) += 1;
+    }
+
+    /// The kinds made since the last line, most made first (12 at most).
+    pub(super) fn log() {
+        let made = std::mem::take(&mut *MADE.lock().unwrap_or_else(|e| e.into_inner()));
+        if made.is_empty() {
+            return;
+        }
+        let mut kinds: Vec<_> = made.into_iter().collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+        let text: Vec<String> = kinds
+            .iter()
+            .take(12)
+            .map(|((dim, format, w, h, dl), n)| format!("{n}x dim {dim} f{format} {w}x{h} depth/levels {dl:#x}"))
+            .collect();
+        tracing::info!("made for being read, by kind ({} kinds): {}", kinds.len(), text.join(", "));
+    }
+}
+
+/// Without diagnostics the queue makes every kind.
+#[cfg(not(feature = "diagnostics"))]
+mod read_kinds {
+    pub(super) fn allowed_slot(_: &super::Waiting) -> bool {
+        true
+    }
+}
 
 /// Host view heap slots shaders read since the last served frame (read
 /// marks, [`note_reads`]), sorted.
@@ -376,10 +472,11 @@ impl HostHeap {
                 writes: 0,
                 served: 0,
                 read_at: vec![0; title_count as usize],
-                from_queue: Default::default(),
+                textures_made: Default::default(),
             }),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
+            by_reads: std::sync::atomic::AtomicBool::new(crate::shader_cache::read_marks()),
             next: Mutex::new((0, vec![false; extra as usize], extra.saturating_sub(1))),
             pairs: Mutex::new((count + extra, Vec::new())),
             pairs_end: if sampler { total } else { total - NULL_VIEWS },
@@ -771,6 +868,9 @@ impl HostHeap {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             let old = std::mem::replace(slot, resource);
+            // Textures a slot holds are never evicted (`crate::resource`).
+            let raw = |k: &Kept| k.as_ref().map(|k| windows::core::Interface::as_raw(&k.0) as usize);
+            crate::resource::heap_holds(raw(&old), raw(slot));
             #[cfg(feature = "diagnostics")]
             if let Some((old, _)) = &old
                 && !self.sampler
@@ -1016,6 +1116,11 @@ impl HostHeap {
             // memory, say): waits again, tried [`RETRY_FRAMES`] later, its
             // place among writes kept. A table read finding it fails as
             // before (once, then left null until rewritten).
+            if kept.is_some() && holds_texture(&view) {
+                made.textures_made.insert(index, handle);
+            } else {
+                made.textures_made.remove(&index);
+            }
             let retry = kept.is_none() && for_draw && !tabled && is_placed_texture(&view);
             if let Some(waiting) = left.filter(|_| retry) {
                 made.postponed[index as usize] = true;
@@ -1178,11 +1283,14 @@ impl HostHeap {
             // newest write. With read marks, only slots shaders read: what
             // no shader picked is not made ahead (it is, one frame after a
             // shader first reads it).
-            let marks = crate::shader_cache::read_marks();
+            let marks = self.by_reads.load(std::sync::atomic::Ordering::Relaxed);
             let mut due: Vec<((bool, u64), u32, u64)> = made
                 .queue
                 .iter()
                 .filter(|(_, w)| w.due <= frame && (w.read || !marks))
+                // Read slots of kinds the switch leaves out wait, before the
+                // frame's share is cut (diagnostics).
+                .filter(|(_, w)| read_kinds::allowed_slot(w))
                 .map(|(&index, w)| ((w.read, w.write), index, w.handle))
                 .collect();
             if due.len() > SERVED_PER_FRAME {
@@ -1192,34 +1300,64 @@ impl HostHeap {
             due.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
             due.into_iter().map(|((read, _), index, handle)| (index, handle, read)).collect()
         };
-        if crate::shader_cache::read_marks() && !picked.is_empty() && !crate::vram::room() {
+        if self.by_reads.load(std::sync::atomic::Ordering::Relaxed) && !picked.is_empty() && !crate::vram::room() {
             self.give_back_unread(frame);
         }
+        // Read slots come first, up to their own line: a shader reads them
+        // null until made, and they are few (`crate::vram::has_room_for_read`).
+        // The rest stop at the common line, which leaves lowering alone.
+        // Made in batches, the line asked again before each: their
+        // textures become resident at once (below), which the usage shows.
         let mut served = 0;
-        for (index, handle, read) in picked {
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = read;
-            // Read slots come first but share the line of the rest: past it,
-            // eviction runs against textures kept resident by the heap, and
-            // memory thrashes (one world run then timed out on the GPU).
-            if !crate::vram::room() {
+        for batch in picked.chunks(SERVED_BATCH) {
+            let room = |read: bool| if read { crate::vram::room_for_read() } else { crate::vram::room() };
+            let (read_room, other_room) = (room(true), room(false));
+            let batch: Vec<(u32, u64, bool)> =
+                batch.iter().copied().take_while(|&(_, _, read)| if read { read_room } else { other_room }).collect();
+            if batch.is_empty() {
                 break;
             }
-            #[cfg(feature = "diagnostics")]
-            if read {
-                READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Their textures resident before their slots are written: the
+            // heap is the one the GPU runs from, and the submission running
+            // now may read these very slots (they are read slots because
+            // shaders read them each frame). A host texture is made not
+            // resident and made resident only before the next submission
+            // (`crate::resource`): a shader of the running one reading it
+            // there hung the GPU.
+            let textures: Vec<_> = batch
+                .iter()
+                .filter_map(|&(_, handle, _)| {
+                    // A placed texture's view, or a shader view (a slot given
+                    // back, [`HostHeap::give_back_unread`]).
+                    let view = super::view(handle)?;
+                    let View::Shader(texture, _) = placed_texture(&view).unwrap_or(view) else { return None };
+                    crate::resource::host_copy(texture as crate::object::This)
+                })
+                .collect();
+            crate::resource::make_resident_now(&textures);
+            for &(index, handle, read) in &batch {
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = read;
+                #[cfg(feature = "diagnostics")]
+                if read {
+                    if let Some(View::Placed(_, resource, _)) = super::view(handle) {
+                        read_kinds::note(&resource);
+                    }
+                    READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // Made as for a draw: the slot leaves the queue there.
+                self.make_slot(index, handle, true, false);
+                served += 1;
             }
-            // Made as for a draw: the slot leaves the queue there.
-            self.make_slot(index, handle, true, false);
-            self.made.lock().unwrap_or_else(|e| e.into_inner()).from_queue.insert(index, handle);
-            served += 1;
         }
         // For the measurement of this queue (how many wait, how many a
-        // frame makes, whether memory stops it): every 64th frame.
+        // frame makes, whether memory stops it): every 64th frame, or
+        // after [`QUEUE_LINE_MS`] without a line (world frames can take
+        // seconds: every 64th alone left whole world runs without one).
         #[cfg(feature = "diagnostics")]
-        if frame.is_multiple_of(64) {
-            let handles: Vec<u64> =
-                self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| w.handle).collect();
+        if queue_line_due(frame) {
+            let handles: Vec<(u64, bool)> =
+                self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| (w.handle, w.read)).collect();
             let waiting = handles.len();
             let given_back = GIVEN_BACK.swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(frame, waiting, served, given_back, room = crate::vram::room(), "texture queue");
@@ -1228,35 +1366,96 @@ impl HostHeap {
                 "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read",
                 r[0], r[1], r[2], r[3]
             );
+            read_kinds::log();
+            self.log_held(frame);
             if crate::levels::sampled() {
-                // What making every waiting slot would add: distinct title
-                // textures without a host texture, and their host bytes.
-                let mut seen = std::collections::BTreeSet::new();
-                let (mut new, mut bytes, mut unknown) = (0u64, 0u64, 0u64);
-                for h in handles {
-                    let Some(View::Placed(false, resource, desc)) = super::view(h) else { continue };
-                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    if !seen.insert((address, resource)) {
-                        continue;
+                // What making the waiting slots would add (all of them, then
+                // those shaders read): distinct title textures without a
+                // host texture, and their host bytes.
+                for read_only in [false, true] {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let (mut slots, mut new, mut bytes, mut unknown) = (0u64, 0u64, 0u64, 0u64);
+                    for &(h, _) in handles.iter().filter(|h| h.1 || !read_only) {
+                        slots += 1;
+                        let Some(View::Placed(false, resource, desc)) = super::view(h) else { continue };
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        if !seen.insert((address, resource)) {
+                            continue;
+                        }
+                        match crate::resource::placed_cost(address, &resource) {
+                            Some(0) => {}
+                            Some(n) => (new, bytes) = (new + 1, bytes + n),
+                            None => unknown += 1,
+                        }
                     }
-                    match crate::resource::placed_cost(address, &resource) {
-                        Some(0) => {}
-                        Some(n) => (new, bytes) = (new + 1, bytes + n),
-                        None => unknown += 1,
-                    }
+                    tracing::info!(
+                        "texture queue (probe{}): {slots} slots, {} distinct textures waiting, {new} without a host texture needing {} MB, {unknown} not sized",
+                        if read_only { ", read slots" } else { "" },
+                        seen.len(),
+                        bytes >> 20,
+                    );
                 }
-                tracing::info!(
-                    "texture queue (probe): {} distinct textures waiting, {new} without a host texture needing {} MB, {unknown} not sized",
-                    seen.len(),
-                    bytes >> 20,
-                );
             }
         }
         served
     }
 
-    /// With read marks, while video memory is short: slots the queue made
-    /// that neither shaders (by index) nor tables read for [`UNREAD_FRAMES`]
+    /// Diagnostics, at the queue line: the host textures this heap's slots
+    /// hold (kept resident for heap-indexing shaders, `crate::bindless`),
+    /// by who read them: shaders by index in the last [`UNREAD_FRAMES`]
+    /// (read marks), else a draw's table lately ([`lately`]), else neither;
+    /// a texture counts once, in the first of those its slots reach.
+    #[cfg(feature = "diagnostics")]
+    fn log_held(&self, frame: u64) {
+        let slots = self.viewed.texture_slots(|r| crate::resource::host_bytes(r as crate::object::This));
+        if slots.is_empty() {
+            return;
+        }
+        let now = (frame as u32).wrapping_add(1);
+        let mut class: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+        // Of the textures no one read: one of whose slots give-back may take.
+        let mut placed = std::collections::HashSet::new();
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sizes = std::collections::HashMap::new();
+        for (index, r, size) in slots {
+            sizes.insert(r, size);
+            let i = index as usize;
+            if made.textures_made.contains_key(&index) {
+                placed.insert(r);
+            }
+            let read = made.read_at.get(i).is_some_and(|&s| s != 0 && now.wrapping_sub(s) <= UNREAD_FRAMES);
+            let tabled = made.tabled.get(i).is_some_and(|&s| lately(s, frame));
+            let c = if read { 0 } else if tabled { 1 } else { 2 };
+            let e = class.entry(r).or_insert(c);
+            *e = (*e).min(c);
+        }
+        drop(made);
+        let (mut n, mut mb) = ([0u64; 3], [0u64; 3]);
+        // Of "neither": (textures_made, list-used at the normal priority).
+        let (mut by_placed, mut by_list) = ((0u64, 0u64), (0u64, 0u64));
+        for (&r, &c) in &class {
+            if let Some(&Some((bytes, listed))) = sizes.get(&r) {
+                n[c as usize] += 1;
+                mb[c as usize] += bytes;
+                if c == 2 && placed.contains(&r) {
+                    by_placed = (by_placed.0 + 1, by_placed.1 + bytes);
+                }
+                if c == 2 && listed {
+                    by_list = (by_list.0 + 1, by_list.1 + bytes);
+                }
+            }
+        }
+        tracing::info!(
+            "heap-held host textures: read by index {} ({} MB), by a table lately {} ({} MB), neither {} ({} MB; of them give-back may take {} ({} MB), a list uses {} ({} MB))",
+            n[0], mb[0] >> 20, n[1], mb[1] >> 20, n[2], mb[2] >> 20,
+            by_placed.0, by_placed.1 >> 20, by_list.0, by_list.1 >> 20
+        );
+    }
+
+    /// With read marks, while video memory is short: slots made with a
+    /// host texture's view (any way: [`Made::textures_made`]) that shaders
+    /// (by index) did not read for [`UNREAD_FRAMES`] and no table ever read
+    /// (a list recorded once may run again and read the table's slot)
     /// are given back, up to [`GIVEN_BACK_PER_FRAME`]: they read null and
     /// wait again, made again one frame after a shader reads them or when a
     /// draw's table does. Their textures, which the heap then no longer
@@ -1267,16 +1466,14 @@ impl HostHeap {
         let old = |stamp: u32| stamp == 0 || now.wrapping_sub(stamp) > UNREAD_FRAMES;
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let picked: Vec<(u32, u64)> = made
-            .from_queue
+            .textures_made
             .iter()
-            .filter(|&(&i, _)| {
-                !made.postponed[i as usize] && old(made.read_at[i as usize]) && old(made.tabled[i as usize])
-            })
+            .filter(|&(&i, _)| !made.postponed[i as usize] && old(made.read_at[i as usize]) && made.tabled[i as usize] == 0)
             .take(GIVEN_BACK_PER_FRAME)
             .map(|(&i, &h)| (i, h))
             .collect();
         for (index, handle) in picked {
-            made.from_queue.remove(&index);
+            made.textures_made.remove(&index);
             // Made from this record still (a rewrite makes it anew).
             // SAFETY: the handle is a descriptor slot in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -1347,6 +1544,13 @@ impl HostHeap {
         }
     }
 
+    /// Its texture queue as without read marks: slots made newest write
+    /// first, read or not (tests of that order).
+    #[cfg(test)]
+    pub(crate) fn without_read_marks(&self) {
+        self.by_reads.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The postponed slots waiting in the queue ([`HostHeap::serve_textures`]).
     #[cfg(test)]
     fn queued(&self) -> usize {
@@ -1392,6 +1596,22 @@ impl HostHeap {
         let quiet = crate::host::quiet_points();
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((quiet, slot));
         self.viewed.set(index, None, false);
+    }
+
+    /// A draw reads title slots `[first, first + n)` through a table in the
+    /// heap (`crate::draw`): stamped as a table's ([`Made::tabled`]), so
+    /// that give-back leaves them, the entries its shader does not name too
+    /// (descriptor arrays), which read marks do not see.
+    pub(crate) fn read_through_table(&self, first: u32, n: u32) {
+        let to = first.saturating_add(n).min(self.title_count);
+        if first >= to {
+            return;
+        }
+        let stamp = (crate::frame::current() as u32).wrapping_add(1).max(1);
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        for index in first..to {
+            made.tabled[index as usize] = stamp;
+        }
     }
 
     /// Draws read title slots `[first, first + n)` through a table: those
@@ -2375,6 +2595,14 @@ fn is_placed_texture(view: &View) -> bool {
     matches!(view, View::Placed(_, resource, _) if resource[0] != 1)
 }
 
+/// Whether a view's slot holds a host texture the heap keeps resident while
+/// it views it (`crate::bindless`): a placed texture's, or a shader view of
+/// a title resource with a host texture.
+fn holds_texture(view: &View) -> bool {
+    is_placed_texture(view)
+        || matches!(view, View::Shader(r, _) if crate::resource::has_host_texture(*r as crate::object::This))
+}
+
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
@@ -2595,6 +2823,72 @@ mod tests {
         super::super::record(handle, View::Placed(false, resource, desc));
     }
 
+    /// Give-back takes slots holding any host texture: a placed texture's
+    /// view (shader or unordered) and a shader view of a title resource with
+    /// one; never a placed buffer's, nor a view of a resource without one.
+    #[test]
+    fn slots_holding_a_host_texture_are_the_ones_give_back_takes() {
+        let mut texture = [0u32; 14];
+        texture[0] = 4;
+        let mut buffer = [0u32; 14];
+        buffer[0] = 1;
+        assert!(holds_texture(&View::Placed(false, texture, [0; 16])));
+        assert!(holds_texture(&View::Placed(true, texture, [0; 16])));
+        assert!(!holds_texture(&View::Placed(false, buffer, [0; 16])));
+        assert!(!holds_texture(&View::Shader(0, None)), "no resource");
+        if host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        use crate::resource::tests::{committed, texture as desc};
+        let made = committed(&desc(64, 64, 28, 1), 0);
+        assert!(holds_texture(&View::Shader(made as usize, None)), "a title texture with a host one");
+        let buffer = committed(&crate::resource::tests::buffer(4096), 0);
+        assert!(!holds_texture(&View::Shader(buffer as usize, None)), "a buffer has none");
+        assert_eq!(crate::object::release(made), 0);
+        assert_eq!(crate::object::release(buffer), 0);
+    }
+
+    /// A slot made with a placed texture's view that shaders did not read
+    /// for `UNREAD_FRAMES` is given back: null, waiting in the queue again,
+    /// no longer viewed; one a shader read lately stays, and so does one a
+    /// table ever read (a list may run again).
+    #[test]
+    fn unread_placed_slots_are_given_back_unless_a_table_read_them() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let mut slots = vec![[0u32; 8]; 4];
+        let base = slots.as_mut_ptr() as u64;
+        let handle = |i: u32| base + u64::from(i) * 32;
+        let frame = crate::frame::current() + 1000;
+        for i in 1..4 {
+            place(handle(i), 4);
+        }
+        heap.sync(0, 4, handle);
+        {
+            // As if made (these views have no memory: none is): slot 1 read
+            // by nothing, slot 2 by a table, slot 3 by a shader lately.
+            let mut m = heap.made.lock().unwrap();
+            for i in 1..4u32 {
+                m.postponed[i as usize] = false;
+                m.queue.remove(&i);
+                m.textures_made.insert(i, handle(i));
+            }
+            // Slot 2 read by a table long ago.
+            m.tabled[2] = (frame as u32).wrapping_sub(UNREAD_FRAMES * 4);
+            m.read_at[3] = (frame as u32).wrapping_sub(UNREAD_FRAMES / 2);
+        }
+        heap.give_back_unread(frame);
+        let m = heap.made.lock().unwrap();
+        assert!(m.postponed[1] && m.queue.get(&1).is_some_and(|w| w.due == u64::MAX && !w.read), "slot 1 given back");
+        assert!(!m.textures_made.contains_key(&1));
+        for i in [2, 3] {
+            assert!(!m.postponed[i as usize] && m.textures_made.contains_key(&i), "slot {i} kept");
+        }
+    }
+
     /// A postponed slot waits in the queue and is tried once a frame by
     /// `serve_textures` (as a draw would make it), not twice in a frame; one
     /// the host cannot make waits `RETRY_FRAMES` again; a slot a draw read
@@ -2614,6 +2908,7 @@ mod tests {
         let made = || MADE.with(std::cell::Cell::get);
         let frame = crate::frame::current();
         let postponed = |i: usize| heap.made.lock().unwrap().postponed[i];
+        heap.without_read_marks();
 
         place(handle(1), 4);
         heap.sync(0, 4, handle);
