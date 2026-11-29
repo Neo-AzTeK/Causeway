@@ -1,4 +1,4 @@
-//! Memory by owner (`docs/memory-design.md`, step 0): what each part of
+//! Memory by owner (`docs/design.md`, step 0): what each part of
 //! the process holds, kept by the parts themselves and logged with the
 //! frame rate, with or without diagnostics. Figures that live elsewhere
 //! (host textures, video memory) are logged there.

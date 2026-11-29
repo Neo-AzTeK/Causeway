@@ -1,4 +1,4 @@
-//! Disk loads the title's memory is left without (`docs/memory-design.md`,
+//! Disk loads the title's memory is left without (`docs/design.md`,
 //! "Assets come from disk"). The runtime's DirectStorage hands each load
 //! over as a [`Load`]: where its bytes come from, decoded on demand. Whole
 //! 64 KiB pages of its destination are then left as they are, without

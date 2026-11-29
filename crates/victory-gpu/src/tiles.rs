@@ -1,5 +1,5 @@
 //! Host textures backed only where the title holds their levels (problem
-//! `placed-texture-slots`, `docs/memory-design.md`).
+//! `placed-texture-slots`, `docs/design.md`).
 //!
 //! The title places a texture's whole chain of levels in its address space
 //! and maps only some of them (streaming): of the host textures made, about

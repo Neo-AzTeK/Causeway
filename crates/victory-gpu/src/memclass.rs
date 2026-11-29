@@ -3,7 +3,7 @@
 //! (GPU access, write-combining, memory type), kept per address range, and
 //! each frame's tracked and written pages tallied by them; and per window of
 //! frames, the pages tracked by who wrote them (H0.1). Tests whether
-//! the title marks the memory only its GPU uses (`docs/frame-cost.md`, H0.2).
+//! the title marks the memory only its GPU uses (`docs/design.md`, H0.2).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -180,7 +180,7 @@ pub(crate) fn writers_of(at: usize, len: usize) -> [u64; 8] {
 
 /// Counts the pages tracked in the window by class and by who wrote them
 /// (bit 1 the title's code, 2 the kernel, 4 GPU work; 0 nobody), and logs
-/// them each window, in MB (`docs/frame-cost.md`, H0.1).
+/// them each window, in MB (`docs/design.md`, H0.1).
 fn writers_frame(tracked: Vec<usize>) {
     let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     let w = w.get_or_insert_with(Writers::default);
@@ -238,7 +238,7 @@ static LOADS: Mutex<BTreeMap<&'static str, Loads>> = Mutex::new(BTreeMap::new())
 
 /// A load of `asked` bytes into title memory at `at` (`got` of them
 /// produced) from `source`; `data` names what was read (a file and an
-/// offset, say), when known (diagnostics; H0.4 in `docs/frame-cost.md`).
+/// offset, say), when known (diagnostics; H0.4 in `docs/design.md`).
 pub fn loaded(source: &'static str, at: usize, asked: usize, got: usize, data: Option<u64>) {
     if !wanted() {
         return;

@@ -123,7 +123,7 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 /// Lazy copy-back (`VICTORY_LAZY_BACK`): what pages shaders marked do after
-/// a submission. Most of them are never read by the CPU (`docs/frame-cost.md`
+/// a submission. Most of them are never read by the CPU (`docs/design.md`
 /// H0.3), so writing them back each time is mostly wasted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LazyBack {
@@ -1707,7 +1707,7 @@ const WINDOW: u64 = 4 << 20;
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
 /// Probe (diagnostics, `VICTORY_PROBE_LOOSE_USE=1`): what loose copies are
-/// used for, to size their windows (`docs/memory-design.md`, step 4 item
+/// used for, to size their windows (`docs/design.md`, step 4 item
 /// 3): the title pages views asked of them and the pages shaders wrote
 /// back through the page table (`crate::memory`).
 // shortcut: pages shaders only read through the page table are not marked,

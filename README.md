@@ -7,7 +7,7 @@ supplies the platform under it and recompiles its shaders for Direct3D 12.
 A fork of VIctory: the crates, the binary (`victory`) and the variables keep
 that name. No game files are included.
 
-## Status (2026-11-24)
+## Status
 
 **Not playable.** Live state and todo: `docs/problems.md`.
 
@@ -15,11 +15,9 @@ that name. No game files are included.
 |------|-------|
 | Boot, setup screens, menus, intro video | work at 30 fps |
 | Saves, pad and keyboard input, menu sound | work |
-| World | loads, then about 0.5-1 fps; credits draw, the 3D scene does not |
+| World | loads, very slowly; credits draw, the 3D scene does not |
 | Network | offline by design |
 | Ray tracing, HDR, scaling, audio reverb | missing |
-
-Some compute programs need 64-lane waves, which NVIDIA GPUs lack.
 
 > **Warning.** Entering the world can hang the GPU, and Windows then resets
 > the display driver. A [diagnostics build](docs/debugging.md) with

@@ -53,7 +53,7 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The pages a tracker has not taken since they changed, and what it saves
 /// of pages it armed, and how many pages the set holds: kept with the set
 /// under its lock, read without it, so a check of a tracker with nothing
-/// changed costs one load (`docs/memory-design.md`, step 1).
+/// changed costs one load (`docs/design.md`, step 1).
 struct Changed(
     Mutex<BTreeSet<usize>>,
     Mutex<Saved>,

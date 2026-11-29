@@ -84,6 +84,11 @@ pub fn check(sources: &[(String, String)], limits: &[usize; KINDS.len()]) -> Vec
                     "{at}: \"{words}\": no work is someone else's; say what is to be done"
                 ));
             }
+            if let Some(hash) = shader_hash(line).filter(|_| !own) {
+                problems.push(format!(
+                    "{at}: `{hash}` looks like a title shader's hash (rule #1): describe what the program does"
+                ));
+            }
             if let Some(name) = shader_name(line).filter(|_| !own) {
                 problems.push(format!(
                     "{at}: `{name}` names a shader of the title (rule #1): describe what it does"
@@ -146,6 +151,34 @@ fn for_now(line: &str) -> usize {
 
 /// The first title shader name in `line`: a [`SHADER_PREFIXES`] prefix at the
 /// start of a word, then a capital and a small letter (`CS_CopyThing`).
+/// An 8-digit lowercase hex word mixing letters and digits, the form of a
+/// title shader's hash (rule #1). Commits are cited with 7 characters, and
+/// GUID parts (joined by `-`) and `0x`/`0b` literals are not words here.
+pub(crate) fn shader_hash(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            continue;
+        }
+        let word = &line[start..i];
+        let joined = |at: Option<usize>| at.and_then(|a| bytes.get(a)) == Some(&b'-');
+        if word.len() == 8
+            && word.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && word.bytes().any(|b| b.is_ascii_digit())
+            && word.bytes().any(|b| b.is_ascii_alphabetic())
+            && !word.starts_with("0b")
+            && !word.starts_with("0x")
+            && !joined(start.checked_sub(1))
+            && !joined(Some(i))
+        {
+            return Some(word);
+        }
+        start = i + c.len_utf8();
+    }
+    None
+}
+
 fn shader_name(line: &str) -> Option<&str> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     line.split(|c: char| !word(c)).find(|w| {

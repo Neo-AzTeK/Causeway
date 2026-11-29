@@ -1,4 +1,4 @@
-//! Textures detiled once and kept on disk (`docs/memory-design.md`,
+//! Textures detiled once and kept on disk (`docs/design.md`,
 //! "Textures detiled once, kept on disk"), under the cache folder's
 //! `textures`, never in the repository.
 //!

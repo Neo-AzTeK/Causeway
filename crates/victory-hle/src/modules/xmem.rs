@@ -1080,7 +1080,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
 
 /// With `VICTORY_PROBE_CLASSES=1`: the title's memory questions and our
 /// answers, at most one line per 10 s with the calls since (H0.5 in
-/// `docs/frame-cost.md`: whether our answers make it evict and reload).
+/// `docs/design.md`: whether our answers make it evict and reload).
 #[cfg(feature = "diagnostics")]
 fn answered(which: u32, stats: &WorkingSet) {
     static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);

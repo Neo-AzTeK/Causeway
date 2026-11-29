@@ -199,6 +199,18 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             problems.push(format!("looks like a {what}"));
         }
     }
+    if ext.as_deref() == Some("md")
+        && let Ok(text) = std::str::from_utf8(content)
+    {
+        for (number, line) in prose_lines(text) {
+            if let Some(hash) = crate::comments::shader_hash(&line) {
+                problems.push(format!(
+                    "line {number}: `{hash}` looks like a title shader's hash (rule #1): \
+                     describe what the program does"
+                ));
+            }
+        }
+    }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
     } else if let Some(run) = longest_encoded_run(content)
@@ -214,6 +226,26 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Markdown lines outside fenced code, numbered from 1, with inline code
+/// removed: commands and dumps in code may hold any hex.
+fn prose_lines(text: &str) -> Vec<(usize, String)> {
+    let mut fenced = false;
+    let mut lines = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with("    ") {
+            continue;
+        }
+        let prose: String =
+            line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+        lines.push((i + 1, prose));
+    }
+    lines
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -262,6 +294,14 @@ mod tests {
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn refuses_shader_hashes_in_doc_prose() {
+        assert!(!check("docs/x.md", b"The program c42a3195 is slow.\n").is_empty());
+        assert!(check("docs/x.md", b"Commit 3cda037, `alu 4a000302`.\n").is_empty());
+        assert!(check("docs/x.md", b"```\nalu 4a000302\n```\n").is_empty());
+        assert!(check("docs/x.md", b"GUID 1234abcd-00ef-4a5b.\n").is_empty());
     }
 
     #[test]

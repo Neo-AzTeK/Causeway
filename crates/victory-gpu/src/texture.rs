@@ -266,7 +266,7 @@ fn note_upload(memory: usize, size: usize, dirty: usize, gpu: bool, swizzle: u32
 }
 
 /// Where tracked uploads' bytes come from, since the start, with
-/// `VICTORY_PROBE_CLASSES=1` (diagnostics; `docs/memory-design.md`,
+/// `VICTORY_PROBE_CLASSES=1` (diagnostics; `docs/design.md`,
 /// "Textures built from loads"): pages a disk load left without bytes,
 /// filled from one, or neither (by whether a section shows them and who
 /// wrote them, [`crate::memclass::Writer`] bits); textures by their first
@@ -1387,7 +1387,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     Some(s)
 }
 
-/// The ready list (`docs/memory-design.md`, "A submission drains a ready
+/// The ready list (`docs/design.md`, "A submission drains a ready
 /// list"): the textures (title resource addresses) that may have something
 /// to take, put there by events: a page of their memory marked changed
 /// (`crate::watch`), a first view of them in a heap, a change left to retry.
@@ -1479,7 +1479,7 @@ static BUILD: (Mutex<std::collections::BTreeSet<usize>>, std::sync::Condvar) =
     (Mutex::new(std::collections::BTreeSet::new()), std::sync::Condvar::new());
 static BUILDER: std::sync::OnceLock<Option<std::thread::JoinHandle<()>>> = std::sync::OnceLock::new();
 
-/// Built when loaded (`docs/memory-design.md`): the worker reads the tiled
+/// Built when loaded (`docs/design.md`): the worker reads the tiled
 /// bytes that changed (a finished load's pages are decoded here, once, not
 /// when a submission first reads them) while the title and the GPU go on,
 /// and the submission only has the GPU detile them.
