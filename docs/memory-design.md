@@ -118,12 +118,6 @@ the cache folder's `textures`, never in the repository):
   (its pages are no longer lazy).
 - **Before run time** `victory textures` makes the entries the `wanted`
   list names, from the game's files, in parallel, with no title running.
-- **Lossy, optional** (`VICTORY_LOSSY=1`, `crate::lossy`): sampled 8-bit
-  RGBA 2D textures are made in BC7 on the host, a quarter of the bytes in
-  video memory, their texels encoded on upload (BC7 mode 6,
-  `victory_formats::bc7`, on the CPU). It changes the picture, so it is off
-  by default. Not yet from the store: entries hold uncompressed bytes, and
-  `victory textures --lossy` is not built.
 
 What this makes possible: a texture that can be made again cheaply can
 have its video memory given up when idle, not only lowered in priority
@@ -164,11 +158,6 @@ per change.
   next use makes it resident before its submission. One world run: 76 MB
   evicted while 2.3 GB of idle textures stayed held by other references;
   making textures resident cost 0.2-0.6 ms per frame.
-- **Lossy textures**, opt-in (`VICTORY_LOSSY=1`, `lossy.rs`,
-  `victory_formats::bc7`): sampled RGBA textures made in BC7 mode 6,
-  encoded on the CPU when uploaded. One run: only 75 textures qualify
-  (95 MB in RGBA made in 26 MB); the title's textures are mostly block
-  formats already.
 
 ## Unknowns that decide the order
 

@@ -2484,17 +2484,6 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if desc.is_none() && !default_view(resource) {
                     return None;
                 }
-                // A lossy texture (`crate::lossy`) is read in the BC7 format
-                // of the view's RGBA one; a view in another format reads null.
-                if copy.lossy
-                    && let Some(d) = desc.as_mut()
-                {
-                    let Some(bc7) = crate::lossy::view_format(d.Format.0 as u32) else {
-                        once!(format = d.Format.0, "a view of a lossy (BC7) texture in a format it cannot be read in");
-                        return None;
-                    };
-                    d.Format = DXGI_FORMAT(bc7 as i32);
-                }
                 if !fits(texture, copy.castable(), desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }

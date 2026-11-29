@@ -380,6 +380,10 @@ the bytes they touch, not by measured savings.
 
 ## Tried
 
+- **Lossy host textures** (sampled RGBA made in BC7 on the CPU at upload,
+  opt-in, removed 2026-11-29): this title's textures are almost all block
+  formats already, so one run made 83 textures, 92 MB in RGBA in 25 MB:
+  0.6% of ~10.4 GB of host textures, for ~47 ms a frame more making them.
 - **Title memory used by the GPU in place.** It serves H0.1 from the other
   side. Opening the runtime's 64 KiB views by address (`VICTORY_IN_PLACE=1`)
   pins them, so Windows refused the title's unmaps and the title crashed.

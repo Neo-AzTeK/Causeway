@@ -238,9 +238,7 @@ Each item names its problem in the ranked table below.
       section "Textures detiled once"); idle host textures nothing else
       holds are evicted (one run: 42-76 MB, while 2.3 GB of idle ones stay
       held: every idle resident texture has 1-4+ references beyond its
-      own, diagnostics line "idle resident host textures by references");
-      lossy BC7, opt-in (one run: 75 textures, 95 MB in RGBA made in 26 MB,
-      112 copies into them dropped). Potential upgrade, not now (owner
+      own, diagnostics line "idle resident host textures by references"). Potential upgrade, not now (owner
       2026-11-28): find what holds idle textures
       (heap slots of CPU-only heaps, retired lists, kept references), so
       eviction can free them. Eviction alone frees no RAM: the driver
@@ -255,7 +253,7 @@ Each item names its problem in the ranked table below.
       Draws are not the cost (2026-11-28, quiet, `VICTORY_PROFILE` world
       medians): default 1067 ms (preparing 338, GPU 398, ~3400 draws, ~3700
       dispatches); with `VICTORY_DRAW_BUDGET_MS=33` (32 draws drawn) 834 ms,
-      preparing 361, GPU 352; `+VICTORY_LOSSY=1` 867 ms. GPU time is the
+      preparing 361, GPU 352. GPU time is the
       dispatches, preparing is per submission, not per draw. With the budget
       the smoke judge counts only drawn draws and stops the run at 150 s.
       Built before: sections

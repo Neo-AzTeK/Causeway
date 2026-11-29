@@ -73,7 +73,7 @@ pub fn run(jobs: Option<usize>) -> Result<()> {
                             continue;
                         }
                         let put = built
-                            .and_then(|bytes| store.put(recipe, &bytes, None).map(|n| (bytes.len(), n)).map_err(|e| e.to_string()));
+                            .and_then(|bytes| store.put(recipe, &bytes).map(|n| (bytes.len(), n)).map_err(|e| e.to_string()));
                         match put {
                             Ok((host, disk)) => {
                                 made.fetch_add(1, Relaxed);

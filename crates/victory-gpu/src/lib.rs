@@ -52,7 +52,6 @@ pub mod lazy;
 #[cfg(windows)]
 pub mod ledger;
 pub mod list;
-mod lossy;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod memclass;
 #[cfg(windows)]

@@ -130,8 +130,8 @@ Target: uploads 22 → 1–3 ms on the path.
   default): the 22 ms of heap texture uploads is CPU time, copying title
   memory into upload buffers one texture after another. While uploads
   record, the GPU way's copies are queued (`texture::Deferred`) and run
-  together on the pool once all are recorded, and the CPU way's (lossy,
-  unplanned layouts) detiling is spread the same way; heaps stay locked
+  together on the pool once all are recorded, and the CPU way's (unplanned
+  layouts) detiling is spread the same way; heaps stay locked
   until then. Not built: a copy queue. It would move GPU copy time, which
   no count shows as a cost, and a second queue breaks the one-queue order
   the mesh scratch and `vramcopy` rely on. Unit test: heap textures read
@@ -147,7 +147,7 @@ Target: uploads 22 → 1–3 ms on the path.
   submission. Not yet run.
 - Phase 5 copy queue built (`VICTORY_COPY_QUEUE=1`, off by default,
   combines with spreading): the CPU way's copies of changed heap textures
-  (lossy textures, layouts with no detile plan) go into a copy list of
+  (layouts with no detile plan) go into a copy list of
   ours (`copyqueue`). The upload list's prelude leaves those textures
   common; the main queue signals, the copy queue waits, copies, signals,
   and the main queue waits in the GPU before the upload list moves them
@@ -190,8 +190,9 @@ Target: uploads 22 → 1–3 ms on the path.
   the next texture step.
 - The ~135 ms a frame of residency is `MakeResident` paging: ~13 GB of
   host textures made for an 8 GB adapter, so each one made resident
-  pushes another out. `VICTORY_LOSSY=1` (smoke-x-lossy) did not help:
-  about as much made (~10 GB), residency ~520 ms a frame, and a crash at
-  the known title address. The cut needs less texture memory per frame
+  pushes another out. Lossy BC7 (smoke-x-lossy) did not help and is removed:
+  it covered 0.6% of the bytes; that run's residency (~520 ms) came with
+  a lower, moving budget (likely the cause, not shown). The cut needs less
+  texture memory per frame
   (the Series S build this adapter should run, black here so far; or
   `docs/memory-design.md` streaming), not a faster call.

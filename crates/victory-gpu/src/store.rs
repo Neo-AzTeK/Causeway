@@ -25,7 +25,7 @@ use victory_pipeline::{Cache, CacheKey, Converter};
 
 /// The encoding of recipes and entries: a new one takes a new version,
 /// which is part of every entry's key.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Starts an entry.
 const MAGIC: &[u8; 4] = b"VTX1";
@@ -205,13 +205,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// An entry's bytes once read: the host's bytes, and whether a lossy
-/// encoding made them (in a block format the recipe's format is not).
-pub struct Entry {
-    pub bytes: Vec<u8>,
-    pub lossy: Option<u32>,
-}
-
 /// The store in a folder: entries by recipe, and the `wanted` list.
 pub struct Store {
     cache: Cache,
@@ -233,31 +226,25 @@ impl Store {
         self.cache.has(&recipe.key())
     }
 
-    /// The entry for `recipe`, if one is kept and reads back whole.
-    pub fn get(&self, recipe: &Recipe) -> Option<Entry> {
+    /// The host's bytes for `recipe`, if an entry is kept and reads back
+    /// whole.
+    pub fn get(&self, recipe: &Recipe) -> Option<Vec<u8>> {
         let file = self.cache.get(&recipe.key())?;
         let rest = file.strip_prefix(MAGIC)?;
-        let (lossy, rest) = rest.split_first_chunk::<4>()?;
         let (len, packed) = rest.split_first_chunk::<8>()?;
         let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
         let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, len).ok()?;
-        let lossy = match u32::from_le_bytes(*lossy) {
-            0 => None,
-            format => Some(format),
-        };
-        (bytes.len() == len && (lossy.is_some() || len as u64 == recipe.total)).then_some(Entry { bytes, lossy })
+        (bytes.len() == len && len as u64 == recipe.total).then_some(bytes)
     }
 
-    /// Keeps `bytes` (the host's, in the recipe's footprints, or in BC7 if
-    /// `lossy` names that format) for `recipe`.
+    /// Keeps `bytes` (the host's, in the recipe's footprints) for `recipe`.
     /// Returns the bytes the entry takes on disk.
-    pub fn put(&self, recipe: &Recipe, bytes: &[u8], lossy: Option<u32>) -> anyhow::Result<usize> {
+    pub fn put(&self, recipe: &Recipe, bytes: &[u8]) -> anyhow::Result<usize> {
         // Level 1: these are mostly block-compressed already, so higher
         // levels save little and cost much.
         let packed = miniz_oxide::deflate::compress_to_vec(bytes, 1);
         let mut file = Vec::with_capacity(16 + packed.len());
         file.extend_from_slice(MAGIC);
-        file.extend_from_slice(&lossy.unwrap_or(0).to_le_bytes());
         file.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         file.extend_from_slice(&packed);
         self.cache.put(&recipe.key(), &file)?;
@@ -371,14 +358,13 @@ pub(crate) fn store() -> Option<&'static Store> {
 }
 
 /// The entry for `recipe` from the process's store, counted; a miss adds
-/// it to the `wanted` list. Lossy entries are not served yet (the host
-/// texture would have to be made in their format).
+/// it to the `wanted` list.
 pub(crate) fn fetch(recipe: &Recipe) -> Option<Vec<u8>> {
     let store = store()?;
-    match store.get(recipe).filter(|e| e.lossy.is_none()) {
-        Some(entry) => {
+    match store.get(recipe) {
+        Some(bytes) => {
             HITS.fetch_add(1, Relaxed);
-            Some(entry.bytes)
+            Some(bytes)
         }
         None => {
             MISSES.fetch_add(1, Relaxed);
@@ -481,8 +467,8 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let r = recipe();
         let bytes: Vec<u8> = (0..r.total).map(|i| (i % 251) as u8).collect();
-        store.put(&r, &bytes, None).unwrap();
-        assert_eq!(store.get(&r).map(|e| e.bytes), Some(bytes));
+        store.put(&r, &bytes).unwrap();
+        assert_eq!(store.get(&r), Some(bytes));
         let mut other = recipe();
         other.parts[1].at = 1;
         assert!(store.get(&other).is_none());

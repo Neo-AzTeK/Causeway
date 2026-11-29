@@ -3776,9 +3776,6 @@ impl Meter {
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
             );
             tracing::info!("texture uploads not from the store since the start: {}", crate::store::unfit_line());
-            if let Some(line) = crate::lossy::line() {
-                tracing::info!("{line}");
-            }
             #[cfg(feature = "diagnostics")]
             {
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames) as f64;

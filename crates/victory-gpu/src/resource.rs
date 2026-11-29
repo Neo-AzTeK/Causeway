@@ -348,9 +348,8 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     let host = host_resource(this)?;
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    // A lossy texture (`crate::lossy`) and a written stand-in are typed: their
-    // own format views them.
-    (format != own && crate::lossy::view_format(own) != Some(format) && format != written_format(own)).then_some(own)
+    // A written stand-in is typed: its own format views it.
+    (format != own && format != written_format(own)).then_some(own)
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -862,9 +861,6 @@ pub(crate) struct HostTexture {
     /// When a list or a view last reached it ([`now_ms`]); shared with its
     /// [`LIVE`] entry.
     last_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Made in BC7 for an RGBA title texture (`crate::lossy`): views read
-    /// it in BC7, copies skip it, uploads encode its texels.
-    pub(crate) lossy: bool,
     /// The title memory and console layout it was made for
     /// (`crate::levels`).
     #[cfg(feature = "diagnostics")]
@@ -1373,7 +1369,6 @@ impl HostTexture {
             used: false.into(),
             residency: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(NOT_RESIDENT)),
             last_used: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
-            lossy: false,
             #[cfg(feature = "diagnostics")]
             title: std::sync::OnceLock::new(),
         }
@@ -1845,12 +1840,6 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     if let Some(host) = crate::host::host() {
         d.flags = supported_flags(&host.device, d.format, d.flags);
     }
-    // Opt-in: sampled RGBA textures in BC7 (`crate::lossy`).
-    if crate::lossy::on()
-        && let Some(bc7) = crate::lossy::host_format(d.dimension, d.format, d.width, d.height, d.sample_count, d.flags)
-    {
-        d.format = bc7;
-    }
     Some(d)
 }
 
@@ -1952,19 +1941,7 @@ fn shared_texture(
     // shortcut: title textures of a replaced host texture keep it (placed
     // views move to the new one, `texture_at`); copies (`alias_source`)
     // bridge the two where the shapes allow.
-    let mut made = make_texture(&d, state, clear)?;
-    // In BC7 for an RGBA title texture (`host_desc`): views, copies and
-    // uploads tell it apart from a title BC7 texture by this.
-    made.lossy = crate::lossy::view_format(pc_format(desc.format)) == Some(d.format);
-    if made.lossy
-        && let Some(host) = crate::host::host()
-    {
-        let mut rgba = d;
-        rgba.format = crate::lossy::texel_format(d.format);
-        // SAFETY: a plain query on a host description (same layout).
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[std::ptr::from_ref(&rgba).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read_unaligned()]) };
-        crate::lossy::made(made.bytes, info.SizeInBytes);
-    }
+    let made = make_texture(&d, state, clear)?;
     let t = std::sync::Arc::new(made);
     #[cfg(feature = "diagnostics")]
     if let Some(tex) = texture_layout(desc) {

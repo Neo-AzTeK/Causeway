@@ -55,26 +55,14 @@ pub(crate) struct Staging {
     /// The memory's pages changed since detiled (none: not the runtime's
     /// memory, hashed instead).
     tracked: Option<crate::watch::Tracked>,
-    /// A lossy texture's RGBA layout (`crate::lossy`).
-    lossy: Option<Lossy>,
     last: Mutex<Last>,
-}
-
-/// The RGBA rows a lossy texture is detiled into before its BC7 encoding:
-/// footprints and rows as an RGBA texture of its shape has them.
-struct Lossy {
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    size: u64,
-    texels: Mutex<Vec<u8>>,
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
         let read = self.last.get_mut().map_or(0, |l| l.read.capacity());
         let buffer = if matches!(self.way, Way::Cpu { .. }) { self.size as usize } else { 0 };
-        let texels = self.lossy.as_ref().map_or(0, |l| l.size as usize);
-        crate::ledger::add(crate::ledger::Owner::TextureStaging, -((read + buffer + texels) as i64));
+        crate::ledger::add(crate::ledger::Owner::TextureStaging, -((read + buffer) as i64));
     }
 }
 
@@ -155,11 +143,6 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) {
     ) else {
         return;
     };
-    // BC7 and RGBA do not copy into each other (`crate::lossy`).
-    if crate::lossy::on() && (crate::lossy::is(from) || crate::lossy::is(to)) {
-        crate::lossy::dropped("alias copy");
-        return;
-    }
     // An odd key: textures' own first uses are keyed by the host texture.
     if !list.first_use(to as usize | 1) {
         return;
@@ -734,11 +717,6 @@ impl Staging {
     /// still disk loads' bytes and the store has their entry; a recipe
     /// without one goes to the store's `wanted` list.
     fn stored(&self) -> Option<Vec<u8>> {
-        // shortcut: lossy textures are not served from the store (entries
-        // hold the host's bytes of uncompressed formats).
-        if self.lossy.is_some() {
-            return None;
-        }
         crate::store::store()?;
         let size = self.layout.size as usize;
         let unfit = |why| crate::store::unfit(why, size);
@@ -778,24 +756,17 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        // A lossy texture's texels go to its RGBA rows first, then are
-        // encoded into the buffer's BC7 ones.
-        let mut texels = self.lossy.as_ref().map(|l| l.texels.lock().unwrap_or_else(|e| e.into_inner()));
-        let (footprints, all_rows, size, base) = match (&self.lossy, texels.as_mut()) {
-            (Some(l), Some(t)) => (&l.footprints, &l.rows, l.size, t.as_mut_ptr()),
-            _ => (&self.footprints, &self.rows, self.size, data),
-        };
-        for (i, (footprint, &rows)) in footprints.iter().zip(all_rows).enumerate() {
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
-            let len = subresource_len(footprint.Offset, pitch, rows, f.Depth, size);
+            let len = subresource_len(footprint.Offset, pitch, rows, f.Depth, self.size);
             // SAFETY: `subresource_len` clamps `len` to `size - footprint.Offset`,
-            // keeping the slice strictly inside the mapped staging buffer (or the
-            // texels) even when GetCopyableFootprints does not pad the final row
-            // of the last subresource.
+            // keeping the slice strictly inside the mapped staging buffer even
+            // when GetCopyableFootprints does not pad the final row of the last
+            // subresource.
             let linear = unsafe {
-                std::slice::from_raw_parts_mut(base.add(footprint.Offset as usize), len)
+                std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len)
             };
             if let Err(e) =
                 self.layout
@@ -803,20 +774,6 @@ impl Staging {
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
-            }
-            if self.lossy.is_some() {
-                let out = self.footprints[i];
-                let out_len = subresource_len(out.Offset, out.Footprint.RowPitch as usize, self.rows[i], 1, self.size);
-                // SAFETY: as above, inside the mapped staging buffer.
-                let blocks = unsafe { std::slice::from_raw_parts_mut(data.add(out.Offset as usize), out_len) };
-                victory_formats::bc7::encode(
-                    linear,
-                    f.Width as usize,
-                    f.Height as usize,
-                    pitch,
-                    blocks,
-                    out.Footprint.RowPitch as usize,
-                );
             }
         }
     }
@@ -909,25 +866,11 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         );
     }
     let mips = u32::from(d.MipLevels);
-    // A lossy texture (`crate::lossy`): detiled into RGBA rows laid out as
-    // for an RGBA texture, then encoded into the staging buffer's BC7 ones.
-    let lossy = copy.lossy.then(|| {
-        let mut rgba = d;
-        rgba.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(crate::lossy::texel_format(d.Format.0 as u32) as i32);
-        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-        let mut rows = vec![0u32; count as usize];
-        let mut size = 0;
-        // SAFETY: outputs for `count` subresources.
-        unsafe {
-            host.device.GetCopyableFootprints(&rgba, 0, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut size));
-        }
-        Lossy { footprints, rows, size, texels: Mutex::new(vec![0; size as usize]) }
-    });
     #[cfg(test)]
-    let lossy_or_cpu = lossy.is_some() || CPU_WAY.get();
+    let cpu = CPU_WAY.get();
     #[cfg(not(test))]
-    let lossy_or_cpu = lossy.is_some();
-    let plan = if lossy_or_cpu { None } else { crate::detile::Plan::new(&layout, &footprints, &rows, mips, total) };
+    let cpu = false;
+    let plan = if cpu { None } else { crate::detile::Plan::new(&layout, &footprints, &rows, mips, total) };
     let way = match plan {
         Some(plan) => Way::Gpu(plan),
         None => {
@@ -956,12 +899,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         memory,
         format: d.Format.0 as u32,
         tracked: crate::watch::track(memory as usize, layout_size, true),
-        lossy,
         last: Mutex::default(),
     });
-    if let Some(l) = &s.lossy {
-        crate::ledger::add(crate::ledger::Owner::TextureStaging, l.size as i64);
-    }
     *held = Some(s.clone());
     Some(s)
 }
