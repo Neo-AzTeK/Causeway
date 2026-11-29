@@ -313,6 +313,14 @@ translated program (a load and a store at addresses read from memory, each
 through the title-memory page table), not in the bytes. In the world it
 averages 11 turns a dispatch; 22 of 958 dispatches need more than 64 (up
 to ~8 MB), which `VICTORY_SHADER_LOOP_LIMIT=64` cuts short.
+A turn of its DXIL (`VICTORY_DUMP_SHADERS` writes `<hash>.dxil`): two
+page-table lookups of four loads each, a 16-byte load and store through
+heap handles taken per lane (`nonUniformIndex`), and two written-page
+atomics, all lanes on one bitmap dword. Ruled out, one 150 s run each:
+where the memory is (in place off and 2,048 copies in video memory: 0.65
+ms a turn) and the atomics (one per wave for lanes on one dword: 0.91 ms;
+reverted). Left: the lookups and the per-lane heap handles, best taken
+apart in a timed synthetic loop on the test host than in title runs.
 Time per dispatch grows over a run (0.42 ms in the first 7 windows of
 caa78b8c, 0.69 over 19): compare runs over the same windows.
 
