@@ -70,18 +70,35 @@ pub(crate) struct Map {
     /// Ranges that go back byte for byte instead (root UAVs, see
     /// [`Map::precise`]).
     precise: Arc<Mutex<Vec<(u64, u64)>>>,
-    /// Programs the list ran with this table (diagnostics, [`miss_probe`]).
+    /// With [`miss_probe`] on: a bitmap of each program the list ran with
+    /// this table, bound in place of the list's.
     #[cfg(feature = "diagnostics")]
-    programs: Arc<Mutex<BTreeSet<String>>>,
+    split: Arc<Mutex<Vec<(String, crate::host::MarkBits)>>>,
 }
 
 #[cfg(feature = "diagnostics")]
 impl Map {
-    /// The list ran `program` with this table ([`miss_probe`]).
-    pub(crate) fn note_program(&self, program: &str) {
-        if miss_probe::on() {
-            self.programs.lock().unwrap_or_else(|e| e.into_inner()).insert(program.to_owned());
+    /// The bitmap address a dispatch of `program` binds: its own with
+    /// [`miss_probe`] on (made on first use, read after each submission
+    /// and merged into the list's), else the list's.
+    pub(crate) fn program_dirty(&self, list: &HostList, program: &str) -> u64 {
+        if !miss_probe::on() {
+            return self.dirty;
         }
+        let mut split = self.split.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bits)) = split.iter().find(|(p, _)| p == program) {
+            // SAFETY: a live buffer.
+            return unsafe { bits.gpu.GetGPUVirtualAddress() };
+        }
+        let bytes = (((CAPACITY + 1) * BLOCK) / 8).next_multiple_of(256) as u64;
+        let Some(bits) = crate::host::host().and_then(|h| h.mark_bits(bytes)) else {
+            return self.dirty;
+        };
+        list.read_marks(&bits);
+        // SAFETY: a live buffer.
+        let at = unsafe { bits.gpu.GetGPUVirtualAddress() };
+        split.push((program.to_owned(), bits));
+        at
     }
 }
 
@@ -114,9 +131,14 @@ pub(crate) mod miss_probe {
 
     static TALLY: Mutex<BTreeMap<String, Tally>> = Mutex::new(BTreeMap::new());
 
-    /// A list that ran `programs` missed `pages` (title addresses) and
-    /// `regions` 256 MiB regions.
-    pub(crate) fn note(programs: &BTreeSet<String>, pages: &[u64], regions: usize) {
+    /// Dispatches of `program` in one list missed `pages` (title
+    /// addresses) and `regions` 256 MiB regions.
+    pub(crate) fn note(program: &str, pages: &[u64], regions: usize) {
+        note_all(&BTreeSet::from([program.to_owned()]), pages, regions);
+    }
+
+    /// A list that ran `programs` missed `pages` and `regions`.
+    fn note_all(programs: &BTreeSet<String>, pages: &[u64], regions: usize) {
         let (mut committed, mut not, mut first) = (0, 0, Vec::new());
         for &at in pages {
             if super::committed(at) {
@@ -595,9 +617,9 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let precise: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
     let byte_for_byte = precise.clone();
     #[cfg(feature = "diagnostics")]
-    let programs: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let split: Arc<Mutex<Vec<(String, crate::host::MarkBits)>>> = Arc::default();
     #[cfg(feature = "diagnostics")]
-    let ran = programs.clone();
+    let by_program = split.clone();
     let data = bitmap.data;
     list.defer_missed(move || {
         let l = layout(key);
@@ -615,6 +637,30 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         let precise = byte_for_byte.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the bitmap is mapped and the list's run is over.
         let marks = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
+        // Each program's own marks: its misses counted, then merged.
+        #[cfg(feature = "diagnostics")]
+        for (program, bits) in by_program.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: as the list's bitmap.
+            let own = unsafe { std::slice::from_raw_parts_mut(bits.data as *mut u32, words) };
+            let (mut missed_pages, mut missed_regions) = (Vec::new(), 0);
+            for (w, mark) in own.iter_mut().enumerate() {
+                let mut bits = std::mem::take(mark);
+                marks[w] |= bits;
+                while bits != 0 {
+                    let entry = w * 32 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let (block, page) = (entry / BLOCK, entry % BLOCK);
+                    match blocks.get(block).filter(|_| block != 0) {
+                        None => missed_regions += 1,
+                        Some(&l1) if owner.get(entry).is_none_or(|o| o.is_none()) => {
+                            missed_pages.push((l1 << 28 | page << 16) as u64)
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            miss_probe::note(program, &missed_pages, missed_regions);
+        }
         let (mut pages, mut regions, mut missed) = (0, 0, Vec::new());
         let (mut missed_pages, mut missed_regions) = (Vec::new(), Vec::new());
         let mut writes = Vec::new();
@@ -648,10 +694,6 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         // the title's own data (garbage pointers in title threads, run c1).
         // shortcut: root UAV writes of such a list still go back (their
         // bytes, `Shadow::gpu_writes`).
-        #[cfg(feature = "diagnostics")]
-        if miss_probe::on() {
-            miss_probe::note(&ran.lock().unwrap_or_else(|e| e.into_inner()), &missed_pages, missed_regions.len());
-        }
         if covering() {
             note_missed(missed_pages, missed_regions);
         }
@@ -681,7 +723,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         dirty,
         precise,
         #[cfg(feature = "diagnostics")]
-        programs,
+        split,
     })
 }
 
