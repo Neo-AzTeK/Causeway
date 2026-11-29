@@ -817,7 +817,7 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
-    /// A texture's host copy (decision 0007). A buffer has none here:
+    /// A texture's host copy. A buffer has none here:
     /// `crate::shadow` makes and keeps buffers' copies on use.
     #[cfg(windows)]
     host: Option<std::sync::Arc<HostTexture>>,
@@ -830,8 +830,7 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 ///
-/// One per texture memory (decision 0007, "One host texture per texture
-/// memory"): title textures at the same address with the same shape and
+/// One per texture memory: title textures at the same address with the same shape and
 /// element size share it, each viewing it in its own format.
 #[cfg(windows)]
 pub(crate) struct HostTexture {

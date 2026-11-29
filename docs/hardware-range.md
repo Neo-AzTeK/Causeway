@@ -1,6 +1,6 @@
 # Hardware range: how a fix holds on other GPUs
 
-Rule (CLAUDE.md): a fix must hold on other GPUs, vendors and drivers, not only
+Rule (`CONTRIBUTING.md`): a fix must hold on other GPUs, vendors and drivers, not only
 the primary dev GPU (NVIDIA, wave32 only). This page is how. The code
 is `crates/victory-gpu/src/caps.rs` (`Caps`, the planners, `reference`).
 
@@ -73,7 +73,7 @@ budget.
 ## The reference adapter set
 
 `reference::all()`: the NVIDIA generations (`nvidia_maxwell`, `nvidia_pascal`
-= the owner's GTX 1070, `nvidia_turing`, `nvidia_ampere`, `nvidia_ada`,
+= the dev GPU, a GTX 1070, `nvidia_turing`, `nvidia_ampere`, `nvidia_ada`,
 `nvidia_blackwell`; the side case `nvidia_maxwell1`, first-generation Maxwell
 at binding tier 2; `nvidia_modern` is the class name older tests use), `amd_rdna` (waves 32 to 64), `amd_rdna2_vkd3d` (an RX 6800S read
 under Wine/vkd3d-proton), `amd_gcn` (wave64 only),
@@ -138,7 +138,7 @@ here; add it when a second person has a device to dump.
 
 ## NVIDIA: each path the GTX 1070 takes, and the other side
 
-The owner's card is Pascal (`nvidia_pascal`):
+The dev GPU is Pascal (`nvidia_pascal`):
 waves of 32, SM 6.8, binding tier 3, tiled tier 4, mesh tier 0, 64-bit heap
 atomics. Each row is a decision made from `Caps` (or its creation failure,
 where marked); the generations differ only in the fields shown, and no code

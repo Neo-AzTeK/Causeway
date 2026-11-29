@@ -1,5 +1,5 @@
-//! `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` emulated
-//! (decision 0005): one ray against one node of a BVH the console wrote, the
+//! `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` emulated:
+//! one ray against one node of a BVH the console wrote, the
 //! result in the hardware's encoding, so the program's own traversal runs
 //! unchanged. Sources: the RDNA2 ISA guide ("Ray Tracing": operands, the
 //! descriptor, return modes), AMD's GPURT (`IntersectCommon.hlsl`, its

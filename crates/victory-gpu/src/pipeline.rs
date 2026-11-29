@@ -6,9 +6,9 @@
 //! Host pipelines are made on a pipeline's first draw, not at creation (or at
 //! creation if an earlier run drew with it, see [`make`]):
 //! The title creates some 60,000 pipelines in its first 20
-//! seconds and draws with a few dozen (decision 0007, step 3). Shader
+//! seconds and draws with a few dozen. Shader
 //! containers are shared by content hash and translated once, on first
-//! use (decision 0003).
+//! use.
 //!
 //! shortcut: stream pipelines with only vertex, mesh and pixel stages, and
 //! compute pipelines, get host pipelines (`host` refuses other stages); the plain

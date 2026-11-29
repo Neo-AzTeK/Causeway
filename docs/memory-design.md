@@ -1,7 +1,6 @@
 # Title memory on a PC: design
 
-Agreed with the owner, 2026-11-27. Replaces the earlier proposal (host
-copies moved to video memory). Nothing below is built yet except where it
+Agreed with the owner. Nothing below is built yet except where it
 says so. It rests on the measurements in `docs/frame-cost.md` (H0.1-H0.6).
 Live work stays in `docs/problems.md`.
 

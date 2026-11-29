@@ -1,5 +1,4 @@
-//! Title memory at raw GPU addresses (decision 0005, the unified-memory
-//! item; the contract is `victory_shader::emit`'s "Title memory").
+//! Title memory at raw GPU addresses (the contract is `victory_shader::emit`'s "Title memory").
 //! Translated shaders that read or write memory at addresses they compute
 //! look each address up in a page table: per 64 KiB page below 2^40, the
 //! heap index of a pair of raw views (SRV, UAV) of the host copy holding

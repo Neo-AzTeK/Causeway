@@ -110,7 +110,7 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Queue>(this)
 }
 
-/// Runs the lists' host lists and waits for them (decision 0007), or with
+/// Runs the lists' host lists and waits for them, or with
 /// `VICTORY_ASYNC=1` leaves them running (`Host::execute_title`).
 extern "system" fn execute(_: This, count: u32, lists: *const This) {
     if lists.is_null() {

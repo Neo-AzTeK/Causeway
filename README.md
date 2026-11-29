@@ -87,7 +87,7 @@ cargo xtask alone -- cargo test --workspace  # no game data; uses the GPU
 - [docs/debugging.md](docs/debugging.md): debug variables, unattended runs
 - [docs/asset-policy.md](docs/asset-policy.md): nothing from the game enters
   the repository
-- [CLAUDE.md](CLAUDE.md): rules for coding agents
+- [CONTRIBUTING.md](CONTRIBUTING.md): rules; [AGENTS.md](AGENTS.md): notes for coding agents
 
 ## License
 

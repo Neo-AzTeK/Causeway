@@ -1,5 +1,4 @@
-//! Which title memory changed since a host copy took it (decision 0007,
-//! "Copies of title memory" and "Change tracking"). Each host copy of title
+//! Which title memory changed since a host copy took it. Each host copy of title
 //! memory (`crate::shadow`) and each texture's staging (`crate::texture`)
 //! tracks its memory ([`Tracked`]): the 64 KiB pages it has not taken since
 //! they last changed. Taking pages makes their blocks read-only (guards);

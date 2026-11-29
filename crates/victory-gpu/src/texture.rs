@@ -1,5 +1,4 @@
-//! Texture contents the title writes itself (decision 0007, "Texture
-//! memory"): streamed pages, layout-library copies, movie frames, glyph
+//! Texture contents the title writes itself: streamed pages, layout-library copies, movie frames, glyph
 //! atlases. Such a texture lives in console memory in its tiled layout;
 //! before a submission samples its host copy, changed memory reaches the
 //! host texture one of two ways. The GPU way (`crate::detile`): a list of

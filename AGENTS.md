@@ -18,4 +18,3 @@ The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 - [debugging](docs/debugging.md): debug variables, smoke runs
 - [architecture](docs/architecture.md): cross-crate flow
 - [hardware range](docs/hardware-range.md): `Caps`, fakes
-- `crates/victory-{gpu,hle,shader}/CLAUDE.md`: read before working there

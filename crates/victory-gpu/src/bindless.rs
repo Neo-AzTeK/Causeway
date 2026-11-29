@@ -1,5 +1,4 @@
-//! Views shaders reach through the resource heap itself (decision 0007,
-//! "Heap-indexed views"). The title is largely bindless: its
+//! Views shaders reach through the resource heap itself. The title is largely bindless: its
 //! shaders load descriptors at indices they take from root constants or
 //! memory (`HostShader::heap`), so no draw names the views it reads. Every
 //! view the title writes into a shader-visible heap gets its host view when

@@ -101,7 +101,7 @@ Each item names its problem in the ranked table below.
       barriers each). Their run as halves is not seen yet: neither was bound
       in the gate run. Not shown by a test: that a wave that is on gets a
       load's result after the code guarded for off waves (the new test's
-      load is unused). Left: "Done when" to agree with the owner. The
+      load is unused). Left: agree with the owner when it is done. The
       unmerged branch with several console waves per group is superseded by
       `linear` on `main` (owner's call to drop it)
 - [ ] Refusals with no fix found yet (`untranslated-shaders`): structured
@@ -172,7 +172,7 @@ Each item names its problem in the ranked table below.
 - [ ] Reach one fixed test scene that every run can repeat (`scene-blocker`)
 - [ ] When shader changes stop: make pipelines ahead of time again, with the
       same build that plays (`compile-backlog`)
-- [ ] Frame replay matches the run (branch `frame-record`, not merged). Now on the replay: descriptors translated,
+- [ ] Frame replay matches the run (branch `frame-record`, not on origin). Now on the replay: descriptors translated,
       compute-written textures and base colour on people come through,
       GPU-written counters start as in the run, the run's host copies of
       title memory are made. Still wrong: no world geometry (emulated mesh
@@ -305,15 +305,15 @@ measure what the picture loses.
 
 ## Finding what keeps the 3D scene from showing
 
-The method for `scene-blocker`. It is a question, so its "Done when" is an answer
-the owner accepts, not a visible scene.
+The method for `scene-blocker`. It is a question, so it is done when the owner
+accepts an answer, not when a scene shows.
 
 1. Name one reference frame or moment that should show 3D geometry, and how a
    run reaches it. Say whether it is the intro or the playable world: geometry
    in one does not prove the other.
 2. Capture it with all its render targets (`VICTORY_CAPTURE_FRAMES`,
    `VICTORY_DUMP_TARGETS=1`; dumps stay outside the repository). Once the
-   frame replay works (branch `frame-record`), record it once and do steps
+   frame replay works (branch `frame-record`, not on origin), record it once and do steps
    3 to 5 on the replay.
 3. Walk back from the presented image to the earliest target that is flat or
    wrong although the title writes it. Whether the log can say which draws and

@@ -1,5 +1,4 @@
-//! Title memory at addresses the program computes (decision 0005, the
-//! unified-memory item), run on the host GPU and WARP with the test host
+//! Title memory at addresses the program computes, run on the host GPU and WARP with the test host
 //! serving the contract (`emit` "Title memory"): a synthetic GFX10 program
 //! takes a 64-bit pointer from root constants, reads through it with a
 //! global and a scalar load, follows a pointer it loaded with another
