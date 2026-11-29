@@ -297,6 +297,23 @@ Their ~24 sub-dword stores each (two atomics on the dword) are not that
 cause: as plain stores (`VICTORY_PROBE_PLAIN_SUBSTORES=1`, racy, one
 180 s run of each state on 2026-11-29) they took 23% and 32% off the
 two programs' time per dispatch, ~140 ms of ~1,300 a frame.
+The third, c42a3195, is a small buffer copy (wave 32, 128 groups, 16 bytes
+a lane per turn, addresses and count read from memory the GPU wrote) at
+1.4-9 ms a dispatch for the same group count. Not the title's barriers:
+stamped apart (`barrier`, `barrier-groups` keys) they cost ~0 ms, about 7
+a frame. Not the written-page marks either: a load before each mark's
+atomic (as the view marks do) changed none of these programs' time per
+dispatch over the first 7 world windows of comparable runs (reverted).
+Its time is its loop turns: 0.74 ms per turn of 64 KiB (4,096 lanes x
+16 bytes) at every size, from 4 to 64 turns (`VICTORY_PROBE_COUNT` with
+`VICTORY_GPU_TIMING`, 98 dispatches matched by address and time, one 150 s
+run). That is ~90 MB/s, so the cost is in what one turn does in the
+translated program (a load and a store at addresses read from memory, each
+through the title-memory page table), not in the bytes. In the world it
+averages 11 turns a dispatch; 22 of 958 dispatches need more than 64 (up
+to ~8 MB), which `VICTORY_SHADER_LOOP_LIMIT=64` cuts short.
+Time per dispatch grows over a run (0.42 ms in the first 7 windows of
+caa78b8c, 0.69 over 19): compare runs over the same windows.
 
 **Assumed:** "The GPU is slow because the host GPU is slower than the console's."
 
