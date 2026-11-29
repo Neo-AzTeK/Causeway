@@ -98,7 +98,12 @@ mod tests {
     fn shared_api_sets_pass_through_to_host() {
         let r = HleResolver::default();
         assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
+            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("SetEvent")),
+            Some(Provenance::Host)
+        );
+        // The rest of an API set one of our modules serves in part.
+        assert_eq!(
+            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("WakeByAddressSingle")),
             Some(Provenance::Host)
         );
         // Console-only DLLs never pass through.
@@ -106,6 +111,15 @@ mod tests {
             r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
             None
         );
+    }
+
+    // Long sleeps leave out the host's stalls (`victory_gpu::pause`).
+    #[test]
+    fn sleep_is_ours_where_the_title_imports_it() {
+        let r = HleResolver::default();
+        for dll in ["api-ms-win-core-synch-l1-2-0.dll", "kernel32.dll"] {
+            assert_eq!(r.classify(dll, &name("Sleep")), Some(Provenance::Hle), "{dll}");
+        }
     }
 
     #[cfg(windows)]

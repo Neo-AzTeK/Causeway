@@ -250,6 +250,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         log("used", &p.key, String::new);
     }
     if p.made.get().is_none() {
+        let _held = crate::pause::hold();
         start(p, true);
         wait(p, crate::frame::current());
     }
@@ -261,6 +262,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn counted(p: &Pending) -> Option<&HostPipeline> {
     p.counted
         .get_or_init(|| {
+            let _held = crate::pause::hold();
             let (started, cpu) = (Instant::now(), super::thread_cpu());
             let made = HostPipeline::counted(&p.shaders);
             let (user, kernel) = super::thread_cpu_since(cpu);

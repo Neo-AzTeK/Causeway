@@ -313,6 +313,8 @@ pub(crate) fn has_targets() -> bool {
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    // Reading targets back holds the presenting title thread for seconds.
+    let _held = crate::pause::hold();
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let buffers = std::mem::take(&mut *BUFFERS.lock().unwrap_or_else(|e| e.into_inner()));
     // Writers dumped once.

@@ -2002,6 +2002,7 @@ impl Host {
                         .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                     match waited {
                         Ok(()) => {
+                            let _held = crate::pause::hold();
                             WaitForSingleObject(self.event, INFINITE);
                         }
                         Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
@@ -2222,6 +2223,7 @@ impl Host {
             return;
         }
         let mut flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = flight.busy.then(crate::pause::hold);
         while flight.busy {
             flight = self.landed.wait(flight).unwrap_or_else(|e| e.into_inner());
         }

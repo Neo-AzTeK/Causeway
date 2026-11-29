@@ -58,6 +58,7 @@ pub mod memclass;
 mod memory;
 mod mesh;
 pub mod object;
+pub mod pause;
 pub mod pipeline;
 #[cfg(windows)]
 mod pool;
