@@ -262,8 +262,9 @@ Each item names its problem in the ranked table below.
 Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
 
 - [x] The title's code read a pointer or index from its own object holding
-      floats, -1 or empty bounds (`inplace-float-overwrite`, proven at
-      0ba707a, not yet confirmed on `main`): the ray-tracing builder's
+      floats, -1 or empty bounds (`inplace-float-overwrite`, fixed:
+      confirmed on `main` 6bb6418 by rb-main-1..6, 6 of 6 quiet 300 s runs
+      clean): the ray-tracing builder's
       `DispatchX` counts threads (flag 0x20); taken as groups, its refit
       programs wrote empty nodes megabytes past each structure, and in a
       part last group the lanes past the count still counted themselves
@@ -273,7 +274,7 @@ Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
       fills before the page opens, late DirectStorage page lists). 6 of 6
       quiet 300 s runs clean (rb-pg-2..7); `origin/main` crashed in the
       family on the same command (rb-pg-base-1). Watch: one black frame at
-      world arrival in 4 of the 6; the counted pipelines are compiled every
+      world arrival in 4 of those 6 and 5 of the 6 on `main`; the counted pipelines are compiled every
       run (about 3 s at world arrival) because the pipeline library is
       saved only near a run's start
 
@@ -357,7 +358,7 @@ measure what the picture loses.
 | 17 | `image-uncommitted-write` | the title's code wrote to an address reserved but never committed and the run stopped with an access violation (rank not confirmed by the owner) | seen once on 2026-11-27, in a quiet run of `main`; a wild index in the title's interpreter, its source unknown; crash report extended to catch it |
 | 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | seven holes fixed (lazy fill order, stale page lists, slots over in-place memory after a remap, lists recorded before a remap or an unmap, a copy opened during an unmap, undeclared writes to remapped pages); the first three merged into main, then crashes again in 7 of 8 runs; the last four merged into main (273d94d): 7 of 9 default 300 s runs clean on them (1 of 8 before), the crash left is problem 20; in-place off 7 of 8 clean |
 | 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
-| 20 | `inplace-float-overwrite` | the title's code read a pointer or index from its own object holding floats, -1 or empty bounds and faulted | proven at 0ba707a (6 of 6 quiet 300 s runs clean; `origin/main` crashed in the family): `DispatchX` thread counts were run as groups, and a part last group's lanes past the count wrote nodes; confirm on `main` |
+| 20 | `inplace-float-overwrite` | the title's code read a pointer or index from its own object holding floats, -1 or empty bounds and faulted | fixed: confirmed on `main` 6bb6418 (rb-main-1..6, 6 of 6 quiet 300 s runs clean; `origin/main` 35cb281 crashed in the family): `DispatchX` thread counts were run as groups, and a part last group's lanes past the count wrote nodes |
 | 21 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
 | 22 | `series-s-device-removal` | in Series S runs the host GPU is removed before the world, after one list of the same six compute programs each time (rank not confirmed by the owner) | 2 of 5 Series S runs on the GTX 1070 (2026-11-28); the list ran for half a second, not the timeout; the NVIDIA driver logged event 153; the same list runs cleanly in the other runs |
 
