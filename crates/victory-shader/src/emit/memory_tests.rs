@@ -244,8 +244,6 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
     // The root UAV's address, and what it loads there.
     let root_uav = TITLE + 0x200;
     memory[(0x200 + 0x24) / 4] = 0x3333_3333;
-    memory[0x80 / 4] = 1.0f32.to_bits();
-    memory[0x84 / 4] = (-1.0f32).to_bits();
     let value = 0xCAFE_F00D;
     // Heap index 1 (the memory's view) has the title address.
     let mut view_addresses = vec![0u32; 2 * 5];
@@ -257,9 +255,18 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
-        // fmin with 1.0 and fmax with -1.0 in memory, against a negative
-        // and a positive operand.
-        for operand in [-2.0f32, 0.5] {
+        // fmin and fmax against memory of either sign (1.0 and -1.0, and the
+        // empty bounds a reduction starts from), with operands of either
+        // sign and NaN of either sign, which leaves memory as it was (the
+        // hardware keeps the other operand).
+        let (nan, negative_nan) = (f32::from_bits(0x7FC0_0000), f32::from_bits(0xFFC0_0000));
+        let cases = [(1.0f32, -1.0f32), (f32::MAX, f32::MIN)]
+            .into_iter()
+            .flat_map(|held| [-2.0f32, 0.5, nan, negative_nan].map(|operand| (held, operand)));
+        for ((low, high), operand) in cases {
+            let mut memory = memory.clone();
+            memory[0x80 / 4] = low.to_bits();
+            memory[0x84 / 4] = high.to_bits();
             let mut ud = vec![0u32; shader.user_data_dwords() as usize];
             for u in &shader.user_data {
                 let constants = [TITLE as u32, (TITLE >> 32) as u32, value, operand.to_bits()];
@@ -299,9 +306,14 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
             );
             assert_eq!(out[1][0x40 / 4], value, "{label}: the store");
             assert_eq!(out[1][(0x200 + 0x20) / 4], value, "{label}: the root UAV store");
-            let floats = [f32::from_bits(out[1][0x20]), f32::from_bits(out[1][0x21])];
-            let want = [operand.min(1.0), operand.max(-1.0)];
-            assert_eq!(floats, want, "{label}: float min and max");
+            // `f32::min`/`max` return the other operand for a NaN.
+            let floats = [out[1][0x20], out[1][0x21]];
+            let want = [operand.min(low).to_bits(), operand.max(high).to_bits()];
+            assert_eq!(
+                floats, want,
+                "{label}: float min and max of {low} and {high} with {operand:?} ({:#x})",
+                operand.to_bits()
+            );
             // The far region by its level-1 index, the page written, the
             // page missed after it; nothing else.
             let entry = 4096 + (TITLE as u32 >> 16 & 0xFFF) as usize;

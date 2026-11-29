@@ -1229,6 +1229,14 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.i32(0);
             self.s.m.cmp(c, pred::SLT, x, zero)
         };
+        // A float minimum or maximum keeps the other operand where one is
+        // NaN: a NaN value (either sign; its bits order past every number
+        // in both integer atomics) makes both of them no-ops.
+        let nan = (ops.len() > 1).then(|| {
+            let (magnitude, infinity) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000));
+            let bits = self.s.m.bin(c, Bin::And, x, magnitude);
+            self.s.m.cmp(c, pred::IUGT, bits, infinity)
+        });
         let returned = match *dst {
             Some(Operand::Vector { reg, .. }) if cache.glc => Some(reg),
             _ => None,
@@ -1239,11 +1247,16 @@ impl<'a> Lower<'a> {
                 x
             } else {
                 let n = self.s.m.i32(neutral);
-                // The first serves positive values, the second negative ones.
-                if k == 0 {
+                // The first serves positive values, the second negative
+                // ones; neither serves NaN.
+                let value = if k == 0 {
                     self.s.m.select(self.cur, negative, n, x)
                 } else {
                     self.s.m.select(self.cur, negative, x, n)
+                };
+                match nan {
+                    Some(nan) => self.s.m.select(self.cur, nan, n, value),
+                    None => value,
                 }
             };
             let op = self.s.m.i32(op);
@@ -6435,7 +6448,6 @@ impl<'a> Lower<'a> {
                     self.vals
                         .entry(w)
                         .or_insert(Val::Missing("a lane mask read as data"));
-                    eprintln!("TMP6069 {:?}", inst.name());
                 }
                 Ok(())
             }
