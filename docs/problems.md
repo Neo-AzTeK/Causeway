@@ -274,9 +274,14 @@ Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
       fills before the page opens, late DirectStorage page lists). 6 of 6
       quiet 300 s runs clean (rb-pg-2..7); `origin/main` crashed in the
       family on the same command (rb-pg-base-1). Watch: one black frame at
-      world arrival in 4 of those 6 and 5 of the 6 on `main`; the counted pipelines are compiled every
-      run (about 3 s at world arrival) because the pipeline library is
-      saved only near a run's start
+      world arrival in 4 of those 6 and 5 of the 6 on `main`. The counted
+      pipelines, and every host pipeline made after a run's first
+      seconds, were compiled again every run (a save waited a second per
+      MiB of the 1.7 GB library; smoke kills runs before their end's
+      save): the library is now kept in layers, and only the pipelines
+      stored since the newest are saved during play. Runs then made 0-1
+      instead of ~155, the counted ones loading in 3-137 ms (plib-fix-4,
+      5; 300 s within noise of rb-main-1..6)
 
 - [x] Series S's final colour shows on NVIDIA: textures the title renders to
       or writes in R9G9B9E5 are made in R11G11B10 where the host cannot
