@@ -276,6 +276,9 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     let spread = spread_uploads();
     // With the copy queue on, the CPU way's copies go to it (`crate::copyqueue`).
     let mut copies = crate::host::host().and_then(|h| crate::copyqueue::Copies::take(&h.device));
+    // And the GPU way's detiling, on a compute queue of ours: built when
+    // loaded, the submission only records it.
+    let mut detiles = crate::host::host().and_then(|h| crate::copyqueue::Copies::take_compute(&h.device));
     // The CPU way's textures go apart when spread or when they may go to
     // the copy queue.
     let apart = spread || copies.is_some();
@@ -352,7 +355,8 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                     }
                 }
                 let uploading = std::time::Instant::now();
-                let changed = crate::texture::upload_changed(list, r as This, texture);
+                let changed =
+                    crate::texture::upload_changed(list, detiles.as_mut(), r as This, texture);
                 SPLIT[2].fetch_add(uploading.elapsed().as_micros() as u64, Relaxed);
                 if changed {
                     crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
@@ -425,8 +429,10 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     // Dropped (given back) if it has nothing to copy.
     let copies = copies.filter(|c| c.count() > 0).filter(|_| recorded);
     let copies = copies.and_then(|mut c| c.close().then_some(c));
+    let detiles = detiles.filter(|c| c.count() > 0).filter(|_| recorded);
+    let detiles = detiles.and_then(|mut c| c.close().then_some(c));
     if recorded {
-        return Some(Uploads(Some(holder), copies));
+        return Some(Uploads(Some(holder), copies, detiles));
     }
     // A list recording nothing is not run (its reset next time is fine).
     *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(holder);
@@ -460,7 +466,11 @@ pub(crate) struct Holder(Box<HostList>);
 unsafe impl Send for Holder {}
 
 /// The upload list of a submission, ours until it has run.
-pub(crate) struct Uploads(Option<Holder>, Option<crate::copyqueue::Copies>);
+pub(crate) struct Uploads(
+    Option<Holder>,
+    Option<crate::copyqueue::Copies>,
+    Option<crate::copyqueue::Copies>,
+);
 
 impl Uploads {
     pub(crate) fn list(&self) -> &HostList {
@@ -470,6 +480,11 @@ impl Uploads {
     /// Its copies for the copy queue, run before the upload list (`crate::copyqueue`).
     pub(crate) fn copies(&self) -> Option<&crate::copyqueue::Copies> {
         self.1.as_ref()
+    }
+
+    /// Its detiling for the compute queue, run after the copies.
+    pub(crate) fn detiles(&self) -> Option<&crate::copyqueue::Copies> {
+        self.2.as_ref()
     }
 }
 
@@ -675,6 +690,21 @@ mod tests {
             assert!(
                 crate::copyqueue::tests::RAN.get() > 0,
                 "copies ran on the copy queue"
+            );
+        }
+    }
+
+    /// The heap's textures read the same when the GPU way's detiling runs
+    /// on the compute queue (the default), and it ran there.
+    #[test]
+    fn heap_textures_are_current_with_detiling_on_the_compute_queue() {
+        crate::copyqueue::tests::RAN.set(0);
+        heap_views_are_current();
+        placed_textures_picked_by_index_are_read();
+        if crate::host::host().is_some() && crate::copyqueue::compute_on() {
+            assert!(
+                crate::copyqueue::tests::RAN.get() > 0,
+                "detiling ran on the compute queue"
             );
         }
     }

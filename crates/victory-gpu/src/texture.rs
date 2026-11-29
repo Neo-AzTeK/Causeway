@@ -569,7 +569,7 @@ fn convert(list: &HostList, textures: &[(Arc<Staging>, usize)]) -> bool {
         let Some(texture) = crate::resource::host_resource(resource) else {
             continue;
         };
-        if staging.convert(list, resource, texture) {
+        if staging.convert(list, None, resource, texture) {
             crate::list::ensure_state(list, resource, SHADER_RESOURCE);
             recorded = true;
         }
@@ -646,7 +646,12 @@ impl Drop for ConversionLists {
 /// records its copy into `list` only if the memory changed since (or was
 /// never uploaded). True if it recorded; the texture is then in the copy
 /// destination state.
-pub(crate) fn upload_changed(list: &HostList, resource: This, texture: &ID3D12Resource) -> bool {
+pub(crate) fn upload_changed(
+    list: &HostList,
+    detiles: Option<&mut crate::copyqueue::Copies>,
+    resource: This,
+    texture: &ID3D12Resource,
+) -> bool {
     if is_host_written(resource) {
         return false;
     }
@@ -657,7 +662,7 @@ pub(crate) fn upload_changed(list: &HostList, resource: This, texture: &ID3D12Re
         return false;
     }
     if staging.on_gpu() {
-        return staging.convert(list, resource, texture);
+        return staging.convert(list, detiles, resource, texture);
     }
     if !staging.refresh() {
         return false;
@@ -985,10 +990,20 @@ impl Staging {
     }
 
     /// The GPU way: records the conversion of changed memory into `list`.
-    fn convert(&self, list: &HostList, resource: This, texture: &ID3D12Resource) -> bool {
+    fn convert(
+        &self,
+        list: &HostList,
+        detiles: Option<&mut crate::copyqueue::Copies>,
+        resource: This,
+        texture: &ID3D12Resource,
+    ) -> bool {
         let Way::Gpu(plan) = &self.way else {
             return false;
         };
+        // A texture with a writable twin keeps the main queue: its states
+        // are moved in pairs a compute queue cannot record.
+        let twin = crate::resource::host_copy(resource).is_none_or(|c| matches!(c.twin.get(), Some(Some(_))));
+        let mut detiles = detiles.filter(|_| !twin);
         self.timed(|last| {
             self.take(last, |changed, _| {
                 let dirty = match &changed {
@@ -1010,6 +1025,7 @@ impl Staging {
                     texture,
                     &self.footprints,
                     dirty,
+                    detiles.as_mut().map(|d| d.list()),
                     |to, ranges| {
                         for &(a, b) in ranges {
                             // SAFETY: inside the layout's bytes, which the
