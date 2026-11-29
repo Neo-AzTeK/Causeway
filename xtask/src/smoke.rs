@@ -68,8 +68,8 @@ pub struct Smoke {
     #[arg(long)]
     exe_victory: Option<PathBuf>,
     /// The console model the title sees (`victory run --console`): it picks
-    /// resolution and memory budgets by it.
-    #[arg(long, default_value = "series-x", value_parser = ["series-x", "series-s"], conflicts_with = "log")]
+    /// resolution and memory budgets by it. Series S by default, as `run`.
+    #[arg(long, default_value = "series-s", value_parser = ["series-x", "series-s"], conflicts_with = "log")]
     console: String,
     /// Judge this log; nothing runs.
     #[arg(long, conflicts_with_all = ["exe", "keys", "exe_victory", "data_dir"])]

@@ -12,6 +12,14 @@ what agents need.
 GPUs (both ignored by git). If either is missing, run `cargo xtask setup` first
 and ask the owner for the title's folder if none is set.
 
+The console GDK's documentation (Markdown, 2026.10) is on the owner's machine
+at `E:\Causeway-tools\2026.10-GDKX-MarkdownDocsOnly` (`reference/` for API
+pages: `XMem*`, `XSystem*`, `XGameRuntime*`, errors). Grep it for an API's
+signature and behaviour before implementing or fixing it. It is Microsoft's,
+under NDA: never copy, quote or summarise it into the repository, commits or
+PRs (rule #1, `docs/asset-policy.md`); cite what an implementation follows in
+your own words.
+
 ## Where things are
 
 | Need | File |

@@ -9917,6 +9917,20 @@ impl<'a> Lower<'a> {
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
             let (h, at) = self.raw_view(site, src, at, 4, (11 | 0x1000, 0), true, guard)?;
             let begin = self.begin_guarded(guard);
+            if super::plain_substores() {
+                // The probe: load, merge, store (see `plain_substores`).
+                let old = self.raw_dword(h, at);
+                let c = self.cur;
+                let kept = self.s.m.bin(c, Bin::And, old, keep);
+                let new = self.s.m.bin(c, Bin::Or, kept, x);
+                let (void, u) = (self.s.t.void, self.s.m.undef(self.s.t.i32));
+                let args = [h, at, u, new, u, u, u, self.s.m.i8(1), self.s.m.i32(4)];
+                self.s
+                    .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                self.mark_view_write(h, at, 4, None);
+                self.end_guarded(begin, &[]);
+                return Ok(());
+            }
             let i32t = self.s.t.i32;
             for (op, v) in [(1, keep), (2, x)] {
                 let args = [h, self.s.m.i32(op), at, iu, iu, v];

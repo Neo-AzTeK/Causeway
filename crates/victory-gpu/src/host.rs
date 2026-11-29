@@ -538,15 +538,6 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn gpu_time_is_keyed_by_pipeline() {
-        let key = super::pipeline_key;
-        assert_eq!(key("dispatch 1x1x1 [compute 4ddd] | 4ddd: u16=0x1 [heap 1: null]"), "dispatch [compute 4ddd]");
-        assert_eq!(key("draw 36 [graphics ab12] | ab12: u0=0x2"), "draw [graphics ab12]");
-        assert_eq!(key("indirect kind max at 0xd72"), "indirect kind max at 0xd72");
-    }
-
     /// Groups put before the runs' own (the probe's video-memory copy)
     /// shift every run by one: group 0 is no run, and the last run's group
     /// comes before the read-back of the marks, which is no run either.
@@ -589,6 +580,20 @@ mod tests {
         assert_eq!(command_ticks(&stamps[..11], 10).len(), 10);
     }
 
+    /// GPU time is summed by command kind and programs, not by the rest of
+    /// a note (sizes, views), which differs between calls of one program.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn gpu_time_is_summed_by_kind_and_programs() {
+        use super::program_key;
+        let a = program_key("dispatch 76x1x1 [compute 8080af82aaac33df] | 8080af82aaac33df: u4=0xa67100 [heap 340872]");
+        let b = program_key("dispatch 15x1x1 [compute 8080af82aaac33df] | u4=0x1");
+        assert_eq!(a, "dispatch [compute 8080af82aaac33df]");
+        assert_eq!(a, b);
+        assert_eq!(program_key("copy resource 0x1 to 0x2"), "copy");
+        assert_eq!(program_key(""), "");
+    }
+
     /// Stamps past one chunk land in the next one and every one is read
     /// back, in order.
     #[cfg(feature = "diagnostics")]
@@ -606,7 +611,9 @@ mod tests {
             stamps.stamp(&host.device, &list.list, k);
         }
         assert_eq!(stamps.chunks.len(), 2);
-        stamps.resolve(&list.list, n);
+        // `n - 1` commands and their end stamp.
+        assert_eq!(stamps.written(n - 1), n);
+        stamps.resolve(&list.list, stamps.written(n - 1));
         list.close();
         host.execute(&[&list]);
         let read = stamps.read(n).unwrap();
@@ -1034,6 +1041,12 @@ impl Stamps {
         self.chunks.len() * STAMPS as usize
     }
 
+    /// How many stamps a list of `commands` noted commands wrote: each
+    /// command's start stamp and the end stamp, as far as slots were made.
+    fn written(&self, commands: usize) -> usize {
+        (commands + 1).min(self.capacity())
+    }
+
     /// Makes chunks until stamp `k` has a slot; whether it has one.
     fn reach(&mut self, device: &ID3D12Device, k: usize) -> bool {
         while k >= self.capacity() && !self.failed {
@@ -1155,6 +1168,41 @@ fn command_ticks(stamps: &[u64], commands: usize) -> Vec<(usize, u64)> {
         .collect()
 }
 
+/// GPU milliseconds and commands by [`program_key`] since the last log
+/// (diagnostics, `VICTORY_GPU_TIMING`).
+#[cfg(feature = "diagnostics")]
+static BY_PROGRAM: Mutex<Option<std::collections::HashMap<String, (f64, u32)>>> = Mutex::new(None);
+
+/// What GPU time is summed by: a command's kind (its note's first word) and
+/// its note's first bracketed part (its programs, `[compute 0123…]`).
+#[cfg(feature = "diagnostics")]
+fn program_key(note: &str) -> String {
+    let kind = note.split_whitespace().next().unwrap_or("");
+    match (note.find('['), note.find(']')) {
+        (Some(a), Some(b)) if a < b => format!("{kind} {}", &note[a..=b]),
+        _ => kind.to_owned(),
+    }
+}
+
+/// Logs the GPU time [`HostList::account`] summed, per frame over `frames`,
+/// the largest first, and starts again.
+#[cfg(feature = "diagnostics")]
+fn log_by_program(frames: f64) {
+    let Some(by) = BY_PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    if frames <= 0.0 {
+        return;
+    }
+    let total: f64 = by.values().map(|v| v.0).sum();
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    tracing::info!(ms = total / frames, keys = rows.len(), "GPU time of timed commands per frame");
+    for (key, (ms, n)) in rows.iter().take(15) {
+        tracing::info!("GPU by program: {:.1} ms/frame, {:.1}/frame: {key}", ms / frames, f64::from(*n) / frames);
+    }
+}
+
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
@@ -1204,44 +1252,6 @@ fn journal_text() -> String {
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
-}
-
-/// GPU time and commands by pipeline since the last frame-rate line
-/// (timing on).
-#[cfg(feature = "diagnostics")]
-static GPU_BY_PIPELINE: Mutex<std::collections::BTreeMap<String, (f64, u32)>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// What a noted command's time is added under: its words up to the
-/// values it was given (`u0=..`, `[heap ..]`), without its sizes
-/// (`8x8x1`, counts), and the pipeline's name (`[compute 4ddd..]`, before
-/// the first `|`): a dispatch or draw of one pipeline.
-#[cfg(feature = "diagnostics")]
-fn pipeline_key(text: &str) -> String {
-    let head = text.split(" | ").next().unwrap_or(text);
-    let words = head.split_whitespace().take_while(|w| !w.starts_with('[') && !(w.starts_with('u') && w.contains('=')));
-    let mut words: Vec<&str> = words.filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == 'x' || c == ',')).collect();
-    if let Some(a) = head.find('[')
-        && let Some(b) = head[a..].find(']')
-    {
-        words.push(&head[a..=a + b]);
-    }
-    words.join(" ")
-}
-
-/// The pipelines that took the most GPU time, per frame (timing on).
-#[cfg(feature = "diagnostics")]
-fn log_gpu_by_pipeline(frames: f64) {
-    let by = std::mem::take(&mut *GPU_BY_PIPELINE.lock().unwrap_or_else(|e| e.into_inner()));
-    if by.is_empty() || frames <= 0.0 {
-        return;
-    }
-    let all: f64 = by.values().map(|v| v.0).sum();
-    let mut by: Vec<(String, (f64, u32))> = by.into_iter().collect();
-    by.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
-    tracing::info!("GPU time per frame by pipeline (VICTORY_GPU_TIMING): {:.1} ms timed in {} pipelines", all / frames, by.len());
-    for (key, (ms, n)) in by.iter().take(20) {
-        tracing::info!("  {:.2} ms in {:.0} commands: {}", ms / frames, f64::from(*n) / frames, key.chars().take(200).collect::<String>());
-    }
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -1850,7 +1860,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some(r) = run.filter(|_| each) {
                 // SAFETY: a plain query.
-                runs[r].add_gpu_times(unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1));
+                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                runs[r].account(frequency);
             }
             #[cfg(feature = "diagnostics")]
             if let Some(r) = run.filter(|_| each && started.elapsed() > std::time::Duration::from_millis(50)) {
@@ -2434,29 +2445,16 @@ impl Host {
 }
 
 impl HostList {
-    /// Adds the GPU time of each timed command to its pipeline's
-    /// ([`log_gpu_by_pipeline`]; diagnostics, timing on, after the list ran).
-    #[cfg(feature = "diagnostics")]
-    fn add_gpu_times(&self, frequency: u64) {
-        let (times, _untimed) = self.slowest(frequency, usize::MAX);
-        let mut by = GPU_BY_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
-        for (ms, text) in times {
-            let entry = by.entry(pipeline_key(&text)).or_default();
-            entry.0 += ms;
-            entry.1 += 1;
-        }
-    }
-
     /// The noted commands that took longest on the GPU, longest first, as
-    /// (milliseconds, text), and how many noted commands were not timed
-    /// (diagnostics, timing on, after the list ran).
+    /// (milliseconds, text), and how many noted commands were not timed for
+    /// lack of a timestamp slot (diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> (Vec<(f64, String)>, usize) {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
         let stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
-        let written = (notes.len() + 1).min(stamps.capacity());
-        let Some(read) = stamps.read(written) else {
-            return (Vec::new(), notes.len());
+        let Some(read) = stamps.read(stamps.written(notes.len())) else {
+            tracing::warn!("slow list: its timestamps could not be read back");
+            return (Vec::new(), 0);
         };
         let ticks = command_ticks(&read, notes.len());
         let untimed = notes.len() - ticks.len();
@@ -2467,6 +2465,24 @@ impl HostList {
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
         times.truncate(n);
         (times, untimed)
+    }
+
+    /// Adds each timed command's GPU time to [`BY_PROGRAM`] (diagnostics,
+    /// timing on, after the list ran): every list, not only slow ones.
+    #[cfg(feature = "diagnostics")]
+    fn account(&self, frequency: u64) {
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(read) = stamps.read(stamps.written(notes.len())) else {
+            return;
+        };
+        let mut by = BY_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
+        let by = by.get_or_insert_with(Default::default);
+        for (i, ticks) in command_ticks(&read, notes.len()) {
+            let sum = by.entry(program_key(&notes[i].0)).or_default();
+            sum.0 += ticks as f64 * 1e3 / frequency.max(1) as f64;
+            sum.1 += 1;
+        }
     }
 
     /// Whether `node` of the device-removed data (its breadcrumbs) is this
@@ -2500,8 +2516,7 @@ impl HostList {
             if let Some(end) = end_stamp(commands, stamps.capacity()) {
                 stamps.stamp(&host.device, &self.list, end);
             }
-            let written = (commands + 1).min(stamps.capacity());
-            stamps.resolve(&self.list, written);
+            stamps.resolve(&self.list, stamps.written(commands));
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -3768,7 +3783,7 @@ impl Meter {
             {
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
                 crate::copystat::log(copy_frames);
-                log_gpu_by_pipeline(copy_frames);
+                log_by_program(copy_frames);
                 crate::bindless::log(copy_frames);
                 crate::levels::sample();
                 crate::shadow::log_views(copy_frames);

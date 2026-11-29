@@ -2383,7 +2383,9 @@ fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI
     if view == 0 {
         return !typeless;
     }
-    if family(view) != family(own) && !cast {
+    // A texture made in a stand-in format is viewed in it.
+    let stand_in = crate::resource::written_format(view) == own;
+    if family(view) != family(own) && !cast && !stand_in {
         once!(view, own, "view format of another family");
         return false;
     }

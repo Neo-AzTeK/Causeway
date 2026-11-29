@@ -312,6 +312,19 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// With the `diagnostics` feature, `VICTORY_PROBE_PLAIN_SUBSTORES=1`: byte
+/// and half stores to buffers become a plain load, merge and store of their
+/// dword in place of two atomics on it. Wrong where lanes write one dword
+/// at once: it measures what those atomics cost (`docs/frame-cost.md`).
+/// Part of the translation, so the shader cache keys on it.
+pub fn plain_substores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && std::env::var("VICTORY_PROBE_PLAIN_SUBSTORES").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {

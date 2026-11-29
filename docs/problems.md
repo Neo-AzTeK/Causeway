@@ -11,6 +11,18 @@ Goal: **one correct frame** (`docs/agent-workflow.md`).
 
 Each item names its problem in the ranked table below.
 
+- [ ] GPU time per world frame under 100 ms (`gpu-frame-cost`, the owner's
+      goal for testing). Runs and `victory run` now default to Series S: the
+      title renders 720p and upscales to 1080p (Series X renders 3840x2160;
+      1080p alone moved GPU time ~11%). The title's ray-traced shadows off in
+      its settings file (`rtDynamicShadows`, in the data folder runs copy;
+      machine-local) cut GPU time further. The title's console FSR4 upscaler
+      cost ~180 ms a frame; the PC upscaler (`VICTORY_FIDELITYFX_DIR`) runs
+      in its place since its output (R9G9B9E5, which NVIDIA cannot write)
+      has a writable stand-in. Still ~1 s of GPU a frame, spread over many
+      compute programs: next, rank all timed commands (not only each slow
+      list's six slowest) and take the largest
+
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
       manager's eviction (a failed page lock). Resets stopped: none in 56
@@ -19,7 +31,9 @@ Each item names its problem in the ranked table below.
       runtime did not report: none in the run that stopped (weak lead). The
       branch's cap on host copies is not merged (no way to show it helps
       without resets). On the next 0x10E or device removal: copy the dump
-      and find which allocation the lock lacked before any fix
+      and find which allocation the lock lacked before any fix. One removal
+      since, 2026-11-28 22:43Z, a minute into a Series S run before the
+      world: the NVIDIA driver logged event 153 twice; Windows kept no dump
 
 - [ ] The title's code reads a pointer or an index from one of its own
       objects that holds floats, -1 or half or f32 infinities (empty
@@ -257,6 +271,11 @@ Each item names its problem in the ranked table below.
 
 Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
 
+- [x] Series S's final colour shows on NVIDIA: textures the title renders to
+      or writes in R9G9B9E5 are made in R11G11B10 where the host cannot
+      write R9G9B9E5 (before: every write lost, a flat frame; the PC
+      upscaler refused to run). The frame now shows the street, washed out
+
 - [x] Pointers of all ones read from loaded resources (`title-read-minus-one`):
       seven holes fixed, each with a test (lazy pages opened before their
       bytes were written, DirectStorage reads started on unwritten page
@@ -333,6 +352,8 @@ measure what the picture loses.
 | 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | seven holes fixed (lazy fill order, stale page lists, slots over in-place memory after a remap, lists recorded before a remap or an unmap, a copy opened during an unmap, undeclared writes to remapped pages); the first three merged into main, then crashes again in 7 of 8 runs; the last four merged into main (273d94d): 7 of 9 default 300 s runs clean on them (1 of 8 before), the crash left is problem 20; in-place off 7 of 8 clean |
 | 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
 | 20 | `inplace-float-overwrite` | the title's code reads a pointer or index from its own object holding floats, -1 or empty bounds and faults, in-place on or off (more often on); about half the runs with in-place on, 2 of 11 off (rank not confirmed by the owner) | split from problem 18 after seven in-place holes were fixed. Merged into main: H11 (pages disk loads left without bytes filled for in-place copies, 126278a, 957b59d) and H12 (what shaders write in place is a write for trackers at the page's other mappings, 8725ea7, marked after copy-backs f35fa53, cost 453f641), tests fail without; not sufficient: 4 of 6 runs crashed on them (rb-h12b-*), and in-place off crashes the same way too (rb-ip0c-2: a pointer field holding floats), 9 of 11 clean off against about 5 of 11 on. All five sites disassembled load a pointer or index from a title object that holds floats or -1. Scope widened to in-place off by the owner. Crash objects share physical pages with in-place GPU buffers; next: GPU or title thread writes their bounds; open perf: `Shadow::stale` in place takes the guard lock per copy (+60 ms preparing, rb-merge-1 vs rb-base-main-1) |
+| 21 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
+| 22 | `series-s-device-removal` | in Series S runs the host GPU is removed before the world, after one list of the same six compute programs each time (rank not confirmed by the owner) | 2 of 5 Series S runs on the GTX 1070 (2026-11-28); the list ran for half a second, not the timeout; the NVIDIA driver logged event 153; the same list runs cleanly in the other runs |
 
 ## Finding what keeps the 3D scene from showing
 

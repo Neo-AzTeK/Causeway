@@ -283,6 +283,18 @@ copies, all under 30 ms each). Next come a mesh culling program written for wave
 64 (up to 1.7 s per indirect draw) and a wave-64 compute program using group
 memory (up to 250 ms).
 
+**Measured, 2026-11-28, GTX 1070, Series S (720p render, PC upscaler,
+ray-traced shadows off), one 180 s world run:** the per-program sums
+(`GPU by program`) give ~1,300 ms of timed commands per world frame. Three
+compute programs take nearly half: two near-identical wave-64 programs
+with cross-lane steps (DPP, lane permutes, prefix sums) and ~25 branches,
+dispatched ~600 times a frame between them, 34%; one more, dispatched ~33
+times a frame at ~5 ms each, 13%. The next eleven programs take 1-4% each;
+draws (emulated mesh included) under 1% each. The title's own console
+FSR4 upscaler cost ~180 ms a frame more (gone with the PC one).
+So the 100 ms goal needs the first three cut by roughly ten: H6.3 (waves
+of 64) is the first test for the two wave-64 ones.
+
 **Assumed:** "The GPU is slow because the host GPU is slower than the console's."
 
 - **H6.1 (design): buffers in system memory, across PCIe.** Every host copy is

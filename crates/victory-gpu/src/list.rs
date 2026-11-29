@@ -488,6 +488,19 @@ extern "system" fn copy_buffer_region(
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
+/// Whether the host refuses a copy between textures of host formats `to`
+/// and `from`: a format and its stand-in (`resource::written_format`),
+/// which the host does not copy between. Such a copy is left out.
+#[cfg(windows)]
+fn refused_copy(to: u32, from: u32) -> bool {
+    let refused = crate::resource::mixes_stand_in(to, from);
+    if refused {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(to, from, "copy between a format and its stand-in left out"));
+    }
+    refused
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
@@ -503,6 +516,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
+            // SAFETY: live resources.
+            if refused_copy(unsafe { to.GetDesc() }.Format.0 as u32, unsafe { from.GetDesc() }.Format.0 as u32) {
+                return;
+            }
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
@@ -590,6 +607,17 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
+        let from_format = if src.kind == FOOTPRINT {
+            Some(crate::resource::pc_format(src.footprint.format))
+        } else {
+            crate::resource::host_resource(src.resource)
+                // SAFETY: a live resource.
+                .map(|t| unsafe { t.GetDesc() }.Format.0 as u32)
+        };
+        // SAFETY: a live resource.
+        if from_format.is_some_and(|f| refused_copy(unsafe { to.GetDesc() }.Format.0 as u32, f)) {
+            return;
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]

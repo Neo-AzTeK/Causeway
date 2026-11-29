@@ -1,5 +1,6 @@
 //! Which console the title runs on. Titles pick settings (resolution,
-//! memory budgets) by it, so the user chooses; Series X unless told.
+//! memory budgets) by it, so the user chooses (`victory run --console`,
+//! which defaults to Series S); Series X here until `set`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
