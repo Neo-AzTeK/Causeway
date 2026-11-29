@@ -35,6 +35,13 @@ pub(crate) const HIGH_PCT: u64 = 85;
 /// ([`has_room_for_read`]): past [`START_PCT`], where lowering starts.
 pub(crate) const READ_PCT: u64 = 90;
 const _: () = assert!(START_PCT < HIGH_PCT && HIGH_PCT < READ_PCT && READ_PCT < 100);
+/// Share of the budget that what is resident, less textures lowering took
+/// down, stays under with a new buffer copy shaders use in video memory
+/// ([`has_room_for_copy`]): past [`START_PCT`], so that idle textures are
+/// lowered (and moved out past the budget) before copies fall to system
+/// memory; under [`READ_PCT`], so textures shaders read keep room.
+pub(crate) const COPY_PCT: u64 = 85;
+const _: () = assert!(START_PCT < COPY_PCT && COPY_PCT < READ_PCT);
 /// Usage from which only textures touched this very submission stay.
 pub(crate) const CRITICAL_PCT: u64 = 95;
 /// Idle time that qualifies a texture below [`HIGH_PCT`].
@@ -135,6 +142,17 @@ pub(crate) fn has_room_for_read(budget: u64, usage: u64, own: u64, lowered: u64)
     percent(budget, held) < READ_PCT
 }
 
+/// Whether a buffer copy of `size` bytes may be placed in video memory
+/// (`crate::vramcopy`), with the figures of [`has_room_for_read`]: what is
+/// resident less the lowered bytes, with the copy, stays under
+/// [`COPY_PCT`]. Copies are not lowered: once made they count until freed,
+/// and a copy past the line goes to system memory (slower, never missing).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn has_room_for_copy(budget: u64, usage: u64, own: u64, lowered: u64, size: u64) -> bool {
+    let held = usage.saturating_sub(lowered).max(own.saturating_sub(lowered));
+    percent(budget, held.saturating_add(size)) < COPY_PCT
+}
+
 /// Textures to lower: of `(key, idle_ms, bytes)`, those idle for at least
 /// `decision.idle_ms`, longest idle first, until `decision.free` bytes are
 /// freed (the one that crosses the line included). Keys, in that order.
@@ -158,6 +176,8 @@ pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) ->
 
 #[cfg(windows)]
 pub(crate) use host::{init, room, room_for_read, tick};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use host::room_for_copy;
 
 #[cfg(windows)]
 mod host {
@@ -220,6 +240,19 @@ mod host {
         let own = crate::resource::resident_bytes();
         let (budget, usage) = resolve(asked, monitor.plan, own);
         has_room_for_read(budget, usage, own, crate::resource::lowered_bytes())
+    }
+
+    /// [`has_room_for_copy`] now for `size` bytes, from the same figures
+    /// as [`room_for_read`].
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn room_for_copy(size: u64) -> bool {
+        let Some(monitor) = MONITOR.get() else {
+            return true;
+        };
+        let asked = monitor.adapter.as_ref().and_then(query);
+        let own = crate::resource::resident_bytes();
+        let (budget, usage) = resolve(asked, monitor.plan, own);
+        has_room_for_copy(budget, usage, own, crate::resource::lowered_bytes(), size)
     }
 
     /// At most every [`SAMPLE_MS`]: samples budget and usage, logs them at
@@ -292,6 +325,23 @@ mod tests {
             assert!(!has_room_for_read(budget, at(READ_PCT), at(50), 0), "{name}");
         }
         assert!(!has_room_for_read(0, 0, 0, 0), "a zero budget is full");
+    }
+
+    #[test]
+    fn copies_take_video_memory_past_the_start_line_but_leave_read_textures_room() {
+        for (name, budget) in MATRIX {
+            let at = |pct: u64| budget / 100 * pct;
+            assert!(!has_room(budget, at(START_PCT)), "{name}");
+            assert!(has_room_for_copy(budget, at(START_PCT), at(50), 0, at(COPY_PCT - START_PCT - 1)), "{name}");
+            assert!(!has_room_for_copy(budget, at(START_PCT), at(50), 0, at(COPY_PCT - START_PCT)), "{name}: its own size counts");
+            assert!(has_room_for_read(budget, at(COPY_PCT), at(50), 0), "{name}: read textures past the copies' line");
+            // Lowered textures give way to copies, by no more than they take.
+            assert!(has_room_for_copy(budget, at(95), at(60), at(20), 0), "{name}");
+            assert!(!has_room_for_copy(budget, at(95), at(60), at(5), 0), "{name}: too little lowered");
+            // Host textures alone held past the line: no room, whatever the query says.
+            assert!(!has_room_for_copy(budget, at(10), at(COPY_PCT), 0, 0), "{name}");
+        }
+        assert!(!has_room_for_copy(0, 0, 0, 0, 0), "a zero budget is full");
     }
 
     #[test]

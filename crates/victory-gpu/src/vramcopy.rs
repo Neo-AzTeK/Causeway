@@ -3,14 +3,20 @@
 //! memory over the bus is what the GPU's time goes to (`docs/frame-cost.md`,
 //! H6.1; `docs/memory-design.md`, step 2).
 //!
-//! A copy made while the budget has room ([`crate::vram::room`]) gets a
+//! A copy made while the budget has room for it ([`crate::vram::room_for_copy`]:
+//! idle textures are lowered first, textures shaders read keep room) gets a
 //! buffer in video memory that every view and address of it uses. Its system
 //! memory buffer stays the CPU's side: refreshes write there as before, and
 //! each range they write is copied to video memory by one list that runs
 //! first in the submission. What shaders write comes back before a copy-
-//! back reads the system buffer ([`fetch`], from `Shadow::bring_back`), so
-//! copy-back works as for any copy. Copies of single views
+//! back reads the system buffer ([`fetch_all`], from `shadow::bring_back_due`
+//! in one list, and `Shadow::bring_back`), so copy-back works as for any
+//! copy. Copies of single views
 //! (`shadow::exact`) stay in system memory.
+//!
+//! shortcut: placement is decided when a copy is made, whichever use made
+//! it (mostly a read): copies shaders write do not go first, and a copy
+//! never moves (its views hold its address).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -34,14 +40,23 @@ pub(crate) fn wanted() -> bool {
 
 /// A buffer of `size` bytes in video memory that shaders read and write,
 /// for a copy whose system buffer is as large; none when the probe is off,
-/// the budget has no room (unless `force`: the system pages host textures
-/// out instead) or the host refuses.
+/// the budget has no room for it (unless `force`: past the budget, the
+/// system pages host textures out instead) or the host refuses.
 pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
     #[cfg(test)]
     let (on, force) = if tests::TWIN_HERE.get() { (true, true) } else { mode() };
     #[cfg(not(test))]
     let (on, force) = mode();
-    if !on || !(force || crate::vram::room()) {
+    if !on {
+        return None;
+    }
+    if !(force || crate::vram::room_for_copy(size)) {
+        let mut n = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        n.0 += 1;
+        n.1 += size;
+        if n.0.is_power_of_two() {
+            tracing::info!("video-memory copies (probe): {} kept in system memory by the budget, {} MB", n.0, n.1 >> 20);
+        }
         return None;
     }
     let host = crate::host::host()?;
@@ -81,6 +96,9 @@ pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
 
 /// Video-memory copies made so far, and their bytes.
 static TWINS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Copies the budget kept in system memory so far, and their bytes.
+static KEPT: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// One range to bring to video memory: (destination, source, offset, bytes).
 type Range = (ID3D12Resource, ID3D12Resource, u64, u64);
