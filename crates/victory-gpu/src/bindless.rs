@@ -253,6 +253,12 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     let mut stagings: Vec<Arc<crate::texture::Staging>> = Vec::new();
     // And the GPU way's copies of title memory, done together after.
     let deferred = spread.then(crate::texture::Deferred::new);
+    // Each heap once: a heap two lists of the submission bind comes twice,
+    // and apart its lock is still held when the second asks for it (the
+    // submitting thread waited on itself, the title's threads on it).
+    let mut heaps: Vec<&Arc<Viewed>> = heaps.iter().collect();
+    heaps.sort_unstable_by_key(|v| Arc::as_ptr(v));
+    heaps.dedup_by(|a, b| Arc::ptr_eq(a, b));
     for viewed in heaps {
         // Held while uploading: the title releasing a texture (and its
         // memory) waits in `forget`.
@@ -517,6 +523,29 @@ mod tests {
         if crate::host::host().is_some() {
             assert!(SPREAD_RECORDED.get() > 0, "uploads went the spread way");
         }
+    }
+
+    /// A heap two lists of one submission bind is named twice: with the
+    /// uploads apart (spread or on the copy queue), each heap's lock is
+    /// held to the end, so the second time must not ask for it again.
+    #[test]
+    fn a_heap_named_twice_is_uploaded_once() {
+        if crate::host::host().is_none() {
+            println!("skipped: no host GPU");
+            return;
+        }
+        let viewed = Arc::new(Viewed::default());
+        let (sent, got) = std::sync::mpsc::channel();
+        let heaps = vec![viewed.clone(), viewed.clone()];
+        std::thread::spawn(move || {
+            SPREAD.set(true);
+            drop(uploads(&heaps));
+            SPREAD.set(false);
+            let _ = sent.send(());
+        });
+        // A deadlock never sends; a slow host still does well within this.
+        assert!(got.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "uploads waited on a lock it held");
+        assert!(viewed.inner.try_lock().is_ok(), "the heap's lock is let go");
     }
 
     /// The heap's textures read the same when the CPU way's copies run on
