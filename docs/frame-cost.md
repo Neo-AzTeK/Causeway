@@ -293,6 +293,10 @@ draws (emulated mesh included) under 1% each. The title's own console
 FSR4 upscaler cost ~180 ms a frame more (gone with the PC one).
 So the 100 ms goal needs the first three cut by roughly ten: H6.3 (waves
 of 64) is the first test for the two wave-64 ones.
+Their ~24 sub-dword stores each (two atomics on the dword) are not that
+cause: as plain stores (`VICTORY_PROBE_PLAIN_SUBSTORES=1`, racy, one
+180 s run of each state on 2026-11-29) they took 23% and 32% off the
+two programs' time per dispatch, ~140 ms of ~1,300 a frame.
 
 **Assumed:** "The GPU is slow because the host GPU is slower than the console's."
 

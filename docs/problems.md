@@ -19,9 +19,12 @@ Each item names its problem in the ranked table below.
       machine-local) cut GPU time further. The title's console FSR4 upscaler
       cost ~180 ms a frame; the PC upscaler (`VICTORY_FIDELITYFX_DIR`) runs
       in its place since its output (R9G9B9E5, which NVIDIA cannot write)
-      has a writable stand-in. Still ~1 s of GPU a frame, spread over many
-      compute programs: next, rank all timed commands (not only each slow
-      list's six slowest) and take the largest
+      has a writable stand-in. Still ~1.3 s of timed GPU work a frame
+      (`VICTORY_GPU_TIMING=1`, ranked in `docs/frame-cost.md`). Sub-dword
+      buffer stores as two atomics are not the main cost of the two
+      wave-64 programs: plain stores (probe, racy) took 23-32% off their
+      time per dispatch, ~140 ms a frame. Next: c42a3195 (~6 ms a
+      dispatch, ~190 ms a frame), then decide on a correct sub-dword store
 
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
