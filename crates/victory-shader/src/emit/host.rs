@@ -1095,6 +1095,8 @@ pub enum Root {
     /// A root raw UAV of this many dwords, zeroed, read back after the
     /// heap's UAVs ([`Host::dispatch`] only).
     Uav(u32),
+    /// As [`Root::Uav`], holding these dwords before the dispatch.
+    UavWith(Vec<u32>),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -1350,7 +1352,7 @@ impl Host {
                         }
                         keep.push(b);
                     }
-                    Root::Uav(_) => return Err("root UAVs in a draw".into()),
+                    Root::Uav(_) | Root::UavWith(_) => return Err("root UAVs in a draw".into()),
                 }
             }
             // A shader that clamps heap indices reads the view-stride table.
@@ -2105,13 +2107,29 @@ impl Host {
                         }
                         keep.push(b);
                     }
-                    &Root::Uav(n) => {
+                    Root::Uav(_) | Root::UavWith(_) => {
+                        let (n, init) = match arg {
+                            Root::UavWith(data) => (data.len() as u32, Some(data)),
+                            &Root::Uav(n) => (n, None),
+                            _ => unreachable!(),
+                        };
                         let bytes = u64::from(n) * 4;
                         let b = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                             D3D12_RESOURCE_STATE_COMMON,
                         )?;
+                        if let Some(data) = init {
+                            let from = upload(data)?;
+                            // The copy promotes the buffer to a copy target.
+                            list.CopyBufferRegion(&b, 0, &from, 0, bytes);
+                            list.ResourceBarrier(&[transition(
+                                &b,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )]);
+                            keep.push(from);
+                        }
                         list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
                         let rb = make(
                             D3D12_HEAP_TYPE_READBACK,

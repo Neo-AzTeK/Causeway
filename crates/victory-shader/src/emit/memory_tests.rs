@@ -256,9 +256,17 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        // The written page's entry, its bit, and an unrelated bit; the next
+        // page's bit shares the dword with the entry's.
+        let entry = 4096 + (TITLE as u32 >> 16 & 0xFFF) as usize;
+        let mut preset = vec![0u32; 2 * 4096 / 32];
+        for b in [entry, 7] {
+            preset[b / 32] |= 1 << (b % 32);
+        }
         // fmin with 1.0 and fmax with -1.0 in memory, against a negative
-        // and a positive operand.
-        for operand in [-2.0f32, 0.5] {
+        // and a positive operand; the second dispatch starts with bits set
+        // (a page marked earlier in the list: no atomic, the bit kept).
+        for (operand, marked_before) in [(-2.0f32, false), (0.5, true)] {
             let mut ud = vec![0u32; shader.user_data_dwords() as usize];
             for u in &shader.user_data {
                 let constants = [TITLE as u32, (TITLE >> 32) as u32, value, operand.to_bits()];
@@ -276,7 +284,7 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
                         roots: vec![
                             (0, Root::Constants(ud)),
                             (1, Root::View { srv: true, data: page_table(1, 3) }),
-                            (2, Root::Uav(2 * 4096 / 32)),
+                            (2, if marked_before { Root::UavWith(preset.clone()) } else { Root::Uav(2 * 4096 / 32) }),
                             (3, Root::View { srv: true, data: view_addresses.clone() }),
                         ],
                         views: &[
@@ -302,12 +310,15 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
             let want = [operand.min(1.0), operand.max(-1.0)];
             assert_eq!(floats, want, "{label}: float min and max");
             // The far region by its level-1 index, the page written, the
-            // page missed after it; nothing else.
-            let entry = 4096 + (TITLE as u32 >> 16 & 0xFFF) as usize;
+            // page missed after it; nothing else but bits set before.
             let marked: Vec<usize> = (0..out[2].len() * 32)
                 .filter(|&b| out[2][b / 32] >> (b % 32) & 1 != 0)
                 .collect();
-            assert_eq!(marked, [(far >> 28) as usize, entry, entry + 1], "{label}: pages");
+            let mut want = vec![(far >> 28) as usize, entry, entry + 1];
+            if marked_before {
+                want.insert(0, 7);
+            }
+            assert_eq!(marked, want, "{label}: pages, marked before {marked_before}");
         }
         ran += 1;
     }
