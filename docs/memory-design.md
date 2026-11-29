@@ -233,8 +233,18 @@ none 1,112), median frame 1,199 ms (forced 1,267, none 1,699), copying
 back 36 ms (none 41); c42a3195 109 ms a frame (none 190): part of its
 memory is among the copies kept. One black frame, as with none. Copies
 shaders write do not go first: placement is decided when a copy is made,
-mostly by a read, and a copy never moves. Next: item 3, so that more of
-what shaders use fits.
+mostly by a read, and a copy never moves.
+
+Item 3, measured first (`VICTORY_PROBE_LOOSE_USE=1`, run loose-use-1): at
+the end of 150 s, 789 loose copies of 3.5 GB, 3.1 GB of distinct pages
+(windows of different lengths copy the same memory twice), of which views
+asked for 1.5 GB; no page went back through the page table. Not shrunk:
+pages views do not ask for may be what page-table reads need (reads are
+not marked, only misses), and every list already misses pages, so none
+of its page-table writes go back (`memory-misses`, `docs/problems.md`).
+Copies for missed committed pages (`VICTORY_COVER_MISSES=1`, e959ff4)
+did not end the misses: up to ~2,900 missed pages a stats window are not
+committed. Next: why shaders reach those, then smaller windows.
 
 ## Unknowns that decide the order
 

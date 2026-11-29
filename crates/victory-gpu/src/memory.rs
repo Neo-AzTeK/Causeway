@@ -27,12 +27,16 @@
 //!
 //! Memory no copy holds reads 0 and takes no writes (null views,
 //! bounds-checked); shaders mark such pages (or 256 MiB regions with no
-//! block) in the bitmap and [`log_frame`] counts them. A missed page the
-//! title has committed gets a copy before the next submission's table
+//! block) in the bitmap and [`log_frame`] counts them. With
+//! `VICTORY_COVER_MISSES=1`, a missed page the title has committed gets a
+//! copy before the next submission's table
 //! ([`cover_missed`]), a missed region a block of its own, so that its
 //! next miss names the page: a frame or two late, as textures shaders pick
 //! by index (`docs/memory-design.md`, principle 5).
 //! shortcut: a page found not committed is not asked about again.
+//! Off by default: in world runs thousands of missed pages a frame are not
+//! committed, so lists still miss and their writes stay withheld, while
+//! the 4 MiB windows made for the others cost GPU and preparing time.
 //! shortcut: a page two copies share without either holding all of it is
 //! the larger one's.
 //! shortcut: a table names copies in at most [`CAPACITY`] 256 MiB regions;
@@ -372,18 +376,15 @@ struct Misses {
 static MISSES: Mutex<Misses> =
     Mutex::new(Misses { pages: BTreeSet::new(), new_regions: BTreeSet::new(), regions: BTreeSet::new(), seen: BTreeSet::new() });
 
-/// Whether to cover missed pages (`VICTORY_COVER_MISSES=0`: no, as before).
+/// Whether to cover missed pages (`VICTORY_COVER_MISSES=1`).
 fn covering() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_COVER_MISSES").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_COVER_MISSES").is_ok_and(|v| v == "1"))
 }
 
 /// After a list ran: the pages (by title address) and 256 MiB regions (by
 /// level-1 index) its shaders reached with no copy.
 fn note_missed(pages: Vec<u64>, regions: Vec<usize>) {
-    if !covering() {
-        return;
-    }
     let mut m = MISSES.lock().unwrap_or_else(|e| e.into_inner());
     for page in pages {
         let page = page >> 16;
@@ -548,7 +549,9 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         // the title's own data (garbage pointers in title threads, run c1).
         // shortcut: root UAV writes of such a list still go back (their
         // bytes, `Shadow::gpu_writes`).
-        note_missed(missed_pages, missed_regions);
+        if covering() {
+            note_missed(missed_pages, missed_regions);
+        }
         let withheld = if pages + regions > 0 { writes.len() as u64 } else { 0 };
         let mut written = 0;
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
