@@ -1,4 +1,4 @@
-//! IR to DXIL, one machine instruction at a time (decision 0003).
+//! IR to DXIL, one machine instruction at a time.
 //!
 //! Every register dword is an `i32` (SCC an `i1`); float operations bitcast
 //! their operands. Lane masks exist only as the per-lane booleans of
@@ -5234,8 +5234,7 @@ impl<'a> Lower<'a> {
         self.raw_dword(table, at)
     }
 
-    /// Title memory at a raw GPU address (decision 0005: the unified-memory
-    /// item). Every access to an address the program computes goes through
+    /// Title memory at a raw GPU address. Every access to an address the program computes goes through
     /// here: scalar and global loads, stores and atomics, the BVH node
     /// fetch, and in a program that uses title memory its root SRVs and UAVs
     /// ([`Self::raw_view`]). `(hi:lo)` is the 64-bit address of the access's

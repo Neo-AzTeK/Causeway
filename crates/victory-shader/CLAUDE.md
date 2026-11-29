@@ -27,7 +27,6 @@ Where an instruction lives in `emit/lower.rs` (Grep `fn <name>`): scalar
   `waterfall_tests.rs`. GPU tests there take the `ONE_AT_A_TIME` lock.
 - `VICTORY_WARP=1` runs shader tests on the software adapter. It is not
   `VICTORY_D3D12_WARP`, which is for the running title (diagnostics builds).
-- `lower.rs` and its tests: one writer at a time.
 - Check wave32 and wave64, and a lane with its EXEC bit clear.
 - `victory translate` takes the census over the user's own files: programs
   gained and lost. Without them, say the census was not run.

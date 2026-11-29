@@ -1,5 +1,4 @@
-//! Title memory at raw GPU addresses (decision 0005, the unified-memory
-//! item; the contract is `victory_shader::emit`'s "Title memory").
+//! Title memory at raw GPU addresses (the contract is `victory_shader::emit`'s "Title memory").
 //! Translated shaders that read or write memory at addresses they compute
 //! look each address up in a page table: per 64 KiB page below 2^40, the
 //! heap index of a pair of raw views (SRV, UAV) of the host copy holding
@@ -37,13 +36,17 @@
 //! before the next submission's table
 //! ([`cover_missed`]), a missed region a block of its own, so that its
 //! next miss names the page: a frame or two late, as textures shaders pick
-//! by index (`docs/memory-design.md`, principle 5).
+//! by index (`docs/memory.md`, principle 5).
 //! A page the title has not committed (an unmapped part of its
 //! reservations, or no allocation) withholds nothing: the console GPU
 //! reads and writes unmapped pages without faulting, as the null view
-//! does (reads zero, writes dropped).
-//! shortcut: a page found not committed is not asked about again for a
-//! copy.
+//! does (reads zero, writes dropped). Committed memory that is not the
+//! title's (our stacks, heaps, the host's own buffers:
+//! [`crate::watch::is_title_memory`]) counts as not committed: the console
+//! has nothing there.
+//! shortcut: a page found not committed, or that no copy could be made
+//! of, is not asked about again for a copy; a page given one is, once that
+//! copy is gone.
 //! shortcut: a page two copies share without either holding all of it is
 //! the larger one's.
 //! shortcut: a table names copies in at most [`CAPACITY`] 256 MiB regions;
@@ -427,18 +430,21 @@ struct Stats {
     /// Pages shaders wrote through a section where they are (with writes
     /// there let through).
     written_in_place: u64,
-    /// Pages the last table written names at their place in a section.
-    shown: u64,
     missed_regions: u64,
     first_missed: Vec<u64>,
     /// Missed pages given a copy, left out (not committed), and missed
     /// regions given a block ([`cover_missed`]).
     covered: u64,
     uncommitted: u64,
+    /// Missed committed pages no copy could be made of.
+    refused: u64,
     blocked: u64,
 }
 
 static STATS: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
+
+/// Pages the last table written names at their place in a section.
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
     f(STATS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
@@ -469,12 +475,12 @@ pub(crate) fn log_frame() {
     tracing::info!(
         "title memory this frame: {} draws/dispatches ({}), {} page tables ({} pages shown from sections), {} pages \
          copied back, {} written in place, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
-         ({} not committed) and {} 256 MiB regions with no copy, {} pages written in place dropped (first: {}); {} missed pages given a copy, {} not committed, \
+         ({} not committed) and {} 256 MiB regions with no copy, {} pages written in place dropped (first missed: {}); {} missed pages given a copy, {} not committed, {} refused, \
          {} regions given a block",
         s.uses.values().sum::<u64>(),
         uses.join(", "),
         s.tables,
-        s.shown,
+        SHOWN.load(std::sync::atomic::Ordering::Relaxed),
         s.written,
         s.written_in_place,
         s.withheld,
@@ -486,6 +492,7 @@ pub(crate) fn log_frame() {
         missed.join(" "),
         s.covered,
         s.uncommitted,
+        s.refused,
         s.blocked
     );
 }
@@ -579,7 +586,8 @@ fn table(
         }
     }
     for v in shown {
-        if v.len == 0 || v.start + v.len > 1 << 40 {
+        // The runtime maps whole 64 KiB pages; another view names no page.
+        if v.len == 0 || v.start % (1 << 16) != 0 || v.offset % (1 << 16) != 0 || v.start + v.len > 1 << 40 {
             continue;
         }
         let parts = pieces(v.size);
@@ -758,7 +766,7 @@ impl Shared {
             .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
         let (dwords, blocks, owner) = table(&ranges, &slots, self.null, &seen, &regions);
-        stats(|s| s.shown = owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64);
+        SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
         // keeps to; no submission runs.
         unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
@@ -817,9 +825,9 @@ fn writes_in_place() -> bool {
 /// ([`crate::inplace::shown`]): only with writes there let through
 /// ([`writes_in_place`]), and in tests. With them dropped, a read of such a
 /// page is the title's bytes but not what GPU work should have written
-/// there, so lists compute from stale data and are withheld all the same:
-/// in run shown-1, c42a3195 took 1.6 s a frame copying by stale counts.
-fn shows_sections() -> bool {
+/// there, so lists compute from stale data and are withheld all the same
+/// (a copy program then looped over stale counts for seconds a frame).
+pub(crate) fn shows_sections() -> bool {
     cfg!(test) || writes_in_place()
 }
 
@@ -910,7 +918,9 @@ fn split_committed(mut pages: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
     (yes, no)
 }
 
-/// The address-space region holding `at`: (start, end, committed).
+/// The address-space region holding `at`: (start, end, whether it is
+/// title memory the title has committed). Committed memory that is not
+/// the title's (`crate::watch::is_title_memory`) is not.
 fn query(at: u64) -> (u64, u64, bool) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -920,7 +930,8 @@ fn query(at: u64) -> (u64, u64, bool) {
         return (at, at + 1, false);
     }
     let start = info.BaseAddress as u64;
-    (start, start + info.RegionSize as u64, info.State == MEM_COMMIT)
+    let title = info.State == MEM_COMMIT && crate::watch::is_title_memory(at as usize);
+    (start, start + info.RegionSize as u64, title)
 }
 
 /// Whether the title has committed its page at `at`.
@@ -937,19 +948,21 @@ fn cover_missed() {
         let mut m = MISSES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = std::mem::take(&mut m.pages);
         let regions = std::mem::take(&mut m.new_regions);
-        m.seen.extend(&pages);
         m.regions.extend(&regions);
         (pages, regions)
     };
     if pages.is_empty() && regions.is_empty() {
         return;
     }
-    let (mut covered, mut uncommitted) = (0, 0);
+    let (mut covered, mut uncommitted, mut refused) = (0, 0, 0);
+    // Pages not asked about again: not committed, or no copy made.
+    let mut done = Vec::new();
     // Runs of committed pages, at most 4 MiB each, one copy per run.
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for page in pages {
         if !committed(page << 16) {
             uncommitted += 1;
+            done.push(page);
             continue;
         }
         match runs.last_mut() {
@@ -961,15 +974,18 @@ fn cover_missed() {
         if crate::shadow::cover(first << 16, n << 16).is_some() {
             covered += n;
         } else {
-            uncommitted += n;
+            refused += n;
+            done.extend(first..first + n);
         }
     }
+    MISSES.lock().unwrap_or_else(|e| e.into_inner()).seen.extend(done);
     if !regions.is_empty() {
         crate::shadow::changed();
     }
     stats(|s| {
         s.covered += covered;
         s.uncommitted += uncommitted;
+        s.refused += refused;
         s.blocked += regions.len() as u64;
     });
 }
@@ -1182,9 +1198,13 @@ pub(crate) mod tests {
                 .unwrap_or(0)
         };
         let reserved = below(MEM_RESERVE, PAGE_NOACCESS);
-        let committed = below(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert!(reserved != 0 && committed != 0);
-        let (_, blocks, owner) = table(&[], &[], 4, &[], &[(reserved >> 28) as usize, (committed >> 28) as usize]);
+        // Write-watched, as the runtime's pools: title memory.
+        let committed = below(MEM_RESERVE | MEM_COMMIT | crate::watch::tests::MEM_WRITE_WATCH, PAGE_READWRITE);
+        // Committed, but not as title memory is: ours.
+        let ours = below(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert!(reserved != 0 && committed != 0 && ours != 0);
+        let (_, blocks, owner) =
+            table(&[], &[], 4, &[], &[(reserved >> 28) as usize, (committed >> 28) as usize, (ours >> 28) as usize]);
         let l = Layout { copies: Vec::new(), blocks, owner };
         let entry = |at: u64| {
             let block = l.blocks.iter().position(|&b| b == (at >> 28) as usize).expect("a block");
@@ -1194,9 +1214,12 @@ pub(crate) mod tests {
         let set = |marks: &mut Vec<u32>, e: usize| marks[e / 32] |= 1 << (e % 32);
         let mut marks = vec![0u32; words];
         set(&mut marks, entry(reserved));
+        set(&mut marks, entry(ours));
         let m = Missed::of(&marks, &l);
-        assert_eq!(m.uncommitted, vec![reserved]);
-        assert!(!m.real(), "an unmapped page reads as on the console");
+        let mut expected = vec![reserved, ours];
+        expected.sort_unstable();
+        assert_eq!(m.uncommitted, expected);
+        assert!(!m.real(), "an unmapped page, or memory of ours, reads as on the console");
         set(&mut marks, entry(committed));
         let m = Missed::of(&marks, &l);
         assert_eq!(m.committed, vec![committed]);
@@ -1209,6 +1232,7 @@ pub(crate) mod tests {
         unsafe {
             VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
             VirtualFree(committed as *mut _, 0, MEM_RELEASE);
+            VirtualFree(ours as *mut _, 0, MEM_RELEASE);
         }
     }
 
@@ -1230,8 +1254,8 @@ pub(crate) mod tests {
         let copy = crate::shadow::cover(at as u64, 1 << 16).expect("a copy");
         FORM.set(None);
         assert!(copy.is_in_place());
-        // A table naming the copy at one page of block 1 (section views lie
-        // above the 2^40 tables reach; the marks are what is tested).
+        // A table naming the copy at one page of block 1, whatever the
+        // view's address: the marks are what is tested.
         let mut owner = vec![None; 2 * BLOCK];
         owner[BLOCK + 5] = Some(Holder::Copy(0));
         let l = Layout { copies: vec![copy.clone()], blocks: vec![usize::MAX, 0x12], owner };
@@ -1248,25 +1272,35 @@ pub(crate) mod tests {
     }
 
     /// A page shaders missed that the title committed has a copy before the
-    /// next table; it is not asked about again.
+    /// next table, and is asked about again once that copy is gone;
+    /// committed memory of ours gets none and is not asked about again.
     #[test]
     fn a_missed_committed_page_gets_a_copy() {
         if crate::host::host().is_none() {
             println!("skipped: no host GPU");
             return;
         }
-        let at = crate::watch::tests::owned_window(1) as u64;
-        let held = || {
+        let held = |at: u64| {
             crate::shadow::all().iter().any(|c| {
                 let (start, len) = c.range();
                 start <= at && at < start + len
             })
         };
-        assert!(!held(), "a window of our own");
+        // A write-watched pool, as the runtime's, owning the whole 4 MiB
+        // window there (no other test's loose copy holds it). Leaked, as
+        // its copy outlives the test.
+        let at = (crate::watch::tests::pool(128) as u64).next_multiple_of(4 << 20);
+        assert!(!held(at), "fresh memory");
         note_missed(vec![at], Vec::new());
         cover_missed();
-        assert!(held());
-        assert!(MISSES.lock().unwrap().seen.contains(&(at >> 16)));
+        assert!(held(at));
+        assert!(!MISSES.lock().unwrap().seen.contains(&(at >> 16)), "asked about again if its copy goes");
+        // A window of our own (plain committed memory).
+        let ours = crate::watch::tests::owned_window(1) as u64;
+        note_missed(vec![ours], Vec::new());
+        cover_missed();
+        assert!(!held(ours), "not the title's");
+        assert!(MISSES.lock().unwrap().seen.contains(&(ours >> 16)));
     }
 
     /// A region shaders missed gets a block with no copy in it: a miss
@@ -1314,8 +1348,8 @@ pub(crate) mod tests {
 
     /// A copy longer than a raw view holds is named in pieces: each page
     /// through the pair of the piece it starts in, at that piece's offset,
-    /// so every byte of the copy is within a view (a 1 GiB in-place
-    /// section read 0 past 512 MiB through one view).
+    /// so every byte of the copy is within a view (through one view, a
+    /// 1 GiB in-place section read 0 past 512 MiB).
     #[test]
     fn a_copy_longer_than_a_view_is_named_in_pieces() {
         let (start, len) = (0xa_3600_0000, 1 << 30);

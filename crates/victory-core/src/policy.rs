@@ -22,7 +22,7 @@ pub enum PolicyError {
     #[error(
         "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
          ({root}). Keep game files, caches and outputs outside the repository \
-         (see docs/asset-policy.md)"
+         (see docs/assets.md)"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
     #[error("cannot resolve {path}: {source}")]

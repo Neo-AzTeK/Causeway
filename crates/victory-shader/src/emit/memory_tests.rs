@@ -1,5 +1,4 @@
-//! Title memory at addresses the program computes (decision 0005, the
-//! unified-memory item), run on the host GPU and WARP with the test host
+//! Title memory at addresses the program computes, run on the host GPU and WARP with the test host
 //! serving the contract (`emit` "Title memory"): a synthetic GFX10 program
 //! takes a 64-bit pointer from root constants, reads through it with a
 //! global and a scalar load, follows a pointer it loaded with another
@@ -641,7 +640,7 @@ fn writes_through_views_mark_their_pages() {
 
 /// Benchmark (ignored; `cargo test -p victory-shader --all-features
 /// copy_loop_timing -- --ignored --nocapture`): a copy loop shaped like the
-/// title's buffer copies (`docs/frame-cost.md`, c42a3195): 128 groups of 32
+/// title's buffer copies (`docs/memory.md`, the small buffer copy): 128 groups of 32
 /// lanes, each lane 16 bytes a turn, 64 KiB apart, through title memory at
 /// addresses from root constants. Checks the copy and prints the GPU time
 /// per dispatch and per turn.

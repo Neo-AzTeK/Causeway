@@ -3,8 +3,7 @@
   "permissions": {
     "deny": [
       "Read(./target/**)",
-      "Read(./tests/fixtures/*/target/**)",
-      "Read(./crates/victory-formats/src/bcpack-tables.bin)"
+      "Read(./tests/fixtures/*/target/**)"
     ]
   }
 }

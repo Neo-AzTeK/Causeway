@@ -1,4 +1,4 @@
-//! The comment rules a machine can hold (CONTRIBUTING.md, "Comments"), run
+//! The comment rules a machine can hold, run
 //! as part of `cargo xtask policy` and so by the workspace tests:
 //!
 //! - a comment line `// invariant(<test>): why` must name a test that exists,
@@ -10,8 +10,8 @@
 //!   owner, session or AI (a split once kept the earliest wrong step unfixed).
 //!
 //! shortcut: a named test is only checked to exist, not to prove the claim;
-//! that is the reviewer's part (`.claude/agents/reviewer.md`). Whether a
-//! comment still says what its code does is the reviewer's part too.
+//! that, and whether a comment still says what its code does, is the
+//! author's review of their own diff.
 
 use std::collections::HashSet;
 
@@ -32,7 +32,7 @@ const KINDS: [Kind; 3] = [
     Kind {
         name: "dated comments",
         fix: "a date or a run goes stale: say the rule and why; measured figures go in \
-              docs/adapters.md or run notes outside the repository",
+              run notes outside the repository",
         count: dated,
     },
     Kind {
@@ -43,7 +43,7 @@ const KINDS: [Kind; 3] = [
 ];
 
 /// How many of each of [`KINDS`] are left in comments. Lower one when it drops.
-pub const LIMITS: [usize; KINDS.len()] = [35, 1, 2];
+pub const LIMITS: [usize; KINDS.len()] = [0, 1, 2];
 
 /// Words that split the work by who does it; descriptor work, say, is ours.
 const SPLITS: [&str; 4] = [
@@ -82,6 +82,11 @@ pub fn check(sources: &[(String, String)], limits: &[usize; KINDS.len()]) -> Vec
             if let Some(words) = SPLITS.iter().find(|w| !own && lower.contains(*w)) {
                 problems.push(format!(
                     "{at}: \"{words}\": no work is someone else's; say what is to be done"
+                ));
+            }
+            if let Some(hash) = shader_hash(line).filter(|_| !own) {
+                problems.push(format!(
+                    "{at}: `{hash}` looks like a title shader's hash (rule #1): describe what the program does"
                 ));
             }
             if let Some(name) = shader_name(line).filter(|_| !own) {
@@ -146,6 +151,34 @@ fn for_now(line: &str) -> usize {
 
 /// The first title shader name in `line`: a [`SHADER_PREFIXES`] prefix at the
 /// start of a word, then a capital and a small letter (`CS_CopyThing`).
+/// An 8-digit lowercase hex word mixing letters and digits, the form of a
+/// title shader's hash (rule #1). Commits are cited with 7 characters, and
+/// GUID parts (joined by `-`) and `0x`/`0b` literals are not words here.
+pub(crate) fn shader_hash(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            continue;
+        }
+        let word = &line[start..i];
+        let joined = |at: Option<usize>| at.and_then(|a| bytes.get(a)) == Some(&b'-');
+        if word.len() == 8
+            && word.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && word.bytes().any(|b| b.is_ascii_digit())
+            && word.bytes().any(|b| b.is_ascii_alphabetic())
+            && !word.starts_with("0b")
+            && !word.starts_with("0x")
+            && !joined(start.checked_sub(1))
+            && !joined(Some(i))
+        {
+            return Some(word);
+        }
+        start = i + c.len_utf8();
+    }
+    None
+}
+
 fn shader_name(line: &str) -> Option<&str> {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     line.split(|c: char| !word(c)).find(|w| {

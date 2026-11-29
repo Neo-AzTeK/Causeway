@@ -81,7 +81,11 @@ pub(crate) struct Pooled(Option<Buffer>);
 
 impl Pooled {
     fn get(host: &crate::host::Host, size: u64, upload: bool) -> Option<Pooled> {
-        let size = if size > POOLED { size } else { size.max(1 << 16).next_power_of_two() };
+        let size = if size > POOLED {
+            size
+        } else {
+            size.max(1 << 16).next_power_of_two()
+        };
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let idle = &mut pool[usize::from(upload)];
         if let Some(i) = idle.iter().position(|b| b.size == size) {
@@ -94,7 +98,11 @@ impl Pooled {
         } else {
             (host.unordered_buffer(size)?, 0)
         };
-        Some(Pooled(Some(Buffer { resource, data, size })))
+        Some(Pooled(Some(Buffer {
+            resource,
+            data,
+            size,
+        })))
     }
 
     fn buffer(&self) -> &Buffer {
@@ -184,7 +192,12 @@ impl Plan {
                 span,
             });
         }
-        Some(Plan { tiled, tables, subresources, linear })
+        Some(Plan {
+            tiled,
+            tables,
+            subresources,
+            linear,
+        })
     }
 
     /// Records the conversion into `list`, one of the runtime's own, and
@@ -211,7 +224,13 @@ impl Plan {
         let buffer = from.buffer().resource.clone();
         // SAFETY: a mapped upload buffer at least `bytes.len()` long, the
         // list's alone until it is reset.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), from.buffer().data as *mut u8, bytes.len()) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                from.buffer().data as *mut u8,
+                bytes.len(),
+            )
+        };
         list.keep_pooled(from);
         crate::list::ensure_state(list, resource, COPY_DEST);
         for (i, footprint) in footprints.iter().enumerate() {
@@ -220,6 +239,9 @@ impl Plan {
         true
     }
 
+    // The list, the texture (title and host), its layout, what changed, the
+    // queue to record on and the reader: one record each, passed as given.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
         list: &HostList,
@@ -227,8 +249,10 @@ impl Plan {
         texture: &ID3D12Resource,
         footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
         dirty: Option<&[(usize, usize)]>,
+        on: Option<&ID3D12GraphicsCommandList>,
         fill: impl FnOnce(*mut u8, &[(usize, usize)]),
     ) -> bool {
+        const COMMON: u32 = 0;
         const COPY_DEST: u32 = 0x400;
         let (Some(host), Some(converter)) = (host(), converter()) else {
             return false;
@@ -240,11 +264,12 @@ impl Plan {
             })
             .collect();
         if chosen.is_empty() {
-            crate::list::ensure_state(list, resource, COPY_DEST);
+            crate::list::ensure_state(list, resource, if on.is_some() { COMMON } else { COPY_DEST });
             return true;
         }
         // The ranges to read: the chosen spans, merged.
-        let mut ranges: Vec<(usize, usize)> = chosen.iter().map(|&i| self.subresources[i].span).collect();
+        let mut ranges: Vec<(usize, usize)> =
+            chosen.iter().map(|&i| self.subresources[i].span).collect();
         ranges.sort_unstable();
         ranges.dedup_by(|next, kept| {
             let joined = next.0 <= kept.1;
@@ -254,7 +279,10 @@ impl Plan {
             joined
         });
         let size = (self.tiled + self.tables.len() * 4) as u64;
-        let (Some(from), Some(to)) = (Pooled::get(host, size, true), Pooled::get(host, self.linear, false)) else {
+        let (Some(from), Some(to)) = (
+            Pooled::get(host, size, true),
+            Pooled::get(host, self.linear, false),
+        ) else {
             return false;
         };
         let input = from.buffer().resource.clone();
@@ -272,7 +300,9 @@ impl Plan {
                 self.tables.len(),
             );
         }
-        let l = &list.list;
+        // On a compute queue of ours (`crate::copyqueue`): the upload list's
+        // prelude leaves the texture common, and it is common again after.
+        let l = on.unwrap_or(&list.list);
         // SAFETY: an open list of the runtime's; live buffers, kept by the
         // list; the constants and dispatches stay inside them (`new`).
         unsafe {
@@ -292,23 +322,49 @@ impl Plan {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
         }
-        crate::list::ensure_state(list, resource, COPY_DEST);
+        if on.is_some() {
+            crate::list::ensure_state(list, resource, COMMON);
+            // SAFETY: an open list; a live texture, common at this point.
+            unsafe {
+                l.ResourceBarrier(&[crate::host::transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )])
+            };
+        } else {
+            crate::list::ensure_state(list, resource, COPY_DEST);
+        }
         for &i in &chosen {
             let footprint = &footprints[i];
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: i as u32,
+                },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
                 pResource: unsafe { std::mem::transmute_copy(&output) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: *footprint,
+                },
             };
             // SAFETY: an open list; both locations name live resources.
             unsafe { l.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if on.is_some() {
+            // SAFETY: as above.
+            unsafe {
+                l.ResourceBarrier(&[crate::host::transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )])
+            };
         }
         true
     }
@@ -342,12 +398,29 @@ fn compile() -> windows::core::Result<Converter> {
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
-        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("detile"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+        D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            s!("detile"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
     };
     if let Err(e) = compiled {
         if let Some(errors) = errors {
             // SAFETY: the blob's own bytes.
-            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
+            let text = unsafe {
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
+            };
             tracing::warn!("detiling shader: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
@@ -355,11 +428,15 @@ fn compile() -> windows::core::Result<Converter> {
     let code = code.ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
             ..Default::default()
         })?;
         Ok(Converter { root, pso })

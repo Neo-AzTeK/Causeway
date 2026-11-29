@@ -14,7 +14,7 @@
 //! never see the vendor or the driver, so the whole decision table runs in
 //! tests with invented caps and no GPU (`reference` holds the adapter classes
 //! tests use). How to add a capability, test its fallback and review a
-//! change: `docs/hardware-range.md`.
+//! change: `docs/gpus.md`.
 //!
 //! Vendor, device and driver are data for the log. The one door to a
 //! vendor-specific behaviour is [`WORKAROUNDS`]: an entry names a bug and a
@@ -37,7 +37,7 @@ mod tests;
 pub use planner::{
     BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryPlan, WaveNeed, WavePlan, aniso_point_mip,
     atomics64_heap, barycentrics, binding_plan, doubles, format_choice, heap_indexing, memory_plan, mesh_shaders,
-    min_lod_clamp, wave64_native, wave_plan,
+    min_lod_clamp, reserved_textures, wave64_native, wave_plan,
 };
 
 use std::collections::BTreeMap;
@@ -261,5 +261,5 @@ impl Workaround {
 }
 
 /// Known bugs. Empty until a real device is seen to lie: add an entry with
-/// its evidence (`docs/hardware-range.md`).
+/// its evidence (`docs/gpus.md`).
 pub static WORKAROUNDS: &[Workaround] = &[];

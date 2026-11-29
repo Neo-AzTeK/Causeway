@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 
 use crate::machine::{self, Others};
-use crate::problem;
 use crate::load;
 use crate::report::sheet;
 use crate::report::{Baseline, Context as Inputs, End, Log, Status, flat_png, read_baseline};
@@ -82,10 +81,6 @@ pub struct Smoke {
     /// A run whose timings count: refused while builds or tests run.
     #[arg(long, conflicts_with = "log")]
     quiet: bool,
-    /// The problem this run is for (docs/problem-sessions.md): the run is
-    /// written into its log.
-    #[arg(long, conflicts_with = "log")]
-    problem: Option<String>,
     /// An earlier run's report.json: the digest shows each metric against it.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -166,11 +161,6 @@ pub fn run(root: &Path, args: &Smoke) -> Result<()> {
         .context("writing report.json")?;
     std::fs::write(args.out.join("digest.md"), digest).context("writing digest.md")?;
     print!("{text}");
-    if let Some(id) = &args.problem {
-        let machine = run_value(&log_path, "machine ").unwrap_or_else(|| "unknown".into());
-        let note = format!("smoke run {} (machine {machine})", args.out.display());
-        problem::record_run(root, id, &note)?;
-    }
     let failed = areas.iter().filter(|a| a.status == Status::Fail).count();
     ensure!(failed == 0, "{failed} areas failed");
     Ok(())
@@ -216,11 +206,6 @@ fn run_info(root: &Path, log: &Path) -> (String, Vec<(String, String)>) {
 machine: {machine}");
     }
     (build, requested)
-}
-
-fn run_value(log: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(log.with_file_name("run.txt")).ok()?;
-    text.lines().find_map(|l| l.strip_prefix(key)).map(str::to_owned)
 }
 
 /// The checkout's commit, branch, and whether it has uncommitted changes.
@@ -348,11 +333,6 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         "{} is not empty",
         args.out.display()
     );
-    if let Some(id) = &args.problem {
-        // Says that a run was tried, not that it ran.
-        let asked = format!("smoke run asked for: {}", args.out.display());
-        problem::record_run(root, id, &asked)?;
-    }
     let victory = match &args.exe_victory {
         Some(path) => path.clone(),
         None => build(root)?,
@@ -1308,7 +1288,6 @@ mod tests {
             data_from: None,
             accept_terms: false,
             quiet: false,
-            problem: None,
             keys: None,
             exe_victory: None,
             console: "series-x".into(),

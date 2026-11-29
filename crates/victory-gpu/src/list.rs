@@ -5,8 +5,8 @@
 //! lists keep the pointer and every limit at zero, so every command reaches
 //! the table as a call.
 //!
-//! Each list records onto a host command list as its methods are called
-//! (decision 0007); draw state lives in `crate::draw`. Methods not
+//! Each list records onto a host command list as its methods are called;
+//! draw state lives in `crate::draw`. Methods not
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -113,7 +113,7 @@ struct List {
     newer: [u32; 256],
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
-    /// calls record into (decision 0007), and the draw state the title set.
+    /// calls record into, and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
@@ -509,11 +509,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
-        // BC7 and RGBA do not copy into each other (`crate::lossy`).
-        if crate::lossy::on() && (crate::lossy::is(dst) || crate::lossy::is(src)) {
-            crate::lossy::dropped("copy resource");
-            return;
-        }
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -591,11 +586,6 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        // BC7 and RGBA do not copy into each other (`crate::lossy`).
-        if crate::lossy::on() && (crate::lossy::is(dst.resource) || crate::lossy::is(src.resource)) {
-            crate::lossy::dropped("copy texture region");
-            return;
-        }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             let source_box = (!source_box.is_null()).then(|| {
                 // SAFETY: the title passes a whole box.
@@ -1354,7 +1344,7 @@ unsafe impl Send for Upload {}
 /// arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
-/// The title's draw state (decision 0007, step 3), kept for its draws or
+/// The title's draw state, kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {

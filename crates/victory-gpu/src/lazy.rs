@@ -1,4 +1,4 @@
-//! Disk loads the title's memory is left without (`docs/memory-design.md`,
+//! Disk loads the title's memory is left without (`docs/memory.md`,
 //! "Assets come from disk"). The runtime's DirectStorage hands each load
 //! over as a [`Load`]: where its bytes come from, decoded on demand. Whole
 //! 64 KiB pages of its destination are then left as they are, without
@@ -277,6 +277,22 @@ impl Page {
         })
     }
 
+    /// Whether `[from, to)` is host copy `copy`'s bytes from `at` on
+    /// already: owing them again changes nothing.
+    pub(crate) fn owes(&self, copy: usize, from: usize, to: usize, at: usize) -> bool {
+        let mut next = from;
+        for p in self.0.iter().filter(|p| p.to > from && p.from < to) {
+            let Bytes::Load(l, x) = &p.bytes else {
+                return false;
+            };
+            if p.from > next || l.copy() != Some(copy) || *x + (next - p.from) != at + (next - from) {
+                return false;
+            }
+            next = p.to;
+        }
+        next >= to
+    }
+
     /// Whether it holds bytes shaders wrote into a host copy
     /// ([`Source::copy`]).
     #[cfg(feature = "diagnostics")]
@@ -372,5 +388,39 @@ mod tests {
         assert!(load.bytes(96, &mut out));
         assert_eq!(out, [7; 4]);
         assert!(!cache().iter().any(|(id, _)| *id == load.id));
+    }
+
+    /// A host copy's bytes, as lazy copy-back leaves them owed.
+    struct Copy(usize);
+
+    impl Source for Copy {
+        fn size(&self) -> usize {
+            1 << 20
+        }
+        fn whole(&self) -> bool {
+            false
+        }
+        fn read(&self, _: usize, _: &mut [u8]) -> bool {
+            true
+        }
+        fn copy(&self) -> Option<usize> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn a_page_owes_again_only_the_same_bytes() {
+        let owed = |copy| Load::new(Box::new(Copy(copy)));
+        // Copy 1's bytes from 0x1000 on over [0x100, 0x300), another load
+        // of the same copy on after it.
+        let mut page = Page::part(0x10000, None, 0x100, 0x200, owed(1), 0x1000);
+        page.put(0x200, 0x300, owed(1), 0x1100);
+        assert!(page.owes(1, 0x100, 0x300, 0x1000), "the same bytes in two pieces");
+        assert!(page.owes(1, 0x180, 0x280, 0x1080), "a part of them");
+        assert!(!page.owes(2, 0x100, 0x300, 0x1000), "another copy's");
+        assert!(!page.owes(1, 0x100, 0x300, 0x2000), "other offsets");
+        assert!(!page.owes(1, 0x0, 0x300, 0x0f00), "memory before them");
+        page.put(0x200, 0x300, owed(1), 0x5000);
+        assert!(!page.owes(1, 0x100, 0x300, 0x1000), "the second piece moved");
     }
 }

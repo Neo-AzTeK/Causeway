@@ -1,5 +1,5 @@
 //! `victory textures`: makes the texture store's entries
-//! (`victory_gpu::store`, `docs/memory-design.md` "Textures detiled once,
+//! (`victory_gpu::store`, `docs/memory.md` "Textures detiled once,
 //! kept on disk") that runs listed as wanted, from the game's files, with
 //! no title running. A texture is pieces of loads; each worker keeps the
 //! loads it read last, decoded, for the textures next to it.
@@ -73,7 +73,7 @@ pub fn run(jobs: Option<usize>) -> Result<()> {
                             continue;
                         }
                         let put = built
-                            .and_then(|bytes| store.put(recipe, &bytes, None).map(|n| (bytes.len(), n)).map_err(|e| e.to_string()));
+                            .and_then(|bytes| store.put(recipe, &bytes).map(|n| (bytes.len(), n)).map_err(|e| e.to_string()));
                         match put {
                             Ok((host, disk)) => {
                                 made.fetch_add(1, Relaxed);

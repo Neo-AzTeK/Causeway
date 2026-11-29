@@ -3,4 +3,4 @@ This marker file identifies the root of the Causeway source tree (it keeps the
 
 Tools refuse to write game-derived output (caches, converted assets, prepared
 images, logs containing game data) anywhere below a directory that contains
-this file. See docs/asset-policy.md.
+this file. See docs/assets.md.

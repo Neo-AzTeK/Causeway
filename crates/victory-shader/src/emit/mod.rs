@@ -1,4 +1,4 @@
-//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute
+//! DXIL emission: a console vertex, pixel, compute
 //! or mesh shader as a PC DXIL container (SM 6.6) that host D3D12 accepts.
 //! Compute shaders keep the console's thread-group size; one that depends
 //! on the lane layout (cross-lane operations) declares a wave size
@@ -133,8 +133,7 @@
 //!   the table starts with user-data dword 16. They are user data as any
 //!   other: the host fills dword `index` as above.
 //! * What shaders write through a root UAV is the title's to see.
-//! * **Title memory** (decision 0005's unified-memory
-//!   item): accesses at addresses the program computes (pointers in root
+//! * **Title memory**: accesses at addresses the program computes (pointers in root
 //!   constants or loaded from memory, BVH nodes) go through a page table,
 //!   the root SRV `t0` in [`MEMORY_SPACE`] ([`HostShader::memory`]), dwords:
 //!   4096 level-1 entries for address bits 28-39 (a level-2 block number,
@@ -330,7 +329,7 @@ pub fn loop_limit() -> u32 {
 /// With the `diagnostics` feature, `VICTORY_PROBE_PLAIN_SUBSTORES=1`: byte
 /// and half stores to buffers become a plain load, merge and store of their
 /// dword in place of two atomics on it. Wrong where lanes write one dword
-/// at once: it measures what those atomics cost (`docs/frame-cost.md`).
+/// at once: it measures what those atomics cost (`docs/memory.md`).
 /// Part of the translation, so the shader cache keys on it.
 pub fn plain_substores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

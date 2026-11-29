@@ -238,6 +238,12 @@ pub(crate) fn view_at(at: u64) -> Option<(u64, u64, usize, u64)> {
     Some((base, v.len, v.section, v.offset))
 }
 
+/// Whether title address `at` shows a page of a section now (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn in_section(at: u64) -> bool {
+    shown_now(&sections().views, at).is_some()
+}
+
 /// The runtime mapped `[at, at + len)` of title memory from `offset` of a
 /// section of `size` bytes (`handle`, which it may close later; `section`
 /// names it, never reused for another in the process: the registry keeps a
@@ -274,8 +280,10 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
     s.views.insert(at as u64, SectionView { len: len as u64, section, offset });
     own_views().insert(at as u64, (len as u64, own, offset));
     drop(s);
-    // Page tables name every page a section shows ([`shown`]).
-    crate::shadow::changed();
+    // Page tables name every page a section shows, where they do ([`shown`]).
+    if crate::memory::shows_sections() {
+        crate::shadow::changed();
+    }
     #[cfg(feature = "diagnostics")]
     history::mapped(at as u64, len as u64, section, offset);
 }
@@ -350,7 +358,7 @@ pub(crate) fn forget(at: u64, len: u64) {
     }
     drop(own);
     drop(s);
-    if gone {
+    if gone && crate::memory::shows_sections() {
         crate::shadow::changed();
     }
 }
@@ -378,7 +386,7 @@ pub(crate) fn own_view_of(id: usize) -> usize {
 
 /// What [`Shown`] names now; empty where the device opens no sections.
 pub(crate) fn shown() -> Shown {
-    let mut out = Shown { sections: Vec::new(), views: Vec::new() };
+    let mut out = Shown::default();
     let Some(host) = crate::host::host() else { return out };
     if !sections_wanted() || host.caps.existing_heaps == ExistingHeaps::None {
         return out;
@@ -391,7 +399,11 @@ pub(crate) fn shown() -> Shown {
         let k = *index.entry(v.section).or_insert_with(|| {
             let s = sections.get_mut(&v.section)?;
             if s.whole.is_none() {
-                let whole = section_heap(&device3, s).and_then(|heap| placed(&host.device, &heap, 0, s.size));
+                // A buffer no longer than in-place copies get, which every
+                // device takes; a longer section is not shown.
+                let whole = (s.size <= RUN_LIMIT)
+                    .then(|| section_heap(&device3, s).and_then(|heap| placed(&host.device, &heap, 0, s.size)))
+                    .flatten();
                 if let Some(b) = &whole {
                     crate::host::name(b, || format!("title memory section of {:#x} bytes", s.size));
                 }
@@ -472,7 +484,7 @@ fn section_heap(device: &ID3D12Device3, s: &mut Section) -> Option<ID3D12Heap> {
 /// addresses is memory the console does not have there: shaders reaching
 /// such an address (unmapped on the console: reads zero, writes dropped)
 /// got an in-place copy over it and wrote onto pages the title shows
-/// elsewhere as CPU objects (run shown-writes-1, problem `memory-misses`).
+/// elsewhere as CPU objects (problem `memory-misses`).
 const OWN_VIEWS_FROM: u64 = 1 << 40;
 
 /// Maps `len` bytes of section `handle` from `offset` read-write into a

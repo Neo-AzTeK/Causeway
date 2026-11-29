@@ -1,4 +1,4 @@
-//! Resource tracking (decision 0003): where each descriptor a program uses
+//! Resource tracking: where each descriptor a program uses
 //! comes from, in terms of the root signature.
 //!
 //! Root parameters arrive in user SGPRs ([`RootParam`]): a descriptor table
@@ -41,7 +41,7 @@ pub const CODE: usize = usize::MAX;
 /// [`Address::param`] of title memory at an address the program computes
 /// from data (a pointer loaded from memory or passed in root constants,
 /// arithmetic on such values): lowering takes the address from the
-/// instruction's own operands (decision 0005, title memory).
+/// instruction's own operands.
 pub const MEMORY: usize = usize::MAX - 1;
 
 /// [`Address::param`] of a load from the root signature's memory: a compute

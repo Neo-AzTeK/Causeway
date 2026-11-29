@@ -1,0 +1,14 @@
+# Tests that fail from shared state
+
+Not a ranked problem.
+
+- [ ] `trail::tests::a_note_tells_the_steps_and_where_memory_and_load_differ`
+      (diagnostics), about one run in four.
+- [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`,
+      about one run in five beside the other `shadow::` tests.
+- [ ] In-place tests that unmap a view right after letting its copy go
+      (`inplace::tests::loose_memory_of_a_view_is_in_page_tables`,
+      `memory::tests::writes_in_place_are_dropped_and_withhold`), about one
+      suite run in eight: another test's page table names the copy until its
+      next submission. Tests that make tables name copies take
+      `memory::tests::tables()`; draw tests' tables do not.

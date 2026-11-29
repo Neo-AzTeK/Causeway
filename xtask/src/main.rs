@@ -7,7 +7,6 @@ mod compare;
 mod dumps;
 mod load;
 mod policy;
-mod problem;
 mod report;
 mod setup;
 mod smoke;
@@ -50,9 +49,6 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// Notes, resume and close problems (docs/problem-sessions.md).
-    #[command(subcommand)]
-    Problem(problem::Problem),
     /// Judge one smoke run against earlier runs, per world line: speed against
     /// the spread, fidelity counters; exits with an error on a regression.
     Compare(compare::Compare),
@@ -69,7 +65,6 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::Smoke(args) => smoke::run(&root, &args),
-        Cmd::Problem(command) => problem::run(&root, &command),
         Cmd::Alone { command } => smoke::alone(&command),
         Cmd::Compare(args) => compare::run(&args),
         Cmd::Dumps(args) => dumps::run(&args),

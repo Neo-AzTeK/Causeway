@@ -125,6 +125,7 @@ fn tiers_are_compared_with_at_least() {
     for &t in TIERS {
         let c = Caps { tiled_tier: t, ..Caps::unknown() };
         assert_eq!(min_lod_clamp(&c), t.is_some_and(|t| t >= 2), "tiled {t:?}");
+        assert_eq!(reserved_textures(&c), t.is_some_and(|t| t >= 2), "tiled {t:?}");
         let c = Caps { binding_tier: t, ..Caps::unknown() };
         let want = match t {
             Some(t) if t >= 3 => BindingClass::Bindless,
@@ -311,7 +312,7 @@ fn generations_increase_and_refusals_read_cleanly() {
     assert!(reference::warp().summary().contains("software"));
 }
 
-// Each decision the owner's GTX 1070 (`nvidia_pascal`) takes, against the
+// Each decision the dev GPU, a GTX 1070 (`nvidia_pascal`), takes, against the
 // NVIDIA generations that take the other side or the same one.
 
 /// What each NVIDIA generation must plan: native mesh shaders from Turing
@@ -418,7 +419,7 @@ fn a_host_asked_for_waves_of_64_can_run_them_and_the_others_run_waves_of_32() {
 #[test]
 fn view_heap_limits_are_the_specifications_on_every_tier() {
     // The bound the descriptor code falls back on when a bigger heap is
-    // refused (a driver that caps it, as the owner's card does) is what tiers
+    // refused (a driver that caps it, as the dev GPU's does) is what tiers
     // 1 and 2 guarantee; tier 3 sets none.
     for caps in reference::nvidia_generations() {
         assert_eq!(binding_plan(&caps).max_views, None, "{}", caps.adapter.name);

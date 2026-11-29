@@ -1,4 +1,4 @@
-//! The hardware-range rule a machine can hold (docs/hardware-range.md), run
+//! The hardware-range rule a machine can hold (docs/gpus.md), run
 //! as part of `cargo xtask policy`: only `victory-gpu/src/caps/` asks the
 //! host GPU what it can do. Elsewhere, code reads `Caps` or a planner.
 //!
@@ -25,10 +25,10 @@ const TEST_HOST_MARKER: &str = "// test-host-query:";
 const MARKER_REACH: usize = 6;
 
 const FIX: &str = "read a `Caps` field or a planner; for one format use \
-                   `caps::per_resource` (docs/hardware-range.md)";
+                   `caps::per_resource` (docs/gpus.md)";
 
 const TEST_HOST_FIX: &str = "in the test host, put `// test-host-query: why` above \
-                             the call (docs/hardware-range.md)";
+                             the call (docs/gpus.md)";
 
 /// What is wrong in `sources`, the repository's Rust files as (path, text).
 pub fn check(sources: &[(String, String)]) -> Vec<String> {

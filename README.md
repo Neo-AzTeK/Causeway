@@ -1,93 +1,77 @@
 # Causeway
 
-Runs an Xbox Series X|S title natively on Windows, from files you
-supply. The title's x86-64 code runs unchanged in our process; Causeway
-supplies the platform under it and recompiles its shaders for Direct3D 12.
+Runs an Xbox Series X|S title natively on Windows, from files you supply: the
+title's x86-64 code runs unchanged, Causeway supplies the platform under it and
+recompiles its shaders for Direct3D 12. A fork of VIctory, whose name the
+crates, binary (`victory`) and variables keep. No game files are included.
 
-A fork of VIctory: the crates, the binary (`victory`) and the variables keep
-that name. No game files are included.
+**Not playable.** Boot, menus, intro video, saves and input work; the world
+loads very slowly and its 3D scene does not draw. Network is offline by design.
+Live state: `docs/TODO/`.
 
-## Status (2026-11-24)
+## Frame cost
 
-**Not playable.** Live state and todo: `docs/problems.md`.
+A world frame, median over world lines. Update this table after a measured run
+(`cargo xtask smoke --quiet`; how to read it: `docs/memory.md`).
 
-| Part | State |
-|------|-------|
-| Boot, setup screens, menus, intro video | work at 30 fps |
-| Saves, pad and keyboard input, menu sound | work |
-| World | loads, then about 0.5-1 fps (adapters: `docs/adapters.md`); credits draw, the 3D scene does not |
-| Network | offline by design |
-| Ray tracing, HDR, scaling, audio reverb | missing |
+Measured 2026-11-29, `main` 43d4751, Series X, RTX 2060 SUPER, warm caches,
+quiet machine, 30 world lines.
 
-Some compute programs need 64-lane waves, which NVIDIA GPUs lack.
+| Part | ms per frame |
+|------|-------------:|
+| **Frame** | **~2,175** |
+| Preparing (submitting thread) | ~1,075 |
+| of it: texture refreshes and uploads | ~455 |
+| of it: buffer copies | ~90 |
+| of it: refresh batches | ~70 |
+| of it: descriptor heap sync | ~20 |
+| GPU | ~855 |
+| Copy-back | ~105 |
 
-> **Warning.** Entering the world can hang the GPU, and Windows then resets
-> the display driver. A [diagnostics build](docs/debugging.md) with
-> `VICTORY_D3D12_WARP=1` renders on the software adapter instead.
+The host waits for the GPU after each of ~34 submissions, so a frame is about
+preparing + GPU + copy-back. Dropped work makes each part smaller than a full
+frame would be.
+
+> Entering the world can hang the GPU and make Windows reset the display
+> driver.
 
 ## Requirements
 
-- Windows 10/11 x64 and a CPU with AVX2
-- a Direct3D 12 GPU with shader model 6.6, and mesh shaders for the world
-- Rust (the version is pinned in `rust-toolchain.toml`)
-- several GiB of free Windows commit; on error 1455 in `crashes.log`, close
-  applications or enlarge the paging file
+- Windows 10/11 x64, a CPU with AVX2
+- a Direct3D 12 GPU with shader model 6.6
+- Rust (pinned in `rust-toolchain.toml`)
+- several GiB of free commit (error 1455 in `crashes.log`: enlarge the paging
+  file)
 
 ## Build and run
 
 ```powershell
-copy victory.example.toml victory.toml   # then set your paths, outside the repo
-cargo run -p victory -- config           # check them
+copy victory.example.toml victory.toml   # set your paths, outside the repo
 cargo build --release -p victory
 target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
-Saves, settings and `crashes.log` are in `%LOCALAPPDATA%\victory\data` by
-default. `victory --help` lists the other commands.
+`victory --help` lists the other commands. Saves, settings and `crashes.log`
+are in `%LOCALAPPDATA%\victory\data`. Optional:
 
-The host uses the high-performance GPU (the first hardware adapter DXGI ranks
-so). `VICTORY_D3D12_ADAPTER=<index|name>` picks another one, by 0-based DXGI
-index or a case-insensitive part of its name.
-
-`victory translate --cache [--pipelines]` translates every shader the title
-can ask for ahead of time (minutes, about 1.3 GB; again after a change of the
-translator), and with `--pipelines` also makes the 27,000 pipelines of its
-shader pack into a host pipeline library (some 20 minutes, belongs to the GPU
-and driver it was made on). Without it they are made at first use and draws
-wait.
-
-Upscaling (Series S mode): to run AMD FidelityFX's PC upscaler instead of the
-console build the title ships, point `VICTORY_FIDELITYFX_DIR` (or
-`[paths].fidelityfx_dir`) at the
-[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)'s
-`Kits/FidelityFX/signedbin` folder (`amd_fidelityfx_upscaler_dx12.dll`).
+- `victory translate --cache --pipelines` makes shaders and pipelines ahead of
+  time, so draws do not wait for them.
+- `VICTORY_D3D12_ADAPTER=<index|name>` picks a GPU other than the
+  high-performance one.
+- `VICTORY_FIDELITYFX_DIR` points at the
+  [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)'s
+  `Kits/FidelityFX/signedbin` to use its PC upscaler (Series S mode).
 
 ## Controls
 
-XInput pads. With none connected the keyboard is a pad while the window has
-focus:
-
-| Keys | Pad |
-|------|-----|
-| W A S D / I J K L | left / right stick |
-| arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Q / E, Z / C | shoulders, triggers |
-| F / H | stick clicks |
-| Esc, Tab | Menu, View |
+XInput pads. Without one, the keyboard is a pad while the window has focus:
+WASD / IJKL sticks, arrows D-pad, Enter Backspace X Y for A B X Y, Q E
+shoulders, Z C triggers, F H stick clicks, Esc Menu, Tab View.
 
 ## Development
 
-```powershell
-cargo xtask setup                        # once per clone: hooks, local files
-cargo xtask alone -- cargo test --workspace  # no game data; uses the GPU
-```
-
-- [docs/architecture.md](docs/architecture.md): how it works
-- [docs/debugging.md](docs/debugging.md): debug variables, unattended runs
-- [docs/asset-policy.md](docs/asset-policy.md): nothing from the game enters
-  the repository
-- [CLAUDE.md](CLAUDE.md): rules for coding agents
+`CONTRIBUTING.md` has the rules; `docs/` has architecture, debugging and the
+asset policy. Agents also read `AGENTS.md`.
 
 ## License
 

@@ -1,5 +1,5 @@
 //! The offline batch: every shader found goes through the translator, and
-//! what it cannot handle yet is tallied (decision 0003).
+//! what it cannot handle yet is tallied.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -384,7 +384,7 @@ pub fn run(
 }
 
 /// The warm-up (`--cache`): every distinct container found goes through
-/// the shader cache `run` reads (`<cache>/shaders`, decision 0003), by the
+/// the shader cache `run` reads (`<cache>/shaders`), by the
 /// same code, so a run finds it translated or refused. With `pipelines`,
 /// then the shader pack's pipelines go into the pipeline library
 /// (`prebuild`).
