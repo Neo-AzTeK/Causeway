@@ -821,6 +821,16 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
     true
 }
 
+/// Per page of `[at, at + len)`: 1 left without bytes by a disk load, 2
+/// filled from one and unwritten since, 0 neither (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn page_kinds(at: usize, len: usize) -> Vec<u8> {
+    let g = guards();
+    (at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+        .map(|p| if g.lazy.contains_key(&p) { 1 } else if g.filled.contains_key(&p) { 2 } else { 0 })
+        .collect()
+}
+
 /// The pages of `[at, at + len)` disk loads left without bytes, by
 /// address.
 pub(crate) fn lazy_pages(at: usize, len: usize) -> std::collections::HashSet<usize> {

@@ -247,7 +247,9 @@ Each item names its problem in the ranked table below.
       5.9 GB). The store serves none: no page is a load's any more, with
       title code writing only 4 MB of those pages (why: open). Next: the
       proposed design in `docs/memory-design.md`, "Textures built from
-      loads, tile by tile", starting with its two measurements.
+      loads, tile by tile"; its measurements (smoke-tilesH2) are there:
+      over half the bytes uploaded have no writer seen; next, whether
+      those pages are zeros never loaded, and distinct pages.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,

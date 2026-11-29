@@ -212,6 +212,30 @@ but still by events; textures the GPU writes, depth, 3D and MSAA.
 - PC DirectStorage as a dependency (redistributable; GPU decompression on
   any D3D12 GPU, with a CPU fallback): the owner's decision.
 
+**Measured** (smoke-tilesH2, Series X, 20 world lines, line "tracked
+texture uploads by origin"; bytes of tracked uploads, a page counted
+each time it is uploaded, 32.5 GB in all):
+
+- Swizzle modes: 4 KiB S 15.2 GB (51%), 64 KiB D 8.8 GB (30%), linear
+  5.9 GB (20%), no pipe-XOR mode. Block-per-tile covers the 30%; a
+  4 KiB-mode page is 16 blocks of a level, so the unit becomes a page
+  (the texels its blocks hold), backed per level. Linear textures are
+  the CPU way (6.0 GB in 2.2 s), already cheap.
+- Origin: 19.4 GB of the pages are shown by in-place sections, 9.3 GB
+  are other memory, 3.8 GB lazy pages, nearly none filled from a load.
+  By writer: the kernel (loads, file reads) 10.7 GB, plus the lazy
+  3.8 GB; nobody seen 17.1 GB (8.6 GB in sections, 8.5 GB elsewhere);
+  GPU work ~1 GB; title code 12 MB.
+- First page (the mip tail): neither lazy nor filled for 50,483 of
+  53,027 uploads, so the store cannot name them.
+
+So the title's code does not write textures, loads explain under half
+of the bytes uploaded, and more than half have no writer seen. Loads
+into physical pages skip `kernel_will_write` and show no writer, but
+they were 339 MB against 4,047 MB of loads to addresses. Open: whether
+the unwritten pages are memory never loaded (zeros, which uploading
+wastes) and how many distinct pages the 32.5 GB are.
+
 **Order:** the two measurements; dirty tiles by events with no scan
 (reuses `detile::Plan`, one dispatch per tile); building at load time
 on workers and our queue; the decoded-block store read through PC

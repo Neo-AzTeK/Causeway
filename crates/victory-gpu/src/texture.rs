@@ -145,16 +145,92 @@ static WAYS: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::syn
 static WRITTEN_BY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 #[cfg(feature = "diagnostics")]
-fn note_upload(memory: usize, size: usize, dirty: usize, gpu: bool) {
+fn note_upload(memory: usize, size: usize, dirty: usize, gpu: bool, swizzle: u32) {
     #[cfg(windows)]
     for (n, pages) in WRITTEN_BY.iter().zip(crate::memclass::writers_of(memory, size)) {
         n.fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(windows)]
+    note_origin(memory, size, swizzle);
     let mut u = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
     let e = u.get_or_insert_with(Default::default).entry(memory).or_insert((0, 0, 0, gpu));
     e.0 += 1;
     e.1 += size as u64;
     e.2 += dirty as u64;
+}
+
+/// Where tracked uploads' bytes come from, since the start, with
+/// `VICTORY_PROBE_CLASSES=1` (diagnostics; `docs/memory-design.md`,
+/// "Textures built from loads"): pages a disk load left without bytes,
+/// filled from one, or neither (by whether a section shows them and who
+/// wrote them, [`crate::memclass::Writer`] bits); textures by their first
+/// page's kind (the mip tail, at offset 0); bytes by swizzle mode.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[derive(Default)]
+struct Origins {
+    lazy: u64,
+    filled: u64,
+    /// Pages of neither kind, `[in a section][writer bits]`.
+    neither: [[u64; 8]; 2],
+    first: [u64; 3],
+    swizzle: std::collections::BTreeMap<u32, u64>,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static ORIGINS: std::sync::Mutex<Option<Origins>> = std::sync::Mutex::new(None);
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_origin(memory: usize, size: usize, swizzle: u32) {
+    if !crate::memclass::wanted() || size == 0 {
+        return;
+    }
+    let page = crate::watch::PAGE;
+    let kinds = crate::watch::page_kinds(memory, size);
+    let mut neither = [[0u64; 8]; 2];
+    let first_page = memory / page;
+    for (i, &k) in kinds.iter().enumerate() {
+        if k == 0 {
+            let at = (first_page + i) * page;
+            let section = usize::from(crate::inplace::in_section(at as u64));
+            let writers = crate::memclass::writers_of(at, 1);
+            let mask = writers.iter().position(|&n| n > 0).unwrap_or(0);
+            neither[section][mask] += 1;
+        }
+    }
+    let mut o = ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let o = o.get_or_insert_with(Origins::default);
+    o.lazy += kinds.iter().filter(|&&k| k == 1).count() as u64;
+    o.filled += kinds.iter().filter(|&&k| k == 2).count() as u64;
+    for (a, b) in o.neither.iter_mut().flatten().zip(neither.iter().flatten()) {
+        *a += b;
+    }
+    o.first[usize::from(kinds.first().copied().unwrap_or(0))] += 1;
+    *o.swizzle.entry(swizzle).or_default() += size as u64;
+}
+
+/// The [`Origins`] line.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn origins_line() -> Option<String> {
+    let o = ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let o = o.as_ref()?;
+    let mb = |pages: u64| (pages * crate::watch::PAGE as u64) as f64 / 1e6;
+    let neither: Vec<String> = (0..2)
+        .flat_map(|s| (0..8).map(move |w| (s, w)))
+        .filter(|&(s, w)| o.neither[s][w] > 0)
+        .map(|(s, w)| format!("{} w{w} {:.0} MB", if s == 1 { "section" } else { "other" }, mb(o.neither[s][w])))
+        .collect();
+    let swizzle: Vec<String> = o.swizzle.iter().map(|(m, b)| format!("{m}: {:.0} MB", *b as f64 / 1e6)).collect();
+    Some(format!(
+        "tracked texture uploads by origin since the start: pages lazy {:.0} MB, filled from a load {:.0} MB, neither: {}; \
+         textures by first page: lazy {}, filled {}, neither {}; bytes by swizzle mode: {}",
+        mb(o.lazy),
+        mb(o.filled),
+        neither.join(", "),
+        o.first[1],
+        o.first[2],
+        o.first[0],
+        swizzle.join(", ")
+    ))
 }
 
 /// Logs and clears [`UPLOADS`]: textures uploaded, those more than once,
@@ -201,6 +277,10 @@ pub(crate) fn log_uploads() {
         gpu.1,
         by.join(", ")
     );
+    #[cfg(windows)]
+    if let Some(line) = origins_line() {
+        tracing::info!("{line}");
+    }
 }
 
 /// Copies [`alias_copy`] recorded since the last frame-rate line.
@@ -775,7 +855,7 @@ impl Staging {
             let taken = use_it(Changed::Mapped(self.memory, dirty), &mut last.read);
             #[cfg(feature = "diagnostics")]
             if taken {
-                note_upload(start, size, dirty_bytes, self.on_gpu());
+                note_upload(start, size, dirty_bytes, self.on_gpu(), self.layout.desc.swizzle.0);
             }
             last.retry = !taken;
             #[cfg(feature = "diagnostics")]

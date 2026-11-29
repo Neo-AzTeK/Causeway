@@ -226,6 +226,12 @@ pub(crate) fn physical(at: u64) -> Option<String> {
     history::note(at, now, PAGE)
 }
 
+/// Whether title address `at` shows a page of a section now (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn in_section(at: u64) -> bool {
+    shown_now(&sections().views, at).is_some()
+}
+
 /// The runtime mapped `[at, at + len)` of title memory from `offset` of a
 /// section of `size` bytes (`handle`, which it may close later; `section`
 /// names it while it lives). Called after the mapping.
