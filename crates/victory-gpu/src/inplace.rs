@@ -179,14 +179,17 @@ fn sections_wanted() -> bool {
 
 /// A section the runtime maps title memory from: our own handle to it, its
 /// size, and its heap once asked for (`Some(None)`: the device refused),
-/// opened over a view of the whole section we map (`view`, 0 for none).
-/// Kept for the process's life: the heap holds the section's memory, and a
-/// list may still use it after the title frees its pages.
+/// opened over a view of the whole section we map (`view`, 0 for none),
+/// and a buffer over all of it once page tables asked for one ([`shown`];
+/// `Some(None)`: refused). Kept for the process's life: the heap holds the
+/// section's memory, and a list may still use it after the title frees its
+/// pages.
 struct Section {
     handle: windows::Win32::Foundation::HANDLE,
     size: u64,
     heap: Option<Option<ID3D12Heap>>,
     view: usize,
+    whole: Option<Option<ID3D12Resource>>,
 }
 
 /// A title view of a section: its length and its offset in the section.
@@ -226,6 +229,15 @@ pub(crate) fn physical(at: u64) -> Option<String> {
     history::note(at, now, PAGE)
 }
 
+/// Diagnostics: the section view the runtime mapped holding `at` (title
+/// start, bytes, section, offset in it), if any.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_at(at: u64) -> Option<(u64, u64, usize, u64)> {
+    let s = SECTIONS.try_lock().ok()?;
+    let (&base, v) = s.views.range(..=at).next_back().filter(|(b, v)| at < **b + v.len)?;
+    Some((base, v.len, v.section, v.offset))
+}
+
 /// The runtime mapped `[at, at + len)` of title memory from `offset` of a
 /// section of `size` bytes (`handle`, which it may close later; `section`
 /// names it, never reused for another in the process: the registry keeps a
@@ -256,11 +268,14 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
         if ok.is_err() {
             return;
         }
-        entry.insert(Section { handle: own, size, heap: None, view: 0 });
+        entry.insert(Section { handle: own, size, heap: None, view: 0, whole: None });
     }
     let own = s.sections.get(&section).map_or(0, |x| x.handle.0 as isize);
     s.views.insert(at as u64, SectionView { len: len as u64, section, offset });
     own_views().insert(at as u64, (len as u64, own, offset));
+    drop(s);
+    // Page tables name every page a section shows ([`shown`]).
+    crate::shadow::changed();
     #[cfg(feature = "diagnostics")]
     history::mapped(at as u64, len as u64, section, offset);
 }
@@ -328,10 +343,62 @@ pub(crate) fn forget(at: u64, len: u64) {
     let first = s.views.range(..=at).next_back().filter(|(b, v)| **b + v.len > at).map(|(b, _)| *b);
     let hit: Vec<u64> = first.into_iter().chain(s.views.range(at.saturating_add(1)..end).map(|(b, _)| *b)).collect();
     let mut own = own_views();
+    let gone = !hit.is_empty();
     for b in hit {
         s.views.remove(&b);
         own.remove(&b);
     }
+    drop(own);
+    drop(s);
+    if gone {
+        crate::shadow::changed();
+    }
+}
+
+/// Title memory shown from sections, for page tables (`crate::memory`):
+/// the GPU reaches every page of a section view the runtime mapped at its
+/// place in the section, as the console GPU reaches physical pages through
+/// its page table, so a shader's first read of such memory is the title's
+/// bytes, not a miss (problem `memory-misses`).
+pub(crate) struct Shown {
+    /// Per section the device opens: its identity, a buffer over all of it,
+    /// its size.
+    pub(crate) sections: Vec<(usize, ID3D12Resource, u64)>,
+    /// Each title view of those sections: title start, bytes, index in
+    /// `sections`, offset in the section.
+    pub(crate) views: Vec<(u64, u64, usize, u64)>,
+}
+
+/// What [`Shown`] names now; empty where the device opens no sections.
+pub(crate) fn shown() -> Shown {
+    let mut out = Shown { sections: Vec::new(), views: Vec::new() };
+    let Some(host) = crate::host::host() else { return out };
+    if !sections_wanted() || host.caps.existing_heaps == ExistingHeaps::None {
+        return out;
+    }
+    let Ok(device3) = host.device.cast::<ID3D12Device3>() else { return out };
+    let mut guard = sections();
+    let Sections { views, sections } = &mut *guard;
+    let mut index: std::collections::HashMap<usize, Option<usize>> = std::collections::HashMap::new();
+    for (&at, v) in views.iter() {
+        let k = *index.entry(v.section).or_insert_with(|| {
+            let s = sections.get_mut(&v.section)?;
+            if s.whole.is_none() {
+                let whole = section_heap(&device3, s).and_then(|heap| placed(&host.device, &heap, 0, s.size));
+                if let Some(b) = &whole {
+                    crate::host::name(b, || format!("title memory section of {:#x} bytes", s.size));
+                }
+                s.whole = Some(whole);
+            }
+            let whole = s.whole.clone().flatten()?;
+            out.sections.push((v.section, whole, s.size));
+            Some(out.sections.len() - 1)
+        });
+        if let Some(k) = k {
+            out.views.push((at, v.len, k, v.offset));
+        }
+    }
+    out
 }
 
 /// Largest run of title memory one placed buffer shows: buffers stay well
@@ -1975,7 +2042,7 @@ pub(crate) mod tests {
             eprintln!("{what}, by handle: {:?}", heap.as_ref().map(|_| "opened").map_err(|e| e.message()));
             drop(heap);
             // The runtime's path: a view of ours, opened by address.
-            let mut s = super::Section { handle: windows::Win32::Foundation::HANDLE(h), size, heap: None, view: 0 };
+            let mut s = super::Section { handle: windows::Win32::Foundation::HANDLE(h), size, heap: None, view: 0, whole: None };
             let heap = super::section_view_heap(&device, &mut s);
             eprintln!("{what}, by address: {:?}", heap.as_ref().map(|_| "opened").map_err(|e| e.message()));
             drop(heap);

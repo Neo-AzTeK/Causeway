@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::descriptor::host::HostHeap;
+use crate::descriptor::host::{HostHeap, RAW_VIEW_LIMIT};
 use crate::host::HostList;
 use crate::shadow::Shadow;
 
@@ -181,9 +181,14 @@ pub(crate) mod miss_probe {
                 bits &= bits - 1;
                 let (block, page) = (entry / super::BLOCK, entry % super::BLOCK);
                 let Some(&l1) = l.blocks.get(block).filter(|_| block != 0) else { continue };
-                let Some(copy) = l.owner.get(entry).copied().flatten().and_then(|k| l.copies.get(k)) else { continue };
-                if copy.is_in_place() {
-                    crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, Some(copy.range()));
+                match l.owner.get(entry).copied().flatten() {
+                    Some(super::Holder::Copy(k)) => {
+                        if let Some(copy) = l.copies.get(k).filter(|c| c.is_in_place()) {
+                            crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, Some(copy.range()));
+                        }
+                    }
+                    Some(super::Holder::Shown) => crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, None),
+                    None => {}
                 }
             }
         }
@@ -201,6 +206,7 @@ pub(crate) mod miss_probe {
         for &at in pages {
             if super::committed(at) {
                 committed += 1;
+                describe_committed(program_name(programs), at);
             } else {
                 not += 1;
                 if first.len() < 4 {
@@ -260,6 +266,38 @@ pub(crate) mod miss_probe {
         );
     }
 
+    /// Committed allocations (by base; section views by view) described.
+    static DESCRIBED_COMMITTED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+    /// Logs once per allocation (section view: per view) what holds `at`, a
+    /// committed page shaders missed: the address-space region, the section
+    /// view the runtime mapped there, and the title buffer and copies over
+    /// it ([`crate::shadow::holder`]), so the memory every list must reach
+    /// before it runs is known.
+    fn describe_committed(program: &str, at: u64) {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space into a local.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let view = crate::inplace::view_at(at);
+        let key = view.map_or(if got == 0 { at >> 16 << 16 } else { info.AllocationBase as u64 }, |v| v.0);
+        let mut d = DESCRIBED_COMMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        if d.len() >= 96 || !d.insert(key) {
+            return;
+        }
+        drop(d);
+        let view = view.map_or("none".to_owned(), |(b, n, s, o)| format!("{b:#x}+{n:#x} (section {s} at {o:#x})"));
+        tracing::info!(
+            "misses (probe): {program} reached {at:#x}, committed: allocation {:#x}, region {:#x}+{:#x}, type {:#x}, protect {:#x}; section view {view}; holds: {}",
+            info.AllocationBase as u64,
+            info.BaseAddress as u64,
+            info.RegionSize,
+            info.Type,
+            info.Protect,
+            crate::shadow::holder(at)
+        );
+    }
+
     /// Logs the tally since the start, programs whose lists missed first.
     pub(crate) fn log() {
         if !on() {
@@ -301,13 +339,23 @@ impl Map {
     }
 }
 
+/// What a page-table entry names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// Copy k of the table's.
+    Copy(usize),
+    /// The page at its place in a section the title maps it from
+    /// ([`crate::inplace::shown`]): title memory itself.
+    Shown,
+}
+
 /// What a heap's page table names: the copies, the level-1 index of each
-/// block (block 0 is the null one), and the copy each entry names.
+/// block (block 0 is the null one), and what each entry names.
 #[derive(Default)]
 struct Layout {
     copies: Vec<Arc<Shadow>>,
     blocks: Vec<usize>,
-    owner: Vec<Option<usize>>,
+    owner: Vec<Option<Holder>>,
 }
 
 /// A view heap's page table, shared by every list using title memory with
@@ -321,8 +369,12 @@ struct Shared {
     gpu: u64,
     /// The pair of null views entries without a copy name.
     null: u32,
-    /// Each copy's view pair (its first slot), by copy.
-    pairs: HashMap<usize, u32>,
+    /// Each copy's view pairs (their first slots, one per [`pieces`]), by
+    /// copy.
+    pairs: HashMap<usize, Vec<u32>>,
+    /// Each section's view pairs ([`pieces`] of its buffer), by the
+    /// runtime's identity for it: kept, as the sections are.
+    sections: HashMap<usize, Vec<u32>>,
     /// The copies' generation it names ([`crate::shadow::generation`]).
     generation: u64,
     layout: Arc<Layout>,
@@ -364,8 +416,14 @@ struct Stats {
     missed_pages: u64,
     /// Of them, pages the title has not committed (they withhold nothing).
     missed_uncommitted: u64,
-    /// Pages written through an in-place copy's null view (dropped).
+    /// Pages written through an in-place copy's or a section's null view
+    /// (dropped).
     dropped_in_place: u64,
+    /// Pages shaders wrote through a section where they are (with writes
+    /// there let through).
+    written_in_place: u64,
+    /// Pages the last table written names at their place in a section.
+    shown: u64,
     missed_regions: u64,
     first_missed: Vec<u64>,
     /// Missed pages given a copy, left out (not committed), and missed
@@ -404,14 +462,16 @@ pub(crate) fn log_frame() {
     let uses: Vec<String> = uses.iter().take(32).map(|(p, n)| format!("{n} {p}")).collect();
     let missed: Vec<String> = s.first_missed.iter().map(|a| format!("{a:#x}")).collect();
     tracing::info!(
-        "title memory this frame: {} draws/dispatches ({}), {} page tables, {} pages \
-         copied back, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
+        "title memory this frame: {} draws/dispatches ({}), {} page tables ({} pages shown from sections), {} pages \
+         copied back, {} written in place, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
          ({} not committed) and {} 256 MiB regions with no copy, {} pages written in place dropped (first: {}); {} missed pages given a copy, {} not committed, \
          {} regions given a block",
         s.uses.values().sum::<u64>(),
         uses.join(", "),
         s.tables,
+        s.shown,
         s.written,
+        s.written_in_place,
         s.withheld,
         s.withheld_bytes as f64 / 1e6,
         s.missed_pages,
@@ -434,19 +494,58 @@ pub(crate) fn heap() -> Option<&'static crate::descriptor::host::HostHeap> {
         .as_ref()
 }
 
+/// A copy's bytes each view pair over it starts after the one before: a
+/// raw view holds at most [`RAW_VIEW_LIMIT`] bytes, so a longer copy is
+/// viewed in pieces this far apart, each as long as a view may be, and a
+/// page belongs to the piece it starts in: an access in it has at least
+/// this many bytes of view past the page (none crosses that).
+const PIECE_STEP: u64 = RAW_VIEW_LIMIT / 2;
+
+/// The view pieces of a copy of `len` bytes: (first byte, bytes) each.
+fn pieces(len: u64) -> Vec<(u64, u64)> {
+    let n = if len <= RAW_VIEW_LIMIT { 1 } else { 1 + (len - RAW_VIEW_LIMIT).div_ceil(PIECE_STEP) };
+    (0..n).map(|i| (i * PIECE_STEP, (len - i * PIECE_STEP).min(RAW_VIEW_LIMIT))).collect()
+}
+
+/// The piece of a copy of `len` bytes at `start` that page `page` (title
+/// address / 64 KiB) belongs to ([`pieces`]).
+fn piece_of(start: u64, len: u64, page: u64) -> usize {
+    let n = pieces(len).len();
+    (((page << 16).saturating_sub(start) / PIECE_STEP) as usize).min(n - 1)
+}
+
+/// A title view of a section for [`table`]: title start, bytes, offset in
+/// the section, the section's bytes, the view pairs of its [`pieces`].
+struct Seen<'a> {
+    start: u64,
+    len: u64,
+    offset: u64,
+    size: u64,
+    pairs: &'a [u32],
+}
+
 /// The page table for host copies of title memory `copies` (start,
-/// bytes), copy k's view pair at heap index `pairs[k]`, `null` the null
-/// pair: the table's dwords, the level-1 index of each block, and the copy
-/// each entry names. At most [`CAPACITY`] blocks besides the null one.
-/// `regions`: level-1 indices given a block though no copy may be in them
-/// (after the copies' blocks), so that a miss there names its page.
-fn table(copies: &[(u64, u64)], pairs: &[u32], null: u32, regions: &[usize]) -> (Vec<u32>, Vec<usize>, Vec<Option<usize>>) {
+/// bytes), the view pairs of copy k's [`pieces`] at heap indices
+/// `pairs[k]`, `null` the null pair: the table's dwords, the level-1 index
+/// of each block, and what each entry names. Pages of `shown` (section
+/// views) no copy holds name their place in the section. At most
+/// [`CAPACITY`] blocks besides the null one. `regions`: level-1 indices
+/// given a block though nothing may be in them (after the others' blocks),
+/// so that a miss there names its page.
+fn table(
+    copies: &[(u64, u64)],
+    pairs: &[Vec<u32>],
+    null: u32,
+    shown: &[Seen],
+    regions: &[usize],
+) -> (Vec<u32>, Vec<usize>, Vec<Option<Holder>>) {
     let mut order: Vec<usize> = (0..copies.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(copies[k].1));
     let mut level1 = vec![0u32; LEVEL1];
     // Block 0 is the null block (no copy).
     let mut blocks = vec![usize::MAX];
     let mut owner: Vec<Option<(usize, bool)>> = vec![None; BLOCK];
+    let mut seen: Vec<Option<[u32; 2]>> = vec![None; BLOCK];
     let mut full = false;
     for &k in &order {
         let (start, len) = copies[k];
@@ -463,6 +562,7 @@ fn table(copies: &[(u64, u64)], pairs: &[u32], null: u32, regions: &[usize]) -> 
                 level1[l1] = blocks.len() as u32;
                 blocks.push(l1);
                 owner.resize(owner.len() + BLOCK, None);
+                seen.resize(seen.len() + BLOCK, None);
             }
             let entry = level1[l1] as usize * BLOCK + (page & 0xFFF) as usize;
             // Larger copies come first: a copy holding the whole page takes
@@ -473,11 +573,42 @@ fn table(copies: &[(u64, u64)], pairs: &[u32], null: u32, regions: &[usize]) -> 
             }
         }
     }
+    for v in shown {
+        if v.len == 0 || v.start + v.len > 1 << 40 {
+            continue;
+        }
+        let parts = pieces(v.size);
+        for page in v.start >> 16..=(v.start + v.len - 1) >> 16 {
+            let l1 = (page >> 12) as usize;
+            if level1[l1] == 0 {
+                if blocks.len() > CAPACITY {
+                    full = true;
+                    continue;
+                }
+                level1[l1] = blocks.len() as u32;
+                blocks.push(l1);
+                owner.resize(owner.len() + BLOCK, None);
+                seen.resize(seen.len() + BLOCK, None);
+            }
+            let entry = level1[l1] as usize * BLOCK + (page & 0xFFF) as usize;
+            if owner[entry].is_some() {
+                continue;
+            }
+            // The page's byte in the section, through its piece's view:
+            // address low dword - base = offset in that view.
+            let at = v.offset + ((page << 16) - v.start);
+            let p = piece_of(0, v.size, at >> 16);
+            if let Some(&pair) = v.pairs.get(p) {
+                seen[entry] = Some([pair, ((page << 16) as u32).wrapping_sub((at - parts[p].0) as u32)]);
+            }
+        }
+    }
     for &l1 in regions {
         if l1 < LEVEL1 && level1[l1] == 0 && blocks.len() <= CAPACITY {
             level1[l1] = blocks.len() as u32;
             blocks.push(l1);
             owner.resize(owner.len() + BLOCK, None);
+            seen.resize(seen.len() + BLOCK, None);
         }
     }
     if full {
@@ -485,14 +616,29 @@ fn table(copies: &[(u64, u64)], pairs: &[u32], null: u32, regions: &[usize]) -> 
         ONCE.call_once(|| tracing::warn!(CAPACITY, "title memory copies in more 256 MiB regions than a page table has room for: the rest read as missing"));
     }
     let mut dwords = level1;
-    for o in &owner {
+    for (entry, o) in owner.iter().enumerate() {
         let entry = match *o {
-            Some((k, _)) => [pairs[k], copies[k].0 as u32],
-            None => [null, 0],
+            Some((k, _)) => {
+                let (start, len) = copies[k];
+                let page = ((blocks[entry / BLOCK] as u64) << 12) | (entry % BLOCK) as u64;
+                let p = piece_of(start, len, page);
+                let first = pieces(len)[p].0;
+                [pairs[k][p], (start + first) as u32]
+            }
+            None => seen[entry].unwrap_or([null, 0]),
         };
         dwords.extend(entry);
     }
-    (dwords, blocks, owner.into_iter().map(|o| o.map(|o| o.0)).collect())
+    let owner = owner
+        .into_iter()
+        .zip(seen)
+        .map(|(o, v)| match (o, v) {
+            (Some((k, _)), _) => Some(Holder::Copy(k)),
+            (None, Some(_)) => Some(Holder::Shown),
+            (None, None) => None,
+        })
+        .collect();
+    (dwords, blocks, owner)
 }
 
 impl Shared {
@@ -503,7 +649,7 @@ impl Shared {
         let (table, data) = crate::host::host()?.upload_buffer(bytes)?;
         crate::host::name(&table, || "title memory page table".into());
         let null = heap.pair()?;
-        heap.raw_pair_at(null, None, 0);
+        heap.raw_pair_at(null, None, 0, 0);
         // SAFETY: a live buffer.
         let gpu = unsafe { table.GetGPUVirtualAddress() };
         Some(Shared {
@@ -513,6 +659,7 @@ impl Shared {
             gpu,
             null,
             pairs: HashMap::new(),
+            sections: HashMap::new(),
             generation: u64::MAX,
             layout: Arc::default(),
         })
@@ -525,11 +672,13 @@ impl Shared {
     fn rewrite(&mut self, heap: &HostHeap, now: u64) {
         let copies = crate::shadow::for_tables();
         let live: HashSet<usize> = copies.iter().map(|c| Arc::as_ptr(c) as usize).collect();
-        self.pairs.retain(|copy, &mut slot| {
+        self.pairs.retain(|copy, slots| {
             let keep = live.contains(copy);
             if !keep {
-                heap.raw_pair_at(slot, None, 0);
-                heap.free_pair(slot);
+                for &slot in slots.iter() {
+                    heap.raw_pair_at(slot, None, 0, 0);
+                    heap.free_pair(slot);
+                }
             }
             keep
         });
@@ -537,30 +686,74 @@ impl Shared {
         for c in copies {
             let key = Arc::as_ptr(&c) as usize;
             let slot = match self.pairs.get(&key) {
-                Some(&slot) => slot,
+                Some(own) => own.clone(),
                 None => {
-                    let Some(slot) = heap.pair() else {
+                    let parts = pieces(c.range().1.next_multiple_of(4));
+                    let mut own = Vec::with_capacity(parts.len());
+                    for &(first, bytes) in &parts {
+                        let Some(slot) = heap.pair() else { break };
+                        heap.raw_pair_at(slot, Some(&c.buffer), first, bytes);
+                        // In place, the GPU would write title memory itself,
+                        // where a list's writes cannot be withheld: they are
+                        // dropped, and the list's withheld ([`Missed`]).
+                        if !writes_in_place() && c.is_in_place() {
+                            heap.null_raw_uav_at(slot + 1);
+                        }
+                        own.push(slot);
+                    }
+                    if own.len() < parts.len() {
+                        for &slot in &own {
+                            heap.raw_pair_at(slot, None, 0, 0);
+                            heap.free_pair(slot);
+                        }
                         static ONCE: std::sync::Once = std::sync::Once::new();
                         ONCE.call_once(|| tracing::warn!("no descriptor slots for a title memory copy's views: it reads as missing"));
                         continue;
-                    };
-                    heap.raw_pair_at(slot, Some(&c.buffer), c.range().1.next_multiple_of(4));
-                    // In place, the GPU would write title memory itself,
-                    // where a list's writes cannot be withheld: they are
-                    // dropped, and the list's withheld ([`Missed`]).
-                    if !writes_in_place() && c.is_in_place() {
-                        heap.null_raw_uav_at(slot + 1);
                     }
-                    self.pairs.insert(key, slot);
-                    slot
+                    self.pairs.insert(key, own.clone());
+                    own
                 }
             };
             named.push(c);
             slots.push(slot);
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
+        let shown = crate::inplace::shown();
+        for (id, buffer, size) in &shown.sections {
+            if self.sections.contains_key(id) {
+                continue;
+            }
+            let parts = pieces(*size);
+            let mut own = Vec::with_capacity(parts.len());
+            for &(first, bytes) in &parts {
+                let Some(slot) = heap.pair() else { break };
+                heap.raw_pair_at(slot, Some(buffer), first, bytes);
+                // As in-place copies: the GPU would write title memory itself.
+                if !writes_in_place() {
+                    heap.null_raw_uav_at(slot + 1);
+                }
+                own.push(slot);
+            }
+            if own.len() == parts.len() {
+                self.sections.insert(*id, own);
+            } else {
+                for &slot in &own {
+                    heap.raw_pair_at(slot, None, 0, 0);
+                    heap.free_pair(slot);
+                }
+            }
+        }
+        let seen: Vec<Seen> = shown
+            .views
+            .iter()
+            .filter_map(|&(start, len, k, offset)| {
+                let (id, _, size) = &shown.sections[k];
+                Some(Seen { start, len, offset, size: *size, pairs: self.sections.get(id)? })
+            })
+            .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
-        let (dwords, blocks, owner) = table(&ranges, &slots, self.null, &regions);
+        let (dwords, blocks, owner) = table(&ranges, &slots, self.null, &seen, &regions);
+        stats(|s| s.shown = owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
         // keeps to; no submission runs.
         unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
@@ -664,10 +857,11 @@ impl Missed {
                     None => regions.push(entry),
                     Some(&l1) => match l.owner.get(entry).copied().flatten() {
                         None => pages.push((l1 << 28 | page << 16) as u64),
-                        // A mark where a copy is: a write.
-                        Some(k) if !writes_in_place() && l.copies.get(k).is_some_and(|c| c.is_in_place()) => {
+                        // A mark where a copy or a section is: a write.
+                        Some(Holder::Copy(k)) if !writes_in_place() && l.copies.get(k).is_some_and(|c| c.is_in_place()) => {
                             dropped.push((l1 << 28 | page << 16) as u64)
                         }
+                        Some(Holder::Shown) if !writes_in_place() => dropped.push((l1 << 28 | page << 16) as u64),
                         Some(_) => {}
                     },
                 }
@@ -854,7 +1048,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         #[cfg(feature = "diagnostics")]
         miss_probe::merge(&by_program, marks, &l);
         let missed = classified.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(|| Missed::of(marks, &l));
-        let mut writes = Vec::new();
+        let (mut writes, mut in_place) = (Vec::new(), 0);
         for (w, mark) in marks.iter_mut().enumerate() {
             let mut bits = std::mem::take(mark);
             while bits != 0 {
@@ -865,10 +1059,13 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                     continue;
                 };
                 let at = (l1 << 28 | page << 16) as u64;
-                if let Some(Some(k)) = owner.get(entry)
-                    && !precise.iter().any(|&(a, n)| a < at + (1 << 16) && at < a + n)
-                {
-                    writes.push((*k, at));
+                match owner.get(entry) {
+                    Some(Some(Holder::Copy(k))) if !precise.iter().any(|&(a, n)| a < at + (1 << 16) && at < a + n) => {
+                        writes.push((*k, at));
+                    }
+                    // Written where it is, where writes there are let through.
+                    Some(Some(Holder::Shown)) if writes_in_place() => in_place += 1,
+                    _ => {}
                 }
             }
         }
@@ -903,6 +1100,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         }
         stats(|s| {
             s.written += written;
+            s.written_in_place += in_place;
             s.withheld += withheld;
             s.missed_pages += (missed.committed.len() + missed.uncommitted.len()) as u64;
             s.missed_uncommitted += missed.uncommitted.len() as u64;
@@ -961,7 +1159,7 @@ mod tests {
         let reserved = below(MEM_RESERVE, PAGE_NOACCESS);
         let committed = below(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         assert!(reserved != 0 && committed != 0);
-        let (_, blocks, owner) = table(&[], &[], 4, &[(reserved >> 28) as usize, (committed >> 28) as usize]);
+        let (_, blocks, owner) = table(&[], &[], 4, &[], &[(reserved >> 28) as usize, (committed >> 28) as usize]);
         let l = Layout { copies: Vec::new(), blocks, owner };
         let entry = |at: u64| {
             let block = l.blocks.iter().position(|&b| b == (at >> 28) as usize).expect("a block");
@@ -1009,7 +1207,7 @@ mod tests {
         // A table naming the copy at one page of block 1 (section views lie
         // above the 2^40 tables reach; the marks are what is tested).
         let mut owner = vec![None; 2 * BLOCK];
-        owner[BLOCK + 5] = Some(0);
+        owner[BLOCK + 5] = Some(Holder::Copy(0));
         let l = Layout { copies: vec![copy.clone()], blocks: vec![usize::MAX, 0x12], owner };
         let mut marks = vec![0u32; 2 * BLOCK / 32];
         assert!(!Missed::of(&marks, &l).real(), "read: no mark, no miss");
@@ -1051,7 +1249,7 @@ mod tests {
     #[test]
     fn missed_regions_get_blocks_of_their_own() {
         let copies = [(0x40_0000, 0x1_0000)];
-        let (dwords, blocks, owner) = table(&copies, &[102], 100, &[0x9d, 0]);
+        let (dwords, blocks, owner) = table(&copies, &[vec![102]], 100, &[], &[0x9d, 0]);
         assert_eq!(blocks, vec![usize::MAX, 0, 0x9d], "the copy's region first, the missed one after");
         assert_eq!(dwords[0x9d], 2, "the missed region's block");
         assert_eq!(look_up(&dwords, 0x9_d001_2345).0, 100, "the null pair");
@@ -1069,7 +1267,7 @@ mod tests {
             (0x41_8000, 0x3_0000),
             (0xd_1234_0000, 0x2_0000),
         ];
-        let (dwords, blocks, owner) = table(&copies, &[102, 104, 106], 100, &[]);
+        let (dwords, blocks, owner) = table(&copies, &[vec![102], vec![104], vec![106]], 100, &[], &[]);
         // Window, whole pages of the inner buffer, the high buffer.
         assert_eq!(look_up(&dwords, 0x40_0010), (102, 0x10));
         assert_eq!(look_up(&dwords, 0x42_0004), (104, 0x8004));
@@ -1083,9 +1281,68 @@ mod tests {
         // Entries map back to their copy and page.
         let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK
             + (a >> 16 & 0xFFF) as usize;
-        assert_eq!(owner[entry(0x42_0000)], Some(1));
-        assert_eq!(owner[entry(0xd_1234_0000)], Some(2));
+        assert_eq!(owner[entry(0x42_0000)], Some(Holder::Copy(1)));
+        assert_eq!(owner[entry(0xd_1234_0000)], Some(Holder::Copy(2)));
         assert_eq!(blocks.len(), 3, "null, low 256 MiB, the high buffer's");
+    }
+
+    /// A copy longer than a raw view holds is named in pieces: each page
+    /// through the pair of the piece it starts in, at that piece's offset,
+    /// so every byte of the copy is within a view (a 1 GiB in-place
+    /// section read 0 past 512 MiB through one view).
+    #[test]
+    fn a_copy_longer_than_a_view_is_named_in_pieces() {
+        let (start, len) = (0xa_3600_0000, 1 << 30);
+        assert_eq!(pieces(len), vec![(0, RAW_VIEW_LIMIT), (PIECE_STEP, RAW_VIEW_LIMIT), (2 * PIECE_STEP, RAW_VIEW_LIMIT)]);
+        assert_eq!(pieces(RAW_VIEW_LIMIT), vec![(0, RAW_VIEW_LIMIT)]);
+        assert_eq!(pieces(0x1_0000), vec![(0, 0x1_0000)]);
+        let (dwords, _, owner) = table(&[(start, len)], &[vec![10, 12, 14]], 4, &[], &[]);
+        assert_eq!(look_up(&dwords, start + 0x10), (10, 0x10));
+        assert_eq!(look_up(&dwords, start + PIECE_STEP - 4), (10, PIECE_STEP as u32 - 4));
+        assert_eq!(look_up(&dwords, start + PIECE_STEP), (12, 0));
+        assert_eq!(look_up(&dwords, start + RAW_VIEW_LIMIT + 0x20), (14, 0x20));
+        assert_eq!(look_up(&dwords, start + len - 4), (14, RAW_VIEW_LIMIT as u32 - 4));
+        // Every offset a page's entry gives is within its piece's view.
+        for at in (start..start + len).step_by(1 << 16) {
+            let (pair, off) = look_up(&dwords, at + 0xfffc);
+            let piece = [10, 12, 14].iter().position(|&p| p == pair).unwrap();
+            assert!(u64::from(off) < pieces(len)[piece].1, "{at:#x}");
+        }
+        assert!(owner.iter().flatten().all(|&h| h == Holder::Copy(0)));
+    }
+
+    /// Pages of section views no copy holds name their place in the
+    /// section (through the piece of its buffer holding it), so a first
+    /// read is the title's bytes; pages a copy holds stay the copy's; a
+    /// write mark on a section page is a write, dropped while writes there
+    /// are not let through.
+    #[test]
+    fn section_pages_no_copy_holds_name_their_place_in_the_section() {
+        let size = 1 << 30;
+        // Two 64 KiB views of one section at far-apart offsets, adjacent
+        // in title memory, and a third a copy holds.
+        let shown = [
+            Seen { start: 0x6_3ecc_0000, len: 0x1_0000, offset: 0x393f_0000, size, pairs: &[20, 22, 24] },
+            Seen { start: 0x6_3ecd_0000, len: 0x1_0000, offset: 0x0012_0000, size, pairs: &[20, 22, 24] },
+            Seen { start: 0x6_3ece_0000, len: 0x1_0000, offset: 0x0013_0000, size, pairs: &[20, 22, 24] },
+        ];
+        let (dwords, blocks, owner) = table(&[(0x6_3ece_0000, 0x1_0000)], &[vec![102]], 100, &shown, &[]);
+        // Offset 0x393f_0000 is past two steps: the third piece's view,
+        // from 2 * PIECE_STEP.
+        assert_eq!(look_up(&dwords, 0x6_3ecc_0010), (24, (0x393f_0010 - 2 * PIECE_STEP) as u32));
+        assert_eq!(look_up(&dwords, 0x6_3ecd_fffc), (20, 0x0012_fffc));
+        assert_eq!(look_up(&dwords, 0x6_3ece_0004), (102, 4), "a copy holds it");
+        let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK + (a >> 16 & 0xFFF) as usize;
+        assert_eq!(owner[entry(0x6_3ecc_0000)], Some(Holder::Shown));
+        assert_eq!(owner[entry(0x6_3ece_0000)], Some(Holder::Copy(0)));
+        assert_eq!(owner[entry(0x6_3ecf_0000)], None);
+        let e = entry(0x6_3ecd_0000);
+        let l = Layout { copies: Vec::new(), blocks, owner };
+        let mut marks = vec![0u32; (l.blocks.len() * BLOCK).div_ceil(32)];
+        marks[e / 32] |= 1 << (e % 32);
+        let m = Missed::of(&marks, &l);
+        assert!(m.committed.is_empty() && m.uncommitted.is_empty(), "no miss");
+        assert_eq!(m.dropped, vec![0x6_3ecd_0000], "a write, dropped");
     }
 
     /// Copies in more regions than a table has room for: the largest are
@@ -1093,11 +1350,11 @@ mod tests {
     #[test]
     fn a_full_table_names_the_largest_copies() {
         let copies: Vec<(u64, u64)> = (0..CAPACITY as u64 + 2).map(|k| (k << 28, 0x1_0000 + k)).collect();
-        let pairs: Vec<u32> = (0..copies.len() as u32).map(|k| 10 + 2 * k).collect();
-        let (dwords, blocks, _) = table(&copies, &pairs, 4, &[]);
+        let pairs: Vec<Vec<u32>> = (0..copies.len() as u32).map(|k| vec![10 + 2 * k]).collect();
+        let (dwords, blocks, _) = table(&copies, &pairs, 4, &[], &[]);
         assert_eq!(blocks.len(), CAPACITY + 1);
         assert_eq!(dwords.len(), LEVEL1 + (CAPACITY + 1) * BLOCK * 2);
-        assert_eq!(look_up(&dwords, (CAPACITY as u64 + 1) << 28).0, pairs[CAPACITY + 1]);
+        assert_eq!(look_up(&dwords, (CAPACITY as u64 + 1) << 28).0, pairs[CAPACITY + 1][0]);
         assert_eq!(look_up(&dwords, 0).0, 4, "the smallest copy is left out");
     }
 
@@ -1170,14 +1427,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    /// A copy's view pair, in view heap `key`'s table.
+    /// A copy's (first) view pair, in view heap `key`'s table.
     fn pair_of(key: usize, copy: &Arc<Shadow>) -> Option<u32> {
         shared()
             .iter()
             .find(|(k, _)| *k == key)?
             .1
             .pairs
-            .get(&(Arc::as_ptr(copy) as usize))
+            .get(&(Arc::as_ptr(copy) as usize))?
+            .first()
             .copied()
     }
 
@@ -1270,6 +1528,96 @@ void main(uint3 id : SV_DispatchThreadID) {
         for (&p, copy) in memory.iter().zip([a, b, c]) {
             crate::shadow::unregister(p, p as u64);
             drop(copy);
+        }
+    }
+
+    /// Title memory the runtime maps from a section, page by page at
+    /// offsets far apart (as physical pages), reads the title's bytes
+    /// through the page table on a shader's first access, with no copy of
+    /// it made: the table names each page at its place in the section
+    /// (problem `memory-misses`: such first reads were zeros).
+    #[test]
+    fn a_first_read_of_section_memory_is_the_titles() {
+        use crate::caps::ExistingHeaps;
+        use crate::watch::PAGE;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileEx, PAGE_READWRITE, UnmapViewOfFile};
+        let (Some(host), Some(views)) = (crate::host::host(), heap()) else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        if host.caps.existing_heaps == ExistingHeaps::None {
+            eprintln!("skipped: the device opens no existing memory");
+            return;
+        }
+        let size = 4 * PAGE;
+        // SAFETY: a pagefile section of ours.
+        let section = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null()) };
+        assert!(!section.is_null());
+        // Two adjacent title pages showing section pages 3 and 1, below 2^40.
+        let base = (0..256u64)
+            .map(|k| 0x41_0000_0000 + (k << 28))
+            .find(|&hint| {
+                // SAFETY: maps our section where nothing is mapped, or fails.
+                let a = unsafe { MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 3 * PAGE as u32, PAGE, hint as *const _) }.Value;
+                if a.is_null() {
+                    return false;
+                }
+                // SAFETY: as above, the next page.
+                let b = unsafe { MapViewOfFileEx(section, FILE_MAP_WRITE, 0, PAGE as u32, PAGE, (hint + PAGE as u64) as *const _) }.Value;
+                if b.is_null() {
+                    // SAFETY: the view just mapped.
+                    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: a }) };
+                    return false;
+                }
+                true
+            })
+            .expect("room below 2^40") as usize;
+        // A name the process never gives another section.
+        let id = 0x7e57_5ec7;
+        crate::inplace::title_memory_section(base, PAGE, id, section as isize, size as u64, 3 * PAGE as u64);
+        crate::inplace::title_memory_section(base + PAGE, PAGE, id, section as isize, size as u64, PAGE as u64);
+        // SAFETY: our handle; the registry holds its own.
+        unsafe { CloseHandle(section) };
+        for (k, page) in [base + 32, base + PAGE + 48].into_iter().enumerate() {
+            for d in 0..4 {
+                // SAFETY: our views.
+                unsafe { (page as *mut u32).add(d).write_volatile(0x500 + 0x10 * k as u32 + d as u32) };
+            }
+        }
+        assert!(crate::shadow::for_tables().iter().all(|c| {
+            let (s, n) = c.range();
+            s + n <= base as u64 || s >= (base + 2 * PAGE) as u64
+        }), "no copy holds the views");
+        let (root, pso) = pipeline();
+        let (out, at) = host.shared_buffer(256).unwrap();
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+        let maps: Vec<Map> = lists.iter().map(|l| bind(l, OURS).expect("a page table")).collect();
+        for (k, (list, address)) in lists.iter().zip([base + 32, base + PAGE + 48]).enumerate() {
+            let constants = [address as u32, (address >> 32) as u32, 16 * k as u32];
+            // SAFETY: an open list, live objects of ours.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetComputeRootDescriptorTable(0, views.gpu(0));
+                list.list.SetComputeRootShaderResourceView(1, maps[k].table);
+                list.list.SetComputeRootUnorderedAccessView(2, out_gpu);
+                list.list.SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
+                list.list.SetPipelineState(&pso);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+        }
+        host.execute(&[&lists[0], &lists[1]]);
+        // SAFETY: the mapped output, the GPU done with it.
+        let got = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), 8).to_vec() };
+        assert_eq!(got, [0x500, 0x501, 0x502, 0x503, 0x510, 0x511, 0x512, 0x513]);
+        crate::inplace::forget(base as u64, 2 * PAGE as u64);
+        for page in [base, base + PAGE] {
+            // SAFETY: our views; the table no longer names them.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: page as *mut _ }) };
         }
     }
 }

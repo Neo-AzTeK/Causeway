@@ -1495,6 +1495,32 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     }
 }
 
+/// Diagnostics: what holds title address `at` here: the innermost title
+/// buffer (start, bytes, whether it has a copy yet), the in-place copy
+/// over it, loose copies over it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holder(at: u64) -> String {
+    let mut out = Vec::new();
+    if let Ok(map) = BUFFERS.try_lock() {
+        let inner = map.range(..=(at, usize::MAX)).rev().take(64).find(|(_, e)| e.end > at);
+        if let Some((k, e)) = inner {
+            out.push(format!("buffer {:#x}+{:#x} copy {}", k.0, e.end - k.0, e.shadow.is_some()));
+        }
+    }
+    if let Ok(map) = OPEN.try_lock()
+        && let Some((_, s)) = map.range(..=at).next_back().filter(|(_, s)| at < s.start + s.len)
+    {
+        out.push(format!("in place {:#x}+{:#x} let go {}", s.start, s.len, s.is_let_go()));
+    }
+    if let Ok(map) = LOOSE.try_lock() {
+        let n = map.values().filter(|s| s.start <= at && at < s.start + s.len).count();
+        if n > 0 {
+            out.push(format!("{n} loose"));
+        }
+    }
+    if out.is_empty() { "nothing".into() } else { out.join(", ") }
+}
+
 /// Section views the GPU uses in place, by start: one copy serves every
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
