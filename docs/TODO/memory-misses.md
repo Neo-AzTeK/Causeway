@@ -23,18 +23,15 @@ their writes go back.
       title's own linear view of its physical pages: its input is wrong,
       not the addressing.
 - [ ] The bad input: the largest BVH builds have headers whose scene
-      bounds are all zero (small builds have real ones). Their bounds pass
-      folds a wave reduction into its own record, which stays zero because
-      the vertices it reads are zero. Their geometry records point at
-      unpacked vertices in a title buffer: for small builds those exist only
-      in that buffer's host copy (title memory and the in-place section copy
-      read zero: nothing is copied back); for large builds they are zero
-      everywhere: never written. Waiting for every pipeline (no dispatch
-      dropped while made) changes nothing. Next: name the program that
-      writes the unpacked vertices for small builds (a probe listing
-      dispatches whose writable views cover an address range), then see
-      whether it runs for the large ones (it may be one of the untranslated
-      indirect compute passes, or run later than the build).
+      bounds are all zero. Their leaf pass reads the mesh's unpacked
+      vertices (a 12-byte-stride title buffer that several mesh programs
+      write through a table view) and folds the bounds itself; for the
+      large meshes at world entry no program wrote those vertices before
+      it read them. The programs with that buffer's output layout that
+      write them are untranslated ("a lane mask read as data") and their
+      dispatches are dropped, first bound in the very frame of the bad
+      builds. Next: translate them (`untranslated-shaders.md`), then rerun
+      the crashing configuration (`VICTORY_PROBE_INPLACE_WRITES=1`).
 - [ ] A pass dropped while its pipeline is made (cold cache, world entry)
       leaves its consumers running on what it did not write: the BVH bounds
       pass was dropped and the refit still ran on zero bounds. With in-place
@@ -52,7 +49,8 @@ their writes go back.
       descriptor views get the zeros).
 - [ ] Ruled out: freed physical pages reused by our allocator (never); the
       title's page-mapping copies (flags 0, no skip ranges, none at the
-      overwritten address; `VICTORY_PROBE_PAGE_MAPPINGS=1`); a dropped
-      (untranslated) pass, since none of the untranslated compute programs has
-      the BVH builder's layout; indirect dispatch counts, since the BVH
-      passes are direct.
+      overwritten address; `VICTORY_PROBE_PAGE_MAPPINGS=1`); indirect
+      dispatch counts, since the BVH passes are direct. (A dropped pass was
+      ruled out too early: only the BVH builder's layout was compared, not
+      its producers'.)
+      `VICTORY_PROBE_WRITERS` names the programs that change a range.
