@@ -70,6 +70,101 @@ pub(crate) struct Map {
     /// Ranges that go back byte for byte instead (root UAVs, see
     /// [`Map::precise`]).
     precise: Arc<Mutex<Vec<(u64, u64)>>>,
+    /// Programs the list ran with this table (diagnostics, [`miss_probe`]).
+    #[cfg(feature = "diagnostics")]
+    programs: Arc<Mutex<BTreeSet<String>>>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Map {
+    /// The list ran `program` with this table ([`miss_probe`]).
+    pub(crate) fn note_program(&self, program: &str) {
+        if miss_probe::on() {
+            self.programs.lock().unwrap_or_else(|e| e.into_inner()).insert(program.to_owned());
+        }
+    }
+}
+
+/// Probe (diagnostics, `VICTORY_PROBE_MISSES=1`): which programs' lists miss
+/// pages, split into pages the title committed and pages it did not, to
+/// find where wrong addresses come from (problem `memory-misses`). Per
+/// program: lists that ran it, those that missed pages, those that missed
+/// pages the title never committed or a 256 MiB region; lists that ran it
+/// alone keep the first few uncommitted addresses.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod miss_probe {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"))
+    }
+
+    #[derive(Default)]
+    struct Tally {
+        lists: u64,
+        missed: u64,
+        uncommitted: u64,
+        regions: u64,
+        pages_committed: u64,
+        pages_uncommitted: u64,
+        alone: Vec<u64>,
+    }
+
+    static TALLY: Mutex<BTreeMap<String, Tally>> = Mutex::new(BTreeMap::new());
+
+    /// A list that ran `programs` missed `pages` (title addresses) and
+    /// `regions` 256 MiB regions.
+    pub(crate) fn note(programs: &BTreeSet<String>, pages: &[u64], regions: usize) {
+        let (mut committed, mut not, mut first) = (0, 0, Vec::new());
+        for &at in pages {
+            if super::committed(at) {
+                committed += 1;
+            } else {
+                not += 1;
+                if first.len() < 4 {
+                    first.push(at);
+                }
+            }
+        }
+        let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        for p in programs {
+            let e = t.entry(p.clone()).or_default();
+            e.lists += 1;
+            e.missed += u64::from(committed + not + regions > 0);
+            e.uncommitted += u64::from(not + regions > 0);
+            e.regions += regions as u64;
+            e.pages_committed += committed as u64;
+            e.pages_uncommitted += not as u64;
+            if programs.len() == 1 && e.alone.len() < 8 {
+                e.alone.extend(first.iter().take(8 - e.alone.len()));
+            }
+        }
+    }
+
+    /// Logs the tally since the start, programs whose lists missed first.
+    pub(crate) fn log() {
+        if !on() {
+            return;
+        }
+        let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<_> = t.iter().collect();
+        rows.sort_by(|a, b| b.1.uncommitted.cmp(&a.1.uncommitted).then(b.1.missed.cmp(&a.1.missed)));
+        for (p, e) in rows.iter().take(24) {
+            let alone: Vec<String> = e.alone.iter().map(|a| format!("{a:#x}")).collect();
+            tracing::info!(
+                "misses (probe): {p}: {} lists, {} missed, {} uncommitted or region; pages {} committed, {} not, {} regions; alone: {}",
+                e.lists,
+                e.missed,
+                e.uncommitted,
+                e.pages_committed,
+                e.pages_uncommitted,
+                e.regions,
+                alone.join(" ")
+            );
+        }
+    }
 }
 
 impl Map {
@@ -499,6 +594,10 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     list.defer_memory(key);
     let precise: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
     let byte_for_byte = precise.clone();
+    #[cfg(feature = "diagnostics")]
+    let programs: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    #[cfg(feature = "diagnostics")]
+    let ran = programs.clone();
     let data = bitmap.data;
     list.defer_missed(move || {
         let l = layout(key);
@@ -549,6 +648,10 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         // the title's own data (garbage pointers in title threads, run c1).
         // shortcut: root UAV writes of such a list still go back (their
         // bytes, `Shadow::gpu_writes`).
+        #[cfg(feature = "diagnostics")]
+        if miss_probe::on() {
+            miss_probe::note(&ran.lock().unwrap_or_else(|e| e.into_inner()), &missed_pages, missed_regions.len());
+        }
         if covering() {
             note_missed(missed_pages, missed_regions);
         }
@@ -577,6 +680,8 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         table,
         dirty,
         precise,
+        #[cfg(feature = "diagnostics")]
+        programs,
     })
 }
 

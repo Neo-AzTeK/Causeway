@@ -917,6 +917,10 @@ impl State {
                     return false;
                 };
                 crate::memory::note_use(&p.name);
+                #[cfg(feature = "diagnostics")]
+                if let Some((_, map)) = &self.memory {
+                    map.note_program(&p.name);
+                }
                 // What shaders write through a root UAV goes back by its
                 // bytes, as through root views ([`root_view`]).
                 for (address, shadow) in &roots {
