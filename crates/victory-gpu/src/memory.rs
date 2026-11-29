@@ -195,11 +195,87 @@ pub(crate) mod miss_probe {
                             crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, Some(copy.range()));
                         }
                     }
-                    Some(super::Holder::Shown) => crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, None),
+                    Some(super::Holder::Shown) => {
+                        let at = l1 << 28 | page << 16;
+                        if !bytes_written(at as u64, entry, l, what) {
+                            crate::trail::wrote(at, 1 << 16, what, None);
+                        }
+                    }
                     None => {}
                 }
             }
         }
+    }
+
+    /// Section pages written in place last, that the title also shows at
+    /// another address (a CPU object there sees what the GPU writes), by
+    /// title address: their bytes are kept before each submission
+    /// ([`snapshot`]), so a write names the bytes it changed, not the page.
+    static WATCHED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+    /// Bytes of [`WATCHED`] pages before the submission (or the last list
+    /// that changed them), by title address.
+    static BEFORE: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+    /// Pages kept at most (64 MiB).
+    const WATCHED_PAGES: usize = 1024;
+
+    /// Before a submission's lists run with table `l`: the bytes of every
+    /// [`WATCHED`] page it names in a section, read through our own view.
+    pub(super) fn snapshot(l: &super::Layout) {
+        if !on() || !super::writes_in_place() {
+            return;
+        }
+        let watched: Vec<u64> = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+        before.clear();
+        for at in watched {
+            let Some(entry) = entry_of(l, at) else { continue };
+            let Some(&(section, offset)) = l.places.get(&entry) else { continue };
+            if let Some(bytes) = crate::inplace::section_page(section, offset) {
+                before.insert(at, bytes);
+            }
+        }
+    }
+
+    /// The table entry of title page `at` in `l`.
+    fn entry_of(l: &super::Layout, at: u64) -> Option<usize> {
+        let block = l.blocks.iter().skip(1).position(|&b| b as u64 == at >> 28)? + 1;
+        Some(block * super::BLOCK + (at >> 16 & 0xFFF) as usize)
+    }
+
+    /// A list wrote section page `at` (entry `entry` of `l`) in place: the
+    /// byte runs it changed since [`snapshot`] go into the trail as `what`
+    /// (true), and the page is watched from now on if the title shows it
+    /// elsewhere. False where its bytes were not kept.
+    fn bytes_written(at: u64, entry: usize, l: &super::Layout, what: &'static str) -> bool {
+        let Some(&(section, offset)) = l.places.get(&entry) else { return false };
+        let elsewhere = crate::watch::try_shown_elsewhere(at as usize).is_some_and(|o| !o.is_empty());
+        if elsewhere {
+            let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            if w.len() < WATCHED_PAGES {
+                w.insert(at);
+            }
+        }
+        let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(old) = before.get_mut(&at) else { return false };
+        let Some(now) = crate::inplace::section_page(section, offset) else { return false };
+        let mut runs = 0;
+        let mut k = 0;
+        while k < now.len() && runs < 32 {
+            if now[k] == old[k] {
+                k += 1;
+                continue;
+            }
+            let from = k;
+            while k < now.len() && now[k] != old[k] {
+                k += 1;
+            }
+            crate::trail::wrote(at as usize + from, k - from, what, None);
+            runs += 1;
+        }
+        *old = now;
+        true
     }
 
     /// Dispatches of `program` in one list missed `pages` (title
@@ -364,6 +440,9 @@ struct Layout {
     copies: Vec<Arc<Shadow>>,
     blocks: Vec<usize>,
     owner: Vec<Option<Holder>>,
+    /// Entries naming a section page: entry → (section, offset in it).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    places: HashMap<usize, (usize, u64)>,
 }
 
 /// A view heap's page table, shared by every list using title memory with
@@ -438,6 +517,10 @@ struct Stats {
     uncommitted: u64,
     /// Missed committed pages no copy could be made of.
     refused: u64,
+    /// Title buffers given a copy before any view of them (with
+    /// [`shows_sections`]), and their bytes.
+    eager: u64,
+    eager_bytes: u64,
     blocked: u64,
 }
 
@@ -476,7 +559,7 @@ pub(crate) fn log_frame() {
         "title memory this frame: {} draws/dispatches ({}), {} page tables ({} pages shown from sections), {} pages \
          copied back, {} written in place, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
          ({} not committed) and {} 256 MiB regions with no copy, {} pages written in place dropped (first missed: {}); {} missed pages given a copy, {} not committed, {} refused, \
-         {} regions given a block",
+         {} regions given a block; {} buffers ({:.1} MB) copied before a view",
         s.uses.values().sum::<u64>(),
         uses.join(", "),
         s.tables,
@@ -493,7 +576,9 @@ pub(crate) fn log_frame() {
         s.covered,
         s.uncommitted,
         s.refused,
-        s.blocked
+        s.blocked,
+        s.eager,
+        s.eager_bytes as f64 / 1e6
     );
 }
 
@@ -534,6 +619,8 @@ struct Seen<'a> {
     offset: u64,
     size: u64,
     pairs: &'a [u32],
+    /// The section's identity (the runtime's).
+    section: usize,
 }
 
 /// The page table for host copies of title memory `copies` (start,
@@ -544,6 +631,7 @@ struct Seen<'a> {
 /// [`CAPACITY`] blocks besides the null one. `regions`: level-1 indices
 /// given a block though nothing may be in them (after the others' blocks),
 /// so that a miss there names its page.
+#[cfg(test)]
 fn table(
     copies: &[(u64, u64)],
     pairs: &[Vec<u32>],
@@ -551,6 +639,21 @@ fn table(
     shown: &[Seen],
     regions: &[usize],
 ) -> (Vec<u32>, Vec<usize>, Vec<Option<Holder>>) {
+    let (dwords, blocks, owner, _) = table_and_places(copies, pairs, null, shown, regions);
+    (dwords, blocks, owner)
+}
+
+/// [`table`], and where each entry naming a section page is: entry →
+/// (section, offset of the page in it).
+#[allow(clippy::type_complexity)]
+fn table_and_places(
+    copies: &[(u64, u64)],
+    pairs: &[Vec<u32>],
+    null: u32,
+    shown: &[Seen],
+    regions: &[usize],
+) -> (Vec<u32>, Vec<usize>, Vec<Option<Holder>>, HashMap<usize, (usize, u64)>) {
+    let mut places = HashMap::new();
     let mut order: Vec<usize> = (0..copies.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(copies[k].1));
     let mut level1 = vec![0u32; LEVEL1];
@@ -613,6 +716,7 @@ fn table(
             let p = piece_of(0, v.size, at >> 16);
             if let Some(&pair) = v.pairs.get(p) {
                 seen[entry] = Some([pair, ((page << 16) as u32).wrapping_sub((at - parts[p].0) as u32)]);
+                places.insert(entry, (v.section, at));
             }
         }
     }
@@ -651,7 +755,7 @@ fn table(
             (None, None) => None,
         })
         .collect();
-    (dwords, blocks, owner)
+    (dwords, blocks, owner, places)
 }
 
 impl Shared {
@@ -761,11 +865,11 @@ impl Shared {
             .iter()
             .filter_map(|&(start, len, k, offset)| {
                 let (id, _, size) = &shown.sections[k];
-                Some(Seen { start, len, offset, size: *size, pairs: self.sections.get(id)? })
+                Some(Seen { start, len, offset, size: *size, pairs: self.sections.get(id)?, section: *id })
             })
             .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
-        let (dwords, blocks, owner) = table(&ranges, &slots, self.null, &seen, &regions);
+        let (dwords, blocks, owner, places) = table_and_places(&ranges, &slots, self.null, &seen, &regions);
         SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
         // keeps to; no submission runs.
@@ -775,6 +879,7 @@ impl Shared {
             copies: named,
             blocks,
             owner,
+            places,
         });
         self.generation = now;
         stats(|s| s.tables += 1);
@@ -995,6 +1100,13 @@ fn cover_missed() {
 /// brought up to date (`add` takes a copy's range, once per submission
 /// until a step writes title memory).
 pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+    if shows_sections() {
+        let (buffers, bytes) = crate::shadow::copy_every_buffer();
+        stats(|s| {
+            s.eager += buffers;
+            s.eager_bytes += bytes;
+        });
+    }
     cover_missed();
     let layout = with_heap(key, |heap| {
         let mut shared = shared();
@@ -1007,6 +1119,10 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
         Some(s.layout.clone())
     })
     .flatten();
+    #[cfg(feature = "diagnostics")]
+    if let Some(l) = &layout {
+        miss_probe::snapshot(l);
+    }
     for c in layout.iter().flat_map(|l| &l.copies) {
         let (start, len) = c.range();
         add(c, start as usize, len as usize);
@@ -1072,7 +1188,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     });
     list.defer_after(move || {
         let l = layout(key);
-        let Layout { copies, blocks, owner } = &*l;
+        let Layout { copies, blocks, owner, .. } = &*l;
         let precise = byte_for_byte.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the bitmap is mapped and the list's run is over.
         let marks = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
@@ -1205,7 +1321,7 @@ pub(crate) mod tests {
         assert!(reserved != 0 && committed != 0 && ours != 0);
         let (_, blocks, owner) =
             table(&[], &[], 4, &[], &[(reserved >> 28) as usize, (committed >> 28) as usize, (ours >> 28) as usize]);
-        let l = Layout { copies: Vec::new(), blocks, owner };
+        let l = Layout { copies: Vec::new(), blocks, owner, places: HashMap::new() };
         let entry = |at: u64| {
             let block = l.blocks.iter().position(|&b| b == (at >> 28) as usize).expect("a block");
             block * BLOCK + (at >> 16 & 0xFFF) as usize
@@ -1258,7 +1374,7 @@ pub(crate) mod tests {
         // view's address: the marks are what is tested.
         let mut owner = vec![None; 2 * BLOCK];
         owner[BLOCK + 5] = Some(Holder::Copy(0));
-        let l = Layout { copies: vec![copy.clone()], blocks: vec![usize::MAX, 0x12], owner };
+        let l = Layout { copies: vec![copy.clone()], blocks: vec![usize::MAX, 0x12], owner, places: HashMap::new() };
         let mut marks = vec![0u32; 2 * BLOCK / 32];
         assert!(!Missed::of(&marks, &l).real(), "read: no mark, no miss");
         let entry = BLOCK + 5;
@@ -1382,9 +1498,9 @@ pub(crate) mod tests {
         // Two 64 KiB views of one section at far-apart offsets, adjacent
         // in title memory, and a third a copy holds.
         let shown = [
-            Seen { start: 0x6_3ecc_0000, len: 0x1_0000, offset: 0x393f_0000, size, pairs: &[20, 22, 24] },
-            Seen { start: 0x6_3ecd_0000, len: 0x1_0000, offset: 0x0012_0000, size, pairs: &[20, 22, 24] },
-            Seen { start: 0x6_3ece_0000, len: 0x1_0000, offset: 0x0013_0000, size, pairs: &[20, 22, 24] },
+            Seen { start: 0x6_3ecc_0000, len: 0x1_0000, offset: 0x393f_0000, size, pairs: &[20, 22, 24], section: 9 },
+            Seen { start: 0x6_3ecd_0000, len: 0x1_0000, offset: 0x0012_0000, size, pairs: &[20, 22, 24], section: 9 },
+            Seen { start: 0x6_3ece_0000, len: 0x1_0000, offset: 0x0013_0000, size, pairs: &[20, 22, 24], section: 9 },
         ];
         let (dwords, blocks, owner) = table(&[(0x6_3ece_0000, 0x1_0000)], &[vec![102]], 100, &shown, &[]);
         // Offset 0x393f_0000 is past two steps: the third piece's view,
@@ -1397,7 +1513,7 @@ pub(crate) mod tests {
         assert_eq!(owner[entry(0x6_3ece_0000)], Some(Holder::Copy(0)));
         assert_eq!(owner[entry(0x6_3ecf_0000)], None);
         let e = entry(0x6_3ecd_0000);
-        let l = Layout { copies: Vec::new(), blocks, owner };
+        let l = Layout { copies: Vec::new(), blocks, owner, places: HashMap::new() };
         let mut marks = vec![0u32; (l.blocks.len() * BLOCK).div_ceil(32)];
         marks[e / 32] |= 1 << (e % 32);
         let m = Missed::of(&marks, &l);

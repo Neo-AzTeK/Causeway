@@ -1544,6 +1544,24 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
+/// Every title buffer with no copy yet gets one, before page tables are
+/// written (`crate::memory`): the console's GPU reaches every buffer at its
+/// address, whether a view of it was made or not, and a copy made only
+/// with its first view comes after shaders reached it by a pointer.
+/// Returns the buffers and bytes copied.
+pub(crate) fn copy_every_buffer() -> (u64, u64) {
+    let wanted: Vec<(u64, u64)> =
+        buffers().iter().filter(|(_, e)| e.shadow.is_none()).map(|(k, e)| (k.0, e.end - k.0)).collect();
+    let mut done = (0, 0);
+    for (start, len) in wanted {
+        if len > 0 && find(start, len).is_some() {
+            done.0 += 1;
+            done.1 += len;
+        }
+    }
+    done
+}
+
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     if buffers().remove(&(start, resource)).is_some_and(|e| e.shadow.is_some()) {

@@ -15,8 +15,13 @@ their writes go back.
       buffer over the whole section, as the console's page table does, but
       only with `VICTORY_PROBE_INPLACE_WRITES=1`: with writes there dropped,
       reads are real but stale and a copy program loops for seconds a frame.
-- [ ] With writes let through the title still crashes: a program writes a
-      page the title shows both as a CPU object and in its own GPU alias of
-      the section. Find why (an address computed from private memory read
-      before its copy existed, or a physical page reused while the alias
-      still showed it), then let writes through by default.
+- [ ] With writes let through the title still crashes reading -1. Copying
+      every title buffer before tables are written (on with that switch)
+      does not change it. The byte probe shows what lands on the title's
+      object: a reset record (indices -1, empty bounds) a program writes
+      through the title's own GPU alias of that physical page. Like
+      `inplace-float-overwrite`, but not its cause: that program runs no
+      thread-count dispatch, and it bounds its lanes by a count it loads
+      from memory. Next: where that count and its record addresses come
+      from, and whether a pass that should fill the records is missing
+      (untranslated programs).

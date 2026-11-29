@@ -378,6 +378,15 @@ pub(crate) struct Shown {
     pub(crate) views: Vec<(u64, u64, usize, u64)>,
 }
 
+/// Diagnostics: the 64 KiB page at `offset` of section `id`, read through
+/// our own view of it (no title guard on it); none where we have no view.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn section_page(id: usize, offset: u64) -> Option<Vec<u8>> {
+    let view = SECTIONS.try_lock().ok()?.sections.get(&id).filter(|s| s.view != 0 && offset + PAGE <= s.size)?.view;
+    // SAFETY: our view of the whole section, kept for the process's life.
+    Some(unsafe { std::slice::from_raw_parts((view as u64 + offset) as *const u8, PAGE as usize) }.to_vec())
+}
+
 /// For tests: where our own view of section `id` is (0 for none).
 #[cfg(test)]
 pub(crate) fn own_view_of(id: usize) -> usize {
