@@ -184,8 +184,29 @@ extern "system" fn signal(_: This, fence: This, value: u64) -> HRESULT {
 /// shortcut: a value signalled only later (by the CPU, or a submission still
 /// to come) does not hold this queue's later work back. Revise if a title
 /// waits for one, or if submissions overlap.
-extern "system" fn wait(_: This, fence: This, _value: u64) -> HRESULT {
-    if fence.is_null() { E_INVALIDARG } else { S_OK }
+extern "system" fn wait(_: This, fence: This, value: u64) -> HRESULT {
+    if fence.is_null() {
+        return E_INVALIDARG;
+    }
+    // Diagnostics: a wait for a value not reached yet is the shortcut above
+    // being taken; the first few are logged, then every 256th.
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        static UNMET: AtomicU64 = AtomicU64::new(0);
+        let now = crate::fence::value(fence);
+        let seen = SEEN.fetch_add(1, Relaxed) + 1;
+        if now < value {
+            let unmet = UNMET.fetch_add(1, Relaxed) + 1;
+            if unmet <= 40 || unmet.is_multiple_of(256) {
+                tracing::warn!(value, now, seen, unmet, fence = format_args!("{fence:p}"), "probe: a queue waits for a fence value not reached yet");
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = value;
+    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {

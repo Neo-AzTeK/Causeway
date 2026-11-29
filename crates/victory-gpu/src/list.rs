@@ -1153,10 +1153,34 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`. The title orders
+/// dependent compute passes with them (its BVH refit reads the nodes the
+/// dispatch before wrote) where it gives no barrier, and a host list runs
+/// dispatches without a barrier between them at once: one barrier on
+/// every shader write. Submissions are waited for, so nothing more.
+/// shortcut: every sync waits, whatever its flags (which name what to
+/// drain or flush; not decoded): never too little, at times more than the
+/// console waits.
+extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    // Diagnostics: the first few syncs' arguments, then every 4096th.
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let seen = SEEN.fetch_add(1, Relaxed) + 1;
+        if seen <= 30 || seen.is_multiple_of(4096) {
+            tracing::info!(flags = format_args!("{flags:#x}"), control = format_args!("{control:#x}"), address = format_args!("{address:#x}"), size, seen, "probe: a list's pipeline sync");
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (flags, control, address, size);
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        list.order_shader_writes("sync (the title's, as one on every shader write)");
+    }
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -1629,7 +1653,22 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// A GPU wait for a memory value `(address, comparison, reference, ...)`.
 /// Lists run one after another and to completion, so a value another queue
 /// or the CPU has to write first cannot be waited for; nothing to do.
-extern "system" fn wait_value(_: This, _address: u64, _comparison: u32, _reference: u64) {}
+extern "system" fn wait_value32(this: This, address: u64, comparison: u32, reference: u64) {
+    note_wait(this, address, comparison, reference, 4);
+}
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    note_wait(this, address, comparison, reference, 8);
+}
+/// Diagnostics: the wait is checked when the list is submitted
+/// (`HostList::note_memory_wait`).
+fn note_wait(this: This, address: u64, comparison: u32, reference: u64, bytes: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(list) = host_list(this) {
+        list.note_memory_wait(address, comparison, reference, bytes);
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = (this, address, comparison, reference, bytes);
+}
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
@@ -1641,13 +1680,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        #[cfg(feature = "diagnostics")]
-        list.note_barrier("barrier-groups (the title's, as one on every shader write)");
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.order_shader_writes("barrier-groups (the title's, as one on every shader write)");
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -1734,8 +1767,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (68, ignored_state as *const ()),             // 0x220 depth bounds
     (69, write32 as *const ()),                   // 0x228
     (70, write64 as *const ()),                   // 0x230
-    (71, wait_value as *const ()),                // 0x238, 32 bits
-    (72, wait_value as *const ()),                // 0x240, 64 bits
+    (71, wait_value32 as *const ()),              // 0x238, 32 bits
+    (72, wait_value64 as *const ()),              // 0x240, 64 bits
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
@@ -1919,6 +1952,32 @@ pub(crate) mod tests {
         let hr = create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list);
         assert_eq!(hr, S_OK);
         (list, allocator)
+    }
+
+    /// The title's pipeline syncs (top and bottom of the pipe) order shader
+    /// writes: each records a barrier, so a dispatch after one cannot run
+    /// beside the dispatch before it.
+    #[cfg(windows)]
+    #[test]
+    fn pipeline_syncs_order_shader_writes() {
+        if crate::host::host().is_none() {
+            println!("skipped: no host GPU");
+            return;
+        }
+        let (list, allocator) = open_list();
+        let host = host_list(list).unwrap();
+        assert_eq!(host.write_orders(), 0);
+        for slot in [129, 130] {
+            let method = list_table(false)[slot];
+            assert_eq!(method, sync as *const ());
+            // SAFETY: the method's own signature.
+            let sync: extern "system" fn(This, u32, u32, u64, u64) = unsafe { std::mem::transmute(method) };
+            sync(list, 0, 0, 0, 0);
+        }
+        assert_eq!(host.write_orders(), 2);
+        for o in [list, allocator] {
+            slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        }
     }
 
     /// Barriers on a texture whose host copy lacks unordered access and

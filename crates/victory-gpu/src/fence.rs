@@ -89,6 +89,11 @@ extern "system" fn completed(this: This) -> u64 {
     crate::copystat::add(crate::copystat::C::FenceReads, 1);
     fence(this).value.load(Ordering::Acquire)
 }
+/// The fence's value now.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn value(this: This) -> u64 {
+    fence(this).value.load(Ordering::Acquire)
+}
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::FenceWaits, 1);

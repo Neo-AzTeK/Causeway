@@ -1425,6 +1425,14 @@ struct Deferred {
     writer: Option<std::sync::Arc<str>>,
     #[cfg(feature = "diagnostics")]
     in_place_writers: std::collections::BTreeMap<(u64, u64), Vec<std::sync::Arc<str>>>,
+    /// Diagnostics: the list's waits for a memory value (address,
+    /// comparison, reference, bytes), not honoured: checked at submission
+    /// ([`Host::check_memory_waits`]).
+    #[cfg(feature = "diagnostics")]
+    memory_waits: Vec<(u64, u32, u64, usize)>,
+    /// Tests: barriers [`HostList::order_shader_writes`] recorded.
+    #[cfg(test)]
+    write_orders: u32,
 }
 
 impl Host {
@@ -1751,6 +1759,8 @@ impl Host {
         crate::resource::make_resident(&self.device);
         #[cfg(feature = "diagnostics")]
         drop(residing);
+        #[cfg(feature = "diagnostics")]
+        Self::check_memory_waits(runs);
         let prepared = std::time::Instant::now();
         // One ExecuteCommandLists per run (with its prelude): the scheduler
         // can preempt between calls, which one 8-list call gave it no chance
@@ -1998,6 +2008,46 @@ impl Host {
         self.wait_landed();
         // Lists reset since may have held the last copy pinning a pool.
         crate::inplace::retry_releases();
+    }
+
+    /// Diagnostics: the lists' waits for a memory value, which nothing
+    /// honours, read just before they run: a wait not met yet means the GPU
+    /// runs work the console would hold until the CPU or other work writes
+    /// that value. The first few are logged, then every 256th, with counts.
+    #[cfg(feature = "diagnostics")]
+    fn check_memory_waits(runs: &[&HostList]) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        static DIFFERENT: AtomicU64 = AtomicU64::new(0);
+        for list in runs {
+            let waits = list.deferred().memory_waits.clone();
+            for (address, comparison, reference, bytes) in waits {
+                // SAFETY: the title names its own GPU memory, which is CPU
+                // memory here; read as the GPU would.
+                let now = unsafe {
+                    if bytes == 4 {
+                        u64::from((address as *const u32).read_volatile())
+                    } else {
+                        (address as *const u64).read_volatile()
+                    }
+                };
+                let reference = if bytes == 4 { reference & 0xffff_ffff } else { reference };
+                let seen = SEEN.fetch_add(1, Relaxed) + 1;
+                let different = if now != reference { DIFFERENT.fetch_add(1, Relaxed) + 1 } else { DIFFERENT.load(Relaxed) };
+                if seen <= 40 || (now != reference && different <= 40) || seen.is_multiple_of(256) {
+                    tracing::warn!(
+                        address = format_args!("{address:#x}"),
+                        comparison,
+                        reference = format_args!("{reference:#x}"),
+                        now = format_args!("{now:#x}"),
+                        bytes,
+                        seen,
+                        different,
+                        "probe: a list's wait for a memory value, read as it is submitted"
+                    );
+                }
+            }
+        }
     }
 
     /// `settle` without running held-back lists: inside a submission.
@@ -2745,6 +2795,34 @@ impl HostList {
         );
     }
 
+    /// An unordered access barrier on every resource, for the title's
+    /// barrier or sync `what`: shader writes recorded before it finish
+    /// before later work reads or writes. Within one host list, dispatches
+    /// and draws may otherwise overlap.
+    pub(crate) fn order_shader_writes(&self, what: &'static str) {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        #[cfg(feature = "diagnostics")]
+        self.note_barrier(what);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = what;
+        #[cfg(test)]
+        {
+            self.deferred().write_orders += 1;
+        }
+        // SAFETY: an open list; no resource named.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// Tests: barriers [`HostList::order_shader_writes`] recorded since the
+    /// reset.
+    #[cfg(test)]
+    pub(crate) fn write_orders(&self) -> u32 {
+        self.deferred().write_orders
+    }
+
     /// A marker right before a title barrier, only with `VICTORY_GPU_TIMING`:
     /// a barrier waits for the work before it, and without its own stamp
     /// that wait is charged to the command before it.
@@ -2850,6 +2928,12 @@ impl HostList {
         if crate::trail::probe_empty_bounds() {
             self.deferred().writer = Some(who().into());
         }
+    }
+
+    /// Diagnostics: the list waits for a memory value here (not honoured).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_memory_wait(&self, address: u64, comparison: u32, reference: u64, bytes: usize) {
+        self.deferred().memory_waits.push((address, comparison, reference, bytes));
     }
 
     /// Diagnostics: who declared in-place range `range` written.
