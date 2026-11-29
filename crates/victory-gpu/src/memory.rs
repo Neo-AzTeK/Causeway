@@ -1126,8 +1126,18 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Held by tests whose submissions make page tables name copies, and
+    /// by tests that let an in-place copy go and unmap its view at once: a
+    /// table keeps the copies it names (and their views) until the next
+    /// submission rewrites it, so another test's table may still pin a view
+    /// that test expects to unmap.
+    pub(crate) fn tables() -> std::sync::MutexGuard<'static, ()> {
+        static TABLES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TABLES.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// The shader's lookup (`victory_shader` lowering) over a table's
     /// dwords: the view index and the byte offset in that view.
@@ -1191,6 +1201,7 @@ mod tests {
     /// null) and withholds the list's writes; a read of it is no miss.
     #[test]
     fn writes_in_place_are_dropped_and_withhold() {
+        let _tables = tables();
         use crate::caps::ExistingHeaps;
         use crate::inplace::FORM;
         use crate::inplace::tests::{unmap, view};
@@ -1445,6 +1456,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// dynamic slot.
     #[test]
     fn lists_share_a_table_and_copies_keep_their_views() {
+        let _tables = tables();
         use crate::watch::PAGE;
         let (Some(host), Some(views)) = (crate::host::host(), heap()) else {
             return; // no host GPU here
@@ -1538,6 +1550,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// (problem `memory-misses`: such first reads were zeros).
     #[test]
     fn a_first_read_of_section_memory_is_the_titles() {
+        let _tables = tables();
         use crate::caps::ExistingHeaps;
         use crate::watch::PAGE;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1614,6 +1627,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: the mapped output, the GPU done with it.
         let got = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), 8).to_vec() };
         assert_eq!(got, [0x500, 0x501, 0x502, 0x503, 0x510, 0x511, 0x512, 0x513]);
+        let own = crate::inplace::own_view_of(id) as u64;
+        assert!(own >= 1 << 40, "our view of the section ({own:#x}) is out of the title's reach");
         crate::inplace::forget(base as u64, 2 * PAGE as u64);
         for page in [base, base + PAGE] {
             // SAFETY: our views; the table no longer names them.

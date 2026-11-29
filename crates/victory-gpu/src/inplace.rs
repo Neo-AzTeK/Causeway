@@ -302,7 +302,7 @@ fn own_views() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64,
 /// ([`title_memory_section`], with in-place sections on); other memory is
 /// opened first and filled then.
 pub(crate) fn write_beside(at: usize, write: impl FnOnce(&mut [u8])) -> bool {
-    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
     // `VICTORY_FILL_BESIDE=0`: every fill opens the page first, as before.
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*WANTED.get_or_init(|| std::env::var("VICTORY_FILL_BESIDE").map_or(true, |v| v != "0")) {
@@ -320,7 +320,7 @@ pub(crate) fn write_beside(at: usize, write: impl FnOnce(&mut [u8])) -> bool {
     let len = PAGE as usize;
     // SAFETY: our own handle to a live section (kept for the process's
     // life); `offset` is a multiple of 64 KiB, the system's granularity.
-    let view = unsafe { MapViewOfFile(handle as _, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) }.Value;
+    let view = unsafe { map_beyond_title(handle as _, offset, len) };
     if view.is_null() {
         return false;
     }
@@ -367,6 +367,12 @@ pub(crate) struct Shown {
     /// Each title view of those sections: title start, bytes, index in
     /// `sections`, offset in the section.
     pub(crate) views: Vec<(u64, u64, usize, u64)>,
+}
+
+/// For tests: where our own view of section `id` is (0 for none).
+#[cfg(test)]
+pub(crate) fn own_view_of(id: usize) -> usize {
+    sections().sections.get(&id).map_or(0, |s| s.view)
 }
 
 /// What [`Shown`] names now; empty where the device opens no sections.
@@ -459,14 +465,46 @@ fn section_heap(device: &ID3D12Device3, s: &mut Section) -> Option<ID3D12Heap> {
     heap
 }
 
+/// Where our own views of title sections go: at or above 2^40, past every
+/// address the title's GPU reaches through page tables (`crate::memory`)
+/// and its 40-bit pointers. A view of ours placed among the title's
+/// addresses is memory the console does not have there: shaders reaching
+/// such an address (unmapped on the console: reads zero, writes dropped)
+/// got an in-place copy over it and wrote onto pages the title shows
+/// elsewhere as CPU objects (run shown-writes-1, problem `memory-misses`).
+const OWN_VIEWS_FROM: u64 = 1 << 40;
+
+/// Maps `len` bytes of section `handle` from `offset` read-write into a
+/// view of ours at or above [`OWN_VIEWS_FROM`]; null where it cannot.
+///
+/// # Safety
+/// `handle` is a live section handle; `offset` a multiple of 64 KiB.
+unsafe fn map_beyond_title(handle: windows_sys::Win32::Foundation::HANDLE, offset: u64, len: usize) -> *mut core::ffi::c_void {
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: OWN_VIEWS_FROM as *mut _,
+        HighestEndingAddress: std::ptr::null_mut(),
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: as the caller promises; the parameter points at
+    // `requirements`, which outlives the call.
+    unsafe { MapViewOfFile3(handle, GetCurrentProcess(), std::ptr::null(), offset, len, 0, PAGE_READWRITE, &mut parameter, 1) }.Value
+}
+
 /// Maps section `s` whole into a view of ours (kept, recorded in `s.view`)
 /// and opens the heap over it; a view not committed throughout is refused.
 fn section_view_heap(device: &ID3D12Device3, s: &mut Section) -> windows::core::Result<ID3D12Heap> {
     use windows::Win32::Foundation::E_INVALIDARG;
-    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
     let len = usize::try_from(s.size).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
     // SAFETY: maps our own handle to a live section, whole.
-    let view = unsafe { MapViewOfFile(s.handle.0 as _, FILE_MAP_WRITE, 0, 0, len) }.Value as usize;
+    let view = unsafe { map_beyond_title(s.handle.0 as _, 0, len) } as usize;
     if view == 0 {
         return Err(windows::core::Error::from_thread());
     }
@@ -1927,6 +1965,7 @@ pub(crate) mod tests {
     /// page table read it instead of missing (problem `memory-misses`).
     #[test]
     fn loose_memory_of_a_view_is_in_page_tables() {
+        let _tables = crate::memory::tests::tables();
         if crate::host::host().is_none() {
             eprintln!("skipped: no host GPU");
             return;
@@ -1948,6 +1987,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_buffer_in_a_view_is_used_in_place() {
+        let _tables = crate::memory::tests::tables();
         for form in [ExistingHeaps::Part, ExistingHeaps::Whole] {
             in_place_with(form);
         }
@@ -1998,6 +2038,7 @@ pub(crate) mod tests {
     /// a host copy, as before.
     #[test]
     fn without_the_form_a_buffer_is_copied() {
+        let _tables = crate::memory::tests::tables();
         if crate::host::host().is_none() {
             eprintln!("skipped: no host GPU");
             return;
