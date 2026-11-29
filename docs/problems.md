@@ -189,8 +189,13 @@ Each item names its problem in the ranked table below.
 - [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
       likely when a snapshot stalls the submitting thread for seconds
       (9 recordings, no other run); being fixed on its own branch
-- [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28,
-      none run on the title yet. Runs to make, each against a default run
+- [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28.
+      First runs, 2026-11-29 (smoke-mem0..3): default clean for 300 s;
+      every run with switches crashed at `+0x23cf683` (write to 0, the
+      recording-run crash above) 100-130 s in, near world entry, before
+      any world line: all seven on; async, write watch, spread uploads and
+      copy queue; write watch, spread uploads and copy queue. Next: one
+      switch at a time among those three. Runs to make, each against a default run
       of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
       pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
