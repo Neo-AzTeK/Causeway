@@ -11,11 +11,12 @@ status: open
 
 - [ ] Mesh programs whose outputs pass the host's size limit: choose mesh-as-
       compute per program; lowering the declared maxima does not help.
-- [ ] Lane mask read as data: first. Two mesh-vertex programs refused for it
-      leave the large meshes' unpacked vertices unwritten, so BVH builds get
-      zero bounds and the refit writes title memory (`memory-misses.md`).
-      Their pattern: a register holds `exec`, then a constant read as data,
-      then a lane mask again (`s_cselect` / `s_or` with `vcc`).
+- [ ] Lane mask read as data: a select on the SCC a waterfall loop leaves is
+      done (the large meshes' vertex programs translate). Other programs may
+      refuse it for other patterns.
+- [ ] A descriptor read as data: one refused program has a mesh-vertex-like
+      output and may be the producer mid-size BVH builds miss
+      (`memory-misses.md`).
 - [ ] Refusal with a lead: `v_permlanex16_b32`.
 - [ ] Without a lead yet: structured buffer of unknown stride, a descriptor
       read as data.

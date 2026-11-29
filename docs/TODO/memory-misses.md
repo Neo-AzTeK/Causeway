@@ -22,16 +22,16 @@ their writes go back.
       buffer, which wraps to base + 4 GiB (as on the console) into the
       title's own linear view of its physical pages: its input is wrong,
       not the addressing.
-- [ ] The bad input: the largest BVH builds have headers whose scene
-      bounds are all zero. Their leaf pass reads the mesh's unpacked
-      vertices (a 12-byte-stride title buffer that several mesh programs
-      write through a table view) and folds the bounds itself; for the
-      large meshes at world entry no program wrote those vertices before
-      it read them. The programs with that buffer's output layout that
-      write them are untranslated ("a lane mask read as data") and their
-      dispatches are dropped, first bound in the very frame of the bad
-      builds. Next: translate them (`untranslated-shaders.md`), then rerun
-      the crashing configuration (`VICTORY_PROBE_INPLACE_WRITES=1`).
+- [ ] The bad input: BVH builds whose leaf pass reads unpacked vertices
+      nobody wrote (zero bounds). For the large meshes the writers did not
+      translate (a select on a waterfall loop's SCC): fixed, those builds
+      now get their vertices. Mid-size builds at world entry still read
+      zeros; next: name their producer with `VICTORY_PROBE_WRITERS` on
+      their vertex range (one of the untranslated compute programs with a
+      12-byte-stride output is the lead), then rerun the crashing
+      configuration (`VICTORY_PROBE_INPLACE_WRITES=1`), which still has the
+      refit writing title memory. Count zero vertices in title memory and
+      every copy: these vertices live in a host copy only.
 - [ ] A pass dropped while its pipeline is made (cold cache, world entry)
       leaves its consumers running on what it did not write: the BVH bounds
       pass was dropped and the refit still ran on zero bounds. With in-place
