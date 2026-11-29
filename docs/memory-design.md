@@ -219,7 +219,22 @@ brought back (about 3/4 declared ranges, 1/4 marked pages, ~17 waits),
 copying back 68 ms against 41 (293 before), timed GPU 716 ms a frame
 against 1,112, median frame 1,267 against 1,699 ms; no device removal.
 Pages marked through the page table still come back one by one (none in
-these runs). Next: items 2 and 3.
+these runs).
+
+Item 2 (3dfa789): a copy goes to video memory while what is resident less
+the lowered textures, with the copy, stays under 85% of the budget
+(`vram::has_room_for_copy`): past the 75% where idle textures are
+lowered, under the 90% textures shaders read may reach. 150 s on one
+binary (`VICTORY_PROBE_VRAM_COPIES=1`): video memory 7.0-7.25 GB of a
+7.46 GB budget (forced: 7.6, past it), host textures 3.6 GB resident
+(forced 2.2, none 4.4); over 4,096 copies (1.9 GB) placed, over 4,096
+(1.65 GB) kept in system memory. Timed GPU 797 ms a frame (forced 716,
+none 1,112), median frame 1,199 ms (forced 1,267, none 1,699), copying
+back 36 ms (none 41); c42a3195 109 ms a frame (none 190): part of its
+memory is among the copies kept. One black frame, as with none. Copies
+shaders write do not go first: placement is decided when a copy is made,
+mostly by a read, and a copy never moves. Next: item 3, so that more of
+what shaders use fits.
 
 ## Unknowns that decide the order
 

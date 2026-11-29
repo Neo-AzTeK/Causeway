@@ -35,8 +35,10 @@ Each item names its problem in the ranked table below.
       byte once (8dcb8ba). Forced there, on one binary with `main`'s
       thread-count fix: timed GPU 716 ms a frame against 1,112, frame
       1,267 against 1,699 ms, copying back 68 against 41 ms (293 before
-      the one list). Next: the budget and smaller loose windows; H6.3 for
-      the wave-64 programs; later a correct sub-dword store
+      the one list). Within the budget (3dfa789, `=1`): timed GPU 797 ms,
+      frame 1,199 ms, video memory under the budget, 1.65 GB of copies
+      kept in system memory. Next: smaller loose windows (so more fits);
+      H6.3 for the wave-64 programs; later a correct sub-dword store
 - [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`
       fails about one run in five beside the other `shadow::` tests (a
       mark bit left set in the shared bitmap, never alone): another test's
