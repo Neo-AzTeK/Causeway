@@ -960,15 +960,205 @@ pub(crate) fn resident_bytes() -> u64 {
 /// sets their priorities ([`residency`]). The submission's caller holds
 /// the submission lock, so raises that came before it are all here.
 #[cfg(windows)]
-pub(crate) fn make_resident(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+pub(crate) fn make_resident(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+) {
     // Held through the calls: a raise seen by another thread (its fast
     // path) is resident before that thread's submission runs.
     let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
     revive(&mut raised);
     apply(device, &mut raised);
+    // The lists after this wait on the GPU for every residency asked so
+    // far, the texture queue's included ([`make_resident_now`]).
+    if let Some(r) = residing(device) {
+        r.queue_waits(queue);
+    }
     // After the raises: a texture lowered now ends at the lowest priority
     // its level says.
     lower_idle(device);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Residency asked for on this thread is not waited for, nor textures
+    /// made, as outside tests (tests of the texture queue's later writes);
+    /// other tests wait, so their slots are written when served.
+    pub(crate) static TEXTURES_ASYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether making textures resident blocks until they are
+/// (`VICTORY_TEXTURES_WAIT=1`, for runs compared with ones before it was
+/// asynchronous). Without it, residency is asked for on the GPU timeline
+/// ([`Residing`]) and the CPU goes on.
+#[cfg(windows)]
+pub(crate) fn residency_waits() -> bool {
+    #[cfg(test)]
+    if !TEXTURES_ASYNC.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_WAIT").is_ok_and(|v| v == "1"))
+}
+
+/// Residency asked for without blocking (`ID3D12Device3::EnqueueMakeResident`):
+/// each request signals `fence` with the next value once its objects are
+/// resident; lists that may reach them wait on the GPU for the last value
+/// asked ([`Residing::queue_waits`]), heap slots of them are written once
+/// the CPU sees it reached ([`resident_by`]).
+#[cfg(windows)]
+struct Residing {
+    device: windows::Win32::Graphics::Direct3D12::ID3D12Device3,
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    /// The last value asked for, and the last one a queue was made to wait for.
+    asked: std::sync::atomic::AtomicU64,
+    waited: std::sync::atomic::AtomicU64,
+}
+
+// SAFETY: D3D12 devices and fences are free-threaded.
+#[cfg(windows)]
+unsafe impl Send for Residing {}
+// SAFETY: as above.
+#[cfg(windows)]
+unsafe impl Sync for Residing {}
+
+/// The device's [`Residing`], or `None` without `ID3D12Device3` (residency
+/// then blocks, as with [`residency_waits`]).
+#[cfg(windows)]
+fn residing(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<&'static Residing> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    static R: std::sync::OnceLock<Option<Residing>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let device = device.cast::<ID3D12Device3>().ok()?;
+        // SAFETY: plain object creation.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        Some(Residing { device, fence, asked: 0.into(), waited: 0.into() })
+    })
+    .as_ref()
+}
+
+#[cfg(windows)]
+impl Residing {
+    /// Asks for `objects` to be made resident; the fence value that says
+    /// they are (`0` once they are, with [`residency_waits`]). With the [`RAISED`] lock held, so values are asked in
+    /// order (shortcut: the runtime is taken to complete requests in the
+    /// order asked, one paging queue per device; not verified).
+    fn enqueue(&self, objects: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>]) -> windows::core::Result<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let value = self.asked.load(Relaxed) + 1;
+        // SAFETY: live objects; the fence is ours.
+        unsafe {
+            self.device.EnqueueMakeResident(
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_FLAG_NONE,
+                objects,
+                &self.fence,
+                value,
+            )
+        }?;
+        self.asked.store(value, Relaxed);
+        if residency_waits() {
+            // SAFETY: no event: blocks until the fence reaches the value.
+            let _ = unsafe { self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) };
+            // Resident now: its heap slots are written at once.
+            return Ok(0);
+        }
+        Ok(value)
+    }
+
+    /// Makes `queue` wait for every request asked so far before what it runs next.
+    fn queue_waits(&self, queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let asked = self.asked.load(Relaxed);
+        if asked <= self.waited.load(Relaxed) {
+            return;
+        }
+        // SAFETY: the fence is ours.
+        match unsafe { queue.Wait(&self.fence, asked) } {
+            Ok(()) => self.waited.store(asked, Relaxed),
+            Err(e) => crate::host::fail(format_args!("the queue cannot wait for host texture residency ({e})")),
+        }
+    }
+}
+
+/// Whether residency asked for up to `value` ([`make_resident_now`]) is
+/// done.
+#[cfg(windows)]
+pub(crate) fn resident_by(value: u64) -> bool {
+    let Some(r) = crate::host::host().and_then(|h| residing(&h.device)) else { return true };
+    // SAFETY: the fence is ours.
+    (unsafe { r.fence.GetCompletedValue() }) >= value
+}
+
+/// Whether `texture`'s host resource is made; if not, the texture makers
+/// make it (threads of their own: making one is a driver call of about a
+/// millisecond, which the texture queue's thread paid for each, up to tens
+/// of milliseconds a frame), so its heap slot is written on a later frame.
+/// With [`residency_waits`], made now.
+#[cfg(windows)]
+pub(crate) fn made_or_later(texture: &std::sync::Arc<HostTexture>) -> bool {
+    use std::sync::mpsc;
+    /// Threads making textures.
+    const MAKERS: usize = 2;
+    struct Makers {
+        send: std::sync::Mutex<mpsc::Sender<std::sync::Arc<HostTexture>>>,
+        /// Textures sent and not made yet, by address: sent once.
+        asked: std::sync::Mutex<std::collections::HashSet<usize>>,
+    }
+    static M: std::sync::OnceLock<Option<Makers>> = std::sync::OnceLock::new();
+    if texture.made().is_some() {
+        return true;
+    }
+    if residency_waits() {
+        texture.texture();
+        return true;
+    }
+    let makers = M.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<std::sync::Arc<HostTexture>>();
+        let receive = std::sync::Arc::new(std::sync::Mutex::new(receive));
+        for i in 0..MAKERS {
+            let receive = receive.clone();
+            let spawned = std::thread::Builder::new().name(format!("victory texture maker {i}")).spawn(move || {
+                loop {
+                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(t) = next else { return };
+                    t.texture();
+                    if let Some(Some(m)) = M.get() {
+                        m.asked.lock().unwrap_or_else(|e| e.into_inner()).remove(&(std::sync::Arc::as_ptr(&t) as usize));
+                    }
+                }
+            });
+            if spawned.is_err() {
+                return None;
+            }
+        }
+        Some(Makers { send: std::sync::Mutex::new(send), asked: Default::default() })
+    });
+    let Some(m) = makers else {
+        // No threads: made here.
+        texture.texture();
+        return true;
+    };
+    let key = std::sync::Arc::as_ptr(texture) as usize;
+    if m.asked.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        let _ = m.send.lock().unwrap_or_else(|e| e.into_inner()).send(texture.clone());
+    }
+    false
+}
+
+/// Makes `objects` resident: asked for on the GPU timeline where it can be
+/// ([`Residing`]); the fence value saying they are, `0` when they already
+/// are (blocking, without `ID3D12Device3`).
+#[cfg(windows)]
+fn ask_resident(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    objects: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>],
+) -> windows::core::Result<u64> {
+    match residing(device) {
+        Some(r) => r.enqueue(objects),
+        // SAFETY: live objects.
+        None => unsafe { device.MakeResident(objects) }.map(|()| 0),
+    }
 }
 
 /// Host textures some heap slot holds (`descriptor::host`, its kept views:
@@ -1041,16 +1231,19 @@ fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable
 /// written with a view of one while the GPU may run a submission that reads
 /// that slot (`descriptor::host`'s texture queue). The next submission
 /// leaves them out of what it makes resident, and still sets their
-/// priorities.
+/// priorities. Returns the fence value that says they are resident
+/// ([`resident_by`]; `0`: they are now; `None`: not made resident, their
+/// slots wait): the residency is asked for, not waited for, unless
+/// [`residency_waits`].
 #[cfg(windows)]
-pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) {
+pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) -> Option<u64> {
     use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
     use windows::core::Interface;
     if textures.is_empty() {
-        return;
+        return Some(0);
     }
     let Some(host) = crate::host::host() else {
-        return;
+        return Some(0);
     };
     let keys: std::collections::HashSet<usize> =
         // One not made yet is not resident either, and nothing raised it.
@@ -1059,17 +1252,25 @@ pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) {
     let wanted = |r: &(ID3D12Pageable, u8, u8)| r.1 == NOT_RESIDENT && keys.contains(&(r.0.as_raw() as usize));
     let make: Vec<Option<ID3D12Pageable>> = raised.iter().filter(|r| wanted(r)).map(|r| Some(r.0.clone())).collect();
     if make.is_empty() {
-        return;
+        return Some(0);
     }
     let started = std::time::Instant::now();
-    // SAFETY: live resources (`textures` holds them).
-    match unsafe { host.device.MakeResident(&make) } {
-        // Resident: the next submission only sets their priorities.
-        Ok(()) => raised.iter_mut().filter(|r| wanted(r)).for_each(|r| r.1 = LOW),
-        // Left to the next submission, which tries again.
-        Err(e) => tracing::warn!(error = %e, count = make.len(), "host textures not made resident"),
-    }
+    // `textures` holds the resources; the caller keeps them until resident.
+    let value = match ask_resident(&host.device, &make) {
+        // Asked for: the next submission only sets their priorities (and
+        // waits for the request on the GPU).
+        Ok(value) => {
+            raised.iter_mut().filter(|r| wanted(r)).for_each(|r| r.1 = LOW);
+            Some(value)
+        }
+        // Left to the next submission, which tries again; their slots wait.
+        Err(e) => {
+            tracing::warn!(error = %e, count = make.len(), "host textures not made resident");
+            None
+        }
+    };
     RESIDENT_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    value
 }
 
 /// Makes `raised` textures resident and sets their priorities, emptying it.
@@ -1088,8 +1289,9 @@ fn apply(
     raised.clear();
     if !make.is_empty() {
         let make: Vec<Option<ID3D12Pageable>> = make.into_iter().map(Some).collect();
-        // SAFETY: live resources (held by the list).
-        if let Err(e) = crate::ledger::probe(|| unsafe { device.MakeResident(&make) }) {
+        // Live resources (held by the list); the next lists wait for them
+        // on the GPU (`make_resident`).
+        if let Err(e) = crate::ledger::probe(|| ask_resident(device, &make)) {
             tracing::warn!(error = %e, count = make.len(), "host textures not made resident");
         }
     }

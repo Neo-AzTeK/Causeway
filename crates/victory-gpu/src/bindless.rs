@@ -754,6 +754,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     fn placed_textures_picked_by_index_are_read() {
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
+        placed_rounds(src, dst, tex);
+    }
+
+    /// [`rounds`] with `tex` viewed as memory the title placed itself.
+    fn placed_rounds(src: This, dst: This, tex: This) {
         let (tex_bytes, tex_desc) = crate::resource::texture_memory(tex).unwrap();
         let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0].layout.size as usize;
         let address = tex_bytes as u64;
@@ -778,6 +783,18 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         };
         rounds(src, dst, placed, write);
+    }
+
+    /// The same with the texture made by the texture makers and made
+    /// resident without waiting (`crate::resource::made_or_later`): its slot
+    /// is written on a later serve, and reads the texels then.
+    #[test]
+    fn placed_textures_made_and_resident_later_are_read() {
+        crate::resource::TEXTURES_ASYNC.set(true);
+        let (src, dst) = (resource(1, 256, 1, 0, 1), output());
+        let tex = resource(3, 4, 1, 28, LINEAR);
+        placed_rounds(src, dst, tex);
+        crate::resource::TEXTURES_ASYNC.set(false);
     }
 
     /// A shader view of `tex` itself at heap slot `at`.
@@ -870,8 +887,21 @@ void main(uint3 id : SV_DispatchThreadID) {
                 list.list.SetPipelineState(&pso);
                 list.list.Dispatch(4, 1, 1);
             }
-            // As a heap-indexing draw does (`crate::draw`).
-            heap_host.serve_textures(crate::frame::current() + round as u64);
+            // As a heap-indexing draw does (`crate::draw`), once a frame.
+            let frame = crate::frame::current() + 1000 * round as u64;
+            let made = heap_host.serve_textures(frame);
+            if round == 0 && crate::resource::TEXTURES_ASYNC.get() {
+                // Its texture made by the texture makers, then made resident:
+                // the slot is written on a later frame, null until then.
+                assert_eq!(made, 0, "the slot written before its texture was made");
+                let started = std::time::Instant::now();
+                let mut later = 1;
+                while heap_host.serve_textures(frame + later) == 0 {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(20), "the slot never written");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    later += 1;
+                }
+            }
             list.defer_heap(&heap_host.viewed);
             list.close();
             // The title writes after recording, before submitting.

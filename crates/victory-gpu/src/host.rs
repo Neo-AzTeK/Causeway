@@ -1747,7 +1747,7 @@ impl Host {
         // now (`resource::residency`).
         #[cfg(feature = "diagnostics")]
         let residing = crate::watch::Timed::new(crate::copystat::C::ResidentUs);
-        crate::resource::make_resident(&self.device);
+        crate::resource::make_resident(&self.device, &self.queue);
         #[cfg(feature = "diagnostics")]
         drop(residing);
         let prepared = std::time::Instant::now();
