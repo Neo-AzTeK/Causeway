@@ -1855,6 +1855,30 @@ pub(crate) mod tests {
     /// refreshed or copied back; the GPU's copy lands in title memory; and
     /// once let go (the runtime is about to unmap), the view unmaps. Both
     /// forms (sized, and whole allocations).
+    /// Loose memory of a view the GPU uses in place, with no title buffer
+    /// in it, is named by page tables: shaders reaching it through the
+    /// page table read it instead of missing (problem `memory-misses`).
+    #[test]
+    fn loose_memory_of_a_view_is_in_page_tables() {
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 2 * MIB;
+        let at = view(len);
+        FORM.set(Some(ExistingHeaps::Part));
+        let copy = crate::shadow::cover((at + MIB) as u64, 1 << 16).expect("a copy");
+        FORM.set(None);
+        assert!(copy.in_place());
+        let has = |all: Vec<std::sync::Arc<crate::shadow::Shadow>>| all.iter().any(|c| std::sync::Arc::ptr_eq(c, &copy));
+        assert!(!has(crate::shadow::all()), "no title buffer holds it");
+        assert!(has(crate::shadow::for_tables()));
+        crate::shadow::let_go(at as u64, len as u64);
+        assert!(!has(crate::shadow::for_tables()), "let go: no longer named");
+        drop(copy);
+        assert!(unmap(at), "the view unmaps once its copy let go");
+    }
+
     #[test]
     fn a_buffer_in_a_view_is_used_in_place() {
         for form in [ExistingHeaps::Part, ExistingHeaps::Whole] {

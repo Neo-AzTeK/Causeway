@@ -266,12 +266,15 @@ impl Shadow {
     // shortcut: a page the copy holds only in part (at its ends) has no
     // "copied" mark and is compared without the title-write check.
     pub(crate) fn copy_back_page(&self, page: usize) -> usize {
-        if self.in_place.is_some() {
-            return 0;
-        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (page.max(start), (page + PAGE).min(end));
         if from >= to {
+            return 0;
+        }
+        if self.in_place.is_some() {
+            // The GPU wrote title memory itself: copies of the page
+            // elsewhere (views, textures) take it again.
+            drop(crate::watch::gpu_writing(from, to - from));
             return 0;
         }
         #[cfg(feature = "diagnostics")]
@@ -2105,6 +2108,23 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
     let mut all: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
+}
+
+/// The copies page tables name (`crate::memory`): [`all`], and the section
+/// views the GPU uses in place, which hold loose memory as well as title
+/// buffers (memory in a view outside any buffer the title used is reached
+/// only through them). Views the runtime let go are gone from them.
+pub(crate) fn for_tables() -> Vec<Arc<Shadow>> {
+    let mut out = all();
+    let named: std::collections::HashSet<usize> = out.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+    out.extend(
+        OPEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| !s.is_let_go() && !named.contains(&(Arc::as_ptr(s) as usize)))
+            .cloned(),
+    );
+    out
 }
 
 /// For the memory census (diagnostics): where buffer copies (not view
