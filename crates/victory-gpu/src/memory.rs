@@ -31,7 +31,7 @@
 //! before the next submission's table
 //! ([`cover_missed`]), a missed region a block of its own, so that its
 //! next miss names the page: a frame or two late, as textures shaders pick
-//! by index (`docs/design.md`, principle 5).
+//! by index (`docs/memory.md`, principle 5).
 //! A page the title has not committed (an unmapped part of its
 //! reservations, or no allocation) withholds nothing: the console GPU
 //! reads and writes unmapped pages without faulting, as the null view

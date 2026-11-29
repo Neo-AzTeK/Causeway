@@ -8,7 +8,7 @@ it was forked from.
 
 Nothing from the game, or derived from it, enters the repo: no files, dumps,
 disassembly, screenshots or snapshots. No new exception without the owner's
-decision. `cargo xtask policy` enforces it (`docs/asset-policy.md`).
+decision. `cargo xtask policy` enforces it (`docs/assets.md`).
 
 The console GDK's documentation is under NDA: never copy, quote or summarise
 it into the repository, commits or PRs; describe what code follows in your own
@@ -62,7 +62,7 @@ tests use the real GPU.
 
 A fix must hold on other GPUs, vendors and drivers, not only the dev GPU. Ask
 `Caps`, keep a clean refusal where a device lacks a feature, and test both
-paths (`caps::reference` gives fake caps). How: `docs/hardware-range.md`.
+paths (`caps::reference` gives fake caps). How: `docs/gpus.md`.
 
 ## Running the title
 

@@ -1,5 +1,5 @@
 //! `victory textures`: makes the texture store's entries
-//! (`victory_gpu::store`, `docs/design.md` "Textures detiled once,
+//! (`victory_gpu::store`, `docs/memory.md` "Textures detiled once,
 //! kept on disk") that runs listed as wanted, from the game's files, with
 //! no title running. A texture is pieces of loads; each worker keeps the
 //! loads it read last, decoded, for the textures next to it.

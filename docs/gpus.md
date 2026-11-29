@@ -35,7 +35,7 @@ is `crates/victory-gpu/src/caps.rs` (`Caps`, the planners, `reference`).
 | format use | `formats` (probed list) | `FORMAT_SUPPORT` | `format_choice` |
 
 What descriptor and heap code may read from here is `binding_plan` (class, `max_views`, `max_samplers`); today it does not call
-it (a todo in `docs/problems.md`). Limits are the specification's per tier; a driver may allow
+it (`docs/TODO/gpu-range-gaps.md`). Limits are the specification's per tier; a driver may allow
 more. Where a tier sets no bound (`max_views: None`), try the size wanted and
 treat a creation failure as the refusal.
 

@@ -640,7 +640,7 @@ fn writes_through_views_mark_their_pages() {
 
 /// Benchmark (ignored; `cargo test -p victory-shader --all-features
 /// copy_loop_timing -- --ignored --nocapture`): a copy loop shaped like the
-/// title's buffer copies (`docs/design.md`, the small buffer copy): 128 groups of 32
+/// title's buffer copies (`docs/memory.md`, the small buffer copy): 128 groups of 32
 /// lanes, each lane 16 bytes a turn, 64 KiB apart, through title memory at
 /// addresses from root constants. Checks the copy and prints the GPU time
 /// per dispatch and per turn.

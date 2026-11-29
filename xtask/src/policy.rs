@@ -1,5 +1,5 @@
 //! Rule #1, statically: the repository only ever contains small text files
-//! that we wrote. See docs/asset-policy.md.
+//! that we wrote. See docs/assets.md.
 //!
 //! This is an allowlist, not a blocklist: a file passes only if its name is
 //! on the list, it is not too big, it is text, and it does not smuggle data
@@ -32,7 +32,7 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision; docs/asset-policy.md)",
+    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision; docs/assets.md)",
 )];
 
 /// Signatures of formats that must never be committed.
@@ -82,7 +82,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         }
         bail!(
             "{} asset-policy violation(s). Nothing from the game may be committed; \
-             see docs/asset-policy.md",
+             see docs/assets.md",
             violations.len()
         )
     }
@@ -103,7 +103,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         for p in &problems {
             eprintln!("POLICY: {p}");
         }
-        bail!("{} hardware-range violation(s); see docs/hardware-range.md", problems.len())
+        bail!("{} hardware-range violation(s); see docs/gpus.md", problems.len())
     }
     println!("capability queries ok");
     Ok(())

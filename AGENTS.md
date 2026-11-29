@@ -8,13 +8,13 @@ The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 - No subagents unless the owner asks.
 - Fix the earliest missing or wrong step first, then speed. Judge a change by
   dumps and counts from a run of the stable scene, not by guesses from logs.
-- Live state and todo only in `docs/problems.md`.
+- Live state and todo only in `docs/TODO/`, one file per problem or task.
 - Commit what is verified before a long step; say what is unverified.
 - `target/**` reads are denied on purpose.
 
 ## Index
 
-- [problems](docs/problems.md): todo, ranked problems
+- [todo](docs/TODO/README.md): ranked problems, one file each
 - [debugging](docs/debugging.md): debug variables, smoke runs
 - [architecture](docs/architecture.md): cross-crate flow
-- [hardware range](docs/hardware-range.md): `Caps`, fakes
+- [gpus](docs/gpus.md): `Caps`, fakes, other GPUs

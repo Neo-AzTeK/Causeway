@@ -7,7 +7,30 @@ crates, binary (`victory`) and variables keep. No game files are included.
 
 **Not playable.** Boot, menus, intro video, saves and input work; the world
 loads very slowly and its 3D scene does not draw. Network is offline by design.
-Live state: `docs/problems.md`.
+Live state: `docs/TODO/`.
+
+## Frame cost
+
+A world frame, median over world lines. Update this table after a measured run
+(`cargo xtask smoke --quiet`; how to read it: `docs/memory.md`).
+
+Measured 2026-11-29, `main` 43d4751, Series X, RTX 2060 SUPER, warm caches,
+quiet machine, 30 world lines.
+
+| Part | ms per frame |
+|------|-------------:|
+| **Frame** | **~2,175** |
+| Preparing (submitting thread) | ~1,075 |
+| of it: texture refreshes and uploads | ~455 |
+| of it: buffer copies | ~90 |
+| of it: refresh batches | ~70 |
+| of it: descriptor heap sync | ~20 |
+| GPU | ~855 |
+| Copy-back | ~105 |
+
+The host waits for the GPU after each of ~34 submissions, so a frame is about
+preparing + GPU + copy-back. Dropped work makes each part smaller than a full
+frame would be.
 
 > Entering the world can hang the GPU and make Windows reset the display
 > driver.

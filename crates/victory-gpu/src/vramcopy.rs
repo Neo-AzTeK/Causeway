@@ -1,7 +1,7 @@
 //! Probe (diagnostics, `VICTORY_PROBE_VRAM_COPIES=1`): host copies of title
 //! buffers in video memory, to test whether shaders reading them from system
-//! memory over the bus is what the GPU's time goes to (`docs/design.md`,
-//! H6.1; `docs/design.md`, step 2).
+//! memory over the bus is what the GPU's time goes to (`docs/memory.md`,
+//! H6.1; `docs/memory.md`, step 2).
 //!
 //! A copy made while the budget has room for it ([`crate::vram::room_for_copy`]:
 //! idle textures are lowered first, textures shaders read keep room) gets a

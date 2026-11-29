@@ -2,7 +2,7 @@
 
 What a world frame spends its time on, what was learned, and the memory design
 that follows. Conclusions only: figures, runs and dates stay on the
-developer's machine. Live work is in `docs/problems.md`.
+developer's machine. Live work is in `docs/TODO/`.
 
 ## Where a world frame's time goes
 

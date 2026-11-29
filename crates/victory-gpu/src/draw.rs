@@ -1823,7 +1823,7 @@ impl State {
     /// and as its host copy once the list has run (what the GPU read, unless
     /// a later command in the list wrote it). Tests whether a program that
     /// loops over a count it reads from memory got a sane count
-    /// (`docs/design.md`, H6.2). Words in hex.
+    /// (`docs/memory.md`, H6.2). Words in hex.
     #[cfg(feature = "diagnostics")]
     fn probe_count(&self, list: &HostList, groups: [u32; 3]) {
         static SPEC: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();

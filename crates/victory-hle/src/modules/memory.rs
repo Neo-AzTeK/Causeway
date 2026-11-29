@@ -1,6 +1,6 @@
 //! The host's `VirtualAlloc` and `VirtualFree` as the title calls them
 //! (outside XMem): passed through unchanged, counted so the memory ledger
-//! sees what the title commits this way (`docs/design.md`, step 0).
+//! sees what the title commits this way (`docs/memory.md`, step 0).
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.

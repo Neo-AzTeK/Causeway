@@ -1058,7 +1058,7 @@ fn refused(kind: &str, at: usize, len: usize, shown: usize) {
 }
 
 /// Leaves whole 64 KiB pages of a file request's destination without bytes
-/// (`docs/design.md`, "Assets come from disk"): the GPU side takes
+/// (`docs/memory.md`, "Assets come from disk"): the GPU side takes
 /// them from the file when something reads them (`victory_gpu::lazy`). The
 /// rest of the destination is written now. `None` if no page could be left
 /// so (the caller writes the destination as before), or the request is not
