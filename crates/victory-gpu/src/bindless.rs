@@ -77,11 +77,20 @@ fn tally(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
 
 impl Inner {
     fn count(&mut self, seen: &Seen, add: bool) {
-        let step = |n: &mut u32| if add { *n += 1 } else { *n = n.saturating_sub(1) };
+        let step = |n: &mut u32| {
+            if add {
+                *n += 1
+            } else {
+                *n = n.saturating_sub(1)
+            }
+        };
         match seen {
             Seen::Buffer(shadow, address, len, uav) => {
                 let key = (Arc::as_ptr(shadow) as usize, *address, address + len, *uav);
-                let e = self.ranges.entry(key).or_insert_with(|| (0, shadow.clone()));
+                let e = self
+                    .ranges
+                    .entry(key)
+                    .or_insert_with(|| (0, shadow.clone()));
                 let was = e.0;
                 step(&mut e.0);
                 let now = e.0;
@@ -107,6 +116,9 @@ impl Inner {
                 step(n);
                 if *n == 0 {
                     self.textures.remove(r);
+                } else {
+                    // Viewed now: the next submission looks at it once.
+                    crate::texture::mark_ready(*r);
                 }
             }
             Seen::Left(_) => {}
@@ -118,7 +130,13 @@ impl Viewed {
     /// Title slot `index` now holds `view` (none: no view), made on the
     /// host (`made`) or left without a host view.
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
-        let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
+        let seen = view.and_then(|v| {
+            if made {
+                seen(v)
+            } else {
+                Some(Seen::Left(left_kind(v)))
+            }
+        });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = inner.slots.remove(&index) {
             inner.count(&old, false);
@@ -134,13 +152,22 @@ impl Viewed {
     /// releasing a texture waits for ([`forget`]): it is alive then
     /// (`descriptor::host`'s memory probe).
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn texture_slots<T: Copy>(&self, probe: impl Fn(usize) -> T) -> Vec<(u32, usize, T)> {
+    pub(crate) fn texture_slots<T: Copy>(
+        &self,
+        probe: impl Fn(usize) -> T,
+    ) -> Vec<(u32, usize, T)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut asked = std::collections::HashMap::new();
         inner
             .slots
             .iter()
-            .filter_map(|(&i, s)| if let Seen::Texture(r) = s { Some((i, *r)) } else { None })
+            .filter_map(|(&i, s)| {
+                if let Seen::Texture(r) = s {
+                    Some((i, *r))
+                } else {
+                    None
+                }
+            })
             .map(|(i, r)| (i, r, *asked.entry(r).or_insert_with(|| probe(r))))
             .collect()
     }
@@ -197,7 +224,13 @@ fn seen(view: &View) -> Option<Seen> {
     let (shadow, address, len) = match *view {
         View::Constant(address, size) => {
             let len = u64::from(size);
-            ((len > 0).then(|| crate::shadow::find(address, len)).flatten()?, address, len)
+            (
+                (len > 0)
+                    .then(|| crate::shadow::find(address, len))
+                    .flatten()?,
+                address,
+                len,
+            )
         }
         _ => crate::descriptor::host::view_copy(view)?,
     };
@@ -259,14 +292,35 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     let mut heaps: Vec<&Arc<Viewed>> = heaps.iter().collect();
     heaps.sort_unstable_by_key(|v| Arc::as_ptr(v));
     heaps.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    // The ready list: only the textures an event named, or that nothing
+    // tells the changes of, are looked at (`VICTORY_OFF=ready` looks at
+    // every texture the heaps view, as before).
+    let listed = crate::switch::kept("ready");
+    let mut wanted = if listed {
+        crate::texture::take_ready()
+    } else {
+        Default::default()
+    };
+    let mut looked: Vec<usize> = Vec::new();
     for viewed in heaps {
         // Held while uploading: the title releasing a texture (and its
         // memory) waits in `forget`.
         let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for &r in inner.textures.keys() {
+        let looking: Vec<usize> = if listed {
+            wanted
+                .iter()
+                .copied()
+                .filter(|r| inner.textures.contains_key(r))
+                .collect()
+        } else {
+            inner.textures.keys().copied().collect()
+        };
+        for r in looking {
             if !done.insert(r) {
                 continue;
             }
+            wanted.remove(&r);
+            looked.push(r);
             // Asking for it stamps it used and makes it resident again if
             // eviction took it: a shader may pick it by index in this
             // submission, and no list tracks it (`crate::resource`).
@@ -306,10 +360,14 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         }
     }
     if !stagings.is_empty() {
-        let refreshed: Vec<std::sync::atomic::AtomicBool> =
-            stagings.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let refreshed: Vec<std::sync::atomic::AtomicBool> = stagings
+            .iter()
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
         if spread {
-            crate::pool::for_each(stagings.len(), &|k| refreshed[k].store(stagings[k].refresh(), Relaxed));
+            crate::pool::for_each(stagings.len(), &|k| {
+                refreshed[k].store(stagings[k].refresh(), Relaxed)
+            });
         } else {
             for (staging, refreshed) in stagings.iter().zip(&refreshed) {
                 refreshed.store(staging.refresh(), Relaxed);
@@ -329,6 +387,18 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                 recorded = true;
                 #[cfg(feature = "diagnostics")]
                 UPLOADED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    if listed {
+        // Not viewed by these heaps: for a later submission. Looked at, with
+        // a change left or no event to tell of one: the next one looks again.
+        for r in wanted {
+            crate::texture::mark_ready(r);
+        }
+        for r in looked {
+            if crate::texture::needs_look(r as This) {
+                crate::texture::mark_ready(r);
             }
         }
     }
@@ -460,7 +530,9 @@ pub(crate) fn forget(resource: usize) {
     for viewed in heaps.iter().filter_map(std::sync::Weak::upgrade) {
         let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.textures.remove(&resource).is_some() {
-            inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
+            inner
+                .slots
+                .retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
         }
     }
 }
@@ -494,7 +566,11 @@ pub(crate) fn log(frames: f64) {
             c.dedup();
             c.len()
         };
-        let left: Vec<String> = KINDS.iter().zip(left).map(|(k, n)| format!("{k} {n}")).collect();
+        let left: Vec<String> = KINDS
+            .iter()
+            .zip(left)
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect();
         let all = crate::shadow::all();
         let all_bytes: u64 = all.iter().map(|s| s.range().1).sum();
         tracing::info!(
@@ -562,7 +638,10 @@ mod tests {
             let _ = sent.send(());
         });
         // A deadlock never sends; a slow host still does well within this.
-        assert!(got.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "uploads waited on a lock it held");
+        assert!(
+            got.recv_timeout(std::time::Duration::from_secs(60)).is_ok(),
+            "uploads waited on a lock it held"
+        );
         assert!(viewed.inner.try_lock().is_ok(), "the heap's lock is let go");
     }
 
@@ -580,7 +659,10 @@ mod tests {
         crate::copyqueue::tests::ON.set(false);
         crate::texture::CPU_WAY.set(false);
         if crate::host::host().is_some() {
-            assert!(crate::copyqueue::tests::RAN.get() > 0, "copies ran on the copy queue");
+            assert!(
+                crate::copyqueue::tests::RAN.get() > 0,
+                "copies ran on the copy queue"
+            );
         }
     }
 
@@ -646,8 +728,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// samples, layout, flags).
     fn resource(dimension: u32, width: u64, height: u32, format: u32, layout: u32) -> This {
         let desc: [u32; 14] = [
-            dimension, 0, 0, 0, width as u32, (width >> 32) as u32, height, 1 | 1 << 16, format, 1, 0,
-            layout, 0, 0,
+            dimension,
+            0,
+            0,
+            0,
+            width as u32,
+            (width >> 32) as u32,
+            height,
+            1 | 1 << 16,
+            format,
+            1,
+            0,
+            layout,
+            0,
+            0,
         ];
         let properties = [1u32, 0, 0, 0, 0];
         let mut out = std::ptr::null();
@@ -673,10 +767,29 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     /// A title resource at `address` (title memory of its own), as the
     /// title places buffers and textures in its heaps.
-    fn resource_at(address: usize, dimension: u32, width: u64, height: u32, format: u32, layout: u32) -> This {
+    fn resource_at(
+        address: usize,
+        dimension: u32,
+        width: u64,
+        height: u32,
+        format: u32,
+        layout: u32,
+    ) -> This {
         let desc: [u32; 14] = [
-            dimension, 0, 0, 0, width as u32, (width >> 32) as u32, height, 1 | 1 << 16, format, 1, 0,
-            layout, 0, 0,
+            dimension,
+            0,
+            0,
+            0,
+            width as u32,
+            (width >> 32) as u32,
+            height,
+            1 | 1 << 16,
+            format,
+            1,
+            0,
+            layout,
+            0,
+            0,
         ];
         let mut out = std::ptr::null();
         let iid = crate::object::guid(
@@ -723,7 +836,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                 inner.slots.insert(slot, seen);
             }
         };
-        let hull = || viewed.ranges().iter().map(|h| (h.1 - at, h.2)).collect::<Vec<_>>();
+        let hull = || {
+            viewed
+                .ranges()
+                .iter()
+                .map(|h| (h.1 - at, h.2))
+                .collect::<Vec<_>>()
+        };
         set(0, Some((0x100, 0x100)));
         set(1, Some((0x800, 0x200)));
         set(2, Some((0x100, 0x100)));
@@ -751,7 +870,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let write = |base: u32, texel: u8| {
             let (src_bytes, _) = crate::resource::buffer_bytes(src).unwrap();
             let (tex_bytes, tex_desc) = crate::resource::texture_memory(tex).unwrap();
-            let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0].layout.size as usize;
+            let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+                .layout
+                .size as usize;
             // SAFETY: the resources' own memory, 256 bytes and the texture's.
             unsafe {
                 let words = std::slice::from_raw_parts_mut(src_bytes.cast::<u32>(), 64);
@@ -778,7 +899,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// [`rounds`] with `tex` viewed as memory the title placed itself.
     fn placed_rounds(src: This, dst: This, tex: This) {
         let (tex_bytes, tex_desc) = crate::resource::texture_memory(tex).unwrap();
-        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0].layout.size as usize;
+        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+            .layout
+            .size as usize;
         let address = tex_bytes as u64;
         let placed = move |at: u64| {
             let resource: [u32; 14] = [3, 0, 0, 0, 4, 0, 1, 1 | 1 << 16, 28, 1, 0, LINEAR, 0, 0];
@@ -830,7 +953,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         let tex = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);
         let dst = output();
         let (_, tex_desc) = crate::resource::texture_memory(tex).unwrap();
-        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0].layout.size as usize;
+        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+            .layout
+            .size as usize;
         let write = |base: u32, texel: u8| {
             // SAFETY: the second view of the buffer's and the texture's pages.
             unsafe {
@@ -876,7 +1001,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             0x4f49,
             [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
         );
-        assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut heap),
+            S_OK
+        );
         let title_heap = crate::descriptor::heap(heap);
         let slot = |i: u64| title_heap.start + 32 * i;
         // Raw views of 64 dwords: format R32_TYPELESS, buffer dimension,
@@ -893,13 +1021,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         let list = host.new_list().unwrap();
         let (dst_bytes, _) = crate::resource::buffer_bytes(dst).unwrap();
         let out = crate::shadow::find(dst_bytes as u64, 256).expect("the output's host copy");
-        for (round, (base, texel)) in [(1000u32, 0x40u8), (5000, 0x10), (9000, 0x22)].into_iter().enumerate() {
+        for (round, (base, texel)) in [(1000u32, 0x40u8), (5000, 0x10), (9000, 0x22)]
+            .into_iter()
+            .enumerate()
+        {
             if round > 0 {
                 list.reset();
             }
             // SAFETY: an open list, live objects of ours.
             unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+                list.list
+                    .SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
                 list.list.SetComputeRootSignature(&root);
                 list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
                 list.list.SetPipelineState(&pso);
@@ -915,7 +1047,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                 let started = std::time::Instant::now();
                 let mut later = 1;
                 while heap_host.serve_textures(frame + later) == 0 {
-                    assert!(started.elapsed() < std::time::Duration::from_secs(20), "the slot never written");
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(20),
+                        "the slot never written"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     later += 1;
                 }
@@ -925,10 +1060,17 @@ void main(uint3 id : SV_DispatchThreadID) {
             // The title writes after recording, before submitting.
             write(base, texel);
             host.execute(&[&list]);
-            assert!(!out.stale(dst_bytes as usize, 256), "round {round}: a refresh would copy over the output");
+            assert!(
+                !out.stale(dst_bytes as usize, 256),
+                "round {round}: a refresh would copy over the output"
+            );
             let words = out.read_host(dst_bytes as u64, 64);
             for (i, &v) in words.iter().enumerate() {
-                assert_eq!(v, base + i as u32 + u32::from(texel), "round {round}, dword {i}");
+                assert_eq!(
+                    v,
+                    base + i as u32 + u32::from(texel),
+                    "round {round}, dword {i}"
+                );
             }
         }
     }
