@@ -153,12 +153,39 @@ pub(crate) mod miss_probe {
                 continue;
             }
             let m = super::Missed::of(own, l);
+            note_in_place(program, own, l);
             for (w, mark) in own.iter_mut().enumerate() {
                 marks[w] |= std::mem::take(mark);
             }
             let mut pages = m.committed;
             pages.extend(m.uncommitted);
             note(program, &pages, m.regions.len());
+        }
+    }
+
+    /// Each page `program`'s marks `own` show written through an in-place
+    /// copy goes into the write trail under the program's name (withheld
+    /// or not: such writes land at once where they are let through), so a
+    /// crash report tells which program wrote a page it reads.
+    fn note_in_place(program: &str, own: &[u32], l: &super::Layout) {
+        static NAMES: Mutex<BTreeMap<String, &'static str>> = Mutex::new(BTreeMap::new());
+        let what = *NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(program.to_owned())
+            .or_insert_with(|| Box::leak(format!("written in place by {program} (page table)").into_boxed_str()));
+        for (w, &mark) in own.iter().enumerate() {
+            let mut bits = mark;
+            while bits != 0 {
+                let entry = w * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let (block, page) = (entry / super::BLOCK, entry % super::BLOCK);
+                let Some(&l1) = l.blocks.get(block).filter(|_| block != 0) else { continue };
+                let Some(copy) = l.owner.get(entry).copied().flatten().and_then(|k| l.copies.get(k)) else { continue };
+                if copy.is_in_place() {
+                    crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, Some(copy.range()));
+                }
+            }
         }
     }
 
