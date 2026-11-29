@@ -59,9 +59,12 @@ Each item names its problem in the ranked table below.
       rb-eb-2). The crash objects share physical pages with in-place GPU
       buffers (+0x600000000); in the two crash runs probed, empty bounds
       appeared on the object's page about 1 s before, during tiny in-place
-      dispatches. Elsewhere the GPU writes bounds only into its own buffers
-      (exact copy-back probe, in-place off; control in place). Next: GPU or
-      title thread on those record pages (`VICTORY_PROBE_EMPTY_BOUNDS`).
+      dispatches. Cause found (2026-11-29): the ray-tracing builder's
+      `DispatchX` counts threads (flag 0x20) and we ran that many groups;
+      its refit programs wrote empty nodes megabytes past each structure.
+      Fixed for whole groups on `claude/problem-20-waits` (1a8631f, with
+      three smaller fixes); next: launch only the threads of the last group
+      (problem notes)
       Before the 2026-11-29 merge, our main: 3 crashes in 6 world runs at
       +0x10823c (read -1), +0x108557 (read 0x8) and +0x32672e2 (read -1)
 - [ ] The title's code wrote to memory reserved but never committed and the
