@@ -303,6 +303,31 @@ fn a_descriptor_loaded_again_for_its_size_has_the_first_loads_kind() {
     }
 }
 
+/// The SCC a waterfall loop's `s_andn2_wrexec` leaves ("EXEC is not
+/// zero") is clear once the loop is done: a select of EXEC on it is no lane.
+#[test]
+fn a_select_on_a_waterfall_loops_scc_picks_no_lane() {
+    let body = [
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0xBE83_037E, // s_mov_b32 s3, exec_lo
+        0xBE86_037E, // s_mov_b32 s6, exec_lo
+        0x7E0E_0507, // loop: v_readfirstlane_b32 s7, v7
+        0x7DA4_0E07, // v_cmpx_eq_u32 exec_lo, s7, v7
+        0xBE86_4706, // s_andn2_wrexec_b32 s6, s6
+        0xBF89_FFFC, // s_cbranch_execnz -> loop
+        0xBEFE_0303, // s_mov_b32 exec_lo, s3
+        0x7D88_0088, // v_cmp_gt_u32 vcc_lo, 8, v0
+        0x8503_807E, // s_cselect_b32 s3, exec_lo, 0
+        0x8803_036A, // s_or_b32 s3, vcc_lo, s3
+        0xD501_0008,
+        0x000D_1285, // v_cndmask_b32 v8, 5, 9, s3
+    ];
+    let want: Vec<u32> = (0..32).map(|l| if l < 8 { 9 } else { 5 }).collect();
+    for (label, out) in stored(&body) {
+        assert_eq!(out, want, "{label}");
+    }
+}
+
 /// A mask is counted where it is written: a lane whose bit depends on the
 /// reused register votes even if it branches past the count.
 #[test]

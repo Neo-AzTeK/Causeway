@@ -1126,6 +1126,56 @@ impl<'a> Lanes<'a> {
         })
     }
 
+    /// SCC `scc` read by the instruction writing `at`, where it is known: an
+    /// SCC that an EXEC-writing logical operation set ("EXEC is not zero",
+    /// as the waterfall loop's `s_andn2_wrexec` leaves it), read behind
+    /// the edge of the `s_cbranch_execz`/`execnz` that tests that EXEC.
+    /// Every path from the write to the read leaves its block by that edge
+    /// (the read's block and those above it have one predecessor each, up
+    /// to the write's block), so EXEC was zero there or not, for the whole
+    /// wave.
+    fn exec_scc_known(&self, scc: Value, at: Value) -> Option<bool> {
+        let &(b, i) = self.defs.get(&scc)?;
+        let def = &self.p.blocks[b].insts[i];
+        let name = def.name();
+        let logical = name
+            .strip_prefix("s_")
+            .and_then(|n| n.strip_suffix("_b32").or_else(|| n.strip_suffix("_b64")))
+            .is_some_and(|op| {
+                op.ends_with("_saveexec")
+                    || op.ends_with("_wrexec")
+                    || matches!(op, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor" | "not")
+            });
+        let exec = def.write(Reg::S(EXEC))?;
+        if !logical || def.write(Reg::Scc) != Some(scc) {
+            return None;
+        }
+        let Exit::Branch { taken, not_taken } = self.p.blocks[b].exit else {
+            return None;
+        };
+        let last = self.p.blocks[b].insts.last()?;
+        let zero_taken = match last.name() {
+            "s_cbranch_execz" => true,
+            "s_cbranch_execnz" => false,
+            _ => return None,
+        };
+        if taken == not_taken || last.read(Reg::S(EXEC)) != Some(exec) {
+            return None;
+        }
+        let mut r = self.defs.get(&at)?.0;
+        for _ in 0..self.p.blocks.len() {
+            let [q] = self.p.blocks[r].preds[..] else {
+                return None;
+            };
+            if q == b {
+                // Taken with EXEC zero: SCC (EXEC is not zero) was clear.
+                return Some((r == taken) != zero_taken);
+            }
+            r = q;
+        }
+        None
+    }
+
     /// Lane-mask meaning of a lane-width scalar operation.
     fn sop(&mut self, inst: &Inst) -> Option<SopMasks> {
         let Fields::Sop { dst, src, .. } = &inst.fields else {
@@ -1181,8 +1231,14 @@ impl<'a> Lanes<'a> {
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
+                let u = match dst.and_then(|d| self.exec_scc_known(scc, d.0)) {
+                    Some(true) => Bool::TRUE,
+                    Some(false) => Bool::FALSE,
+                    None => {
+                        let born = self.born(scc);
+                        self.b.atom(Atom::Uniform(scc), born)
+                    }
+                };
                 (self.b.ite(u, a, c), None)
             }
             _ => {

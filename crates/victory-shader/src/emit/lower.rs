@@ -11897,6 +11897,38 @@ mod tests {
     }
 
     #[test]
+    fn a_select_on_the_scc_a_waterfall_loop_leaves_is_a_known_mask() {
+        // After the loop the SCC of its s_andn2_wrexec says "EXEC is not
+        // zero": clear for the whole wave. A select on it makes a lane mask
+        // (joined with VCC and used by v_cndmask); without the loop's
+        // edge it would be a lane mask read as a number.
+        let code = [
+            0xBE83_037E, // s_mov_b32 s3, exec_lo
+            0xBE86_037E, // s_mov_b32 s6, exec_lo
+            0x7E0E_0510, // L: v_readfirstlane_b32 s7, v16
+            0x7DA4_2007, // v_cmpx_eq_u32 exec, s7, v16
+            0xBE86_4706, // s_andn2_wrexec_b32 s6, s6
+            0xBF89_FFFC, // s_cbranch_execnz L
+            0xBEFE_0303, // s_mov_b32 exec_lo, s3
+            0xBE83_03C1, // s_mov_b32 s3, -1
+            0x7D8A_22FF,
+            0xB600_0000, // v_cmp_ne_u32 vcc, 0xb6000000, v17
+            0x4A22_5203, // v_add_nc_u32 v17, s3, v41
+            0x8503_807E, // s_cselect_b32 s3, exec_lo, 0
+            0x8803_036A, // s_or_b32 s3, vcc_lo, s3
+            0xD501_0011,
+            0x000E_2511, // v_cndmask_b32 v17, v17, v18, s3
+            0xBE83_037E, // s_mov_b32 s3, exec_lo
+            0x7DA8_22FF,
+            0x0000_FFFF, // v_cmpx_gt_u32 exec, 0xffff, v17
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBE82_0381, // s_mov_b32 s2, 1
+            S_ENDPGM,
+        ];
+        lowers(&code, 0).unwrap();
+    }
+
+    #[test]
     fn a_uniform_select_of_a_lane_mask_joins_a_mask_branch() {
         // Some lane's compare holds (SCC of the AND with EXEC), made a
         // uniform all-ones or zero mask by s_cselect, joined with another
