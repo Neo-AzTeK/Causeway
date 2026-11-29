@@ -143,11 +143,39 @@ pub(crate) fn wrote(who: Writer, at: usize, len: usize) {
     if !wanted() || len == 0 {
         return;
     }
+    let pages = at / crate::watch::PAGE..at.saturating_add(len).div_ceil(crate::watch::PAGE);
+    {
+        let mut ever = EVER.lock().unwrap_or_else(|e| e.into_inner());
+        let ever = ever.get_or_insert_with(HashMap::new);
+        for page in pages.clone() {
+            *ever.entry(page).or_default() |= who as u8;
+        }
+    }
     let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     let w = w.get_or_insert_with(Writers::default);
-    for page in at / crate::watch::PAGE..at.saturating_add(len).div_ceil(crate::watch::PAGE) {
+    for page in pages {
         page_entry(w, page).1 |= who as u8;
     }
+}
+
+/// Per page: who wrote it since the start ([`Writer`] bits), unlike the
+/// windows' tallies: memory a texture takes may have been written long
+/// before it is uploaded.
+static EVER: Mutex<Option<HashMap<usize, u8>>> = Mutex::new(None);
+
+/// Of `[at, at + len)`: pages by who wrote them since the start, indexed
+/// by the [`Writer`] bits (0 nobody seen). Empty without the probe.
+pub(crate) fn writers_of(at: usize, len: usize) -> [u64; 8] {
+    let mut by = [0u64; 8];
+    if !wanted() || len == 0 {
+        return by;
+    }
+    let ever = EVER.lock().unwrap_or_else(|e| e.into_inner());
+    let ever = ever.as_ref();
+    for page in at / crate::watch::PAGE..at.saturating_add(len).div_ceil(crate::watch::PAGE) {
+        by[usize::from(ever.and_then(|e| e.get(&page)).copied().unwrap_or(0) & 7)] += 1;
+    }
+    by
 }
 
 /// Counts the pages tracked in the window by class and by who wrote them

@@ -102,7 +102,13 @@ Each item names its problem in the ranked table below.
       only"): null reads ~40% before, 4.3-11.6% after (sums over the lines;
       memory-bound: what shaders and tables read fills 90% of the budget the
       OS gives, 7.3-7.6 GB), no regression against the branch before. Not
-      met yet: at most 5%
+      met yet: at most 5%. Branch `texture-levels-async` (2026-11-29,
+      Series X): textures back only the levels the title maps (reserved,
+      `tiles.rs`), residency and the queue's texture making no longer
+      block. A/B on one build: null reads 12.0% against 14.8%, video memory
+      5.9 of 7.0 GB against 7.2 of 7.3 GB (figures in
+      `docs/memory-design.md`). Next: why preparing rose ~90 ms; the store
+      had no entry in these runs (`victory textures` not run for this data)
 - [ ] Owner decides how the original project's later updates come in: one
       commit at a time, or squashed; cleaned either way
 - [ ] Game run that includes the newest shader fix (lane mask joined with data)
@@ -207,14 +213,34 @@ Each item names its problem in the ranked table below.
       dispatch whose reads leave the run's copies, and which input differs
 - [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
       likely when a snapshot stalls the submitting thread for seconds
-      (9 recordings, no other run); being fixed on its own branch
+      (9 recordings, no other run); being fixed on its own branch. The
+      address is the title crashing itself after ~30 s with its threads
+      stalled: the memory-move runs below that hit it logged nothing for
+      31 s first, and their thread stacks showed the stall
+      (`VICTORY_STACKS`).
 - [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28.
-      First runs, 2026-11-29 (smoke-mem0..3): default clean for 300 s;
-      every run with switches crashed at `+0x23cf683` (write to 0, the
-      recording-run crash above) 100-130 s in, near world entry, before
-      any world line: all seven on; async, write watch, spread uploads and
-      copy queue; write watch, spread uploads and copy queue. Next: one
-      switch at a time among those three. Runs to make, each against a default run
+      The switch crash is fixed (47c66be): with spread uploads or the copy
+      queue, `bindless::uploads` keeps every heap's lock to the end, and a
+      heap two lists bound came twice, so the submitting thread waited on
+      its own lock; ~31 s later the title crashed at `+0x23cf683`. Seen in
+      smoke-mem1..3 and smoke-x-spread / -copyq, pinned by thread stacks;
+      unit test. After the fix both ran past it (smoke-x-spread2,
+      -copyq2, to frame 2808), then crashed at other title addresses, as
+      default runs do (smoke-x1, -x3: the title-crash family, problem
+      18). After the 2026-11-29 merges the default Series X frame is
+      ~2,175 ms against ~1,000 (smoke-x4, `docs/frame-cost.md`), textures
+      ~455 ms a frame (was ~30): that is new picture work, not lost speed.
+      Before, the texture queue served no slot while video memory was
+      short (smoke-mem0: served 0, ~3 textures uploaded a frame, 3,600
+      host textures), so shaders read those slots null. Now read slots
+      are served past the budget line (`vram::room_for_read`): ~256 a
+      frame, ~400 uploads a frame, host textures growing to ~14,000,
+      ~135 ms a frame making them resident and ~40 ms making them. Give-back
+      also returns up to ~265 slots a frame then, which are made again
+      once read. Series S shows a black frame from the first on the RTX
+      2060 SUPER on every build, so runs here use Series X. Next: judge the
+      switches' speed on runs that last in the world (copyq2 had 2 world
+      lines). Runs to make, each against a default run
       of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
       pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
@@ -228,6 +254,21 @@ Each item names its problem in the ranked table below.
       `VICTORY_IN_PLACE_POOLS=1` (CPU-written pools used in place; watch
       the log for "pool release held" and for pools refused), all off by
       default.
+      Spread uploads, 2026-11-29 (build c24bc64, Series X, world lines
+      only, median ms/frame of heap texture uploading, line "heap texture
+      uploads per frame"): smoke-tilesD 547 (default) against
+      smoke-tilesF 125 and -F2 240 (spread); preparing 1359 against 959
+      and 1125. F crashed at a title address not seen before
+      (`+0x469627`) after 16 world lines, F2 ran through: two runs, not
+      yet "safe". Heap texture uploads are ~half of preparing: ~250 MB of
+      changed textures a frame, ~140,000 textures looked at a frame. The
+      slow part is reading title memory (likely lazy pages decoded again: 8.5 GB in G), not
+      detiling (smoke-tilesG: GPU way 52 s for 22 GB, CPU way 1.9 s for
+      5.9 GB). The store serves none: no page is a load's any more, with
+      title code writing only 4 MB of those pages (why: open). Next: the
+      design the owner chose on 2026-11-29, `docs/memory-design.md`,
+      "Textures built from loads, tile by tile", in its order (events
+      first); its measurements (smoke-tilesH2) are there.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,
@@ -238,9 +279,7 @@ Each item names its problem in the ranked table below.
       section "Textures detiled once"); idle host textures nothing else
       holds are evicted (one run: 42-76 MB, while 2.3 GB of idle ones stay
       held: every idle resident texture has 1-4+ references beyond its
-      own, diagnostics line "idle resident host textures by references");
-      lossy BC7, opt-in (one run: 75 textures, 95 MB in RGBA made in 26 MB,
-      112 copies into them dropped). Potential upgrade, not now (owner
+      own, diagnostics line "idle resident host textures by references"). Potential upgrade, not now (owner
       2026-11-28): find what holds idle textures
       (heap slots of CPU-only heaps, retired lists, kept references), so
       eviction can free them. Eviction alone frees no RAM: the driver
@@ -255,7 +294,7 @@ Each item names its problem in the ranked table below.
       Draws are not the cost (2026-11-28, quiet, `VICTORY_PROFILE` world
       medians): default 1067 ms (preparing 338, GPU 398, ~3400 draws, ~3700
       dispatches); with `VICTORY_DRAW_BUDGET_MS=33` (32 draws drawn) 834 ms,
-      preparing 361, GPU 352; `+VICTORY_LOSSY=1` 867 ms. GPU time is the
+      preparing 361, GPU 352. GPU time is the
       dispatches, preparing is per submission, not per draw. With the budget
       the smoke judge counts only drawn draws and stops the run at 150 s.
       Built before: sections

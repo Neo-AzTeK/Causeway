@@ -104,6 +104,15 @@ pub fn min_lod_clamp(caps: &Caps) -> bool {
     caps.tiled_tier.is_some_and(|t| t >= 2)
 }
 
+/// Whether host textures may be reserved, their levels backed only once the
+/// title maps them (`crate::resource::tiles`): tiled resources tier 2 or
+/// better, where reading a tile not mapped returns zeros and writing one
+/// does nothing; below, reading one is undefined and textures are
+/// committed whole.
+pub fn reserved_textures(caps: &Caps) -> bool {
+    caps.tiled_tier.is_some_and(|t| t >= 2)
+}
+
 /// Whether the host runs mesh shaders as translated ones need them (mesh
 /// shader tier 1 and shader model 6.6).
 pub fn mesh_shaders(caps: &Caps) -> bool {

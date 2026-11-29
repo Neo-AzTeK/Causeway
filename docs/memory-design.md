@@ -95,6 +95,20 @@ the next frame from its source; a texture no shader read for a while is
 evicted and its slot made empty again. Over budget, textures go to system
 memory instead of being left out.
 
+A texture takes only the levels the title holds. The title places a
+texture's whole chain of levels and maps some (streaming): when host
+textures are made, about three quarters of their bytes are levels it has
+not mapped; of those resident, about a third. Where the host allows it
+(tiled tier 2: a tile not mapped reads zeros), such a texture is reserved
+and its levels are backed by heaps of its own as the title maps them
+(`tiles.rs`); residency moves those heaps.
+
+Nothing waits for a texture. Residency is asked for on the GPU's timeline
+(`EnqueueMakeResident`; the lists that may reach it wait on the GPU), and
+textures the slot queue makes are made on threads of their own: a slot
+stays empty until its texture is made and resident, so a frame may draw
+without a texture that the next has.
+
 ### Textures detiled once, kept on disk
 
 A texture's host bytes depend only on where its tiled bytes come from and
@@ -118,16 +132,140 @@ the cache folder's `textures`, never in the repository):
   (its pages are no longer lazy).
 - **Before run time** `victory textures` makes the entries the `wanted`
   list names, from the game's files, in parallel, with no title running.
-- **Lossy, optional** (`VICTORY_LOSSY=1`, `crate::lossy`): sampled 8-bit
-  RGBA 2D textures are made in BC7 on the host, a quarter of the bytes in
-  video memory, their texels encoded on upload (BC7 mode 6,
-  `victory_formats::bc7`, on the CPU). It changes the picture, so it is off
-  by default. Not yet from the store: entries hold uncompressed bytes, and
-  `victory textures --lossy` is not built.
 
 What this makes possible: a texture that can be made again cheaply can
 have its video memory given up when idle, not only lowered in priority
 (next step below).
+
+### Textures built from loads, tile by tile (decided 2026-11-29)
+
+The owner chose it on 2026-11-29 to replace the per-submission heap
+texture uploads, which are about half of preparing, with PC DirectStorage
+as a dependency and the store below.
+
+**Built so far (2026-11-29, tested on the host GPU, not yet compared on a
+title run):** the ready list (`texture::mark_ready`, `bindless::uploads`:
+events list a texture, a submission looks only at those); a worker
+(`texture::builder`, `Staging::build`) that reads the changed tiled pages
+of GPU-way textures ahead, so a load's pages are decoded once there; the
+GPU way's detile and copy on a compute queue of ours (`copyqueue::Kind`,
+`detile::Plan::record`). Switches `VICTORY_OFF=ready,build,detile_queue`.
+Not built: reserved tiles per block, sources kept per physical page, the
+tile store through PC DirectStorage. The worker is woken by page events and
+by the end of each DirectStorage request (`title_memory_loaded`); the
+compute queue runs inside the submission's GPU timeline (it needs the
+main queue's texture states, so it is recorded with the submission), not on
+its own clock.
+
+**Why textures cost time now** (smoke-tilesD/G, Series X, world):
+
+- Every submission asks each texture its heaps view whether its memory
+  changed: ~140,000 a frame (`bindless::uploads`).
+- A changed texture is uploaded whole, even when one level arrived, and
+  levels stream in one at a time: 500-1,200 MB uploaded per 5 s for
+  160-430 MB changed.
+- Reading its memory is the slow part, not detiling: the GPU way (the
+  CPU copies tiled bytes, a shader detiles) took 52 s for 22 GB in a
+  run (~0.4 GB/s), the CPU way 1.9 s for 5.9 GB. The memory is mostly
+  lazy pages, so each read decodes the disk load again (8.5 GB read
+  from sources in a run, through a 100 MB decode cache).
+
+**How the console loads textures**, as we understand it: a DirectStorage
+load is decompressed (zlib, then BCPack, then an optional shuffle) on
+the way to memory and lands in the GPU's tiled layout; nothing touches
+it afterwards. Textures are packaged so that 64 KiB pages, or whole
+levels, load and drop on their own. In the 64 KiB swizzle modes each
+64 KiB block is one rectangle of texels, sized by bytes per element, and
+the levels smaller than a block share one block at offset 0. D3D12's
+64 KiB tiles follow the same sizing, so one console block is one host
+tile (checked per texture against `GetResourceTiling`).
+
+**The design:**
+
+1. **The unit is a 64 KiB block, one host tile.** Host textures are
+   reserved (`tiles.rs`): a tile is backed when its block holds data.
+2. **Built when loaded, not when drawn.** A finished DirectStorage
+   request is decoded once on a worker, into an upload buffer; a compute
+   queue of ours detiles each block into its tile. The title's pages
+   stay lazy. Sources are kept per physical page, so a texture placed or
+   mapped over those pages later finds them.
+3. **Changes are events, not polls.** Texture bytes change only through a
+   load, a title CPU write (the guard sees it), a copy on a title list,
+   or a remap; each marks its tiles dirty. No scan of the heaps.
+4. **A submission drains a ready list:** it writes the heap slots whose
+   tiles are done (by our queue's fence), work in proportion to what
+   changed. A list binding a texture not ready yet waits for it on the
+   GPU, not the CPU.
+5. **The store holds detiled tiles**, compressed with GDeflate. An entry
+   is named before anything is decoded, by what makes its bytes: the
+   load's source, where in the load the block starts, the swizzle mode
+   and the host format (bytes per element follow from it); the block of
+   small levels at offset 0 also by the texture's size. Modes detiled
+   per level keep one entry per level, named the same way with the
+   level's layout. Loads from memory, with no file, are named by a hash
+   of their bytes. The worker that decodes a load writes the entries for
+   it during the run; later runs read them through PC DirectStorage,
+   decompressed on the GPU into an upload buffer and copied into the
+   tile: no CPU work per byte, no detile. Per-tile names fit textures
+   that stream in over many loads, which per-texture recipes (above) do
+   not; this store replaces them, the `wanted` list and
+   `victory textures`.
+6. **Eviction is cheap:** a tile is made again from its entry (a read and
+   a GPU decompress), so idle tiles can be dropped and video memory stays
+   bounded.
+
+What it should show: heap texture uploads near 0 ms of preparing (~550
+by default, 125-240 with `VICTORY_SPREAD_UPLOADS=1`); each load decoded
+once per run, none with an entry; textures ready before their first
+read in most cases, since titles load ahead of drawing.
+
+**Kept on the current path:** swizzle modes whose pipe XOR spans blocks
+(not uploaded today); the 256 B, 4 KiB and linear modes, detiled per level
+but still by events; textures the GPU writes, depth, 3D and MSAA.
+
+**To measure before building:**
+
+- Which swizzle modes sampled textures use, by bytes: the share the
+  block-per-tile path covers (a count where textures are made).
+- Where the pages of uploaded textures with no writer seen come from
+  (19.8 GB of upload pages in smoke-tilesG, against 9.7 GB written by
+  the kernel and 4 MB by title code): DirectStorage into physical pages,
+  or in-place sections whose writes we do not see. It decides whether
+  loads cover nearly all texture bytes.
+- PC DirectStorage as a dependency (redistributable; GPU decompression on
+  any D3D12 GPU, with a CPU fallback): accepted by the owner, 2026-11-29.
+
+**Measured** (smoke-tilesH2, Series X, 20 world lines, line "tracked
+texture uploads by origin"; bytes of tracked uploads, a page counted
+each time it is uploaded, 32.5 GB in all):
+
+- Swizzle modes: 4 KiB S 15.2 GB (51%), 64 KiB D 8.8 GB (30%), linear
+  5.9 GB (20%), no pipe-XOR mode. Block-per-tile covers the 30%; a
+  4 KiB-mode page is 16 blocks of a level, so the unit becomes a page
+  (the texels its blocks hold), backed per level. Linear textures are
+  the CPU way (6.0 GB in 2.2 s), already cheap.
+- Origin: 19.4 GB of the pages are shown by in-place sections, 9.3 GB
+  are other memory, 3.8 GB lazy pages, nearly none filled from a load.
+  By writer: the kernel (loads, file reads) 10.7 GB, plus the lazy
+  3.8 GB; nobody seen 17.1 GB (8.6 GB in sections, 8.5 GB elsewhere);
+  GPU work ~1 GB; title code 12 MB.
+- First page (the mip tail): neither lazy nor filled for 50,483 of
+  53,027 uploads, so the store cannot name them.
+
+So the title's code does not write textures, loads explain under half
+of the bytes uploaded, and more than half have no writer seen. Loads
+into physical pages skip `kernel_will_write` and show no writer, but
+they were 339 MB against 4,047 MB of loads to addresses. The byte
+counts in this section take each upload at its texture's whole size,
+while the GPU way reads only the subresources over changed ranges
+(`detile::Plan::record`), so they overstate what is read. Open, not
+blocking the build: whether the unwritten pages are memory never loaded
+(a page never written is uploaded once, so this moves little) and how
+many distinct pages the 32.5 GB are.
+
+**Order:** dirty tiles by events with no scan (reuses `detile::Plan`,
+one dispatch per tile); building at load time on workers and our queue;
+the tile store read through PC DirectStorage.
 
 ### CPU-written memory stays in RAM
 
@@ -164,11 +302,16 @@ per change.
   next use makes it resident before its submission. One world run: 76 MB
   evicted while 2.3 GB of idle textures stayed held by other references;
   making textures resident cost 0.2-0.6 ms per frame.
-- **Lossy textures**, opt-in (`VICTORY_LOSSY=1`, `lossy.rs`,
-  `victory_formats::bc7`): sampled RGBA textures made in BC7 mode 6,
-  encoded on the CPU when uploaded. One run: only 75 textures qualify
-  (95 MB in RGBA made in 26 MB); the title's textures are mostly block
-  formats already.
+- **Reserved textures and residency without waiting** (`tiles.rs`,
+  `resource.rs`, `descriptor/host.rs`; off with
+  `VICTORY_RESERVED_TEXTURES=0 VICTORY_TEXTURES_WAIT=1`). A/B on one build,
+  Series X, 20 steady world lines each (smoke-tilesA against
+  smoke-tilesB2): 952 textures reserved, 530 MB backed of 1995 MB whole;
+  host textures resident 4.9 GB against 6.0 GB, video memory 5.9 of 7.0 GB
+  against 7.2 of 7.3 GB; residency 6 ms per frame against 81; slots read
+  null 12.0% against 14.8%; median world frame 2066 ms against 2164 (GPU
+  874 against 1032, preparing 1038 against 947: the rise is ~17% more
+  heap textures looked at a frame, at the same ~4 µs each, smoke-tilesD/E).
 
 ## Step 4, first part: copies shaders use in video memory, written back
 
