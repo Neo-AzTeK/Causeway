@@ -1206,7 +1206,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_count(list, [x, y, z], None);
         #[cfg(feature = "diagnostics")]
-        self.probe_writers(list);
+        self.probe_writers(list, true);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -1923,51 +1923,53 @@ impl State {
     }
 
     /// With `VICTORY_PROBE_WRITERS=<start>:<len>` (hex): notes this
-    /// dispatch's program for [`probe_writers_flush`], with every pointer
-    /// near the range it was given (root views, root constant pairs, table
-    /// view words, the first 256 bytes of each root view as title memory
-    /// and in every copy holding them, read once the list has run). Names
-    /// the program that writes a range when nothing in its views says so
+    /// dispatch's or draw's program for [`probe_writers_flush`], with every
+    /// pointer near the range in what its shaders use (root views, root
+    /// constant pairs, table view words, each marked written or read, and
+    /// the first 256 bytes of each used root view as title memory and in
+    /// every copy holding them, read once the list has run). Names the
+    /// program that writes a range when nothing in its views says so
     /// (writes through pointers in records).
     #[cfg(feature = "diagnostics")]
-    fn probe_writers(&self, list: &HostList) {
+    fn probe_writers(&self, list: &HostList, compute: bool) {
         let Some((start, len)) = writers_range() else { return };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
-        let Some(stage) = p.stages.first() else { return };
-        let hash = stage.shader.hash.clone();
+        let Some(first) = p.stages.first() else { return };
+        let hash = if compute { first.shader.hash.clone() } else { p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+") };
         // Pointers this far below the range may be bases of views over it.
         const BELOW: u64 = 0x100_0000;
         let near = move |p: u64| p.wrapping_add(BELOW).wrapping_sub(start) < BELOW + len;
         let pairs = |w: &[u32]| -> Vec<u64> {
             w.windows(2).map(|p| (u64::from(p[0]) | u64::from(p[1]) << 32) & 0xFFFF_FFFF_FFFF).collect()
         };
+        let roots = self.roots_ref(compute);
         let mut found: Vec<String> = Vec::new();
         let mut views = Vec::new();
-        for (slot, root) in self.roots_ref(true).iter().enumerate() {
-            match root {
-                Root::View(a) => {
+        for u in p.stages.iter().flat_map(|s| s.translated().used.iter()) {
+            let how = if u.kind == ResourceType::Uav { "written" } else { "read" };
+            match (u.root, roots.get(usize::from(u.slot))) {
+                (RootType::Descriptor, Some(Root::View(a))) => {
                     if near(*a) {
-                        found.push(format!("root view {slot} {a:#x}"));
+                        found.push(format!("{how} root view {} {a:#x}", u.slot));
                     }
-                    views.push((slot, *a));
+                    if !views.contains(&(u.slot, *a)) {
+                        views.push((u.slot, *a));
+                    }
                 }
-                Root::Constants(c) => {
-                    found.extend(pairs(c).into_iter().filter(|a| near(*a)).map(|a| format!("constants {slot} {a:#x}")));
+                (RootType::Constants, Some(Root::Constants(c))) => {
+                    found.extend(pairs(c).into_iter().filter(|a| near(*a)).map(|a| format!("constants {} {a:#x}", u.slot)));
                 }
-                Root::Table(_) | Root::None => {}
+                (RootType::Table, Some(Root::Table(table))) => {
+                    let words: Vec<u32> = match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                        Some(View::Placed(_, r, d)) => r.iter().chain(&d).copied().collect(),
+                        Some(View::Shader(_, Some(w)) | View::Unordered(_, _, Some(w))) => w.to_vec(),
+                        Some(View::Constant(a, _)) => vec![a as u32, (a >> 32) as u32],
+                        _ => continue,
+                    };
+                    found.extend(pairs(&words).into_iter().filter(|a| near(*a)).map(|a| format!("{how} table {}+{} {a:#x}", u.slot, u.table_offset_dwords)));
+                }
+                _ => {}
             }
-        }
-        for u in &stage.translated().used {
-            let (RootType::Table, Some(Root::Table(table))) = (u.root, self.compute.get(usize::from(u.slot))) else {
-                continue;
-            };
-            let words: Vec<u32> = match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
-                Some(View::Placed(_, r, d)) => r.iter().chain(&d).copied().collect(),
-                Some(View::Shader(_, Some(w)) | View::Unordered(_, _, Some(w))) => w.to_vec(),
-                Some(View::Constant(a, _)) => vec![a as u32, (a >> 32) as u32],
-                _ => continue,
-            };
-            found.extend(pairs(&words).into_iter().filter(|a| near(*a)).map(|a| format!("table {}+{} {a:#x}", u.slot, u.table_offset_dwords)));
         }
         list.defer_after(move || {
             let mut found = found.clone();
@@ -2147,6 +2149,8 @@ impl State {
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
             self.probe_small(list, false);
+            #[cfg(feature = "diagnostics")]
+            self.probe_writers(list, false);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2245,6 +2249,8 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            self.probe_writers(list, false);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2420,8 +2426,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if kind == DISPATCH {
             self.probe_count(list, [0; 3], Some((arguments, len)));
-            self.probe_writers(list);
         }
+        #[cfg(feature = "diagnostics")]
+        self.probe_writers(list, kind == DISPATCH);
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
         unsafe {
