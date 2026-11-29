@@ -2147,7 +2147,9 @@ impl Host {
             // Shaders that read memory with no copy computed something else
             // than the console's: it stays out of title memory, where it broke
             // the title's own data (runs c1, c4).
-            let missed = deferred.missed.iter().any(|check| check());
+            // Every check runs: each classifies its table's misses for
+            // the copy-backs after.
+            let missed = deferred.missed.iter().fold(false, |any, check| check() | any);
             for step in &deferred.copies {
                 if let Step::GpuWrite(shadow, address, len, _) = step {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);

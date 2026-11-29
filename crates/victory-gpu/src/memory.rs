@@ -27,17 +27,18 @@
 //!
 //! Memory no copy holds reads 0 and takes no writes (null views,
 //! bounds-checked); shaders mark such pages (or 256 MiB regions with no
-//! block) in the bitmap and [`log_frame`] counts them. With
-//! `VICTORY_COVER_MISSES=1`, a missed page the title has committed gets a
-//! copy (of the run of missed pages it is in) before the next submission's
-//! table
+//! block) in the bitmap and [`log_frame`] counts them. A missed page the
+//! title has committed gets a copy (of the run of missed pages it is in)
+//! before the next submission's table
 //! ([`cover_missed`]), a missed region a block of its own, so that its
 //! next miss names the page: a frame or two late, as textures shaders pick
 //! by index (`docs/memory-design.md`, principle 5).
-//! shortcut: a page found not committed is not asked about again.
-//! Off by default: in world runs thousands of missed pages a frame are not
-//! committed, so lists still miss and their writes stay withheld, while
-//! the 4 MiB windows made for the others cost GPU and preparing time.
+//! A page the title has not committed (an unmapped part of its
+//! reservations, or no allocation) withholds nothing: the console GPU
+//! reads and writes unmapped pages without faulting, as the null view
+//! does (reads zero, writes dropped).
+//! shortcut: a page found not committed is not asked about again for a
+//! copy.
 //! shortcut: a page two copies share without either holding all of it is
 //! the larger one's.
 //! shortcut: a table names copies in at most [`CAPACITY`] 256 MiB regions;
@@ -131,6 +132,26 @@ pub(crate) mod miss_probe {
     }
 
     static TALLY: Mutex<BTreeMap<String, Tally>> = Mutex::new(BTreeMap::new());
+
+    /// Each program's own bitmap after a run: its misses counted, its
+    /// marks merged into the list's `marks` and cleared (a second call
+    /// finds nothing).
+    pub(super) fn merge(split: &Mutex<Vec<(String, crate::host::MarkBits)>>, marks: &mut [u32], l: &super::Layout) {
+        for (program, bits) in split.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            // SAFETY: mapped as the list's bitmap, as long.
+            let own = unsafe { std::slice::from_raw_parts_mut(bits.data as *mut u32, marks.len()) };
+            if own.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let m = super::Missed::of(own, l);
+            for (w, mark) in own.iter_mut().enumerate() {
+                marks[w] |= std::mem::take(mark);
+            }
+            let mut pages = m.committed;
+            pages.extend(m.uncommitted);
+            note(program, &pages, m.regions.len());
+        }
+    }
 
     /// Dispatches of `program` in one list missed `pages` (title
     /// addresses) and `regions` 256 MiB regions.
@@ -305,6 +326,8 @@ struct Stats {
     /// The same for ranges written through views (bytes).
     withheld_bytes: u64,
     missed_pages: u64,
+    /// Of them, pages the title has not committed (they withhold nothing).
+    missed_uncommitted: u64,
     missed_regions: u64,
     first_missed: Vec<u64>,
     /// Missed pages given a copy, left out (not committed), and missed
@@ -345,7 +368,7 @@ pub(crate) fn log_frame() {
     tracing::info!(
         "title memory this frame: {} draws/dispatches ({}), {} page tables, {} pages \
          copied back, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
-         and {} 256 MiB regions with no copy (first: {}); {} missed pages given a copy, {} not committed, \
+         ({} not committed) and {} 256 MiB regions with no copy (first: {}); {} missed pages given a copy, {} not committed, \
          {} regions given a block",
         s.uses.values().sum::<u64>(),
         uses.join(", "),
@@ -354,6 +377,7 @@ pub(crate) fn log_frame() {
         s.withheld,
         s.withheld_bytes as f64 / 1e6,
         s.missed_pages,
+        s.missed_uncommitted,
         s.missed_regions,
         missed.join(" "),
         s.covered,
@@ -531,10 +555,10 @@ struct Misses {
 static MISSES: Mutex<Misses> =
     Mutex::new(Misses { pages: BTreeSet::new(), new_regions: BTreeSet::new(), regions: BTreeSet::new(), seen: BTreeSet::new() });
 
-/// Whether to cover missed pages (`VICTORY_COVER_MISSES=1`).
+/// Whether to cover missed pages (`VICTORY_COVER_MISSES=0`: no).
 fn covering() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_COVER_MISSES").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_COVER_MISSES").map_or(true, |v| v != "0"))
 }
 
 /// After a list ran: the pages (by title address) and 256 MiB regions (by
@@ -554,13 +578,79 @@ fn note_missed(pages: Vec<u64>, regions: Vec<usize>) {
     }
 }
 
-/// Whether the title has committed its page at `at`.
-fn committed(at: u64) -> bool {
+/// A list's page-table misses after a run: pages (title addresses) the
+/// title has committed and has no copy of, pages it has not committed, and
+/// 256 MiB regions with no block (level-1 indices).
+struct Missed {
+    committed: Vec<u64>,
+    uncommitted: Vec<u64>,
+    regions: Vec<usize>,
+}
+
+impl Missed {
+    /// The misses `marks` (a list's bitmap, left as it is) show against
+    /// table `l`.
+    fn of(marks: &[u32], l: &Layout) -> Missed {
+        let (mut pages, mut regions) = (Vec::new(), Vec::new());
+        for (w, &mark) in marks.iter().enumerate() {
+            let mut bits = mark;
+            while bits != 0 {
+                let entry = w * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let (block, page) = (entry / BLOCK, entry % BLOCK);
+                match l.blocks.get(block).filter(|_| block != 0) {
+                    None => regions.push(entry),
+                    Some(&l1) if l.owner.get(entry).is_none_or(|o| o.is_none()) => {
+                        pages.push((l1 << 28 | page << 16) as u64)
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let (committed, uncommitted) = split_committed(pages);
+        Missed { committed, uncommitted, regions }
+    }
+
+    /// Whether the list read memory the console would have read real data
+    /// from: a committed page with no copy, or a region that names no page.
+    fn real(&self) -> bool {
+        !self.committed.is_empty() || !self.regions.is_empty()
+    }
+}
+
+/// `pages` (title addresses) split into those the title has committed and
+/// the others, asking the address space once per region.
+fn split_committed(mut pages: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    pages.sort_unstable();
+    pages.dedup();
+    let (mut yes, mut no) = (Vec::new(), Vec::new());
+    let mut region: Option<(u64, u64, bool)> = None;
+    for at in pages {
+        let (_, _, committed) = match region {
+            Some(r) if r.0 <= at && at < r.1 => r,
+            _ => *region.insert(query(at)),
+        };
+        if committed { yes.push(at) } else { no.push(at) }
+    }
+    (yes, no)
+}
+
+/// The address-space region holding `at`: (start, end, committed).
+fn query(at: u64) -> (u64, u64, bool) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: a query of our own address space into a local.
     let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    got != 0 && info.State == MEM_COMMIT
+    if got == 0 || info.RegionSize == 0 {
+        return (at, at + 1, false);
+    }
+    let start = info.BaseAddress as u64;
+    (start, start + info.RegionSize as u64, info.State == MEM_COMMIT)
+}
+
+/// Whether the title has committed its page at `at`.
+fn committed(at: u64) -> bool {
+    query(at).2
 }
 
 /// Before a submission's tables: a copy for each page shaders missed that
@@ -670,48 +760,32 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     #[cfg(feature = "diagnostics")]
     let by_program = split.clone();
     let data = bitmap.data;
+    // The list's misses, classified once after each run (its `defer_missed`
+    // check runs before its copy-backs), for the copy-backs.
+    let classified: Arc<Mutex<Option<Missed>>> = Arc::default();
+    let first_look = classified.clone();
+    #[cfg(feature = "diagnostics")]
+    let merged_first = by_program.clone();
     list.defer_missed(move || {
         let l = layout(key);
         // SAFETY: the bitmap is mapped and the list's run is over.
-        let marks = unsafe { std::slice::from_raw_parts(data as *const u32, words) };
-        marks.iter().enumerate().any(|(w, &mark)| {
-            (0..32).filter(|b| mark >> b & 1 != 0).any(|b| {
-                let entry = w * 32 + b;
-                entry / BLOCK == 0 || l.blocks.get(entry / BLOCK).is_none() || l.owner.get(entry).is_none_or(|o| o.is_none())
-            })
-        })
+        let marks = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
+        #[cfg(feature = "diagnostics")]
+        miss_probe::merge(&merged_first, marks, &l);
+        let missed = Missed::of(marks, &l);
+        let real = missed.real();
+        *first_look.lock().unwrap_or_else(|e| e.into_inner()) = Some(missed);
+        real
     });
     list.defer_after(move || {
-        let Layout { copies, blocks, owner } = &*layout(key);
+        let l = layout(key);
+        let Layout { copies, blocks, owner } = &*l;
         let precise = byte_for_byte.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the bitmap is mapped and the list's run is over.
         let marks = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
-        // Each program's own marks: its misses counted, then merged.
         #[cfg(feature = "diagnostics")]
-        for (program, bits) in by_program.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            // SAFETY: as the list's bitmap.
-            let own = unsafe { std::slice::from_raw_parts_mut(bits.data as *mut u32, words) };
-            let (mut missed_pages, mut missed_regions) = (Vec::new(), 0);
-            for (w, mark) in own.iter_mut().enumerate() {
-                let mut bits = std::mem::take(mark);
-                marks[w] |= bits;
-                while bits != 0 {
-                    let entry = w * 32 + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let (block, page) = (entry / BLOCK, entry % BLOCK);
-                    match blocks.get(block).filter(|_| block != 0) {
-                        None => missed_regions += 1,
-                        Some(&l1) if owner.get(entry).is_none_or(|o| o.is_none()) => {
-                            missed_pages.push((l1 << 28 | page << 16) as u64)
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-            miss_probe::note(program, &missed_pages, missed_regions);
-        }
-        let (mut pages, mut regions, mut missed) = (0, 0, Vec::new());
-        let (mut missed_pages, mut missed_regions) = (Vec::new(), Vec::new());
+        miss_probe::merge(&by_program, marks, &l);
+        let missed = classified.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(|| Missed::of(marks, &l));
         let mut writes = Vec::new();
         for (w, mark) in marks.iter_mut().enumerate() {
             let mut bits = std::mem::take(mark);
@@ -719,34 +793,32 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
                 let entry = w * 32 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let (block, page) = (entry / BLOCK, entry % BLOCK);
-                // Block 0's bits are 256 MiB regions with no block.
                 let Some(&l1) = blocks.get(block).filter(|_| block != 0) else {
-                    regions += 1;
-                    missed.push((entry as u64) << 28);
-                    missed_regions.push(entry);
                     continue;
                 };
                 let at = (l1 << 28 | page << 16) as u64;
-                match owner.get(entry) {
-                    Some(_) if precise.iter().any(|&(a, n)| a < at + (1 << 16) && at < a + n) => {}
-                    Some(Some(k)) => writes.push((*k, at)),
-                    _ => {
-                        pages += 1;
-                        missed.push(at);
-                        missed_pages.push(at);
-                    }
+                if let Some(Some(k)) = owner.get(entry)
+                    && !precise.iter().any(|&(a, n)| a < at + (1 << 16) && at < a + n)
+                {
+                    writes.push((*k, at));
                 }
             }
         }
         // What shaders computed from memory with no copy (read as zeros) is
         // not the console's: it does not go into title memory, where it broke
         // the title's own data (garbage pointers in title threads, run c1).
+        // Pages the title has not committed (unmapped parts of its
+        // reservations, or no allocation) do not count: the console GPU
+        // reads and writes unmapped pages without faulting (partially
+        // resident resources rely on it), and the null view reads zeros and
+        // drops writes. A 256 MiB region with no block names no page, so it
+        // counts.
         // shortcut: root UAV writes of such a list still go back (their
         // bytes, `Shadow::gpu_writes`).
         if covering() {
-            note_missed(missed_pages, missed_regions);
+            note_missed(missed.committed.clone(), missed.regions.clone());
         }
-        let withheld = if pages + regions > 0 { writes.len() as u64 } else { 0 };
+        let withheld = if missed.real() { writes.len() as u64 } else { 0 };
         let mut written = 0;
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
             let n = copies[k].copy_back_page(at as usize);
@@ -761,10 +833,17 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         stats(|s| {
             s.written += written;
             s.withheld += withheld;
-            s.missed_pages += pages;
-            s.missed_regions += regions;
+            s.missed_pages += (missed.committed.len() + missed.uncommitted.len()) as u64;
+            s.missed_uncommitted += missed.uncommitted.len() as u64;
+            s.missed_regions += missed.regions.len() as u64;
+            let first = missed
+                .committed
+                .iter()
+                .copied()
+                .chain(missed.regions.iter().map(|&l1| (l1 as u64) << 28))
+                .chain(missed.uncommitted.iter().copied());
             let room = 4usize.saturating_sub(s.first_missed.len());
-            s.first_missed.extend(missed.into_iter().take(room));
+            s.first_missed.extend(first.take(room));
         });
     });
     Some(Map {
@@ -790,6 +869,52 @@ mod tests {
         let entry = block << 12 | (lo >> 16 & 0xFFF);
         let at = 4096 + 2 * entry as usize;
         (dwords[at], lo.wrapping_sub(dwords[at + 1]))
+    }
+
+    /// A miss withholds a list's writes only where the console would have
+    /// read real data: a committed page with no copy, or a region with no
+    /// block (it names no page); not a page the title has not committed.
+    #[test]
+    fn only_misses_of_committed_memory_withhold() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // Below 2^40, where page tables reach: the first free 256 MiB step.
+        let below = |kind, protect| {
+            (1u64..LEVEL1 as u64)
+                .map(|r| r << 28)
+                // SAFETY: a fresh allocation at a free address, freed below.
+                .map(|at| unsafe { VirtualAlloc(at as *const _, 1 << 16, kind, protect) } as u64)
+                .find(|&p| p != 0)
+                .unwrap_or(0)
+        };
+        let reserved = below(MEM_RESERVE, PAGE_NOACCESS);
+        let committed = below(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert!(reserved != 0 && committed != 0);
+        let (_, blocks, owner) = table(&[], &[], 4, &[(reserved >> 28) as usize, (committed >> 28) as usize]);
+        let l = Layout { copies: Vec::new(), blocks, owner };
+        let entry = |at: u64| {
+            let block = l.blocks.iter().position(|&b| b == (at >> 28) as usize).expect("a block");
+            block * BLOCK + (at >> 16 & 0xFFF) as usize
+        };
+        let words = (l.blocks.len() * BLOCK).div_ceil(32);
+        let set = |marks: &mut Vec<u32>, e: usize| marks[e / 32] |= 1 << (e % 32);
+        let mut marks = vec![0u32; words];
+        set(&mut marks, entry(reserved));
+        let m = Missed::of(&marks, &l);
+        assert_eq!(m.uncommitted, vec![reserved]);
+        assert!(!m.real(), "an unmapped page reads as on the console");
+        set(&mut marks, entry(committed));
+        let m = Missed::of(&marks, &l);
+        assert_eq!(m.committed, vec![committed]);
+        assert!(m.real(), "a committed page with no copy");
+        let mut region = vec![0u32; words];
+        let none = (0..LEVEL1).find(|r| !l.blocks.contains(r)).unwrap();
+        set(&mut region, none);
+        assert!(Missed::of(&region, &l).real(), "a region with no block");
+        // SAFETY: ours, unused since.
+        unsafe {
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
+            VirtualFree(committed as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// A page shaders missed that the title committed has a copy before the
