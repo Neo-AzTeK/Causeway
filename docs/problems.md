@@ -40,14 +40,18 @@ Each item names its problem in the ranked table below.
       kept in system memory. Next: smaller loose windows (so more fits),
       blocked by `memory-misses`; H6.3 for the wave-64 programs; later a
       correct sub-dword store
-- [ ] Find which programs reach title memory no copy holds, and why
-      pages the title never committed (`memory-misses`): until then no
-      page-table write goes back (0 pages in 150 s). Copies for committed
-      missed pages exist behind `VICTORY_COVER_MISSES=1` (e959ff4), off by
-      default: misses stay (uncommitted pages), and their 4 MiB windows
-      cost ~300 ms a frame. This blocks shrinking loose windows (step 4
-      item 3): pages views do not ask for (half of the loose copies' 3.1
-      GB, run loose-use-1) may be what page-table reads need
+- [ ] Page-table misses withhold every list's writes (`memory-misses`).
+      Fixed so far: misses of memory the title never committed no longer
+      withhold (the console GPU reads unmapped pages without faulting);
+      committed missed pages get copies of their runs for the next
+      submission (on by default); page tables name in-place section views
+      (they were left out: most committed misses). Writing those views
+      through the page table broke the title (a program that still read
+      zeros, one submission before its copy existed, wrote over a CPU
+      object), so in-place views are read-only in tables and such a write
+      withholds its list: stable, but 0 pages copied back. Next: memory
+      the GPU may reach gets a copy or view before any list runs, so first
+      reads are not zeros; then let in-place writes through
 - [ ] `trail::tests::a_note_tells_the_steps_and_where_memory_and_load_differ`
       (diagnostics) fails about one run in four, alone or with the rest,
       on `0d5cede` too: shared trail state (guess)
