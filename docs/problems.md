@@ -193,8 +193,14 @@ Each item names its problem in the ranked table below.
       every run with switches crashed at `+0x23cf683` (write to 0, the
       recording-run crash above) 100-130 s in, near world entry, before
       any world line: all seven on; async, write watch, spread uploads and
-      copy queue; write watch, spread uploads and copy queue. Next: one
-      switch at a time among those three. Runs to make, each against a default run
+      copy queue; write watch, spread uploads and copy queue. Write watch
+      alone (smoke-mem4) reached the world with no crash, so it is spread
+      uploads or the copy queue. After the 2026-11-29 merges the default
+      Series X frame is ~2,175 ms against ~1,000 (smoke-x4,
+      `docs/frame-cost.md`): textures ~455 ms a frame (was ~30) lead it;
+      Series S shows a black frame from the first on the RTX 2060 SUPER
+      on every build, so runs here use Series X. Next: spread uploads
+      alone, then the copy queue alone. Runs to make, each against a default run
       of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
       pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title

@@ -1,7 +1,8 @@
 # Memory moves: cutting preparing and copy-back
 
-Goal: preparing + copy-back (about 311 ms a world frame, run smoke-cutsA4)
-under 33 ms, and frame time toward the GPU's own (~520 ms) until GPU work
+Goal: preparing + copy-back (about 1,180 ms a world frame on main 43d4751,
+Series X, run smoke-x4; 311 ms before the 2026-11-29 merges, smoke-cutsA4)
+under 33 ms, and frame time toward the GPU's own (~855 ms; ~520 before) until GPU work
 takes over. Builds on `docs/memory-design.md` (steps) and
 `docs/frame-cost.md` (hypotheses); results go there, state in
 `docs/problems.md`.
@@ -79,7 +80,8 @@ Target: uploads 22 → 1–3 ms on the path.
 
 | after | preparing + copy-back | frame |
 |-------|-----------------------|-------|
-| now | ~311 ms | ~833 ms |
+| 2026-11-28 (smoke-cutsA4) | ~311 ms | ~833 ms |
+| 2026-11-29, after the merges (smoke-x4) | ~1,180 ms | ~2,175 ms |
 | 1 | ~250 | ~780 |
 | 2 | ~200 | ~740 |
 | 3 | behind the GPU | ~540–600 |
