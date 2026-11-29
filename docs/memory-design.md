@@ -137,10 +137,11 @@ What this makes possible: a texture that can be made again cheaply can
 have its video memory given up when idle, not only lowered in priority
 (next step below).
 
-### Textures built from loads, tile by tile (proposed 2026-11-29)
+### Textures built from loads, tile by tile (decided 2026-11-29)
 
-Not built. Proposed to replace the per-submission heap texture uploads,
-which are about half of preparing.
+Not built yet. The owner chose it on 2026-11-29 to replace the
+per-submission heap texture uploads, which are about half of preparing,
+with PC DirectStorage as a dependency and the store below.
 
 **Why textures cost time now** (smoke-tilesD/G, Series X, world):
 
@@ -181,15 +182,23 @@ tile (checked per texture against `GetResourceTiling`).
    tiles are done (by our queue's fence), work in proportion to what
    changed. A list binding a texture not ready yet waits for it on the
    GPU, not the CPU.
-5. **The store holds decoded console blocks**, deflated (GDeflate), named
-   by the load's source, so an entry does not depend on the host GPU.
-   With an entry, PC DirectStorage reads it and the GPU decompresses it
-   into an upload buffer for the detile shader: no CPU work per byte.
-   The first run writes entries for what it decodes; `victory textures`
-   makes them offline from the game's files. Loads from memory, with no
-   file, are named by a hash of their bytes.
-6. **Eviction is cheap:** a tile is made again by a GPU decompress and a
-   detile, so idle tiles can be dropped and video memory stays bounded.
+5. **The store holds detiled tiles**, compressed with GDeflate. An entry
+   is named before anything is decoded, by what makes its bytes: the
+   load's source, where in the load the block starts, the swizzle mode
+   and the host format (bytes per element follow from it); the block of
+   small levels at offset 0 also by the texture's size. Modes detiled
+   per level keep one entry per level, named the same way with the
+   level's layout. Loads from memory, with no file, are named by a hash
+   of their bytes. The worker that decodes a load writes the entries for
+   it during the run; later runs read them through PC DirectStorage,
+   decompressed on the GPU into an upload buffer and copied into the
+   tile: no CPU work per byte, no detile. Per-tile names fit textures
+   that stream in over many loads, which per-texture recipes (above) do
+   not; this store replaces them, the `wanted` list and
+   `victory textures`.
+6. **Eviction is cheap:** a tile is made again from its entry (a read and
+   a GPU decompress), so idle tiles can be dropped and video memory stays
+   bounded.
 
 What it should show: heap texture uploads near 0 ms of preparing (~550
 by default, 125-240 with `VICTORY_SPREAD_UPLOADS=1`); each load decoded
@@ -210,7 +219,7 @@ but still by events; textures the GPU writes, depth, 3D and MSAA.
   or in-place sections whose writes we do not see. It decides whether
   loads cover nearly all texture bytes.
 - PC DirectStorage as a dependency (redistributable; GPU decompression on
-  any D3D12 GPU, with a CPU fallback): the owner's decision.
+  any D3D12 GPU, with a CPU fallback): accepted by the owner, 2026-11-29.
 
 **Measured** (smoke-tilesH2, Series X, 20 world lines, line "tracked
 texture uploads by origin"; bytes of tracked uploads, a page counted
@@ -232,14 +241,17 @@ each time it is uploaded, 32.5 GB in all):
 So the title's code does not write textures, loads explain under half
 of the bytes uploaded, and more than half have no writer seen. Loads
 into physical pages skip `kernel_will_write` and show no writer, but
-they were 339 MB against 4,047 MB of loads to addresses. Open: whether
-the unwritten pages are memory never loaded (zeros, which uploading
-wastes) and how many distinct pages the 32.5 GB are.
+they were 339 MB against 4,047 MB of loads to addresses. The byte
+counts in this section take each upload at its texture's whole size,
+while the GPU way reads only the subresources over changed ranges
+(`detile::Plan::record`), so they overstate what is read. Open, not
+blocking the build: whether the unwritten pages are memory never loaded
+(a page never written is uploaded once, so this moves little) and how
+many distinct pages the 32.5 GB are.
 
-**Order:** the two measurements; dirty tiles by events with no scan
-(reuses `detile::Plan`, one dispatch per tile); building at load time
-on workers and our queue; the decoded-block store read through PC
-DirectStorage.
+**Order:** dirty tiles by events with no scan (reuses `detile::Plan`,
+one dispatch per tile); building at load time on workers and our queue;
+the tile store read through PC DirectStorage.
 
 ### CPU-written memory stays in RAM
 
