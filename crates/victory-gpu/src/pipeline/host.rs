@@ -311,12 +311,14 @@ pub(crate) struct Stage {
     pub(crate) memory_dirty: Option<u32>,
     /// Our root parameter of the heap's view addresses (`crate::memory`).
     pub(crate) view_addresses: Option<u32>,
+    /// Its translation is the one for dispatches counted in threads.
+    pub(crate) counted: bool,
 }
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        self.shader
-            .translated()
+        let pass = if self.counted { Pass::Counted } else { Pass::Title };
+        pass.translation(&self.shader)
             .expect("host pipelines are made from translated shaders")
     }
 }
@@ -375,10 +377,20 @@ pub(crate) struct EmulatedMesh {
 enum Pass<'a> {
     /// The title's stages as they are.
     Title,
+    /// A compute program in its form for dispatches counted in threads
+    /// ([`HostPipeline::counted`]).
+    Counted,
     /// An emulated mesh pipeline's compute pass.
     MeshCompute,
     /// Its draw pass, with this vertex shader.
     MeshDraw(&'a [u8]),
+}
+
+impl Pass<'_> {
+    /// The translation of `s` this pass is made from.
+    fn translation(self, s: &Shader) -> Option<&Translated> {
+        if self == Pass::Counted { s.counted() } else { s.translated() }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -406,6 +418,14 @@ impl HostPipeline {
         flat.fallback = true;
         fallback::made(ps);
         Some(flat)
+    }
+
+    /// The compute pipeline of `shaders` for dispatches counted in threads
+    /// whose last group is not whole: its lanes past the counts, which the
+    /// console does not launch, touch nothing (`victory_shader::emit`,
+    /// "Dispatches counted in threads").
+    pub(crate) fn counted(shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+        Self::build(shaders, None, false, Pass::Counted)
     }
 
     /// An emulated mesh pipeline (module notes), its pixel stage the flat
@@ -487,7 +507,7 @@ impl HostPipeline {
         };
         let as_compute = compute.is_some() || pass == Pass::MeshCompute;
         for (s, _) in &stages {
-            s.translated()?;
+            pass.translation(s)?;
         }
         let host = host()?;
         // Every translated stage indexes the heaps; the start log has the
@@ -500,7 +520,7 @@ impl HostPipeline {
         }
         // `SFI0`: 64-bit atomics on typed resources and on heap resources.
         let atomics64 = stages.iter().any(|(s, _)| {
-            let Some(t) = s.translated() else {
+            let Some(t) = pass.translation(s) else {
                 return false;
             };
             victory_shader::Container::parse(&t.host.dxil)
@@ -528,7 +548,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+            let t = &pass.translation(shader)?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -538,6 +558,7 @@ impl HostPipeline {
                 memory: None,
                 memory_dirty: None,
                 view_addresses: None,
+                counted: pass == Pass::Counted,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -628,7 +649,7 @@ impl HostPipeline {
         // One pair for all stages: they share the heap and the bitmap.
         let marks = stages
             .iter()
-            .any(|(s, _)| s.translated().is_some_and(|t| t.host.view_marks))
+            .any(|(s, _)| pass.translation(s).is_some_and(|t| t.host.view_marks))
             .then(|| {
                 let first = params.len() as u32;
                 for (kind, register) in [
@@ -651,7 +672,7 @@ impl HostPipeline {
             });
         // The mesh scratch (module notes; `victory_shader::emit::MESH_SPACE`).
         let views: &[(D3D12_ROOT_PARAMETER_TYPE, u32, D3D12_SHADER_VISIBILITY)] = match pass {
-            Pass::Title => &[],
+            Pass::Title | Pass::Counted => &[],
             Pass::MeshCompute => &[
                 (D3D12_ROOT_PARAMETER_TYPE_UAV, 0, D3D12_SHADER_VISIBILITY_ALL),
                 (D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL),
@@ -701,7 +722,7 @@ impl HostPipeline {
                 Pass::MeshDraw(_) => i - 1,
                 _ => i,
             };
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            stages.get(i).and_then(|(s, _)| pass.translation(s)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -716,7 +737,7 @@ impl HostPipeline {
                 // What stops it running as two waves of 32.
                 let why = stages
                     .first()
-                    .and_then(|(s, _)| s.translated())
+                    .and_then(|(s, _)| pass.translation(s))
                     .and_then(|t| t.host.wave64_why.as_deref());
                 // `wave` stays last: `xtask` reads it to the end of the line.
                 tracing::warn!(?shaders, why, %wave, "host pipeline refused: wave size");
@@ -745,7 +766,7 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host pipeline");
+            tracing::info!(?shaders, counted = pass == Pass::Counted, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,

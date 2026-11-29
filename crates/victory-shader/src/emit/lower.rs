@@ -38,6 +38,8 @@ pub(crate) struct Lowered {
     /// Why a compute program of waves of 64 asks the host for them, with
     /// the instruction whose exchange between host waves was refused.
     pub wave64_why: Option<String>,
+    /// The user-data dword of the thread counts ([`Parts::thread_totals`]).
+    pub thread_totals: Option<u32>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -96,6 +98,9 @@ pub(crate) struct Parts<'a> {
     /// The host runs waves of 64 (`Options::wave64_native`): a console wave
     /// of 64 is not made as two waves of 32.
     pub wave64_native: bool,
+    /// A compute program for dispatches counted in threads (`emit`,
+    /// "Dispatches counted in threads").
+    pub thread_totals: bool,
 }
 
 enum Stop {
@@ -235,6 +240,12 @@ struct Lower<'a> {
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
+    /// With [`Parts::thread_totals`], made in the entry block: whether the
+    /// console launched this lane's thread. Lane masks read as values hold
+    /// it ([`Lower::boolean`]), and so do the guards of memory writes
+    /// ([`Lower::guard`]); branches, loads and register writes do not
+    /// ([`Lower::mask_bit`], [`Lower::register_guard`]).
+    launched: Option<V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
     mask_phis: HashMap<Value, V>,
@@ -810,6 +821,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
+            launched: None,
             phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
@@ -995,7 +1007,7 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&(b, i))
             .ok_or("an untracked global address")?;
-        let guard = self.guard(b, i)?;
+        let guard = self.register_guard(b, i)?;
         let Some(Operand::Vector { reg, .. }) = *dst else {
             return Err("a global load result");
         };
@@ -1590,6 +1602,9 @@ impl<'a> Lower<'a> {
             self.halves_prologue();
         }
         self.inputs()?;
+        if self.x.thread_totals && self.s.threads.is_some() && self.s.mesh.is_none() {
+            self.launched = Some(self.launched_lane().map_err(|w| unsupported(0, w))?);
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -1656,6 +1671,12 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.linear_hold()?;
+        let thread_totals = self.launched.map(|_| self.thread_totals_dword());
+        if let Some(at) = thread_totals
+            && self.user_reads.range(at..at + super::THREAD_TOTALS).next().is_some()
+        {
+            return Err(unsupported(0, "user data where the thread counts go"));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -1683,6 +1704,7 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
             wave64_why: self.wave64_why.map(str::to_owned),
+            thread_totals,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -2051,6 +2073,11 @@ impl<'a> Lower<'a> {
     fn user_at(&mut self, u: UserData) -> V {
         let index = u.index;
         self.user_reads.insert(index, u);
+        self.user_load(index)
+    }
+
+    /// User-data dword `index`, loaded in the entry block.
+    fn user_load(&mut self, index: u32) -> V {
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -2071,6 +2098,36 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// The user-data dword of the thread counts (`emit`, "Dispatches
+    /// counted in threads"): past every user SGPR the program's root
+    /// parameters hold.
+    fn thread_totals_dword(&self) -> u32 {
+        let layout = &self.x.native.layout;
+        layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs.max(2)).max().unwrap_or(0)
+    }
+
+    /// Whether the console launched this lane's thread: its number in the
+    /// dispatch (group id times group size plus its id in the group) lies
+    /// within the counts the host passes, in each dimension.
+    fn launched_lane(&mut self) -> Result<V, Why> {
+        let at = self.thread_totals_dword();
+        let threads = self.s.threads.ok_or("thread counts without a compute group")?;
+        let e = self.s.entry;
+        let mut launched = self.s.m.bool(true);
+        for c in 0..3u8 {
+            let (Val::I32(id), Val::I32(group)) = (self.thread_id(c), self.compute_id("groupId.i32", 94, c)) else {
+                return Err("a thread or group id");
+            };
+            let size = self.s.m.i32(threads[usize::from(c)]);
+            let first = self.s.m.bin(e, Bin::Mul, group, size);
+            let thread = self.s.m.bin(e, Bin::Add, first, id);
+            let total = self.user_load(at + u32::from(c));
+            let within = self.s.m.cmp(e, pred::IULT, thread, total);
+            launched = self.s.m.bin(e, Bin::And, launched, within);
+        }
+        Ok(launched)
     }
 
     /// In a program that uses title memory, the address of the root SRV or
@@ -2754,7 +2811,22 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
+    /// This lane's bit of the lane mask `b`, in DXIL block `at`, as the
+    /// program reads a mask as a value or guards a memory write with it: a
+    /// lane the console did not launch ([`Lower::launched`]) is in no mask.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
+        let v = self.mask_bit(b, at)?;
+        Ok(match self.launched {
+            Some(launched) if b != Bool::FALSE => self.s.m.bin(at, Bin::And, v, launched),
+            _ => v,
+        })
+    }
+
+    /// [`Lower::boolean`] over the lanes the host runs, as branches and lane
+    /// mask joins take it: there a lane the console did not launch follows
+    /// its own values (`emit`, "Dispatches counted in threads"; a branch
+    /// the wave decides gives it no say, [`Lower::wave_decision`]).
+    fn mask_bit(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
@@ -2771,16 +2843,16 @@ impl<'a> Lower<'a> {
                 m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
-                let h = self.boolean(h, at)?;
+                let h = self.mask_bit(h, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
             (l, Bool::TRUE) => {
-                let l = self.boolean(l, at)?;
+                let l = self.mask_bit(l, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, h) => {
-                let l = self.boolean(l, at)?;
-                let h = self.boolean(h, at)?;
+                let l = self.mask_bit(l, at)?;
+                let h = self.mask_bit(h, at)?;
                 self.s.m.select(at, a, h, l)
             }
         };
@@ -2920,10 +2992,28 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The lanes in which the instruction at (b, i) writes memory (a store,
+    /// an atomic, an export): `None` for every lane. A lane the console did
+    /// not launch writes none (`emit`, "Dispatches counted in threads").
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         let g = match self.x.st.guards[b][i] {
             None => None,
             Some(g) => Some(self.boolean(g, self.cur)?),
+        };
+        let g = match (g, self.launched) {
+            (None, Some(launched)) => Some(launched),
+            (g, _) => g,
+        };
+        Ok(self.linear_guard(g))
+    }
+
+    /// The lanes in which the instruction at (b, i) runs, for one that only
+    /// reads memory or writes registers: a lane the console did not launch
+    /// runs it as a launched one would, on its own values.
+    fn register_guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        let g = match self.x.st.guards[b][i] {
+            None => None,
+            Some(g) => Some(self.mask_bit(g, self.cur)?),
         };
         Ok(self.linear_guard(g))
     }
@@ -3432,6 +3522,16 @@ impl<'a> Lower<'a> {
             _ => return Err("a branch the two halves cannot take together"),
         };
         let c = self.cur;
+        // A lane the console did not launch has no say either way (`emit`,
+        // "Dispatches counted in threads").
+        let cond = match self.launched {
+            Some(launched) if every => {
+                let t = self.s.m.bool(true);
+                self.s.m.select(c, launched, cond, t)
+            }
+            Some(launched) => self.s.m.bin(c, Bin::And, cond, launched),
+            None => cond,
+        };
         let i32t = self.s.t.i32;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let ballot = |l: &mut Self, bit: V| {
@@ -3662,7 +3762,8 @@ impl<'a> Lower<'a> {
             return Err("GDS");
         }
         let name = inst.name();
-        let guard = self.guard(b, i)?;
+        let reads = name.starts_with("ds_read") || matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32");
+        let guard = if reads { self.register_guard(b, i)? } else { self.guard(b, i)? };
         let c = self.cur;
         let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
         let dst_reg = match dst {
@@ -5900,7 +6001,7 @@ impl<'a> Lower<'a> {
                         .masks
                         .get(mask)
                         .ok_or("a descriptor chosen per lane by an untracked mask")?;
-                    self.boolean(m, self.cur)?
+                    self.mask_bit(m, self.cur)?
                 } else {
                     match self.get(*mask)? {
                         Val::Bit(x) => x,
@@ -6126,7 +6227,7 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
-        let mut guard = self.guard(b, i)?;
+        let mut guard = self.register_guard(b, i)?;
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d)?;
             guard = match (guard, enable) {
@@ -6907,7 +7008,7 @@ impl<'a> Lower<'a> {
                     let m = m
                         .and_then(|m| self.x.st.masks.get(&m).copied())
                         .ok_or("a carry-in from an untracked mask")?;
-                    Some(self.boolean(m, c)?)
+                    Some(self.mask_bit(m, c)?)
                 } else {
                     None
                 };
@@ -8702,7 +8803,8 @@ impl<'a> Lower<'a> {
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
-        let guard = self.guard(b, i)?;
+        let writes = name.starts_with("image_store") || name.starts_with("image_atomic");
+        let guard = if writes { self.guard(b, i)? } else { self.register_guard(b, i)? };
         let c = self.cur;
         let (kind, coords) = match dim {
             0 => (1, 1),
@@ -9685,7 +9787,8 @@ impl<'a> Lower<'a> {
             return Err(name);
         }
         let site = (b, i);
-        let guard = self.guard(b, i)?;
+        let writes = name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_");
+        let guard = if writes { self.guard(b, i)? } else { self.register_guard(b, i)? };
         let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
@@ -10459,7 +10562,7 @@ impl<'a> Lower<'a> {
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.wave_decides_branch(when) => {
                         let c = self
-                            .boolean(when, self.cur)
+                            .mask_bit(when, self.cur)
                             .and_then(|c| self.wave_decision(b, c))
                             .map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
@@ -10472,7 +10575,7 @@ impl<'a> Lower<'a> {
                     }
                     _ => {
                         let c = self
-                            .boolean(when, self.cur)
+                            .mask_bit(when, self.cur)
                             .map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
                     }
@@ -10985,7 +11088,7 @@ impl<'a> Lower<'a> {
                     .get(arg)
                     .or_else(|| self.x.st.other.get(arg))
                     .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
-                let x = self.boolean(m, qb).map_err(|w| unsupported(offset, w))?;
+                let x = self.mask_bit(m, qb).map_err(|w| unsupported(offset, w))?;
                 incoming.push((x, qb, q));
             }
             self.join(v, b, incoming);
@@ -11071,7 +11174,7 @@ impl<'a> Lower<'a> {
                 // own bit of the number, as `Atom::Opaque`.
                 let number = self.console_lanes && !self.x.native.wave64 && self.uniform_join(b);
                 let x = match (self.x.st.masks.get(&arg), self.vals.get(&arg)) {
-                    (Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                    (Some(&m), _) => self.mask_bit(m, qb).map_err(|w| unsupported(offset, w))?,
                     (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
                     (None, _) => return Err(unsupported(offset, UNTRACKED)),
                 };
@@ -11145,6 +11248,7 @@ mod tests {
         lower(&Parts {
             mesh_compute: false,
             wave64_native: false,
+            thread_totals: false,
             native: &native,
             p: &p,
             st: &st,
@@ -11200,6 +11304,7 @@ mod tests {
         lower(&Parts {
             mesh_compute: false,
             wave64_native: false,
+            thread_totals: false,
             native: &native,
             p: &p,
             st: &st,
@@ -11419,6 +11524,7 @@ mod tests {
         let emitted = lower(&Parts {
             mesh_compute: false,
             wave64_native: false,
+            thread_totals: false,
             native: &native,
             p: &p,
             st: &st,

@@ -29,6 +29,24 @@ when a task ends: tick or drop what is done, add what was found.
 7. **Commit**, say what is unverified, and update `docs/problems.md` (and
    `docs/adapters.md` when GPU-facing code ran somewhere new, or has not run).
 
+## A fault far from its cause
+
+When the title faults in its own code on data that is wrong (a pointer of -1,
+floats where an index belongs), the write that broke it happened earlier and
+elsewhere, and the crash site says little.
+
+- **Before probing the symptom further, check what our code leaves out on the
+  way.** List the `shortcut:` comments, ignored parameters (`_flags`) and
+  methods that "do nothing" on that path, and check each against the API's page
+  in the console GDK docs. An argument we drop changes what the GPU or the
+  runtime does, and the damage shows up only later. (Problem 20: `DispatchX`
+  flags were ignored, and one of them says the counts are threads, not groups.)
+- **A real fix that does not change the crash rate is not the cause.** Keep it
+  if its test shows a real bug, but look further upstream instead of refining
+  the same probe.
+- **Rule out only on a matching run.** A run that crashed in another class
+  (a null object against a read of -1) says nothing about the lead it tested.
+
 ## What each proof shows
 
 | Layer | Shows | Does not show |

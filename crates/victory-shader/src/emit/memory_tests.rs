@@ -182,6 +182,7 @@ fn program() -> HostShader {
         min_lod_clamp: false,
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         view_marks: false,
         view_reads: false,
     })
@@ -204,6 +205,7 @@ fn program() -> HostShader {
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -413,6 +415,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         min_lod_clamp: false,
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         view_marks: false,
         view_reads: false,
     })
@@ -445,6 +448,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -564,6 +568,7 @@ fn writes_through_views_mark_their_pages() {
         min_lod_clamp: false,
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         view_marks: true,
         view_reads: false,
     })
@@ -585,6 +590,7 @@ fn writes_through_views_mark_their_pages() {
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");

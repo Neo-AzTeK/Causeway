@@ -70,7 +70,20 @@ pub(super) fn translate_host(
     group: (bool, u32, u32),
     host: (bool, bool),
 ) -> Result<HostShader, ShaderError> {
-    translate_form(body, view, group, host, Form::Any)
+    translate_form(body, view, group, host, (Form::Any, false))
+}
+
+/// A compute program of `threads` threads (a console wave of 64 if
+/// `wave64`, with `lds` blocks of 512 bytes) made for dispatches counted in threads
+/// ([`super::Options::thread_totals`]), for a host that runs waves of 64 if
+/// `wave64_native`.
+pub(super) fn translate_counted(
+    body: &[u32],
+    (wave64, threads, lds): (bool, u32, u32),
+    wave64_native: bool,
+) -> Result<HostShader, ShaderError> {
+    let view = (ResourceType::Srv, 8, 0);
+    translate_form(body, view, (wave64, threads, lds), (true, wave64_native), (Form::Any, true))
 }
 
 /// The forms [`translate_form`] may make: the first that runs on waves of
@@ -88,7 +101,7 @@ enum Form {
 /// together: what the halves alone make of it.
 pub(super) fn translate_halves(body: &[u32], threads: u32) -> Result<HostShader, ShaderError> {
     let view = (ResourceType::Srv, 8, 0);
-    translate_form(body, view, (true, threads, 1), (true, false), Form::Halves)
+    translate_form(body, view, (true, threads, 1), (true, false), (Form::Halves, false))
 }
 
 /// A wave64 compute program of `threads` threads in the form whose two host
@@ -96,7 +109,7 @@ pub(super) fn translate_halves(body: &[u32], threads: u32) -> Result<HostShader,
 /// whatever the other forms make of it.
 pub(super) fn translate_together(body: &[u32], threads: u32) -> Result<HostShader, ShaderError> {
     let view = (ResourceType::Srv, 8, 0);
-    translate_form(body, view, (true, threads, 0), (true, false), Form::Together)
+    translate_form(body, view, (true, threads, 0), (true, false), (Form::Together, false))
 }
 
 fn translate_form(
@@ -104,7 +117,7 @@ fn translate_form(
     view: (ResourceType, u8, u32),
     group: (bool, u32, u32),
     (min_lod_clamp, wave64_native): (bool, bool),
-    form: Form,
+    (form, thread_totals): (Form, bool),
 ) -> Result<HostShader, ShaderError> {
     let (wave64, threads, lds) = group;
     let (image, dwords, stride) = view;
@@ -167,6 +180,7 @@ fn translate_form(
             view_reads: false,
             mesh_compute: false,
             wave64_native,
+            thread_totals,
         })
     };
     let mut lowered = if form == Form::Together {
@@ -204,6 +218,7 @@ fn translate_form(
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: lowered.wave64_why,
+        thread_totals: lowered.thread_totals,
     })
 }
 
@@ -241,6 +256,17 @@ pub(super) fn run_on(
     views: &[View],
     adapters: &[(&'static str, bool)],
 ) -> Vec<(&'static str, Vec<Vec<u32>>)> {
+    run_counted(shader, views, adapters, [u32::MAX; 3])
+}
+
+/// [`run_on`] as one group of a dispatch counted in threads: `totals` go
+/// where the shader reads them ([`HostShader::thread_totals`]).
+pub(super) fn run_counted(
+    shader: &HostShader,
+    views: &[View],
+    adapters: &[(&'static str, bool)],
+    totals: [u32; 3],
+) -> Vec<(&'static str, Vec<Vec<u32>>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -263,7 +289,10 @@ pub(super) fn run_on(
             Ok(p) => p,
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
         };
-        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        if let Some(at) = shader.thread_totals {
+            ud[at as usize..][..3].copy_from_slice(&totals);
+        }
         let words = host
             .dispatch(
                 &root,

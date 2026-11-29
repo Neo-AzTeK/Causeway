@@ -1356,11 +1356,13 @@ fn into_destination(
     // it is one the title has not filled yet. The title writes a request's
     // page list after enqueueing it, and a read held back from a half-full
     // submit (`Lanes::submit_held`) still goes with the next one or
-    // `Submit`, which can come first. Read the list again for a few
-    // milliseconds before failing: the title never looks at a request's
-    // result, so a failed one is a model or texture left unwritten.
+    // `Submit`, which can come first. Read the list again for
+    // [`LATE_LIST_WAIT`] before failing: the title never looks at a request's result,
+    // so a failed one is a model or texture left unwritten, whose memory the
+    // title then reads as one (old bytes where it patches pointers).
     if pages.contains(&0) {
-        for _ in 0..LATE_LIST_TRIES {
+        let until = std::time::Instant::now() + LATE_LIST_WAIT;
+        while std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(1));
             // SAFETY: as above; the title's list, read again.
             let again = unsafe {
@@ -1423,8 +1425,11 @@ fn list_changed(before: &[usize], request: &Request) {
     }
 }
 
-/// Milliseconds a page list naming page 0 is read again for.
-const LATE_LIST_TRIES: u32 = 8;
+/// How long a page list naming page 0 is read again for. The title fills
+/// some lists tens of milliseconds after their read starts (runs where
+/// eight 1 ms tries failed found them filled just after); a worker waits
+/// meanwhile, and the statuses after the request wait for it anyway.
+const LATE_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Page lists filled after their request started (written late).
 static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
@@ -2002,8 +2007,10 @@ mod tests {
             plain.len(),
         );
         let number = page[0];
+        // Filled well after the read starts: beyond a few milliseconds of
+        // tries (the title was seen to take tens).
         let filler = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(300));
             // SAFETY: the leaked list, alive for the whole test.
             unsafe { std::ptr::write_volatile(at as *mut usize, number) };
         });

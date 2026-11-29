@@ -228,7 +228,10 @@ pub(crate) fn physical(at: u64) -> Option<String> {
 
 /// The runtime mapped `[at, at + len)` of title memory from `offset` of a
 /// section of `size` bytes (`handle`, which it may close later; `section`
-/// names it while it lives). Called after the mapping.
+/// names it, never reused for another in the process: the registry keeps a
+/// section, its handle and heap, for the process's life, so a handle value,
+/// which the system gives out again once closed, is no name). Called after
+/// the mapping.
 pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize, size: u64, offset: u64) {
     if !sections_wanted() || len == 0 {
         return;
@@ -255,9 +258,63 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
         }
         entry.insert(Section { handle: own, size, heap: None, view: 0 });
     }
+    let own = s.sections.get(&section).map_or(0, |x| x.handle.0 as isize);
     s.views.insert(at as u64, SectionView { len: len as u64, section, offset });
+    own_views().insert(at as u64, (len as u64, own, offset));
     #[cfg(feature = "diagnostics")]
     history::mapped(at as u64, len as u64, section, offset);
+}
+
+/// The title's section views by address, each with our own handle to its
+/// section and its offset there: [`write_beside`] writes their pages
+/// through a view of ours. A lock of its own taken last: nothing else is
+/// taken while it is held, so it serves under the guard lock
+/// (`crate::watch`), which [`lend`] takes while holding [`SECTIONS`].
+#[allow(clippy::type_complexity)]
+static OWN_VIEWS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<u64, (u64, isize, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn own_views() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, (u64, isize, u64)>> {
+    OWN_VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hands `write` the 64 KiB section page title page `at` shows, through a
+/// view of ours, while the title's own page keeps its protection: a disk
+/// load's bytes go in before any title thread can touch the page
+/// (`crate::watch`'s fills). False, with `write` not called, where no
+/// section view the runtime mapped holds `at` or ours cannot be mapped.
+/// shortcut: only section views the runtime told us of
+/// ([`title_memory_section`], with in-place sections on); other memory is
+/// opened first and filled then.
+pub(crate) fn write_beside(at: usize, write: impl FnOnce(&mut [u8])) -> bool {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+    // `VICTORY_FILL_BESIDE=0`: every fill opens the page first, as before.
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*WANTED.get_or_init(|| std::env::var("VICTORY_FILL_BESIDE").map_or(true, |v| v != "0")) {
+        return false;
+    }
+    let at = at as u64 / PAGE * PAGE;
+    let found = own_views()
+        .range(..=at)
+        .next_back()
+        .filter(|(base, (len, handle, _))| at < **base + len && *handle != 0)
+        .map(|(base, &(_, handle, offset))| (handle, offset + (at - base)));
+    let Some((handle, offset)) = found else {
+        return false;
+    };
+    let len = PAGE as usize;
+    // SAFETY: our own handle to a live section (kept for the process's
+    // life); `offset` is a multiple of 64 KiB, the system's granularity.
+    let view = unsafe { MapViewOfFile(handle as _, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) }.Value;
+    if view.is_null() {
+        return false;
+    }
+    // SAFETY: the page of our new view, committed where the title's view
+    // of it is; nothing else uses this view.
+    write(unsafe { std::slice::from_raw_parts_mut(view.cast::<u8>(), len) });
+    // SAFETY: the view just mapped.
+    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view }) };
+    true
 }
 
 /// The runtime unmaps or remaps `[at, at + len)`: the section views there
@@ -270,8 +327,10 @@ pub(crate) fn forget(at: u64, len: u64) {
     let end = at.saturating_add(len);
     let first = s.views.range(..=at).next_back().filter(|(b, v)| **b + v.len > at).map(|(b, _)| *b);
     let hit: Vec<u64> = first.into_iter().chain(s.views.range(at.saturating_add(1)..end).map(|(b, _)| *b)).collect();
+    let mut own = own_views();
     for b in hit {
         s.views.remove(&b);
+        own.remove(&b);
     }
 }
 
@@ -897,7 +956,7 @@ fn refused(e: &windows::core::Error, start: u64, len: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::core::Interface;
@@ -1107,12 +1166,21 @@ mod tests {
         }
     }
 
+    /// A section name for [`super::title_memory_section`] no other test
+    /// has, as the runtime numbers its sections.
+    pub(crate) fn section_number() -> usize {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Title memory as the runtime makes physical pages (`victory_hle`
     /// xmem): a section of `n` 64 KiB pages, page `k` filled with
     /// `0x11 * (k + 1)`, and `n` title addresses in one placeholder, each
     /// mapped and unmapped page by page in xmem's order of notices.
     struct Pages {
         section: windows_sys::Win32::Foundation::HANDLE,
+        /// The name [`super::title_memory_section`] knows it by.
+        number: usize,
         own: *mut u8,
         at: *mut core::ffi::c_void,
         n: usize,
@@ -1144,7 +1212,7 @@ mod tests {
                 VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 0x01, std::ptr::null_mut(), 0)
             };
             assert!(!at.is_null());
-            Pages { section, own, at, n }
+            Pages { section, number: section_number(), own, at, n }
         }
 
         /// The title address of slot `k`.
@@ -1178,7 +1246,7 @@ mod tests {
             assert_eq!(v.Value, base);
             crate::watch::title_memory_remapped(base as usize, Self::P);
             let size = (self.n * Self::P) as u64;
-            super::title_memory_section(base as usize, Self::P, self.section as usize, self.section as isize, size, (page * Self::P) as u64);
+            super::title_memory_section(base as usize, Self::P, self.number, self.section as isize, size, (page * Self::P) as u64);
         }
 
         /// Unmaps slot `k`, with the notice of xmem's `unmap` first.
@@ -1384,6 +1452,32 @@ mod tests {
         assert_eq!(pages.slot_byte(1, 256), 0x44, "the other address shows the write");
         assert_eq!(t.take(other, other + p), [(other, other + p)], "and its tracker sees it");
         drop(t);
+    }
+
+    /// Sections made and closed one after another, the next often given
+    /// the handle value of the last: a list over a page of each reads that
+    /// section's bytes, not an earlier one's.
+    #[test]
+    fn a_new_section_is_not_taken_for_a_closed_one() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let mut handles = Vec::new();
+        for round in 0..8u8 {
+            let pages = Pages::new(1);
+            handles.push(pages.section as usize);
+            // SAFETY: inside our view.
+            unsafe { std::ptr::write_bytes(pages.own, 0x80 + round, Pages::P) };
+            pages.map(0, 0);
+            let Some((list, _copy, _out, out_data, _src)) = record_over(host, &pages, &[0], &[]) else {
+                eprintln!("skipped: the device does not open sections in place");
+                return;
+            };
+            host.execute(&[&list]);
+            // SAFETY: inside the host buffer; the GPU finished.
+            assert_eq!(unsafe { *out_data }, 0x80 + round, "round {round} (handles {handles:x?}): read this section's page");
+        }
     }
 
     /// A disk load's bytes, all `0x77`.

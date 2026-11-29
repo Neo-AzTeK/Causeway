@@ -7,6 +7,15 @@
 //!    signature, the graphics state). The library is saved under the cache
 //!    folder; the host refuses a library of another adapter or driver, and
 //!    an entry whose description differs, so neither is ever used.
+//!    A save copies all of a library, and a run that never reaches its end
+//!    (a killed one) keeps only what was saved during play, so the library
+//!    is kept in layers: libraries saved once and never written again,
+//!    oldest first, and the pipelines stored since the newest (in this run
+//!    and earlier ones), where stores go. Only those are saved, a few
+//!    megabytes in a run and so within seconds; once they reach `LAYER_AT`
+//!    they are saved as a layer of their own. A pipeline is not copied from
+//!    one library into another (the host stores only a pipeline made or
+//!    loaded by its description), so a layer is never folded into another.
 //! 2. The title pipelines a run drew or dispatched with (made in time or
 //!    not) are listed by a key known when the title creates them (their
 //!    shader containers and graphics state); the next run hands those to
@@ -50,12 +59,39 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 
-struct Library {
+/// A pipeline library and the bytes it was made from.
+struct Part {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library.
     _blob: Blob,
-    /// Pipelines stored since the last save.
+}
+
+struct Library {
+    device: ID3D12Device1,
+    /// The libraries saved whole, oldest first, never stored into: each
+    /// was the pipelines stored since the one before.
+    layers: Vec<Part>,
+    /// Digests of their saved bytes, for the pre-build's list.
+    digests: Vec<blake3::Hash>,
+    /// The pipelines stored since the newest layer was saved, in earlier
+    /// runs too.
+    top: Part,
+    /// A `top` this big is saved as a layer of its own and a new one
+    /// started, so saves of `top` stay small: `LAYER_AT`, or another in
+    /// tests.
+    layer_at: usize,
+    /// The layers' saved bytes, in all.
+    layer_bytes: usize,
+    /// Files a save could not write, by name, from the first it could not
+    /// (layers among them are kept nowhere else): written again by the
+    /// next save, before its own.
+    unwritten: Vec<(String, Vec<u8>)>,
+    /// Pipelines stored in `top` since its last save, and when that was in
+    /// this run.
     added: u64,
+    saved: Option<std::time::Instant>,
+    /// The early list's last save in this run.
+    early_saved: Option<std::time::Instant>,
     /// Title pipelines the pre-build put in the library or found there, by
     /// key, and whether that list changed since the last save.
     prebuilt: HashSet<String>,
@@ -111,28 +147,46 @@ impl Drop for Held<'_> {
 /// Pipelines being loaded, or made and stored.
 static NAMES: Names = Names::new();
 
-const LIBRARY_FILE: &str = "host-pipelines.bin";
-/// The library last loaded, renamed aside while mapped ([`Blob::map`]).
-const LOADED_FILE: &str = "host-pipelines.loaded.bin";
+/// The pipelines stored since the newest layer was saved, and the name it
+/// is renamed to while mapped ([`Blob::map`]).
+const TOP_FILES: (&str, &str) = ("host-pipelines.recent.bin", "host-pipelines.recent.loaded.bin");
+/// The first layer's name to rename to while mapped: it was the one file
+/// that saves replaced.
+const FIRST_LAYER_ASIDE: &str = "host-pipelines.loaded.bin";
+/// The size of `top` from which it is saved as a layer: its saves wait at
+/// most about a minute between them.
+const LAYER_AT: usize = 64 << 20;
 const EARLY_FILE: &str = "early-pipelines.txt";
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
+
+/// The file of layer `i`, oldest first.
+fn layer_file(i: usize) -> String {
+    match i {
+        0 => "host-pipelines.bin".into(),
+        i => format!("host-pipelines.{i}.bin"),
+    }
+}
 
 fn library() -> Option<&'static Mutex<Library>> {
     static LIBRARY: OnceLock<Option<Mutex<Library>>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let read = |file| DIR.get().and_then(|d| std::fs::read(d.join(file)).ok());
-            let blob = DIR.get().and_then(|d| Blob::map(d)).unwrap_or_default();
-            let tag = tag(&blob);
-            let mut library = open(&device, blob);
+            let dir = DIR.get();
+            let read = |file| dir.and_then(|d| std::fs::read(d.join(file)).ok());
+            // Layers are never written over once saved (but one the host
+            // rejected), so only the first, from before, is renamed aside.
+            let layer = |i: usize| {
+                let file = layer_file(i);
+                dir.and_then(|d| Blob::map(d, (&file, if i == 0 { FIRST_LAYER_ASIDE } else { &file })))
+            };
+            let top = dir.and_then(|d| Blob::map(d, TOP_FILES)).unwrap_or_default();
+            let mut library = Library::open(&device, (0..).map_while(layer), top);
             // The pre-build's list, if it was saved with these bytes.
-            if let (Some(l), Some(list)) = (library.as_mut(), read(PREBUILT_FILE))
-                && !l._blob.is_empty()
-            {
-                l.prebuilt = listed(&list, &tag);
+            if let (Some(l), Some(list)) = (library.as_mut(), read(PREBUILT_FILE)) {
+                l.prebuilt = listed(&list, &tag(&l.digests, &l.top._blob));
             }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -181,18 +235,18 @@ impl Drop for Blob {
 }
 
 impl Blob {
-    /// The saved library of `dir`, mapped. The file is then renamed aside
-    /// (to [`LOADED_FILE`], which the view keeps alive), so a save writes a
-    /// new file instead of replacing one that is mapped; with no saved file,
-    /// the one renamed aside by the last run.
-    fn map(dir: &std::path::Path) -> Option<Blob> {
+    /// The library saved in `dir` under `files.0`, mapped. The file is then
+    /// renamed aside (to `files.1`, which the view keeps alive), so a save
+    /// writes a new file instead of replacing one that is mapped; with no
+    /// saved file, the one renamed aside by the last run.
+    fn map(dir: &std::path::Path, files: (&str, &str)) -> Option<Blob> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
         const GENERIC_READ: u32 = 0x8000_0000;
         const DELETE: u32 = 0x1_0000;
         const SHARE_READ_DELETE: u32 = 1 | 4;
-        let (saved, aside) = (dir.join(LIBRARY_FILE), dir.join(LOADED_FILE));
+        let (saved, aside) = (dir.join(files.0), dir.join(files.1));
         let path = if saved.exists() { saved } else { aside.clone() };
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -227,53 +281,78 @@ impl Blob {
     }
 }
 
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
-    };
-    if !blob.is_empty() {
-        let started = std::time::Instant::now();
-        match make(&blob) {
-            Ok(library) => {
-                let ms = started.elapsed().as_millis() as u64;
-                tracing::info!(bytes = blob.len(), ms, "host pipeline library loaded");
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: 0,
-                    prebuilt: HashSet::new(),
-                    prebuilt_changed: false,
-                });
+impl Part {
+    /// The library in `blob`, or an empty one if the host rejects the blob
+    /// (an adapter or driver change, damage). `top`: the pipelines stored
+    /// since the library's save, else the library as saved.
+    fn open(device: &ID3D12Device1, blob: Blob, top: bool) -> Option<Part> {
+        let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+            // SAFETY: the bytes outlive the library (kept beside it).
+            unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast() }
+        };
+        if !blob.is_empty() {
+            let started = std::time::Instant::now();
+            match make(&blob) {
+                Ok(library) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    match top {
+                        true => tracing::info!(bytes = blob.len(), ms, "recent host pipelines loaded"),
+                        false => tracing::info!(bytes = blob.len(), ms, "host pipeline library loaded"),
+                    }
+                    return Some(Part { library, _blob: blob });
+                }
+                Err(e) if top => tracing::info!(error = %e, "recent host pipelines rejected"),
+                Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+        } else if !top {
+            tracing::info!("no host pipeline library yet; starting an empty one");
         }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
+        Some(Part { library: make(&[]).ok()?, _blob: Blob::default() })
     }
-    let library = make(&[]).ok()?;
-    Some(Library {
-        library,
-        _blob: Blob::default(),
-        added: 0,
-        prebuilt: HashSet::new(),
-        prebuilt_changed: false,
-    })
 }
 
-/// What the pre-build's list holds for: the library's bytes, and what
-/// names its pipelines (the translation, as the shader cache keys it; the
-/// host descriptions).
-fn tag(blob: &[u8]) -> String {
+impl Library {
+    /// The library of the saved `layers`, oldest first, up to the first the
+    /// host rejects (with the later ones, saved over it; the next layer is
+    /// saved in its place), and of the pipelines stored since in `top`.
+    fn open(device: &ID3D12Device1, layers: impl Iterator<Item = Blob>, top: Blob) -> Option<Library> {
+        let mut parts = Vec::new();
+        for blob in layers {
+            let part = Part::open(device, blob, false)?;
+            if part._blob.is_empty() {
+                break;
+            }
+            parts.push(part);
+        }
+        Some(Library {
+            device: device.clone(),
+            digests: parts.iter().map(|p| blake3::hash(&p._blob)).collect(),
+            layer_bytes: parts.iter().map(|p| p._blob.len()).sum(),
+            layers: parts,
+            top: Part::open(device, top, true)?,
+            layer_at: LAYER_AT,
+            unwritten: Vec::new(),
+            added: 0,
+            saved: None,
+            early_saved: None,
+            prebuilt: HashSet::new(),
+            prebuilt_changed: false,
+        })
+    }
+}
+
+/// What the pre-build's list holds for: the library's bytes (digests of
+/// its layers, and the pipelines stored since), and what names its
+/// pipelines (the translation, as the shader cache keys it; the host
+/// descriptions).
+fn tag(layers: &[blake3::Hash], top: &[u8]) -> String {
     let limit = victory_shader::emit::loop_limit().to_le_bytes();
     let translator = victory_shader::SOURCE_HASH.as_bytes();
     let mut h = blake3::Hasher::new();
+    let layers: Vec<u8> = layers.iter().flat_map(|d| *d.as_bytes()).collect();
     for part in [
-        blob,
+        &layers[..],
+        top,
         translator,
         include_bytes!("../shader_cache.rs"),
         &limit,
@@ -333,7 +412,7 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     crate::ledger::probe(|| pipeline_here(name, load, create))
@@ -341,27 +420,39 @@ pub(crate) fn pipeline(
 
 fn pipeline_here(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let wide = HSTRING::from(name);
     #[cfg(feature = "diagnostics")]
     LAST.set(Some((name.to_owned(), true)));
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    find_or_make(library, name, load, create)
+}
+
+/// [`pipeline`] in `library`: loaded from its layers, oldest first, or
+/// from the pipelines stored since, else made and stored with those.
+fn find_or_make(
+    library: &Mutex<Library>,
+    name: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let wide = HSTRING::from(name);
     let _held = NAMES.hold(name);
-    // The interface alone under the lock: loads take up to seconds. Its
-    // blob lives as long as the library, which is never dropped.
-    let loads = library
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .library
-        .clone();
-    if let Ok(pso) = load(&loads, PCWSTR(wide.as_ptr())) {
-        LOADED.fetch_add(1, Ordering::Relaxed);
-        return Ok(pso);
+    // The interfaces alone under the lock: loads take up to seconds. Their
+    // blobs live as long as the library (layers are only added).
+    let parts: Vec<_> = {
+        let l = library.lock().unwrap_or_else(|e| e.into_inner());
+        l.layers.iter().chain([&l.top]).map(|p| p.library.clone()).collect()
+    };
+    for part in &parts {
+        if let Ok(pso) = load(part, PCWSTR(wide.as_ptr())) {
+            LOADED.fetch_add(1, Ordering::Relaxed);
+            return Ok(pso);
+        }
     }
     // Compiled outside the lock: compiles take up to seconds.
     #[cfg(feature = "diagnostics")]
@@ -371,7 +462,7 @@ fn pipeline_here(
     let mut l = library.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { l.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { l.top.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         l.added += 1;
     }
     Ok(pso)
@@ -385,83 +476,159 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
-pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    let last_save = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
-            return;
+/// The least time between two saves of one file during play.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether `bytes` of pipelines, last saved `since` ago in this run (not
+/// yet: none), are saved now: at most every `SAVE_EVERY`, many less often
+/// (one second per MiB: a save copies all of them), at once if `now`.
+fn due(now: bool, bytes: usize, since: Option<std::time::Duration>) -> bool {
+    let wait = std::time::Duration::from_secs((bytes >> 20) as u64).max(SAVE_EVERY);
+    now || since.is_none_or(|t| t >= wait)
+}
+
+impl Library {
+    /// The files a save writes now, by name: none unless pipelines were
+    /// stored (or listed by the pre-build) since the last save and it is
+    /// [`due`]; else those stored since the newest layer, as a layer of
+    /// their own once they reach `layer_at` (then none stored since), and
+    /// the pre-build's list, for the bytes the next start reads.
+    fn saves(&mut self, now: bool) -> Vec<(String, Vec<u8>)> {
+        let since = self.saved.map(|t| t.elapsed());
+        let stored = self.added > 0 || self.prebuilt_changed;
+        if !stored && self.unwritten.is_empty() || !due(now, 0, since) {
+            return Vec::new();
         }
-        last.replace(std::time::Instant::now())
-    };
-    let (blob, prebuilt) = {
-        let mut l = library.lock().unwrap_or_else(|e| e.into_inner());
-        if l.added == 0 && !l.prebuilt_changed && !USED_CHANGED.swap(false, Ordering::Relaxed) {
-            return;
-        }
+        // Layers a save could not write go first, again: those after them
+        // name them.
+        let mut files = std::mem::take(&mut self.unwritten);
         // SAFETY: plain query.
-        let size = unsafe { l.library.GetSerializedSize() };
-        crate::ledger::set(crate::ledger::Owner::PipelineLibrary, size as i64);
-        // A save copies the whole library (gigabytes after long runs): a big
-        // one waits longer between saves during play, one second per MiB.
-        let wait = std::time::Duration::from_secs((size >> 20) as u64).max(SAVE_EVERY);
-        if !now && last_save.is_some_and(|t| t.elapsed() < wait) {
-            // Not a save: the wait still counts from the last one.
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = last_save;
-            return;
+        let size = unsafe { self.top.library.GetSerializedSize() };
+        crate::ledger::set(crate::ledger::Owner::PipelineLibrary, (self.layer_bytes + size) as i64);
+        // Waits no longer than a part about to be saved as a layer: one that
+        // grows faster than the wait would else never be due.
+        if !stored || !due(now, size.min(self.layer_at), since) {
+            return files;
         }
         // Short of memory, the save waits: an abort would lose the run.
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(size).is_err() {
             tracing::warn!(size, "host pipeline library not saved now: no memory for its copy");
-            return;
+            return files;
         }
         bytes.resize(size, 0u8);
         // SAFETY: a buffer of the size the library asks for.
-        let bytes = unsafe { l.library.Serialize(&mut bytes).map(|()| bytes) };
-        match bytes {
-            Ok(bytes) => {
-                l.added = 0;
-                l.prebuilt_changed = false;
-                // Kept beside the bytes it holds for (also when a run adds
-                // pipelines).
-                let prebuilt = (!l.prebuilt.is_empty()).then(|| list(&tag(&bytes), &l.prebuilt));
-                (bytes, prebuilt)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                return;
-            }
+        if let Err(e) = unsafe { self.top.library.Serialize(&mut bytes) } {
+            tracing::warn!(error = %e, "host pipeline library not serialised");
+            return files;
         }
+        self.added = 0;
+        self.prebuilt_changed = false;
+        self.saved = Some(std::time::Instant::now());
+        let fresh = (size >= self.layer_at).then(|| Part::open(&self.device, Blob::default(), true)).flatten();
+        match fresh {
+            // Kept as it is (other threads may be loading from it), and
+            // never stored into again.
+            Some(fresh) => {
+                self.layers.push(std::mem::replace(&mut self.top, fresh));
+                self.digests.push(blake3::hash(&bytes));
+                self.layer_bytes += bytes.len();
+                files.push((layer_file(self.layers.len() - 1), bytes));
+                files.push((TOP_FILES.0.into(), Vec::new()));
+            }
+            None => files.push((TOP_FILES.0.into(), bytes)),
+        }
+        if !self.prebuilt.is_empty() {
+            // The last file: what the next start reads as stored since the
+            // newest layer.
+            let top = &files.last().expect("a file").1;
+            let list = list(&tag(&self.digests, top), &self.prebuilt);
+            files.push((PREBUILT_FILE.into(), list.into_bytes()));
+        }
+        files
+    }
+}
+
+/// Writes the pipelines stored since their last save ([`Library::saves`]),
+/// and the early list if it changed, at most every `SAVE_EVERY` (or `now`).
+pub(crate) fn save(now: bool) {
+    use std::sync::TryLockError;
+    // One save at a time, copy to write: an older copy written after a
+    // newer one would lose what came between. One during play skips.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let _saving = match SAVING.try_lock() {
+        Ok(held) => held,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) if now => SAVING.lock().unwrap_or_else(|e| e.into_inner()),
+        Err(TryLockError::WouldBlock) => return,
     };
+    let (mut files, early) = {
+        let mut l = library.lock().unwrap_or_else(|e| e.into_inner());
+        let early = (now || due(false, 0, l.early_saved.map(|t| t.elapsed())))
+            && USED_CHANGED.swap(false, Ordering::Relaxed);
+        if early {
+            l.early_saved = Some(std::time::Instant::now());
+        }
+        (l.saves(now), early)
+    };
+    if files.is_empty() && !early {
+        return;
+    }
+    let bytes = files.first().map_or(0, |(_, b)| b.len());
     let used = USED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Used::list).unwrap_or_default();
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomically(&dir.join(LIBRARY_FILE), &blob))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
-        .and_then(|()| match &prebuilt {
-            Some(list) => write_atomically(&dir.join(PREBUILT_FILE), list.as_bytes()),
-            None => Ok(()),
-        });
+    if early {
+        files.push((EARLY_FILE.into(), used.join("\n").into_bytes()));
+    }
+    if let Err((e, unwritten)) = write_files(dir, &mut files) {
+        let names: Vec<_> = unwritten.iter().map(|(name, _)| name.clone()).collect();
+        tracing::warn!(error = %e, ?names, "host pipeline library not saved now; the next save tries again");
+        let mut l = library.lock().unwrap_or_else(|e| e.into_inner());
+        let later = std::mem::replace(&mut l.unwritten, unwritten);
+        l.unwritten.extend(later);
+        // The next try waits as a save would.
+        l.saved = Some(std::time::Instant::now());
+        return;
+    }
     let (created, distinct) = created();
     let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
-    match written {
-        Ok(()) => tracing::info!(
-            bytes = blob.len(),
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            created,
-            distinct,
-            shaders_cached,
-            shaders_translated,
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+    tracing::info!(
+        files = ?files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        bytes,
+        early = used.len(),
+        made = MADE.load(Ordering::Relaxed),
+        loaded = LOADED.load(Ordering::Relaxed),
+        started_early = EARLY.load(Ordering::Relaxed),
+        created,
+        distinct,
+        shaders_cached,
+        shaders_translated,
+        "host pipeline library saved"
+    );
+}
+
+/// Writes `files` (name, bytes) into `dir` in order, the newest of each
+/// name alone (one left from a failed save goes where its name comes
+/// last). On a failure, the error and the files not written, from the
+/// one that failed: they go again, first, with the next save (a layer is
+/// kept nowhere else); `files` keeps those written.
+#[allow(clippy::type_complexity)]
+fn write_files(
+    dir: &std::path::Path,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), (std::io::Error, Vec<(String, Vec<u8>)>)> {
+    let mut seen = HashSet::new();
+    let mut newest: Vec<_> = files.drain(..).rev().filter(|(name, _)| seen.insert(name.clone())).collect();
+    newest.reverse();
+    *files = newest;
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Err((e, std::mem::take(files)));
+    }
+    let failed = (files.iter().enumerate())
+        .find_map(|(i, (name, bytes))| write_atomically(&dir.join(name), bytes).err().map(|e| (i, e)));
+    match failed {
+        Some((i, e)) => Err((e, files.split_off(i))),
+        None => Ok(()),
     }
 }
 
@@ -584,10 +751,13 @@ mod tests {
     #[test]
     fn the_prebuilt_list_holds_for_its_library_only() {
         let keys: HashSet<String> = ["a".repeat(32), "b".repeat(32)].into();
-        let saved = list(&tag(b"library"), &keys);
-        assert_eq!(listed(saved.as_bytes(), &tag(b"library")), keys);
-        assert!(listed(saved.as_bytes(), &tag(b"library2")).is_empty());
-        assert!(listed(b"", &tag(b"library")).is_empty());
+        let layers = [blake3::hash(b"library")];
+        let saved = list(&tag(&layers, b"stored since"), &keys);
+        assert_eq!(listed(saved.as_bytes(), &tag(&layers, b"stored since")), keys);
+        assert!(listed(saved.as_bytes(), &tag(&[blake3::hash(b"library2")], b"stored since")).is_empty());
+        assert!(listed(saved.as_bytes(), &tag(&[layers[0], layers[0]], b"stored since")).is_empty());
+        assert!(listed(saved.as_bytes(), &tag(&layers, b"stored since, more")).is_empty());
+        assert!(listed(b"", &tag(&layers, b"stored since")).is_empty());
     }
 
     #[test]
@@ -633,51 +803,168 @@ mod tests {
         drop(NAMES.hold("pipeline"));
     }
 
+    /// The code of a compute shader that holds its root signature, one per
+    /// `i`; none without a shader compiler.
+    fn compute_code(i: usize) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::core::s;
+        let source = format!(
+            "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n\
+             [RootSignature(RS)] [numthreads(1, 1, 1)] void main() {{ b.Store(0, b.Load(4) * {i} + {i}); }}"
+        );
+        let mut blob = None;
+        // SAFETY: the source outlives the call; the blob is read within it.
+        unsafe {
+            D3DCompile(source.as_ptr().cast(), source.len(), None, None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut blob, None)
+                .ok()?;
+            let blob = blob?;
+            Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
+        }
+    }
+
+    /// A library saved whole after a pre-build (gigabytes); pipelines made
+    /// a minute into a run, at world arrival (a few MiB), are saved within
+    /// the run, which a save of the whole would not be for half an hour.
+    /// Below `LAYER_AT` they wait at most about a minute.
+    #[test]
+    fn pipelines_made_in_play_are_due_within_a_run() {
+        let minute = Some(std::time::Duration::from_secs(60));
+        let library = 1700 << 20;
+        assert!(due(false, 4 << 20, minute));
+        assert!(!due(false, library, minute));
+        assert!(due(false, library, None) && due(true, library, minute));
+        assert!(!due(false, 4 << 20, Some(SAVE_EVERY / 2)));
+        assert!(due(false, LAYER_AT - 1, Some(std::time::Duration::from_secs(64))));
+    }
+
+    /// Pipelines made in a run are saved during it as those stored since
+    /// the newest layer, without the layers' pipelines, and load from there
+    /// next time; once they reach `layer_at` they are saved as a layer and
+    /// a new part started, in the run too. The next start loads every
+    /// pipeline and makes none, a layer the host rejects is saved over, and
+    /// the pre-build's list holds for what the next start reads.
+    #[test]
+    fn pipelines_made_in_a_run_are_saved_apart_and_load_next_time() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let Some(codes) = (0..3).map(compute_code).collect::<Option<Vec<_>>>() else {
+            println!("skipped: no shader compiler");
+            return;
+        };
+        // SAFETY: the code holds its root signature.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &codes[0]) }.unwrap();
+        let desc = |i: usize| D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: codes[i].as_ptr().cast(), BytecodeLength: codes[i].len() },
+            ..Default::default()
+        };
+        let name = |i: usize| HSTRING::from(format!("saved-apart-{i}"));
+        let made = AtomicU64::new(0);
+        let get = |l: &Mutex<Library>, i: usize| {
+            find_or_make(
+                l,
+                &name(i).to_string(),
+                // SAFETY: the description points at live data.
+                |library, name| unsafe { library.LoadComputePipeline(name, &desc(i)) },
+                || {
+                    made.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: as above.
+                    unsafe { device.CreateComputePipelineState(&desc(i)) }
+                },
+            )
+            .expect("a pipeline")
+        };
+        let made = || made.load(Ordering::Relaxed);
+        let open = |layers: &[&[u8]], top: &[u8]| {
+            let blob = |b: &[u8]| Blob::Owned(b.to_vec());
+            Mutex::new(Library::open(&device, layers.iter().map(|b| blob(b)), blob(top)).expect("a library"))
+        };
+        let saves = |l: &Mutex<Library>, now| l.lock().unwrap().saves(now);
+        let names = |files: &[(String, Vec<u8>)]| files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        let file = |files: &[(String, Vec<u8>)], name: &str| {
+            files.iter().find(|(n, _)| n == name).expect("the file").1.clone()
+        };
+        let note = |l: &Mutex<Library>, key: &str| {
+            let mut l = l.lock().unwrap();
+            l.prebuilt.insert(key.into());
+            l.prebuilt_changed = true;
+        };
+        let listed_at_start = |l: &Mutex<Library>, files: &[(String, Vec<u8>)]| {
+            let l = l.lock().unwrap();
+            listed(&file(files, PREBUILT_FILE), &tag(&l.digests, &l.top._blob))
+        };
+        let holds = |bytes: &[u8], i: usize| {
+            let part = Part::open(&device, Blob::Owned(bytes.to_vec()), true).expect("a library");
+            // SAFETY: the description points at live data.
+            unsafe { part.library.LoadComputePipeline::<_, ID3D12PipelineState>(&name(i), &desc(i)) }.is_ok()
+        };
+
+        // No layer yet: pipeline 0 is saved as stored since, at once (no
+        // save yet in this run), and loads from there.
+        let first = open(&[], &[]);
+        get(&first, 0);
+        let played = saves(&first, false);
+        assert_eq!(names(&played), [TOP_FILES.0]);
+        get(&open(&[], &played[0].1), 0);
+        assert_eq!(made(), 1, "loads from those stored since");
+        // At `layer_at`, pipelines 0 and 1 are saved as the first layer,
+        // with none stored since; this run still loads them.
+        first.lock().unwrap().layer_at = 0;
+        get(&first, 1);
+        note(&first, "k0");
+        let layered = saves(&first, true);
+        assert_eq!(names(&layered), [layer_file(0), TOP_FILES.0.into(), PREBUILT_FILE.into()]);
+        let layer = file(&layered, &layer_file(0));
+        assert!(file(&layered, TOP_FILES.0).is_empty() && holds(&layer, 0) && holds(&layer, 1));
+        get(&first, 0);
+        get(&first, 1);
+        assert_eq!(made(), 2);
+        assert_eq!(listed_at_start(&open(&[&layer], &[]), &layered), ["k0".to_string()].into());
+
+        // Over it, pipeline 2 is saved apart, without the layer's.
+        let run = open(&[&layer], &[]);
+        get(&run, 0);
+        assert_eq!(made(), 2, "pipeline 0 loads from the layer");
+        get(&run, 2);
+        note(&run, "k1");
+        let played = saves(&run, true);
+        assert_eq!(names(&played), [TOP_FILES.0.to_string(), PREBUILT_FILE.into()], "apart, not the layer");
+        let top = file(&played, TOP_FILES.0);
+        assert!(holds(&top, 2) && !holds(&top, 0), "without the layer's pipelines");
+        let next = open(&[&layer], &top);
+        assert_eq!(listed_at_start(&next, &played), ["k1".to_string()].into());
+        (0..3).for_each(|i| drop(get(&next, i)));
+        assert_eq!(made(), 3, "all load");
+        // What a save could not write goes with the next, first, also when
+        // nothing was stored since.
+        run.lock().unwrap().unwritten = vec![(layer_file(1), vec![1])];
+        assert_eq!(names(&saves(&run, true)), [layer_file(1)]);
+        assert!(saves(&run, true).is_empty());
+
+        // A rejected layer and those after it are not used; the next layer
+        // is saved in its place.
+        let rejected = b"not a pipeline library".repeat(16);
+        let over = open(&[&rejected, &layer], &top);
+        assert!(over.lock().unwrap().layers.is_empty());
+        over.lock().unwrap().layer_at = 0;
+        note(&over, "k2");
+        assert_eq!(names(&saves(&over, true))[0], layer_file(0));
+    }
+
     /// A library's pipelines load on many threads at once, each with its
     /// own description (a load with another's is refused), while others are
     /// stored and the library is serialised.
     #[test]
     fn pipelines_load_on_many_threads_at_once() {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::core::s;
         const N: usize = 48;
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())
         else {
             return; // no host GPU here
         };
-        let shader = |i: usize| {
-            let source = format!(
-                "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n\
-                 [RootSignature(RS)] [numthreads(1, 1, 1)] void main() {{ b.Store(0, b.Load(4) * {i} + {i}); }}"
-            );
-            let mut blob = None;
-            // SAFETY: the source outlives the call; the blob is read within it.
-            unsafe {
-                D3DCompile(
-                    source.as_ptr().cast(),
-                    source.len(),
-                    None,
-                    None,
-                    None,
-                    s!("main"),
-                    s!("cs_5_1"),
-                    0,
-                    0,
-                    &mut blob,
-                    None,
-                )
-                .ok()?;
-                let blob = blob?;
-                Some(
-                    std::slice::from_raw_parts(
-                        blob.GetBufferPointer().cast::<u8>(),
-                        blob.GetBufferSize(),
-                    )
-                    .to_vec(),
-                )
-            }
-        };
-        let Some(codes) = (0..2 * N).map(shader).collect::<Option<Vec<_>>>() else {
+        let Some(codes) = (0..2 * N).map(compute_code).collect::<Option<Vec<_>>>() else {
             return; // no shader compiler here
         };
         // SAFETY: the code holds its root signature.
@@ -722,10 +1009,10 @@ mod tests {
                 }
             }
         }
-        let first = open(&device, Blob::default()).expect("an empty library");
+        let first = Part::open(&device, Blob::default(), false).expect("an empty library");
         let made = Shared(device.clone(), root.clone(), first.library.clone());
         (0..N).for_each(|i| made.store(i, &codes[i]));
-        let again = open(&device, Blob::Owned(made.serialized())).expect("the library again");
+        let again = Part::open(&device, Blob::Owned(made.serialized()), false).expect("the library again");
         let shared = Shared(device, root, again.library.clone());
         let stores = Mutex::new(());
         std::thread::scope(|s| {
@@ -757,17 +1044,25 @@ mod tests {
     #[test]
     fn saved_libraries_map_and_saves_go_beside_them() {
         let dir = tempfile::tempdir().expect("a folder");
-        std::fs::write(dir.path().join(LIBRARY_FILE), b"first").expect("written");
-        let blob = Blob::map(dir.path()).expect("mapped");
+        let files = ("host-pipelines.bin", FIRST_LAYER_ASIDE);
+        let (saved, aside) = (dir.path().join(files.0), dir.path().join(files.1));
+        std::fs::write(&saved, b"first").expect("written");
+        let blob = Blob::map(dir.path(), files).expect("mapped");
         assert_eq!(&blob[..], b"first");
-        assert!(!dir.path().join(LIBRARY_FILE).exists() && dir.path().join(LOADED_FILE).exists());
-        write_atomically(&dir.path().join(LIBRARY_FILE), b"second").expect("a save while mapped");
+        assert!(!saved.exists() && aside.exists());
+        write_atomically(&saved, b"second").expect("a save while mapped");
         assert_eq!(&blob[..], b"first");
         drop(blob);
-        let blob = Blob::map(dir.path()).expect("mapped again");
+        let blob = Blob::map(dir.path(), files).expect("mapped again");
         assert_eq!(&blob[..], b"second");
         drop(blob);
-        assert_eq!(&Blob::map(dir.path()).expect("the one aside")[..], b"second");
+        assert_eq!(&Blob::map(dir.path(), files).expect("the one aside")[..], b"second");
+        // An empty file (pipelines stored since a save, none): nothing, not
+        // the one aside.
+        let (top, top_aside) = (dir.path().join(TOP_FILES.0), dir.path().join(TOP_FILES.1));
+        std::fs::write(&top_aside, b"older").expect("written");
+        std::fs::write(&top, b"").expect("written");
+        assert!(Blob::map(dir.path(), TOP_FILES).is_none());
     }
 
     #[test]
@@ -775,10 +1070,32 @@ mod tests {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Owned(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let library = Part::open(&device, Blob::Owned(b"not a pipeline library".repeat(16)), false).expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(library._blob.is_empty());
+    }
+
+    /// A save writes the newest file of each name, in order; from the first
+    /// it cannot write, it hands back that one and those after.
+    #[test]
+    fn saves_write_the_newest_of_each_file_and_hand_back_the_rest() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let file = |name: &str, b: u8| (name.to_string(), vec![b]);
+        let mut files = vec![file("a", 1), file("b", 2), file("a", 3)];
+        write_files(dir.path(), &mut files).expect("written");
+        assert_eq!(files, [file("b", 2), file("a", 3)]);
+        assert_eq!(std::fs::read(dir.path().join("a")).unwrap(), [3]);
+        // A folder where a file goes: that file and those after it come back.
+        std::fs::create_dir(dir.path().join("taken")).unwrap();
+        let mut files = vec![file("c", 4), file("taken", 5), file("d", 6)];
+        let (_, unwritten) = write_files(dir.path(), &mut files).expect_err("not written");
+        assert_eq!((files, unwritten), (vec![file("c", 4)], vec![file("taken", 5), file("d", 6)]));
+        assert!(!dir.path().join("d").exists());
+        // No folder to write in: all come back.
+        let mut files = vec![file("e", 7)];
+        let (_, unwritten) = write_files(&dir.path().join("a").join("below a file"), &mut files).expect_err("no folder");
+        assert_eq!((files, unwritten), (vec![], vec![file("e", 7)]));
     }
 
     #[test]

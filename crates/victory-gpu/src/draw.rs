@@ -133,6 +133,9 @@ pub(crate) struct State {
     /// Binding an emulated mesh pipeline's compute pass: a compute
     /// pipeline whose root arguments are the title's graphics ones.
     mesh_pass: bool,
+    /// The thread counts of the dispatch being bound, where it is counted in
+    /// threads ([`State::dispatch_threads`]).
+    thread_totals: Option<[u32; 3]>,
 }
 
 impl Drop for State {
@@ -826,6 +829,12 @@ impl State {
                         },
                     };
                 }
+                // A program made for dispatches counted in threads reads
+                // the counts after the title's dwords.
+                if let Some(at) = t.host.thread_totals {
+                    let totals = self.thread_totals.unwrap_or([u32::MAX; 3]);
+                    values[at as usize..][..totals.len()].copy_from_slice(&totals);
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -1124,6 +1133,56 @@ impl State {
             dropped(list, self.pipeline, "dispatch", &self.written_text());
             return;
         };
+        self.dispatch_with(list, p, [x, y, z]);
+    }
+
+    /// A dispatch counted in threads: the groups of the bound program's
+    /// group size covering `threads`. Where the last group is not whole, the
+    /// pipeline made for such dispatches runs it, with its lanes past the
+    /// counts in no mask (`victory_shader::emit`, "Dispatches counted in
+    /// threads"). Without the group size (its host pipeline not made yet,
+    /// or none) it is dropped, as a dispatch without its pipeline is: taken
+    /// as groups, its counts would run far past the threads.
+    pub(crate) fn dispatch_threads(&mut self, list: &HostList, threads: [u32; 3]) {
+        let Some(group) = self.compute_group() else {
+            once!(
+                pipeline = format_args!("{:#x}", self.pipeline),
+                "a dispatch counted in threads without its program's group size dropped"
+            );
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(list, self.pipeline, "dispatch", &self.written_text());
+            return;
+        };
+        let groups = crate::list::thread_groups(threads, group);
+        if !crate::list::part_group(threads, group) {
+            let [x, y, z] = groups;
+            self.dispatch(list, x, y, z);
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped(list, self.pipeline, "dispatch", &self.written_text());
+            return;
+        }
+        let Some(p) = crate::pipeline::counted_pipeline(self.pipeline as This) else {
+            once!(
+                pipeline = format_args!("{:#x}", self.pipeline),
+                "a dispatch counted in threads without its host pipeline dropped"
+            );
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(list, self.pipeline, "dispatch", &self.written_text());
+            return;
+        };
+        self.thread_totals = Some(threads);
+        self.dispatch_with(list, p, groups);
+        self.thread_totals = None;
+    }
+
+    /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.
+    fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, [x, y, z]: [u32; 3]) {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
@@ -1160,6 +1219,19 @@ impl State {
             .map(|p| p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
         format!("{kind} [{hashes}]")
+    }
+
+    /// The bound compute pipeline's thread-group size, from its program's
+    /// container; `None` without one.
+    pub(crate) fn compute_group(&self) -> Option<[u32; 3]> {
+        let p = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.compute)?;
+        victory_shader::emit::group_threads(&p.stages.first()?.translated().host.dxil)
+    }
+
+    /// The bound pipeline's name (its shaders), for diagnostics.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn pipeline_name(&self) -> String {
+        crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.to_string()).unwrap_or_default()
     }
 
     /// What a draw or dispatch runs, for the device-removed report

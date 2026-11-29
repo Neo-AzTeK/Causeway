@@ -441,23 +441,45 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
             (&fetched[..], ok)
         }
     };
+    // invariant(a_fill_lands_before_the_page_opens): the bytes go in
+    // through a view of ours of the page's section while the title's page
+    // stays without access. A title thread touching it meanwhile faults
+    // and waits on the guard lock; once the page opens it holds its bytes.
+    // Opened first and filled then, a thread touching it in between reads
+    // it without them, and what it writes is copied over (a pointer the
+    // title set back to the file's -1).
+    let fill = |out: &mut [u8]| {
+        if ok {
+            entry.copy_loads(bytes, out);
+        } else {
+            entry.zero_loads(out);
+        }
+    };
+    let beside = crate::inplace::write_beside(page * PAGE, fill);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(if beside { crate::copystat::C::FillsBeside } else { crate::copystat::C::FillsInPlace }, 1);
     if !set_protection(page, PAGE_READWRITE) {
         return;
     }
-    // SAFETY: a committed page we just made read-write.
-    let out = unsafe { std::slice::from_raw_parts_mut((page * PAGE) as *mut u8, PAGE) };
-    // shortcut: during this one copy of 64 KiB a title thread reads the
-    // page part filled, and its write is copied over (with `fill_unlocked`
-    // also not seen by trackers until `settle`); writing the page while it
-    // stays without access would need a second address showing it.
+    #[cfg(test)]
+    tests::opened(page);
+    if !beside {
+        // Diagnostics: the window in which the page is open but not filled
+        // yet, widened (`VICTORY_PROBE_FILL_WINDOW_US`).
+        #[cfg(feature = "diagnostics")]
+        probe_fill_window();
+        // SAFETY: a committed page we just made read-write.
+        let out = unsafe { std::slice::from_raw_parts_mut((page * PAGE) as *mut u8, PAGE) };
+        // shortcut: memory no section view of ours shows (private pools,
+        // in-place sections off) is filled once open, as above.
+        fill(out);
+    }
     if ok {
-        entry.copy_loads(bytes, out);
         g.filled.insert(page, entry.clone());
     } else {
         #[cfg(feature = "diagnostics")]
         crate::trail::step(page, "filled with zeros: the load could not be read", entry.a_load());
         tracing::warn!(page = format_args!("{:#x}", page * PAGE), "a disk load's bytes could not be read again: zeros");
-        entry.zero_loads(out);
     }
     let others = g.alias_of.get(&page).cloned().unwrap_or_default();
     for other in others {
@@ -471,6 +493,21 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
             }
             settle(g, other);
         }
+    }
+}
+
+/// Diagnostics: waits `VICTORY_PROBE_FILL_WINDOW_US` microseconds (none
+/// unset), spinning, so the time does not depend on the timer.
+#[cfg(feature = "diagnostics")]
+fn probe_fill_window() {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_PROBE_FILL_WINDOW_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if us == 0 {
+        return;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    while std::time::Instant::now() < until {
+        std::hint::spin_loop();
     }
 }
 
@@ -2246,6 +2283,58 @@ pub(crate) mod tests {
         // SAFETY: filled and open now.
         assert_eq!(unsafe { ((p + PAGE + 2) as *const u8).read_volatile() }, 7);
         free(p);
+    }
+
+    /// Pages filled in tests, and their first byte at the moment each was
+    /// opened ([`fill_from`]).
+    static OPENED: std::sync::Mutex<Vec<(usize, u8)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn opened(page: usize) {
+        // SAFETY: the page was just made read-write.
+        let first = unsafe { ((page * PAGE) as *const u8).read_volatile() };
+        OPENED.lock().unwrap_or_else(|e| e.into_inner()).push((page, first));
+    }
+
+    /// A page of a section view a disk load left without bytes holds them
+    /// the moment it opens: they go in through a view of ours while it stays
+    /// without access. Open first, a title thread touching it before the
+    /// copy ends reads it without them, and its write is copied over.
+    #[test]
+    fn a_fill_lands_before_the_page_opens() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        struct Sevens;
+        impl crate::lazy::Source for Sevens {
+            fn size(&self) -> usize {
+                PAGE
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, _: usize, out: &mut [u8]) -> bool {
+                out.fill(7);
+                true
+            }
+        }
+        let len = 2 * PAGE;
+        // SAFETY: a pagefile section mapped once, kept for the test (the
+        // section registry keeps its own handle).
+        let (section, a) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            assert!(!section.is_null());
+            (section, MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize)
+        };
+        assert_ne!(a, 0);
+        // SAFETY: our view; the page's old bytes, not the load's.
+        unsafe { std::ptr::write_bytes((a + PAGE) as *mut u8, 0x11, PAGE) };
+        let number = crate::inplace::tests::section_number();
+        crate::inplace::title_memory_section(a, len, number, section as isize, len as u64, 0);
+        let load = crate::lazy::Load::new(Box::new(Sevens));
+        assert!(title_memory_lazy(&load, a + PAGE, 0));
+        drop(writing(a + PAGE + 1, 1));
+        let page = (a + PAGE) / PAGE;
+        let seen = OPENED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|o| o.0 == page).map(|o| o.1);
+        assert_eq!(seen, Some(7), "the page opened before its bytes were in");
+        crate::inplace::forget(a as u64, len as u64);
     }
 
     /// A page only partly in the range asked is copied in part and stays

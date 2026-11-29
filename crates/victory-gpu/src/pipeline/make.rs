@@ -36,6 +36,9 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Its compute pipeline for dispatches counted in threads, made on the
+    /// first one whose last group is not whole ([`counted`]).
+    counted: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw has used it yet.
     pub(crate) key: String,
@@ -64,6 +67,7 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made: OnceLock::new(),
+            counted: OnceLock::new(),
             used: AtomicBool::new(false),
         }
     }
@@ -251,6 +255,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+/// The compute pipeline of `p` for dispatches counted in threads, made here
+/// on first use: only the few programs dispatched so take it, once each.
+pub(crate) fn counted(p: &Pending) -> Option<&HostPipeline> {
+    p.counted
+        .get_or_init(|| {
+            let (started, cpu) = (Instant::now(), super::thread_cpu());
+            let made = HostPipeline::counted(&p.shaders);
+            let (user, kernel) = super::thread_cpu_since(cpu);
+            tracing::info!(
+                shaders = ?p.shaders,
+                made = made.is_some(),
+                ms = started.elapsed().as_millis() as u64,
+                user_ms = user,
+                kernel_ms = kernel,
+                "pipeline for dispatches counted in threads"
+            );
+            made
+        })
+        .as_ref()
 }
 
 /// Queues `p` for the workers: once, and once more ahead of the early

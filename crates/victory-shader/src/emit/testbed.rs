@@ -75,6 +75,7 @@ fn build(body: &[u32]) -> Result<HostShader, String> {
     let lowered = lower::lower(&lower::Parts {
         mesh_compute: false,
         wave64_native: false,
+        thread_totals: false,
         native: &native,
         p: &p,
         st: &st,
@@ -105,6 +106,7 @@ fn build(body: &[u32]) -> Result<HostShader, String> {
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
         wave64_why: None,
+        thread_totals: None,
     };
     // shortcut: validated only when `dxil.dll` is found; otherwise the
     // device's own checks are all there is.

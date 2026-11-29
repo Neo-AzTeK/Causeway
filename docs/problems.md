@@ -37,12 +37,6 @@ Each item names its problem in the ranked table below.
       budget and smaller loose windows; H6.3 for the wave-64 programs;
       later a correct sub-dword store
 
-- [ ] `inplace` tests fail now and then in the whole `victory-gpu` run
-      (`a_write_in_place_is_seen_where_else_the_page_is_shown`,
-      `a_page_loaded_after_the_list_was_recorded_is_filled_before_it_runs`,
-      one in about two runs on 2026-11-29 at 57c990d); each passes alone
-      (5 of 5): another test's submission touches their pages?
-
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
       manager's eviction (a failed page lock). Resets stopped: none in 56
@@ -54,23 +48,6 @@ Each item names its problem in the ranked table below.
       and find which allocation the lock lacked before any fix. One removal
       since, 2026-11-28 22:43Z, a minute into a Series S run before the
       world: the NVIDIA driver logged event 153 twice; Windows kept no dump
-
-- [ ] The title's code reads a pointer or an index from one of its own
-      objects that holds floats, -1 or half or f32 infinities (empty
-      bounding boxes) and faults, in-place sections on or off (scope
-      widened by the owner, 2026-11-28) (`inplace-float-overwrite`). Two in-place holes fixed and merged (H11,
-      H12, tests fail without), not sufficient: 4 of 6 runs crashed on them.
-      In-place off shows the family too (rb-ip0c-2, 1 of 3; 9 of 11 clean
-      off, about 5 of 11 on), so in-place is not the only source. No empty
-      bounds appeared during in-place GPU writes (`VICTORY_PROBE_EMPTY_BOUNDS`,
-      rb-eb-2). The crash objects share physical pages with in-place GPU
-      buffers (+0x600000000); in the two crash runs probed, empty bounds
-      appeared on the object's page about 1 s before, during tiny in-place
-      dispatches. Elsewhere the GPU writes bounds only into its own buffers
-      (exact copy-back probe, in-place off; control in place). Next: GPU or
-      title thread on those record pages (`VICTORY_PROBE_EMPTY_BOUNDS`).
-      Before the 2026-11-29 merge, our main: 3 crashes in 6 world runs at
-      +0x10823c (read -1), +0x108557 (read 0x8) and +0x32672e2 (read -1)
 - [ ] The title's code wrote to memory reserved but never committed and the
       run stopped (0xc0000005 in the title's image, one quiet run of `main`
       before the `descriptor-slots` merge; `image-uncommitted-write`). Not a
@@ -291,6 +268,36 @@ Each item names its problem in the ranked table below.
 
 Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
 
+- [x] A smoke run from a git worktree had no `victory.toml` (git ignores
+      it), ran on defaults without the PC upscaler and took another path
+      (untranslated compute 15 not 10, GPU ~1300 ms not ~960 ms a frame:
+      `plib-control-1`, `plib-fix-3`; likely `series-s-nort-1`,
+      `gpu-timing-1080p-1` too). `cargo xtask smoke` now refuses a run
+      whose config is missing or has no `[paths]`, naming the main
+      checkout's file, and `run.txt` and the digest say which config a
+      run used (`docs/debugging.md`, smoke runs).
+- [x] The title's code read a pointer or index from its own object holding
+      floats, -1 or empty bounds (`inplace-float-overwrite`, fixed:
+      confirmed on `main` 6bb6418 by rb-main-1..6, 6 of 6 quiet 300 s runs
+      clean): the ray-tracing builder's
+      `DispatchX` counts threads (flag 0x20); taken as groups, its refit
+      programs wrote empty nodes megabytes past each structure, and in a
+      part last group the lanes past the count still counted themselves
+      and wrote. Now the groups covering the threads run and those lanes
+      write nothing (a counted translation and pipeline; 1a8631f, 54ce36c,
+      1e85977), with three smaller fixes (pipeline syncs as barriers, lazy
+      fills before the page opens, late DirectStorage page lists). 6 of 6
+      quiet 300 s runs clean (rb-pg-2..7); `origin/main` crashed in the
+      family on the same command (rb-pg-base-1). Watch: one black frame at
+      world arrival in 4 of those 6 and 5 of the 6 on `main`. The counted
+      pipelines, and every host pipeline made after a run's first
+      seconds, were compiled again every run (a save waited a second per
+      MiB of the 1.7 GB library; smoke kills runs before their end's
+      save): the library is now kept in layers, and only the pipelines
+      stored since the newest are saved during play. Runs then made 0-1
+      instead of ~155, the counted ones loading in 3-137 ms (plib-fix-4,
+      5; 300 s within noise of rb-main-1..6)
+
 - [x] Series S's final colour shows on NVIDIA: textures the title renders to
       or writes in R9G9B9E5 are made in R11G11B10 where the host cannot
       write R9G9B9E5 (before: every write lost, a flat frame; the PC
@@ -371,7 +378,7 @@ measure what the picture loses.
 | 17 | `image-uncommitted-write` | the title's code wrote to an address reserved but never committed and the run stopped with an access violation (rank not confirmed by the owner) | seen once on 2026-11-27, in a quiet run of `main`; a wild index in the title's interpreter, its source unknown; crash report extended to catch it |
 | 18 | `title-read-minus-one` | the title's code reads a pointer of all ones (or zero) from a loaded resource's memory and the run stops; most world runs on `main` since lazy disk loads (rank not confirmed by the owner) | seven holes fixed (lazy fill order, stale page lists, slots over in-place memory after a remap, lists recorded before a remap or an unmap, a copy opened during an unmap, undeclared writes to remapped pages); the first three merged into main, then crashes again in 7 of 8 runs; the last four merged into main (273d94d): 7 of 9 default 300 s runs clean on them (1 of 8 before), the crash left is problem 20; in-place off 7 of 8 clean |
 | 19 | `inplace-commit-leak` | each run with in-place sections leaves the sections' size charged to system commit after it exits, so a session's later runs fail to allocate (rank not confirmed by the owner) | cause shown by a probe (a section opened for the GPU by handle stays charged after exit); fixed by opening a view of it by address (e28cfd7, merged); two title runs left commit flat |
-| 20 | `inplace-float-overwrite` | the title's code reads a pointer or index from its own object holding floats, -1 or empty bounds and faults, in-place on or off (more often on); about half the runs with in-place on, 2 of 11 off (rank not confirmed by the owner) | split from problem 18 after seven in-place holes were fixed. Merged into main: H11 (pages disk loads left without bytes filled for in-place copies, 126278a, 957b59d) and H12 (what shaders write in place is a write for trackers at the page's other mappings, 8725ea7, marked after copy-backs f35fa53, cost 453f641), tests fail without; not sufficient: 4 of 6 runs crashed on them (rb-h12b-*), and in-place off crashes the same way too (rb-ip0c-2: a pointer field holding floats), 9 of 11 clean off against about 5 of 11 on. All five sites disassembled load a pointer or index from a title object that holds floats or -1. Scope widened to in-place off by the owner. Crash objects share physical pages with in-place GPU buffers; next: GPU or title thread writes their bounds; open perf: `Shadow::stale` in place takes the guard lock per copy (+60 ms preparing, rb-merge-1 vs rb-base-main-1) |
+| 20 | `inplace-float-overwrite` | the title's code read a pointer or index from its own object holding floats, -1 or empty bounds and faulted | fixed: confirmed on `main` 6bb6418 (rb-main-1..6, 6 of 6 quiet 300 s runs clean; `origin/main` 35cb281 crashed in the family): `DispatchX` thread counts were run as groups, and a part last group's lanes past the count wrote nodes |
 | 21 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
 | 22 | `series-s-device-removal` | in Series S runs the host GPU is removed before the world, after one list of the same six compute programs each time (rank not confirmed by the owner) | 2 of 5 Series S runs on the GTX 1070 (2026-11-28); the list ran for half a second, not the timeout; the NVIDIA driver logged event 153; the same list runs cleanly in the other runs |
 
