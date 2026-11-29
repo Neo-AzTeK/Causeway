@@ -2824,8 +2824,8 @@ impl<'a> Lower<'a> {
 
     /// [`Lower::boolean`] over the lanes the host runs, as branches and lane
     /// mask joins take it: there a lane the console did not launch follows
-    /// its own values, so its loops end as they would in a launched lane
-    /// (a branch the wave decides gives it no say, [`Lower::wave_decision`]).
+    /// its own values (`emit`, "Dispatches counted in threads"; a branch
+    /// the wave decides gives it no say, [`Lower::wave_decision`]).
     fn mask_bit(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
@@ -3009,8 +3009,7 @@ impl<'a> Lower<'a> {
 
     /// The lanes in which the instruction at (b, i) runs, for one that only
     /// reads memory or writes registers: a lane the console did not launch
-    /// runs it as a launched one would, so its values and its branches are
-    /// its own as before.
+    /// runs it as a launched one would, on its own values.
     fn register_guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         let g = match self.x.st.guards[b][i] {
             None => None,
@@ -7009,7 +7008,7 @@ impl<'a> Lower<'a> {
                     let m = m
                         .and_then(|m| self.x.st.masks.get(&m).copied())
                         .ok_or("a carry-in from an untracked mask")?;
-                    Some(self.boolean(m, c)?)
+                    Some(self.mask_bit(m, c)?)
                 } else {
                     None
                 };

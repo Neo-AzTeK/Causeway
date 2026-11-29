@@ -233,11 +233,12 @@
 //!   whose thread (group id times group size plus its id in the group) lies
 //!   past them writes no memory (stores, atomics, exports), and no lane
 //!   mask read as a value (a lane count, a ballot, a reduction's lanes, a
-//!   select or carry by a mask) holds it. Otherwise it runs as a launched
-//!   lane: it loads, computes and branches on its own values, so its loops
-//!   end as they would, and a whole-wave section that turns every lane on
-//!   reads the value it seeded from the saved mask (none). A branch the
-//!   whole wave decides gives it no say.
+//!   select by a mask) holds it: a whole-wave section that turns every lane
+//!   on reads the value it seeded from the saved mask (none). Otherwise it
+//!   loads, computes (carries included) and branches on its own values; a
+//!   value it took from such a select or reduction is the console's, so a
+//!   loop that tests one may run longer there, up to the loop limit. A
+//!   branch the whole wave decides gives it no say.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the

@@ -1124,19 +1124,10 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
         }
     }
     #[cfg(windows)]
-    {
-        let mut group = None;
-        if flags & THREAD_DIMENSIONS != 0 {
-            with_state(this, |_, state| group = state.compute_group());
-            if group.is_none() {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!("a dispatch counted in threads without a compute pipeline's group size: counts taken as groups"));
-            }
-        }
-        match group {
-            Some(group) => state::dispatch_threads(this, [x, y, z], group),
-            None => state::dispatch(this, x, y, z),
-        }
+    if flags & THREAD_DIMENSIONS != 0 {
+        state::dispatch_threads(this, [x, y, z]);
+    } else {
+        state::dispatch(this, x, y, z);
     }
     #[cfg(not(windows))]
     {
@@ -1221,7 +1212,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// dispatch before wrote) where it gives no barrier, and a host list runs
 /// dispatches without a barrier between them at once: one barrier on
 /// every shader write. Submissions are waited for, so nothing more.
-/// shortcut: every sync waits, whatever its flags (which name what to
+/// shortcut: every sync records that barrier, whatever its flags (which name what to
 /// drain or flush; not decoded): never too little, at times more than the
 /// console waits.
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
@@ -1546,10 +1537,10 @@ mod state {
         super::count_dispatch();
         with_draw_state(this, |list, s| s.dispatch(list, x, y, z));
     }
-    /// A dispatch counted in threads, in groups of `group` threads.
-    pub(super) fn dispatch_threads(this: This, threads: [u32; 3], group: [u32; 3]) {
+    /// A dispatch counted in threads.
+    pub(super) fn dispatch_threads(this: This, threads: [u32; 3]) {
         super::count_dispatch();
-        with_draw_state(this, |list, s| s.dispatch_threads(list, threads, group));
+        with_draw_state(this, |list, s| s.dispatch_threads(list, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.

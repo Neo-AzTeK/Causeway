@@ -1136,11 +1136,24 @@ impl State {
         self.dispatch_with(list, p, [x, y, z]);
     }
 
-    /// A dispatch counted in threads: the groups of `group` threads covering
-    /// `threads`. Where the last group is not whole, the pipeline made for
-    /// such dispatches runs it, with its lanes past the counts in no mask
-    /// (`victory_shader::emit`, "Dispatches counted in threads").
-    pub(crate) fn dispatch_threads(&mut self, list: &HostList, threads: [u32; 3], group: [u32; 3]) {
+    /// A dispatch counted in threads: the groups of the bound program's
+    /// group size covering `threads`. Where the last group is not whole, the
+    /// pipeline made for such dispatches runs it, with its lanes past the
+    /// counts in no mask (`victory_shader::emit`, "Dispatches counted in
+    /// threads"). Without the group size (its host pipeline not made yet,
+    /// or none) it is dropped, as a dispatch without its pipeline is: taken
+    /// as groups, its counts would run far past the threads.
+    pub(crate) fn dispatch_threads(&mut self, list: &HostList, threads: [u32; 3]) {
+        let Some(group) = self.compute_group() else {
+            once!(
+                pipeline = format_args!("{:#x}", self.pipeline),
+                "a dispatch counted in threads without its program's group size dropped"
+            );
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(list, self.pipeline, "dispatch", &self.written_text());
+            return;
+        };
         let groups = crate::list::thread_groups(threads, group);
         if !crate::list::part_group(threads, group) {
             let [x, y, z] = groups;
