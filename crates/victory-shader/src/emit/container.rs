@@ -174,7 +174,23 @@ pub(crate) struct Psv<'a> {
 /// The wave sizes (least, most) a shader's container requires, from its
 /// runtime information (`PSV0`); `None` if any will do.
 pub fn required_waves(container: &[u8]) -> Option<(u32, u32)> {
-    let word = |at: usize| -> Option<u32> {
+    let (info, word) = runtime_info(container, 24)?;
+    let range = (word(info + 16)?, word(info + 20)?);
+    (range != (0, u32::MAX)).then_some(range)
+}
+
+/// A compute (or mesh) shader's thread-group size, from its container's
+/// runtime information (`PSV0`); `None` where it has none.
+pub fn group_threads(container: &[u8]) -> Option<[u32; 3]> {
+    let (info, word) = runtime_info(container, 48)?;
+    let threads = [word(info + 36)?, word(info + 40)?, word(info + 44)?];
+    threads.iter().all(|&n| n > 0).then_some(threads)
+}
+
+/// Where the runtime information of `container`'s `PSV0` part starts,
+/// when it holds at least `size` bytes, and a reader of its words.
+fn runtime_info(container: &[u8], size: u32) -> Option<(usize, impl Fn(usize) -> Option<u32> + '_)> {
+    let word = move |at: usize| -> Option<u32> {
         let bytes = container.get(at..at.checked_add(4)?)?;
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
     };
@@ -183,11 +199,10 @@ pub fn required_waves(container: &[u8]) -> Option<(u32, u32)> {
         .map_while(|i| Some(word(32 + 4 * i)? as usize))
         .find(|&at| word(at) == Some(u32::from_le_bytes(*b"PSV0")))?;
     // The part's name and size, the information's size, the information.
-    if word(part + 8)? < 24 {
+    if word(part + 8)? < size {
         return None;
     }
-    let range = (word(part + 12 + 16)?, word(part + 12 + 20)?);
-    (range != (0, u32::MAX)).then_some(range)
+    Some((part + 12, word))
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6), or 3.

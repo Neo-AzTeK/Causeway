@@ -1162,6 +1162,19 @@ impl State {
         format!("{kind} [{hashes}]")
     }
 
+    /// The bound compute pipeline's thread-group size, from its program's
+    /// container; `None` without one.
+    pub(crate) fn compute_group(&self) -> Option<[u32; 3]> {
+        let p = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.compute)?;
+        victory_shader::emit::group_threads(&p.stages.first()?.translated().host.dxil)
+    }
+
+    /// The bound pipeline's name (its shaders), for diagnostics.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn pipeline_name(&self) -> String {
+        crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.to_string()).unwrap_or_default()
+    }
+
     /// What a draw or dispatch runs, for the device-removed report
     /// (diagnostics): the pipeline, then per stage the user data it gets
     /// (with the view at that heap index, if one is), the host addresses

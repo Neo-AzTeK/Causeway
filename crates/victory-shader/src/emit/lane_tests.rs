@@ -850,6 +850,17 @@ fn two_halves_with_lds(body: &[u32], threads: u32) -> Option<Vec<u32>> {
     stored_by_halves(&shader, threads)
 }
 
+/// A compute program's container names its thread-group size: the host
+/// turns a dispatch counted in threads into groups with it.
+#[test]
+fn the_group_size_is_read_from_the_container() {
+    let words = [&STORE_SETUP[..], &STORE[..]].concat();
+    for (wave64, threads) in [(true, 64u32), (true, 48), (false, 32)] {
+        let shader = translate_group(&words, (ResourceType::Srv, 8, 0), wave64, threads, 0).unwrap();
+        assert_eq!(super::group_threads(&shader.dxil), Some([threads, 1, 1]), "{threads} threads");
+    }
+}
+
 /// [`two_halves_with_lds`] with the halves on their own conditions only
 /// (never following the console's wave together).
 fn halves_alone_with_lds(body: &[u32], threads: u32) -> Option<Vec<u32>> {

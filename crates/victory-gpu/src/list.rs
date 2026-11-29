@@ -1070,14 +1070,74 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
-/// host has no use for (the ray-tracing builder dispatches this way).
-extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+/// `DispatchX` flag: the counts are threads in each dimension, not groups
+/// (the last group in a dimension runs only the threads left).
+const THREAD_DIMENSIONS: u32 = 0x20;
+
+/// Groups of `group` threads that cover `threads` in each dimension.
+fn thread_groups(threads: [u32; 3], group: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|k| threads[k].div_ceil(group[k].max(1)))
+}
+
+/// `DispatchX(x, y, z, flags)`: a dispatch with console flags. The
+/// ray-tracing builder dispatches this way, with its counts in threads
+/// ([`THREAD_DIMENSIONS`]): taken as groups, a count of 1606 threads ran
+/// 1606 groups of 64, and their nodes went megabytes past the structure,
+/// over other memory. Other flags tune the console's wave launch and caches.
+/// shortcut: the last group runs whole, its threads past the count
+/// included; the console launches only those within it (programs that
+/// count their lanes, `s_bcnt1 exec`, or write one record each without a
+/// test, see more than the console's).
+extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    // Diagnostics: the flags and counts, the first few of each flag set,
+    // then every 4096th call.
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        static BY_FLAGS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+        let seen = SEEN.fetch_add(1, Relaxed) + 1;
+        let first = {
+            let mut by = BY_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+            match by.iter_mut().find(|f| f.0 == flags) {
+                Some(f) => {
+                    f.1 += 1;
+                    f.1 <= 12
+                }
+                None => {
+                    by.push((flags, 1));
+                    true
+                }
+            }
+        };
+        if first || seen.is_multiple_of(4096) {
+            let mut shaders = String::new();
+            #[cfg(windows)]
+            with_state(this, |_, state| shaders = state.pipeline_name());
+            tracing::info!(x, y, z, flags = format_args!("{flags:#x}"), seen, shaders = %shaders, "probe: DispatchX");
+        }
+    }
     #[cfg(windows)]
-    state::dispatch(this, x, y, z);
+    {
+        let [x, y, z] = if flags & THREAD_DIMENSIONS != 0 {
+            let mut group = None;
+            with_state(this, |_, state| group = state.compute_group());
+            match group {
+                Some(group) => thread_groups([x, y, z], group),
+                None => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!("a dispatch counted in threads without a compute pipeline's group size: counts taken as groups"));
+                    [x, y, z]
+                }
+            }
+        } else {
+            [x, y, z]
+        };
+        state::dispatch(this, x, y, z);
+    }
     #[cfg(not(windows))]
     {
-        let _ = (this, x, y, z);
+        let _ = (this, x, y, z, flags);
         count_dispatch();
     }
 }
@@ -1952,6 +2012,17 @@ pub(crate) mod tests {
         let hr = create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list);
         assert_eq!(hr, S_OK);
         (list, allocator)
+    }
+
+    /// A dispatch counted in threads runs the groups that cover them: 1606
+    /// threads in groups of 64 are 26 groups, not 1606.
+    #[test]
+    fn thread_counts_become_the_groups_that_cover_them() {
+        assert_eq!(thread_groups([1606, 1, 1], [64, 1, 1]), [26, 1, 1]);
+        assert_eq!(thread_groups([1, 1, 1], [64, 1, 1]), [1, 1, 1]);
+        assert_eq!(thread_groups([64, 9, 2], [64, 4, 1]), [1, 3, 2]);
+        assert_eq!(thread_groups([0, 1, 1], [32, 1, 1]), [0, 1, 1]);
+        assert_eq!(thread_groups([5, 1, 1], [0, 1, 1]), [5, 1, 1], "a group size of 0 counts as 1");
     }
 
     /// The title's pipeline syncs (top and bottom of the pipe) order shader
