@@ -2,18 +2,6 @@
 
 The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 
-## This machine
-
-`victory.toml` has the title's folder, `victory.hardware.toml` this machine's
-GPUs (both ignored by git). If either is missing, run `cargo xtask setup` and
-ask the owner for the title's folder.
-
-The console GDK's documentation is at
-`E:\Causeway-tools\2026.10-GDKX-MarkdownDocsOnly` (`reference/` for API pages).
-Grep it for an API's signature and behaviour before implementing or fixing it.
-It is under NDA: never copy, quote or summarise it into the repository, commits
-or PRs; say what an implementation follows in your own words.
-
 ## Owner rules
 
 - `cargo xtask smoke` runs are pre-approved; `--accept-terms` is not.

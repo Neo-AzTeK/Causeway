@@ -10,6 +10,10 @@ Nothing from the game, or derived from it, enters the repo: no files, dumps,
 disassembly, screenshots or snapshots. No new exception without the owner's
 decision. `cargo xtask policy` enforces it (`docs/asset-policy.md`).
 
+The console GDK's documentation is under NDA: never copy, quote or summarise
+it into the repository, commits or PRs; describe what code follows in your own
+words.
+
 ## Setup
 
 Once per clone, `cargo xtask setup --game-dir <folder>`: it installs the
