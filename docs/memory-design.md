@@ -205,9 +205,46 @@ copies forced past the budget (`=force`) against none: timed GPU work 900
 ms a frame against 1,374 (first 7 world windows 518 against 835),
 c42a3195 out of the costliest; median frame 1,833 ms (247 preparing, 1,255
 GPU, 293 copying back) against 1,967 (327, 1,571, 47); no black frames,
-no device removal. Copying back grew because a declared range comes back
-whole from video memory (1.2-2.1 GB a frame): next, bring back only pages
-shaders wrote (the marks), in one list per submission, then items 2 and 3.
+no device removal. Copying back grew because a declared range came back
+whole from video memory (1.2-2.1 GB a frame), including ranges that keep
+no snapshot (their marked pages are compared) and ranges overlapping ones
+already brought back.
+
+Then (8dcb8ba): what the copy-backs will read comes back in one list and
+one wait before them (`shadow::bring_back_due`): the marked pages, and
+the declared ranges only where a snapshot makes them compared; each copy
+brings a byte back once per copy-back. 150 s runs on one binary (with
+`main`'s thread-count fix), forced against none: 0.16-0.24 GB a frame
+brought back (about 3/4 declared ranges, 1/4 marked pages, ~17 waits),
+copying back 68 ms against 41 (293 before), timed GPU 716 ms a frame
+against 1,112, median frame 1,267 against 1,699 ms; no device removal.
+Pages marked through the page table still come back one by one (none in
+these runs).
+
+Item 2 (3dfa789): a copy goes to video memory while what is resident less
+the lowered textures, with the copy, stays under 85% of the budget
+(`vram::has_room_for_copy`): past the 75% where idle textures are
+lowered, under the 90% textures shaders read may reach. 150 s on one
+binary (`VICTORY_PROBE_VRAM_COPIES=1`): video memory 7.0-7.25 GB of a
+7.46 GB budget (forced: 7.6, past it), host textures 3.6 GB resident
+(forced 2.2, none 4.4); over 4,096 copies (1.9 GB) placed, over 4,096
+(1.65 GB) kept in system memory. Timed GPU 797 ms a frame (forced 716,
+none 1,112), median frame 1,199 ms (forced 1,267, none 1,699), copying
+back 36 ms (none 41); c42a3195 109 ms a frame (none 190): part of its
+memory is among the copies kept. One black frame, as with none. Copies
+shaders write do not go first: placement is decided when a copy is made,
+mostly by a read, and a copy never moves.
+
+Item 3, measured first (`VICTORY_PROBE_LOOSE_USE=1`, run loose-use-1): at
+the end of 150 s, 789 loose copies of 3.5 GB, 3.1 GB of distinct pages
+(windows of different lengths copy the same memory twice), of which views
+asked for 1.5 GB; no page went back through the page table. Not shrunk:
+pages views do not ask for may be what page-table reads need (reads are
+not marked, only misses), and every list already misses pages, so none
+of its page-table writes go back (`memory-misses`, `docs/problems.md`).
+Copies for missed committed pages (`VICTORY_COVER_MISSES=1`, e959ff4)
+did not end the misses: up to ~2,900 missed pages a stats window are not
+committed. Next: why shaders reach those, then smaller windows.
 
 ## Unknowns that decide the order
 

@@ -31,11 +31,34 @@ Each item names its problem in the ranked table below.
       left in system memory; forced into video memory it costs under ~12
       ms a frame, but 5.6 GB of copies overran the budget. Step 4's first
       part (`docs/memory-design.md`): copies in video memory now hand
-      shader writes back (3cda037); forced there, timed GPU 900 ms a frame
-      against 1,374, frame 1,833 against 1,967 ms, copying back up from 47
-      to 293 ms. Next: bring back only marked pages, in one list; then the
-      budget and smaller loose windows; H6.3 for the wave-64 programs;
-      later a correct sub-dword store
+      shader writes back (3cda037), in one list per submission and each
+      byte once (8dcb8ba). Forced there, on one binary with `main`'s
+      thread-count fix: timed GPU 716 ms a frame against 1,112, frame
+      1,267 against 1,699 ms, copying back 68 against 41 ms (293 before
+      the one list). Within the budget (3dfa789, `=1`): timed GPU 797 ms,
+      frame 1,199 ms, video memory under the budget, 1.65 GB of copies
+      kept in system memory. Next: smaller loose windows (so more fits),
+      blocked by `memory-misses`; H6.3 for the wave-64 programs; later a
+      correct sub-dword store
+- [ ] Page-table misses withhold every list's writes (`memory-misses`).
+      Fixed so far: misses of memory the title never committed no longer
+      withhold (the console GPU reads unmapped pages without faulting);
+      committed missed pages get copies of their runs for the next
+      submission (on by default); page tables name in-place section views
+      (they were left out: most committed misses). Writing those views
+      through the page table broke the title (a program that still read
+      zeros, one submission before its copy existed, wrote over a CPU
+      object), so in-place views are read-only in tables and such a write
+      withholds its list: stable, but 0 pages copied back. Next: memory
+      the GPU may reach gets a copy or view before any list runs, so first
+      reads are not zeros; then let in-place writes through
+- [ ] `trail::tests::a_note_tells_the_steps_and_where_memory_and_load_differ`
+      (diagnostics) fails about one run in four, alone or with the rest,
+      on `0d5cede` too: shared trail state (guess)
+- [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`
+      fails about one run in five beside the other `shadow::` tests (a
+      mark bit left set in the shared bitmap, never alone): another test's
+      marks land in its words. Seen on the branch's base too
 
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
@@ -381,6 +404,7 @@ measure what the picture loses.
 | 20 | `inplace-float-overwrite` | the title's code read a pointer or index from its own object holding floats, -1 or empty bounds and faulted | fixed: confirmed on `main` 6bb6418 (rb-main-1..6, 6 of 6 quiet 300 s runs clean; `origin/main` 35cb281 crashed in the family): `DispatchX` thread counts were run as groups, and a part last group's lanes past the count wrote nodes |
 | 21 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
 | 22 | `series-s-device-removal` | in Series S runs the host GPU is removed before the world, after one list of the same six compute programs each time (rank not confirmed by the owner) | 2 of 5 Series S runs on the GTX 1070 (2026-11-28); the list ran for half a second, not the timeout; the NVIDIA driver logged event 153; the same list runs cleanly in the other runs |
+| 23 | `memory-misses` | every list using title memory through the page table reaches pages no copy holds, so none of its page-table writes and none of its declared ranges go back into title memory (rank not confirmed by the owner) | measured, Series S world runs on the GTX 1070 (2026-11-29): 0 pages copied back in 150 s, tens to ~16,000 pages and up to ~90 256 MiB regions missed a frame, 0.2-1.9 GB a frame of views kept; with copies made for missed pages (`VICTORY_COVER_MISSES=1`) up to ~2,900 a window are pages the title never committed, mostly in one address band, some far off (bad pointers?) |
 
 ## Finding what keeps the 3D scene from showing
 

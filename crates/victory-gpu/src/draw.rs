@@ -917,6 +917,8 @@ impl State {
                     return false;
                 };
                 crate::memory::note_use(&p.name);
+                #[cfg(feature = "diagnostics")]
+                let dirty = self.memory.as_ref().map_or(dirty, |(_, map)| map.program_dirty(list, &p.name));
                 // What shaders write through a root UAV goes back by its
                 // bytes, as through root views ([`root_view`]).
                 for (address, shadow) in &roots {

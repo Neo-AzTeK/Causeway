@@ -2147,7 +2147,9 @@ impl Host {
             // Shaders that read memory with no copy computed something else
             // than the console's: it stays out of title memory, where it broke
             // the title's own data (runs c1, c4).
-            let missed = deferred.missed.iter().any(|check| check());
+            // Every check runs: each classifies its table's misses for
+            // the copy-backs after.
+            let missed = deferred.missed.iter().fold(false, |any, check| check() | any);
             for step in &deferred.copies {
                 if let Step::GpuWrite(shadow, address, len, _) = step {
                     let key = (std::sync::Arc::as_ptr(shadow) as usize, *address, *len);
@@ -2168,7 +2170,11 @@ impl Host {
             .filter(|b| !b.3)
             .map(|(s, a, n, _)| (s.clone(), *a, *n))
             .collect();
-        crate::shadow::copy_back_marks(&withheld);
+        #[cfg(feature = "diagnostics")]
+        crate::vramcopy::begin_back();
+        let marked = crate::shadow::take_marks(&withheld);
+        crate::shadow::bring_back_due(&marked, &back);
+        crate::shadow::copy_back_marked_pages(&marked);
         crate::descriptor::host::note_reads(crate::shadow::take_reads());
         for (shadow, address, len, goes_back) in &back {
             let (address, len) = (*address, *len);
@@ -3883,6 +3889,8 @@ impl Meter {
                 crate::levels::sample();
                 crate::shadow::log_views(copy_frames);
                 crate::vramcopy::log(copy_frames);
+                crate::shadow::loose_use::log();
+                crate::memory::miss_probe::log();
                 let [refused, compiling, other] =
                     crate::pipeline::drops_by_cause(&drops).map(|n| n as f64 / frames);
                 tracing::info!(
