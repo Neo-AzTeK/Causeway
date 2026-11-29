@@ -31,6 +31,12 @@ their writes go back.
       title buffer used in place. Next: for one zero-bounds build, read those
       vertex bytes as title memory and as each copy holding them (a probe
       that follows the geometry records), to see which copy serves zeros.
+- [ ] A pass dropped while its pipeline is made (cold cache, world entry)
+      leaves its consumers running on what it did not write: the BVH bounds
+      pass was dropped and the refit still ran on zero bounds. With in-place
+      writes that garbage lands in title memory. Judge BVH runs on a warm
+      cache only; consider waiting for (not dropping) a pipeline whose
+      program writes title memory that later passes read.
 - [x] Float atomic min/max stored a NaN operand (integer min/max on the
       bits); the hardware keeps the other operand. Fixed, with a GPU test.
       With the fix the crashing configuration reached the world once before
