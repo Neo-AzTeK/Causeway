@@ -125,6 +125,7 @@ fn tiers_are_compared_with_at_least() {
     for &t in TIERS {
         let c = Caps { tiled_tier: t, ..Caps::unknown() };
         assert_eq!(min_lod_clamp(&c), t.is_some_and(|t| t >= 2), "tiled {t:?}");
+        assert_eq!(reserved_textures(&c), t.is_some_and(|t| t >= 2), "tiled {t:?}");
         let c = Caps { binding_tier: t, ..Caps::unknown() };
         let want = match t {
             Some(t) if t >= 3 => BindingClass::Bindless,

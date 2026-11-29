@@ -47,7 +47,7 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// What the device can do, asked once (`Caps::probe`); planners read it.
     pub(crate) caps: crate::caps::Caps,
-    queue: ID3D12CommandQueue,
+    pub(crate) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -3776,6 +3776,10 @@ impl Meter {
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
             );
             tracing::info!("texture uploads not from the store since the start: {}", crate::store::unfit_line());
+            let (reserved, whole, backed, grown) = crate::tiles::counts();
+            tracing::info!(
+                "reserved host textures since the start: {reserved} ({whole} MB committed whole, {backed} MB backed when made, {grown} MB more as the title mapped levels)"
+            );
             #[cfg(feature = "diagnostics")]
             {
                 let copy_frames = std::mem::take(&mut self.copy_stats_frames) as f64;

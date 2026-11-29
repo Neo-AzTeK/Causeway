@@ -86,6 +86,8 @@ mod levels;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod tiles;
+#[cfg(windows)]
 mod twin;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod vram;

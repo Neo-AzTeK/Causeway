@@ -838,6 +838,12 @@ pub(crate) struct HostTexture {
     /// family (the castable formats the host took), made when first reached
     /// ([`HostTexture::texture`]).
     made: std::sync::OnceLock<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<u32>)>,
+    /// A reserved texture's tiles (`crate::tiles`), set as it is made; none
+    /// for a committed one.
+    tiles: std::sync::OnceLock<crate::tiles::Tiles>,
+    /// What residency makes resident and evicts: the resource, or a
+    /// reserved one's tile heaps; shared with its [`LIVE`] entry.
+    pages: Pages,
     /// What it is made from, and the castable formats asked for; `None`
     /// for a texture made at once (twins).
     plan: Option<(Plan, Vec<u32>)>,
@@ -850,8 +856,9 @@ pub(crate) struct HostTexture {
     /// A depth texture's writable twin (`crate::twin`), made with its first
     /// unordered access view; `None` inside if it has none.
     pub(crate) twin: std::sync::OnceLock<Option<crate::twin::Twin>>,
-    /// Bytes it takes on the host GPU.
-    bytes: u64,
+    /// Bytes it takes on the host GPU (a reserved one's grow with its tiles,
+    /// under the [`RAISED`] lock); shared with its [`LIVE`] entry.
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// A list used it (counted once).
     used: std::sync::atomic::AtomicBool,
     /// Its [`residency`] level, raised (under its lock) and lowered from
@@ -930,7 +937,7 @@ use residency::{LOW, LOWERED, NORMAL, NOT_RESIDENT};
 /// Host textures raised since the last submission ([`residency`]): the
 /// resource and its level before and after.
 #[cfg(windows)]
-static RAISED: std::sync::Mutex<Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable, u8, u8)>> =
+static RAISED: std::sync::Mutex<Vec<(Pages, u8, u8)>> =
     std::sync::Mutex::new(Vec::new());
 /// Bytes of live host textures made resident (or made so), and the time
 /// making them resident took since the last stats line (microseconds).
@@ -1210,7 +1217,7 @@ pub(crate) fn heap_holds(old: Option<usize>, new: Option<usize>) {
 /// [`LOW`] in `raised`, so that [`apply`] makes them resident. With the
 /// [`RAISED`] lock held.
 #[cfg(windows)]
-fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable, u8, u8)>) {
+fn revive(raised: &mut Vec<(Pages, u8, u8)>) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
     let keys = std::mem::take(&mut HELD.lock().unwrap_or_else(|e| e.into_inner()).revive);
     if keys.is_empty() {
@@ -1219,9 +1226,9 @@ fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     for l in live.iter().filter(|l| keys.contains(&l.key)) {
         if l.residency.compare_exchange(NOT_RESIDENT, LOW, AcqRel, Acquire).is_ok() {
-            raised.push((l.pageable.clone(), NOT_RESIDENT, LOW));
-            RESIDENT.fetch_add(l.bytes, Relaxed);
-            account(NOT_RESIDENT, LOW, l.bytes);
+            raised.push((l.pages.clone(), NOT_RESIDENT, LOW));
+            RESIDENT.fetch_add(l.size(), Relaxed);
+            account(NOT_RESIDENT, LOW, l.size());
         }
     }
 }
@@ -1237,8 +1244,6 @@ fn revive(raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable
 /// [`residency_waits`].
 #[cfg(windows)]
 pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) -> Option<u64> {
-    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
-    use windows::core::Interface;
     if textures.is_empty() {
         return Some(0);
     }
@@ -1247,10 +1252,10 @@ pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) -> Opt
     };
     let keys: std::collections::HashSet<usize> =
         // One not made yet is not resident either, and nothing raised it.
-        textures.iter().filter_map(|t| t.made()?.cast::<ID3D12Pageable>().ok()).map(|p| p.as_raw() as usize).collect();
+        textures.iter().filter(|t| t.made().is_some()).map(|t| t.pages.key()).collect();
     let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
-    let wanted = |r: &(ID3D12Pageable, u8, u8)| r.1 == NOT_RESIDENT && keys.contains(&(r.0.as_raw() as usize));
-    let make: Vec<Option<ID3D12Pageable>> = raised.iter().filter(|r| wanted(r)).map(|r| Some(r.0.clone())).collect();
+    let wanted = |r: &(Pages, u8, u8)| r.1 == NOT_RESIDENT && keys.contains(&r.0.key());
+    let make = objects(raised.iter().filter(|r| wanted(r)).map(|r| &r.0));
     if make.is_empty() {
         return Some(0);
     }
@@ -1277,7 +1282,7 @@ pub(crate) fn make_resident_now(textures: &[std::sync::Arc<HostTexture>]) -> Opt
 #[cfg(windows)]
 fn apply(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
-    raised: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable, u8, u8)>,
+    raised: &mut Vec<(Pages, u8, u8)>,
 ) {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
@@ -1285,10 +1290,10 @@ fn apply(
         return;
     }
     let started = std::time::Instant::now();
-    let (make, levels) = residency::plan(raised, |p| p.as_raw() as usize);
+    let (make, levels) = residency::plan(raised, Pages::key);
     raised.clear();
     if !make.is_empty() {
-        let make: Vec<Option<ID3D12Pageable>> = make.into_iter().map(Some).collect();
+        let make = objects(&make);
         // Live resources (held by the list); the next lists wait for them
         // on the GPU (`make_resident`).
         if let Err(e) = crate::ledger::probe(|| ask_resident(device, &make)) {
@@ -1298,13 +1303,13 @@ fn apply(
     if let Ok(device) = device.cast::<ID3D12Device1>() {
         let (objects, priorities): (Vec<_>, Vec<_>) = levels
             .into_iter()
-            .map(|(p, level)| {
+            .flat_map(|(p, level)| {
                 let priority = if residency::lowest(level) {
                     D3D12_RESIDENCY_PRIORITY_MINIMUM
                 } else {
                     D3D12_RESIDENCY_PRIORITY_NORMAL
                 };
-                (Some(p), priority)
+                p.objects().into_iter().map(move |o| (o, priority))
             })
             .unzip();
         // SAFETY: as many priorities as live objects.
@@ -1326,10 +1331,54 @@ static LIVE: std::sync::Mutex<Vec<Live>> = std::sync::Mutex::new(Vec::new());
 #[cfg(windows)]
 struct Live {
     key: usize,
-    pageable: windows::Win32::Graphics::Direct3D12::ID3D12Pageable,
-    bytes: u64,
+    pages: Pages,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     residency: std::sync::Arc<std::sync::atomic::AtomicU8>,
     last_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(windows)]
+impl Live {
+    /// Bytes it takes now.
+    fn size(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A host texture's memory as residency sees it, keyed by its resource's
+/// address: the resource (committed), or the heaps backing its tiles
+/// (reserved, `crate::tiles`: more as the title maps more levels).
+#[cfg(windows)]
+#[derive(Clone, Default)]
+struct Pages(std::sync::Arc<PagesInner>);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct PagesInner {
+    key: std::sync::OnceLock<usize>,
+    list: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>>,
+}
+
+#[cfg(windows)]
+impl Pages {
+    fn key(&self) -> usize {
+        self.0.key.get().copied().unwrap_or(0)
+    }
+
+    fn push(&self, p: windows::Win32::Graphics::Direct3D12::ID3D12Pageable) {
+        self.0.list.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+    }
+
+    /// Its pageables, as residency calls take them.
+    fn objects(&self) -> Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>> {
+        self.0.list.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().map(Some).collect()
+    }
+}
+
+/// The pageables of `pages`, one list.
+#[cfg(windows)]
+fn objects<'a>(pages: impl IntoIterator<Item = &'a Pages>) -> Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>> {
+    pages.into_iter().flat_map(Pages::objects).collect()
 }
 
 /// Milliseconds since the first call.
@@ -1366,7 +1415,7 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
         .iter()
         .enumerate()
         .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == NORMAL)
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.bytes))
+        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
         .collect();
     let picked: Vec<&Live> = crate::vram::pick(decision, &candidates).into_iter().map(|i| &live[i]).collect();
     let lowered = lower(device, &picked);
@@ -1383,7 +1432,7 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
         .iter()
         .enumerate()
         .filter(|(_, l)| residency::lowest(l.residency.load(std::sync::atomic::Ordering::Acquire)))
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.bytes))
+        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
         .collect();
     let decision = crate::vram::Decision { idle_ms, ..decision };
     let picked: Vec<&Live> = crate::vram::pick(decision, &candidates).into_iter().map(|i| &live[i]).collect();
@@ -1407,7 +1456,6 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
 #[cfg(windows)]
 fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: &[&Live], now: u64) -> (usize, u64) {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
     if textures.is_empty() {
         return (0, 0);
     }
@@ -1438,7 +1486,7 @@ fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     if taken.is_empty() {
         return (0, 0);
     }
-    let objects: Vec<Option<ID3D12Pageable>> = taken.iter().map(|(l, _)| Some(l.pageable.clone())).collect();
+    let objects = objects(taken.iter().map(|(l, _)| &l.pages));
     // SAFETY: live resources, none in flight (above).
     if let Err(e) = unsafe { device.Evict(&objects) } {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1453,8 +1501,8 @@ fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     }
     let mut bytes = 0;
     for (l, level) in &taken {
-        account(*level, NOT_RESIDENT, l.bytes);
-        bytes += l.bytes;
+        account(*level, NOT_RESIDENT, l.size());
+        bytes += l.size();
     }
     RESIDENT.fetch_sub(bytes, Relaxed);
     (taken.len(), bytes)
@@ -1466,7 +1514,7 @@ fn evict(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
 /// residency priorities.
 #[cfg(windows)]
 fn lower(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: &[&Live]) -> u64 {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12Device1, ID3D12Pageable};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12Device1};
     use windows::core::Interface;
     if textures.is_empty() {
         return 0;
@@ -1474,7 +1522,7 @@ fn lower(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     let Ok(device) = device.cast::<ID3D12Device1>() else {
         return 0;
     };
-    let objects: Vec<Option<ID3D12Pageable>> = textures.iter().map(|l| Some(l.pageable.clone())).collect();
+    let objects = objects(textures.iter().map(|l| &l.pages));
     let priorities = vec![D3D12_RESIDENCY_PRIORITY_MINIMUM; objects.len()];
     // SAFETY: as many priorities as live objects.
     if let Err(e) = unsafe { device.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr()) } {
@@ -1487,8 +1535,8 @@ fn lower(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, textures: 
     let mut bytes = 0;
     for l in textures {
         l.residency.store(LOWERED, std::sync::atomic::Ordering::Release);
-        account(NORMAL, LOWERED, l.bytes);
-        bytes += l.bytes;
+        account(NORMAL, LOWERED, l.size());
+        bytes += l.size();
     }
     bytes
 }
@@ -1544,7 +1592,7 @@ impl HostTexture {
             unsafe { h.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes
         });
         let t = Self::with(None, bytes, state);
-        t.register(&texture, true);
+        t.register(&texture, true, None);
         let _ = t.made.set((texture, Vec::new()));
         t
     }
@@ -1562,12 +1610,14 @@ impl HostTexture {
         PLANNED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         HostTexture {
             made: std::sync::OnceLock::new(),
+            tiles: std::sync::OnceLock::new(),
+            pages: Pages::default(),
             plan,
             state: state.into(),
             host_written: false.into(),
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
-            bytes,
+            bytes: std::sync::Arc::new(bytes.into()),
             used: false.into(),
             residency: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(NOT_RESIDENT)),
             last_used: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
@@ -1577,19 +1627,34 @@ impl HostTexture {
     }
 
     /// Counts `texture`, about to be its host resource, as made, puts it in
-    /// [`LIVE`] for lowering, and at the normal level if `resident`.
-    fn register(&self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, resident: bool) {
+    /// [`LIVE`] for lowering, and at the normal level if `resident`. Its
+    /// memory is `heaps` of `bytes` if reserved (`crate::tiles`), else the
+    /// texture itself, of the bytes planned.
+    fn register(
+        &self,
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        resident: bool,
+        heaps: Option<(Vec<windows::Win32::Graphics::Direct3D12::ID3D12Heap>, u64)>,
+    ) {
         use windows::core::Interface;
-        PLANNED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
-        TEXTURE_BYTES.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        PLANNED.fetch_sub(self.size(), std::sync::atomic::Ordering::Relaxed);
+        let _ = self.pages.0.key.set(texture.as_raw() as usize);
+        match heaps {
+            Some((heaps, bytes)) => {
+                self.bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                heaps.into_iter().for_each(|h| self.pages.push(h.cast().expect("a heap is pageable")));
+            }
+            None => self.pages.push(texture.cast().expect("a resource is pageable")),
+        }
+        TEXTURE_BYTES.fetch_add(self.size(), std::sync::atomic::Ordering::Relaxed);
         if resident {
             self.residency.store(NORMAL, std::sync::atomic::Ordering::Release);
-            RESIDENT.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            RESIDENT.fetch_add(self.size(), std::sync::atomic::Ordering::Relaxed);
         }
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(Live {
             key: texture.as_raw() as usize,
-            pageable: texture.cast().expect("a resource is pageable"),
-            bytes: self.bytes,
+            pages: self.pages.clone(),
+            bytes: self.bytes.clone(),
             residency: self.residency.clone(),
             last_used: self.last_used.clone(),
         });
@@ -1602,9 +1667,18 @@ impl HostTexture {
         self.made.get_or_init(|| {
             let (plan, castable) = self.plan.as_ref().expect("a host texture without a resource has a plan");
             let started = std::time::Instant::now();
-            let (texture, castable, resident) = create_texture(plan, castable);
+            let (texture, castable, resident, tiles) = create_texture(plan, castable);
+            // A reserved one backs the levels the title holds now, and the
+            // packed ones, in heaps made not resident (as the texture would be).
+            let heaps = tiles.map(|tiles| {
+                let host = crate::host::host().expect("a host texture is made only with a host");
+                let grown = tiles.grow(&host.device, &host.queue, &texture, now_ms(), true, true);
+                crate::tiles::note_made(self.size(), grown.as_ref().map_or(0, |g| g.bytes));
+                let _ = self.tiles.set(tiles);
+                grown.map_or((Vec::new(), 0), |g| (vec![g.heap], g.bytes))
+            });
             MAKING_US.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-            self.register(&texture, resident);
+            self.register(&texture, resident, heaps);
             (texture, castable)
         })
     }
@@ -1650,7 +1724,12 @@ impl HostTexture {
     /// Bytes it takes on the host GPU.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
+        self.size()
+    }
+
+    /// Bytes it takes on the host GPU now.
+    fn size(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether it is resident now ([`residency`]).
@@ -1670,7 +1749,7 @@ impl HostTexture {
     /// normal priority from the list's submission on.
     pub(crate) fn note_used(&self) {
         if !self.used.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            USED.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            USED.fetch_add(self.size(), std::sync::atomic::Ordering::Relaxed);
         }
         self.raise(NORMAL);
     }
@@ -1684,25 +1763,62 @@ impl HostTexture {
         // eviction checks the stamp after taking the level ([`evict`]): one
         // of the two sees the other (sequentially consistent both).
         self.last_used.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        self.grow();
         // A level seen here was queued under the lock, which the next
         // submission takes.
         if self.residency.load(std::sync::atomic::Ordering::SeqCst) >= level {
             return;
         }
         // Made on its first reach, outside the lock submissions take.
-        let texture = self.texture();
+        self.texture();
         let mut raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
         let before = self.residency.load(Acquire);
         if before >= level {
             return;
         }
-        use windows::core::Interface;
-        raised.push((texture.cast().expect("a resource is pageable"), before, level));
+        raised.push((self.pages.clone(), before, level));
         self.residency.store(level, Release);
         if before == NOT_RESIDENT {
-            RESIDENT.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            RESIDENT.fetch_add(self.size(), std::sync::atomic::Ordering::Relaxed);
         }
-        account(before, level, self.bytes);
+        account(before, level, self.size());
+    }
+
+    /// A reserved texture (`crate::tiles`) backs the levels the title holds
+    /// now and did not when last looked, before anything handed it runs:
+    /// the heap at its level (resident unless the texture is not), its bytes
+    /// counted as the others', and its next upload whole (its staging made
+    /// again: what reached those levels before was dropped).
+    fn grow(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        use windows::core::Interface;
+        let (Some(tiles), Some(texture), Some(host)) = (self.tiles.get(), self.made(), crate::host::host()) else {
+            return;
+        };
+        if !tiles.due(now_ms()) {
+            return;
+        }
+        let grown = {
+            let _raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+            let level = self.residency.load(Acquire);
+            let Some(g) = tiles.grow(&host.device, &host.queue, texture, now_ms(), false, level == NOT_RESIDENT) else {
+                return;
+            };
+            self.pages.push(g.heap.cast().expect("a heap is pageable"));
+            self.bytes.fetch_add(g.bytes, Relaxed);
+            TEXTURE_BYTES.fetch_add(g.bytes, Relaxed);
+            if self.used.load(Relaxed) {
+                USED.fetch_add(g.bytes, Relaxed);
+            }
+            if level != NOT_RESIDENT {
+                RESIDENT.fetch_add(g.bytes, Relaxed);
+            }
+            account(NOT_RESIDENT, level, g.bytes);
+            g.bytes
+        };
+        crate::tiles::note_grown(grown);
+        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(staging);
     }
 
     /// Its level, for tests.
@@ -1764,14 +1880,14 @@ impl Drop for HostTexture {
     fn drop(&mut self) {
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if *self.used.get_mut() {
-            USED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            USED.fetch_sub(self.size(), std::sync::atomic::Ordering::Relaxed);
         }
         // Never reached: nothing was made.
         let Some(texture) = self.made() else {
-            PLANNED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            PLANNED.fetch_sub(self.size(), std::sync::atomic::Ordering::Relaxed);
             return;
         };
-        TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        TEXTURE_BYTES.fetch_sub(self.size(), std::sync::atomic::Ordering::Relaxed);
         {
             // Under the lock lowering holds: none runs on it now.
             use windows::core::Interface;
@@ -1785,9 +1901,9 @@ impl Drop for HostTexture {
         }
         let level = self.residency.load(std::sync::atomic::Ordering::Acquire);
         if level != NOT_RESIDENT {
-            RESIDENT.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            RESIDENT.fetch_sub(self.size(), std::sync::atomic::Ordering::Relaxed);
         }
-        account(level, NOT_RESIDENT, self.bytes);
+        account(level, NOT_RESIDENT, self.size());
         #[cfg(feature = "diagnostics")]
         {
             use windows::core::Interface;
@@ -1923,7 +2039,7 @@ pub(crate) fn host_bytes(this: This) -> Option<(u64, bool)> {
     resource(this)
         .host
         .as_deref()
-        .map(|h| (h.bytes, h.residency.load(std::sync::atomic::Ordering::Relaxed) == NORMAL))
+        .map(|h| (h.size(), h.residency.load(std::sync::atomic::Ordering::Relaxed) == NORMAL))
 }
 
 /// Whether a title resource has a host texture (nothing raised).
@@ -2143,12 +2259,16 @@ fn shared_texture(
     // shortcut: title textures of a replaced host texture keep it (placed
     // views move to the new one, `texture_at`); copies (`alias_source`)
     // bridge the two where the shapes allow.
-    let made = make_texture(&d, state, clear)?;
+    // A texture of one plane may be reserved (`crate::tiles`).
+    let title = texture_layout(desc)
+        .filter(|t| t.planes.len() == 1)
+        .map(|t| ((address + t.planes[0].offset) as usize, t.planes[0].layout.clone()));
+    let made = make_texture(&d, state, clear, title)?;
     let t = std::sync::Arc::new(made);
     #[cfg(feature = "diagnostics")]
     if let Some(tex) = texture_layout(desc) {
         let plane = &tex.planes[0];
-        crate::levels::count("made", (address + plane.offset) as *const u8, &plane.layout, t.bytes);
+        crate::levels::count("made", (address + plane.offset) as *const u8, &plane.layout, t.size());
         let _ = t.title.set((address + plane.offset, plane.layout.clone()));
     }
     if let Some(k) = key {
@@ -2204,7 +2324,12 @@ fn current(this: This) -> bool {
 /// castable to [`castable`]'s formats (through the enhanced-barrier
 /// creation; they start in the common state) where the host takes that.
 #[cfg(windows)]
-fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
+fn make_texture(
+    d: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    title: Option<(usize, victory_formats::texture::Layout)>,
+) -> Option<HostTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
     let host = crate::host::host()?;
@@ -2235,7 +2360,8 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
         tracing::warn!(desc = ?d, "no host texture: the host refuses its description");
         return None;
     }
-    Some(HostTexture::planned(Plan { desc: *d, clear, initial }, info.SizeInBytes, castable_formats))
+    let title = title.filter(|t| reserves(d, &t.1, info.SizeInBytes));
+    Some(HostTexture::planned(Plan { desc: *d, clear, initial, title }, info.SizeInBytes, castable_formats))
 }
 
 /// What a host texture is made from when first reached.
@@ -2247,20 +2373,134 @@ pub(crate) struct Plan {
     clear: Option<[u32; 5]>,
     /// The state it starts in.
     initial: u32,
+    /// The title memory and console layout of its one plane, for a texture
+    /// that may be reserved ([`reserves`]).
+    title: Option<(usize, victory_formats::texture::Layout)>,
+}
+
+/// A made texture, the castable formats it has, whether it is resident, and
+/// a reserved one's tiles (`crate::tiles`).
+#[cfg(windows)]
+type Made = (windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<u32>, bool, Option<crate::tiles::Tiles>);
+
+/// Host textures under this size are committed whole: 64 KiB tiles round
+/// every level up, and the packed ones are backed always.
+#[cfg(windows)]
+const RESERVED_MIN: u64 = 1 << 20;
+
+/// Whether a host texture of description `d` (`bytes` committed) for title
+/// memory of console `layout` may be reserved (`crate::tiles`): the host
+/// may, it is 2D with one sample, no use but sampling and copies, several
+/// levels, the console's levels and slices the host's, and big enough.
+#[cfg(windows)]
+fn reserves(d: &ResourceDesc, layout: &victory_formats::texture::Layout, bytes: u64) -> bool {
+    const TEXTURE2D: u32 = 3;
+    d.dimension == TEXTURE2D
+        && d.sample_count <= 1
+        && d.flags == 0
+        && d.layout == 0
+        && d.mip_levels >= 2
+        && layout.mips.len() == usize::from(d.mip_levels)
+        && u32::from(d.depth_or_array_size) == layout.slices.max(1)
+        && bytes >= RESERVED_MIN
+        && crate::tiles::enabled()
+}
+
+/// The texture `plan` describes as a reserved one (`crate::tiles`), for the
+/// title memory at `memory` of `layout`: `None` (committed instead) if the
+/// title holds every level now (whole is as good, and simpler), or the
+/// host refuses it or reports a tiling [`crate::tiles::Tiles`] does not
+/// follow. Made without memory; [`HostTexture::made_now`] backs it.
+#[cfg(windows)]
+fn create_reserved(
+    plan: &Plan,
+    castable: &[u32],
+    memory: usize,
+    layout: &victory_formats::texture::Layout,
+) -> Option<Made> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+    if crate::tiles::held(memory as *const u8, layout).iter().all(|&h| h) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let d = &plan.desc;
+    // SAFETY: the description has the host layout (checked size).
+    let mut p = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+    p.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    p.Alignment = 0;
+    let mut texture: Option<ID3D12Resource> = None;
+    let mut castable_formats = castable.to_vec();
+    let mut made = Ok(());
+    if !castable_formats.is_empty()
+        && let Ok(device) = host.device.cast::<ID3D12Device10>()
+    {
+        let formats: Vec<DXGI_FORMAT> = castable_formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        // SAFETY: a host description and our out pointer; the list lives
+        // through the call.
+        made = crate::ledger::probe(|| unsafe {
+            device.CreateReservedResource2(
+                &p,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&formats),
+                &mut texture,
+            )
+        });
+    }
+    if texture.is_none() {
+        castable_formats.clear();
+        // SAFETY: as above.
+        made = crate::ledger::probe(|| unsafe {
+            host.device.CreateReservedResource(&p, D3D12_RESOURCE_STATES(plan.initial as i32), None, &mut texture)
+        });
+    }
+    let Some(texture) = texture else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(error = ?made.err(), desc = ?d, "the host refuses reserved textures: committed whole"));
+        return None;
+    };
+    let tiles = crate::tiles::Tiles::new(
+        &host.device,
+        &texture,
+        u32::from(p.MipLevels),
+        u32::from(p.DepthOrArraySize),
+        memory,
+        layout.clone(),
+    );
+    let Some(tiles) = tiles else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(desc = ?d, "a reserved texture's tiling not followed: committed whole"));
+        return None;
+    };
+    crate::host::name(&texture, || {
+        format!("reserved texture {}x{} f{} @{:#x}", d.width, d.height, d.format, texture.as_raw() as usize)
+    });
+    // Not resident: its heaps are made so.
+    Some((texture, castable_formats, false, Some(tiles)))
 }
 
 /// Makes the texture `plan` describes, castable to `castable` if that is
-/// not empty: the texture, the castable formats it has, and whether it is
-/// resident. The host refusing a description it took the size of is out of
-/// video and system memory: fatal.
+/// not empty: the texture, the castable formats it has, whether it is
+/// resident, and none for tiles (a committed one), or a reserved one
+/// ([`create_reserved`]) where the plan allows. The host refusing a
+/// description it took the size of is out of video and system memory:
+/// fatal.
 #[cfg(windows)]
 fn create_texture(
     plan: &Plan,
     castable: &[u32],
-) -> (windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<u32>, bool) {
+) -> Made {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
+    if let Some((memory, layout)) = &plan.title
+        && let Some(made) = create_reserved(plan, castable, *memory, layout)
+    {
+        return made;
+    }
     let host = crate::host::host().expect("a host texture is planned only with a host");
     let d = &plan.desc;
     let clear_value = plan.clear.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
@@ -2350,7 +2590,7 @@ fn create_texture(
         // Its address, for the lifetime notes (`life`) of a freed one.
         format!("texture {}x{} f{} flags {:#x} @{:#x}", d.width, d.height, d.format, d.flags, texture.as_raw() as usize)
     });
-    (texture, castable_formats, resident)
+    (texture, castable_formats, resident, None)
 }
 
 /// Runs `create` (a texture's creation) with the heap flag that makes it
@@ -3417,7 +3657,7 @@ pub(crate) mod tests {
             assert_eq!(evict(&host.device, &[entry], later), (0, 0), "a heap slot holds it");
             assert_eq!(copy.residency(), LOWERED);
             heap_holds(Some(key), None);
-            assert_eq!(evict(&host.device, &[entry], later), (1, entry.bytes), "no slot holds it");
+            assert_eq!(evict(&host.device, &[entry], later), (1, entry.size()), "no slot holds it");
             assert_eq!(copy.residency(), NOT_RESIDENT);
         }
         // A slot takes it: made resident before the next lists run.
@@ -3463,6 +3703,75 @@ pub(crate) mod tests {
         assert_eq!(resource_release(image), 0);
     }
 
+    /// A texture whose largest level the title has not mapped is made
+    /// reserved where the host may (`crate::tiles`), backing the rest; once
+    /// the title maps that level too, its next reach backs it, and both
+    /// heaps are made resident and uploaded to without removing the device.
+    /// Below tiled tier 2 it is committed whole.
+    #[test]
+    fn textures_back_only_the_levels_the_title_maps() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        const WINDOW: usize = 4 << 20;
+        // 1024x1024 RGBA8, 11 levels, the 64 KiB standard swizzle.
+        let mut desc = texture(1024, 1024, 28, 11);
+        desc.layout = 0x100 | 9;
+        let layout = texture_layout(&desc).unwrap().planes[0].layout.clone();
+        let spans = crate::tiles::spans(&layout);
+        let size = layout.size as usize;
+        // Memory of its own around it (`crate::shadow` guards 4 MiB
+        // windows), leaked: copies outlive the test. All but level 0 mapped.
+        // SAFETY: a fresh reservation.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 3 * WINDOW + size, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert!(reserved != 0);
+        let base = reserved.next_multiple_of(WINDOW);
+        let level0 = (spans[0].0 as usize, spans[0].1 as usize);
+        let commit = |from: usize, to: usize| {
+            if from < to {
+                // SAFETY: inside the reservation.
+                let c = unsafe { VirtualAlloc((base + from) as *const _, to - from, MEM_COMMIT, PAGE_READWRITE) };
+                assert!(!c.is_null());
+            }
+        };
+        commit(0, level0.0);
+        commit(level0.1, size);
+        let null = std::ptr::null();
+        let mut image = null;
+        assert_eq!(create_at_address(null, base as u64, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let copy = resource(image).host.clone().expect("a host texture");
+        let whole = copy.size();
+        let texture = host_resource(image).expect("made on its first reach");
+        if !crate::caps::reserved_textures(&host.caps) {
+            assert!(copy.tiles.get().is_none(), "committed below tier 2");
+            return;
+        }
+        let tiles = copy.tiles.get().expect("reserved: a level is not mapped");
+        assert!(copy.size() < whole, "level 0 not backed: {} of {whole}", copy.size());
+        assert_eq!(copy.pages.objects().len(), 1);
+        assert!(tiles.due(u64::MAX), "level 0 still to back");
+        // The title maps level 0: the next reach backs it.
+        commit(level0.0, level0.1);
+        // SAFETY: committed above.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, size) };
+        crate::tiles::remapped();
+        let before = copy.size();
+        assert!(host_resource(image).is_some());
+        assert!(copy.size() > before, "level 0 backed");
+        assert_eq!(copy.pages.objects().len(), 2);
+        assert!(!tiles.due(u64::MAX), "every level backed");
+        // Made resident and uploaded to.
+        let list = host.new_list().unwrap();
+        crate::texture::upload_changed(&list, image, texture);
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        drop(copy);
+        assert_eq!(resource_release(image), 0);
+    }
+
     /// Idle textures are lowered, never evicted: one a list used stays
     /// resident at the lowest priority, and the GPU still reaches it with no
     /// raise in between (as heap-indexing shaders do: no list names it); its
@@ -3500,7 +3809,7 @@ pub(crate) mod tests {
             let key = copy.texture().as_raw() as usize;
             let entry = live.iter().find(|l| l.key == key).expect("a live entry");
             assert_eq!(copy.residency(), NORMAL, "not lowered by another submission");
-            assert_eq!(lower(&host.device, &[entry]), entry.bytes);
+            assert_eq!(lower(&host.device, &[entry]), entry.size());
         }
         assert_eq!(copy.residency(), LOWERED, "still resident, at the lowest priority");
         // The GPU reads it with nothing raising it first.

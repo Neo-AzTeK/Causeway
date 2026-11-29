@@ -822,8 +822,7 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
 }
 
 /// The pages of `[at, at + len)` disk loads left without bytes, by
-/// address (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// address.
 pub(crate) fn lazy_pages(at: usize, len: usize) -> std::collections::HashSet<usize> {
     let g = guards();
     g.lazy.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, _)| p * PAGE).collect()
@@ -1456,6 +1455,9 @@ fn writing(at: usize, len: usize) -> Writing {
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write. Called before an unmap.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // Reserved host textures look at their levels again.
+    #[cfg(windows)]
+    crate::tiles::remapped();
     // Copies the GPU uses in place go first, before the runtime unmaps:
     // those opened by address pin the pages, and the addresses will show
     // other memory. Their section views are forgotten with them.
