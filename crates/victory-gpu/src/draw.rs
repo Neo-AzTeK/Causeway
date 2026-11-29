@@ -1960,7 +1960,17 @@ impl State {
                     found.extend(pairs(c).into_iter().filter(|a| near(*a)).map(|a| format!("constants {} {a:#x}", u.slot)));
                 }
                 (RootType::Table, Some(Root::Table(table))) => {
-                    let words: Vec<u32> = match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                    let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
+                    // A view of a buffer object: the buffer's range (its GPU
+                    // address is its title address).
+                    if let Some(View::Shader(r, _) | View::Unordered(r, ..)) = &view
+                        && let Some((data, size)) = crate::resource::buffer_bytes(*r as This)
+                        && (data as u64) < start + len
+                        && start < data as u64 + size
+                    {
+                        found.push(format!("{how} table {}+{} buffer {:#x}+{size:#x}", u.slot, u.table_offset_dwords, data as u64));
+                    }
+                    let words: Vec<u32> = match view {
                         Some(View::Placed(_, r, d)) => r.iter().chain(&d).copied().collect(),
                         Some(View::Shader(_, Some(w)) | View::Unordered(_, _, Some(w))) => w.to_vec(),
                         Some(View::Constant(a, _)) => vec![a as u32, (a >> 32) as u32],
