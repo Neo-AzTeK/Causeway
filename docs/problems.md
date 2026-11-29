@@ -31,11 +31,16 @@ Each item names its problem in the ranked table below.
       left in system memory; forced into video memory it costs under ~12
       ms a frame, but 5.6 GB of copies overran the budget. Step 4's first
       part (`docs/memory-design.md`): copies in video memory now hand
-      shader writes back (3cda037); forced there, timed GPU 900 ms a frame
-      against 1,374, frame 1,833 against 1,967 ms, copying back up from 47
-      to 293 ms. Next: bring back only marked pages, in one list; then the
-      budget and smaller loose windows; H6.3 for the wave-64 programs;
-      later a correct sub-dword store
+      shader writes back (3cda037), in one list per submission and each
+      byte once (8dcb8ba). Forced there, on one binary with `main`'s
+      thread-count fix: timed GPU 716 ms a frame against 1,112, frame
+      1,267 against 1,699 ms, copying back 68 against 41 ms (293 before
+      the one list). Next: the budget and smaller loose windows; H6.3 for
+      the wave-64 programs; later a correct sub-dword store
+- [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`
+      fails about one run in five beside the other `shadow::` tests (a
+      mark bit left set in the shared bitmap, never alone): another test's
+      marks land in its words. Seen on the branch's base too
 
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
