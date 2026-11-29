@@ -26,7 +26,15 @@ Each item names its problem in the ranked table below.
       time per dispatch, ~140 ms a frame. c42a3195 (~190 ms a frame) is
       a buffer copy at 0.74 ms per 64 KiB loop turn: next, what one turn
       of a load and store through the title-memory page table lowers to;
-      then decide on a correct sub-dword store
+      then decide on a correct sub-dword store. Ruled out for its cost:
+      host copies in system memory (`VICTORY_PROBE_VRAM_COPIES=1`: 0.75 ms
+      a turn, the same)
+
+- [ ] `inplace` tests fail now and then in the whole `victory-gpu` run
+      (`a_write_in_place_is_seen_where_else_the_page_is_shown`,
+      `a_page_loaded_after_the_list_was_recorded_is_filled_before_it_runs`,
+      one in about two runs on 2026-11-29 at 57c990d); each passes alone
+      (5 of 5): another test's submission touches their pages?
 
 - [ ] Windows stops with 0x10E (`host-bugcheck`), on watch: all three
       stops came right after a GPU reset or stall, in the video memory
