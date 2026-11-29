@@ -5187,26 +5187,65 @@ impl<'a> Lower<'a> {
         }
         let bitmap = self.s.memory_dirty_handle();
         let at = self.begin_guarded(marks);
-        let c = self.cur;
-        let (k5, k31, k2, one) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1));
-        let iu = self.s.m.undef(self.s.t.i32);
+        // Compute lanes mark together: lanes of a host wave that mark the
+        // same bitmap dword (a copy loop's lanes, all in one page) send one
+        // atomic of their bits instead of one each on that dword. Other
+        // stages mark lane by lane: a pixel shader's helper lane, whose
+        // writes are dropped, must not mark for others.
+        let together = self.x.native.stage == HwStage::Cs;
         for n in bits {
-            // Byte offset of the bitmap dword; operation 2 is OR.
+            let c = self.cur;
+            let (k5, k31, k2, one, zero) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1), k(self, 0));
+            let iu = self.s.m.undef(self.s.t.i32);
+            // Byte offset of the bitmap dword.
             let word = self.s.m.bin(c, Bin::LShr, n, k5);
             let word = self.s.m.bin(c, Bin::Shl, word, k2);
             let bit = self.s.m.bin(c, Bin::And, n, k31);
             let bit = self.s.m.bin(c, Bin::Shl, one, bit);
+            let (word, bit, sends) = if together {
+                let (first, ours, lead) = self.wave_first_of(word);
+                let c = self.cur;
+                let mine = self.s.m.select(c, ours, bit, zero);
+                let k_or = self.s.m.i8(1);
+                let all = self.s.op(c, "waveActiveBit.i32", Attr::NoUnwind, self.s.t.i32, 120, &[mine, k_or]);
+                // The first lane sends the first dword's bits; a lane on
+                // another dword sends its own.
+                let word = self.s.m.select(c, lead, first, word);
+                let bit = self.s.m.select(c, lead, all, bit);
+                let yes = self.s.m.bool(true);
+                let other = self.s.m.bin(c, Bin::Xor, ours, yes);
+                (word, bit, Some(self.s.m.bin(c, Bin::Or, lead, other)))
+            } else {
+                (word, bit, None)
+            };
+            let send = self.begin_guarded(sends);
+            // Operation 2 is OR.
             self.s.op(
-                c,
+                self.cur,
                 "atomicBinOp.i32",
                 Attr::NoUnwind,
                 self.s.t.i32,
                 78,
                 &[bitmap, k2, word, iu, iu, bit],
             );
+            self.end_guarded(send, &[]);
         }
         self.end_guarded(at, &[]);
         (e.handle, e.offset)
+    }
+
+    /// Over the active lanes of the host wave: `x` of the first, whether
+    /// this lane's `x` equals it, and whether this lane is the first.
+    fn wave_first_of(&mut self, x: V) -> (V, V, V) {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let ours = self.s.m.cmp(c, pred::EQ, x, first);
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lead = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let lead = self.s.m.cmp(c, pred::EQ, lane, lead);
+        (first, ours, lead)
     }
 
     /// [`Self::memory`]'s lookup in the page table.
