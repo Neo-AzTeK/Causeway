@@ -28,18 +28,37 @@ pub(crate) fn spans(layout: &Layout) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Per level of `layout` placed at `memory`: whether its memory is mapped
-/// and readable in every slice.
+/// Per level of `layout` placed at `memory`: whether the title holds its
+/// memory in every slice: mapped and readable, or left without bytes by a
+/// disk load (`crate::lazy`: no access until filled, but the load's bytes
+/// are there).
 pub(crate) fn held(memory: *const u8, layout: &Layout) -> Vec<bool> {
     spans(layout)
         .iter()
         .map(|&(start, end)| {
             (0..layout.slices.max(1)).all(|s| {
-                let at = s as u64 * layout.slice_size + start;
-                crate::texture::committed(memory.wrapping_add(at as usize), (end - start) as usize)
+                let at = memory as usize + (s as u64 * layout.slice_size + start) as usize;
+                holds(at, (end - start) as usize)
             })
         })
         .collect()
+}
+
+/// Whether `[at, at + len)` is readable memory or lazy pages
+/// ([`crate::watch::lazy_pages`]) throughout.
+fn holds(at: usize, len: usize) -> bool {
+    let page = crate::watch::PAGE;
+    let end = at.saturating_add(len);
+    let mut lazy: Vec<usize> = crate::watch::lazy_pages(at, len).into_iter().collect();
+    lazy.sort_unstable();
+    let mut p = at;
+    for from in lazy {
+        if from > p && !crate::texture::committed(p as *const u8, from - p) {
+            return false;
+        }
+        p = p.max(from + page);
+    }
+    p >= end || crate::texture::committed(p as *const u8, end - p)
 }
 
 /// Totals for one moment: textures, console bytes, console bytes not
@@ -206,5 +225,32 @@ mod tests {
         assert!(held[1..].iter().all(|&h| h), "{held:?}");
         // SAFETY: freeing the reservation above.
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn levels_a_disk_load_left_without_bytes_are_held() {
+        use crate::watch::PAGE;
+        struct Zeros(usize);
+        impl crate::lazy::Source for Zeros {
+            fn size(&self) -> usize {
+                self.0
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, _: usize, out: &mut [u8]) -> bool {
+                out.fill(0);
+                true
+            }
+        }
+        let l = layout(9, 10);
+        let pages = (l.slice_size as usize).div_ceil(PAGE);
+        let p = crate::watch::tests::pool(pages);
+        let load = crate::lazy::Load::new(Box::new(Zeros(pages * PAGE)));
+        assert_eq!(crate::watch::title_memory_lazy_run(&load, p, pages, 0), pages);
+        // No access reaches them now, yet they hold the load's bytes.
+        assert!(!crate::texture::committed(p as *const u8, PAGE));
+        let held = held(p as *const u8, &l);
+        assert!(held.iter().all(|&h| h), "{held:?}");
     }
 }
