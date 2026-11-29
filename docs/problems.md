@@ -49,9 +49,29 @@ Each item names its problem in the ranked table below.
       through the page table broke the title (a program that still read
       zeros, one submission before its copy existed, wrote over a CPU
       object), so in-place views are read-only in tables and such a write
-      withholds its list: stable, but 0 pages copied back. Next: memory
-      the GPU may reach gets a copy or view before any list runs, so first
-      reads are not zeros; then let in-place writes through
+      withholds its list: stable, but 0 pages copied back. Most of the
+      remaining first-read misses were 64 KiB section views (physical
+      pages) nothing held: page tables can now name every mapped section
+      page at its place in a buffer over the whole section (985891f), as
+      the console's page table names physical pages, but only with
+      in-place writes let through (`VICTORY_PROBE_INPLACE_WRITES=1`):
+      with writes dropped, reads were real but stale and c42a3195 took
+      1.6 s a frame. Copies longer than 512 MiB are viewed in pieces (they
+      read 0 past it). Our own section views are mapped at or above 2^40
+      (one at 0xa36000000 let a shader write a CPU object's page). With
+      writes let through the title still crashes: [compute 5552dac6]
+      writes a page the title shows both as a CPU object and in its own
+      GPU alias of the section (run shown-writes-2). Next: why that write
+      (a private-memory first read, still covered a submission late, or a
+      physical page reused while the alias showed it); then writes on by
+      default
+- [ ] In-place tests that unmap a view right after letting its copy go
+      (`inplace::tests::loose_memory_of_a_view_is_in_page_tables`,
+      `memory::tests::writes_in_place_are_dropped_and_withhold`) fail
+      about one suite run in eight: another test's page table still names
+      the copy until its next submission. Tests that make tables name
+      copies take `memory::tests::tables()` (it was 3 in 6 runs); draw
+      tests' tables do not
 - [ ] `trail::tests::a_note_tells_the_steps_and_where_memory_and_load_differ`
       (diagnostics) fails about one run in four, alone or with the rest,
       on `0d5cede` too: shared trail state (guess)
@@ -404,7 +424,7 @@ measure what the picture loses.
 | 20 | `inplace-float-overwrite` | the title's code read a pointer or index from its own object holding floats, -1 or empty bounds and faulted | fixed: confirmed on `main` 6bb6418 (rb-main-1..6, 6 of 6 quiet 300 s runs clean; `origin/main` 35cb281 crashed in the family): `DispatchX` thread counts were run as groups, and a part last group's lanes past the count wrote nodes |
 | 21 | `gpu-frame-cost` | the GPU takes about a second per world frame at 1080p (Series S) on the GTX 1070; the owner's goal for testing is under 100 ms (rank not confirmed by the owner) | per-command GPU timestamps; most time in compute programs, ranked only by each slow list's six slowest so far |
 | 22 | `series-s-device-removal` | in Series S runs the host GPU is removed before the world, after one list of the same six compute programs each time (rank not confirmed by the owner) | 2 of 5 Series S runs on the GTX 1070 (2026-11-28); the list ran for half a second, not the timeout; the NVIDIA driver logged event 153; the same list runs cleanly in the other runs |
-| 23 | `memory-misses` | every list using title memory through the page table reaches pages no copy holds, so none of its page-table writes and none of its declared ranges go back into title memory (rank not confirmed by the owner) | measured, Series S world runs on the GTX 1070 (2026-11-29): 0 pages copied back in 150 s, tens to ~16,000 pages and up to ~90 256 MiB regions missed a frame, 0.2-1.9 GB a frame of views kept; with copies made for missed pages (`VICTORY_COVER_MISSES=1`) up to ~2,900 a window are pages the title never committed, mostly in one address band, some far off (bad pointers?) |
+| 23 | `memory-misses` | every list using title memory through the page table reaches pages no copy holds, so none of its page-table writes and none of its declared ranges go back into title memory (rank not confirmed by the owner) | measured, Series S world runs on the GTX 1070 (2026-11-29): 0 pages copied back in 150 s, tens to ~16,000 pages and up to ~90 256 MiB regions missed a frame, 0.2-1.9 GB a frame of views kept; with copies made for missed pages (`VICTORY_COVER_MISSES=1`) up to ~2,900 a window are pages the title never committed, mostly in one address band, some far off (bad pointers?); 2026-11-29 later: committed misses were mostly section views, which tables name with `VICTORY_PROBE_INPLACE_WRITES=1` (writes then crash the title, shown-writes-2) |
 
 ## Finding what keeps the 3D scene from showing
 
