@@ -25,6 +25,11 @@
 //! or went (two views per new copy); per list a bitmap of 256 KiB in video
 //! memory and its readback buffer, copied and zeroed by the GPU.
 //!
+//! Where writes to title memory in place are let through
+//! ([`writes_in_place`]), pages of section views the runtime mapped that no
+//! copy holds are named at their place in a buffer over the whole section
+//! ([`crate::inplace::shown`]), as the console's page table names physical
+//! pages ([`shows_sections`]).
 //! Memory no copy holds reads 0 and takes no writes (null views,
 //! bounds-checked); shaders mark such pages (or 256 MiB regions with no
 //! block) in the bitmap and [`log_frame`] counts them. A missed page the
@@ -718,7 +723,7 @@ impl Shared {
             slots.push(slot);
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
-        let shown = crate::inplace::shown();
+        let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
         for (id, buffer, size) in &shown.sections {
             if self.sections.contains_key(id) {
                 continue;
@@ -806,6 +811,16 @@ fn writes_in_place() -> bool {
     }
     #[cfg(not(feature = "diagnostics"))]
     false
+}
+
+/// Whether page tables name section pages no copy holds
+/// ([`crate::inplace::shown`]): only with writes there let through
+/// ([`writes_in_place`]), and in tests. With them dropped, a read of such a
+/// page is the title's bytes but not what GPU work should have written
+/// there, so lists compute from stale data and are withheld all the same:
+/// in run shown-1, c42a3195 took 1.6 s a frame copying by stale counts.
+fn shows_sections() -> bool {
+    cfg!(test) || writes_in_place()
 }
 
 /// Whether to cover missed pages (`VICTORY_COVER_MISSES=0`: no).

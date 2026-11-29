@@ -360,6 +360,7 @@ pub(crate) fn forget(at: u64, len: u64) {
 /// place in the section, as the console GPU reaches physical pages through
 /// its page table, so a shader's first read of such memory is the title's
 /// bytes, not a miss (problem `memory-misses`).
+#[derive(Default)]
 pub(crate) struct Shown {
     /// Per section the device opens: its identity, a buffer over all of it,
     /// its size.
