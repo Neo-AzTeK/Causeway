@@ -24,11 +24,13 @@ Each item names its problem in the ranked table below.
       buffer stores as two atomics are not the main cost of the two
       wave-64 programs: plain stores (probe, racy) took 23-32% off their
       time per dispatch, ~140 ms a frame. c42a3195 (~190 ms a frame) is
-      a buffer copy at 0.74 ms per 64 KiB loop turn: next, what one turn
-      of a load and store through the title-memory page table lowers to;
-      then decide on a correct sub-dword store. Ruled out for its cost:
-      host copies in system memory (`VICTORY_PROBE_VRAM_COPIES=1`: 0.75 ms
-      a turn, the same)
+      a buffer copy at 0.74 ms per 64 KiB loop turn because its memory is
+      in system memory: the same loop on the test host takes 0.0064 ms a
+      turn in video memory, 0.76 in a write-back heap (`copy_loop_timing`).
+      Next: which host copy (or in-place range) holds its addresses and
+      why the video-memory probe did not move it; then memory only shaders
+      use in video memory (`docs/memory-design.md`); later a correct
+      sub-dword store
 
 - [ ] `inplace` tests fail now and then in the whole `victory-gpu` run
       (`a_write_in_place_is_seen_where_else_the_page_is_shown`,

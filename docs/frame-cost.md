@@ -319,8 +319,16 @@ heap handles taken per lane (`nonUniformIndex`), and two written-page
 atomics, all lanes on one bitmap dword. Ruled out, one 150 s run each:
 where the memory is (in place off and 2,048 copies in video memory: 0.65
 ms a turn) and the atomics (one per wave for lanes on one dword: 0.91 ms;
-reverted). Left: the lookups and the per-lane heap handles, best taken
-apart in a timed synthetic loop on the test host than in title runs.
+reverted).
+**Found, 2026-11-29: system memory.** The same loop on the test host
+(`copy_loop_timing`, ignored test in `victory-shader`, `--ignored
+--nocapture`; GTX 1070) costs 0.0064 ms a turn with title memory in video
+memory, 0.76 ms in a write-back custom heap (as the host's copies) and
+0.64 ms write-combined: the title's 0.74-0.77, ~170 ns per 16-byte access.
+So the in-place-off, video-memory-copies run left this program's memory in
+system memory (its copies not among those moved, or not copies: to check
+which holds its addresses). The fix is the memory design's step: memory
+only shaders use in video memory (`docs/memory-design.md`).
 Time per dispatch grows over a run (0.42 ms in the first 7 windows of
 caa78b8c, 0.69 over 19): compare runs over the same windows.
 
