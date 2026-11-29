@@ -545,7 +545,6 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
             page = format_args!("{:#x}", page * PAGE),
             "a disk load's bytes could not be read again: zeros"
         );
-        entry.zero_loads(out);
     }
     let others = g.alias_of.get(&page).cloned().unwrap_or_default();
     for other in others {
