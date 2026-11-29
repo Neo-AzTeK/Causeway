@@ -338,6 +338,15 @@ cost more per dispatch and timed GPU work per frame did not fall. The fix
 is the memory design's step 4 (`docs/memory-design.md`): memory only
 shaders use in video memory, chosen within the budget, not 4 MiB windows
 around every address shaders touch.
+The two wave-64 programs also reach their root UAVs through title memory
+(75 and 58 per-lane page-table handles in their DXIL), held by the same
+40 MiB buffer, loose windows and in-place sections, all in system memory
+by default (`holders-w64-1`). Not shown bus-bound: in the forced run they
+cost ~1.0-2.0 ms a dispatch from its first world window against 0.24-1.1
+by default, while c42a3195 fell; that run reached the world with video
+memory nearly full (7.2 of 7.46 GB, host textures resident 2.0 GB against
+3.3), so it does not settle them. Next for them: H6.3, their cross-lane
+work in waves of 64 on a host of 32.
 Time per dispatch grows over a run (0.42 ms in the first 7 windows of
 caa78b8c, 0.69 over 19): compare runs over the same windows.
 
