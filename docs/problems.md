@@ -261,6 +261,14 @@ Each item names its problem in the ranked table below.
 
 Not seen to change the picture yet. Where each ran: `docs/adapters.md`.
 
+- [x] A smoke run from a git worktree had no `victory.toml` (git ignores
+      it), ran on defaults without the PC upscaler and took another path
+      (untranslated compute 15 not 10, GPU ~1300 ms not ~960 ms a frame:
+      `plib-control-1`, `plib-fix-3`; likely `series-s-nort-1`,
+      `gpu-timing-1080p-1` too). `cargo xtask smoke` now refuses a run
+      whose config is missing or has no `[paths]`, naming the main
+      checkout's file, and `run.txt` and the digest say which config a
+      run used (`docs/debugging.md`, smoke runs).
 - [x] The title's code read a pointer or index from its own object holding
       floats, -1 or empty bounds (`inplace-float-overwrite`, fixed:
       confirmed on `main` 6bb6418 by rb-main-1..6, 6 of 6 quiet 300 s runs

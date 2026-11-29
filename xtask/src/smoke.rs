@@ -208,6 +208,9 @@ fn run_info(root: &Path, log: &Path) -> (String, Vec<(String, String)>) {
             )
         }
     };
+    if let Some(config) = get("config ") {
+        build += &format!("\nconfig: {config}");
+    }
     if let Some(machine) = get("machine ") {
         build += &format!("
 machine: {machine}");
@@ -233,7 +236,13 @@ fn git_state(root: &Path) -> (String, String) {
 
 /// Written beside the log: what the digest needs of the build and of what
 /// the runner set. Switch values are not secrets; they stay out of the repo.
-fn write_run_info(root: &Path, out: &Path, console: &str, env: &[(String, OsString)]) -> Result<()> {
+fn write_run_info(
+    root: &Path,
+    out: &Path,
+    console: &str,
+    config: &Path,
+    env: &[(String, OsString)],
+) -> Result<()> {
     let (commit, branch) = git_state(root);
     let dirty = Command::new("git")
         .args(["status", "--porcelain", "--untracked-files=no"])
@@ -241,13 +250,70 @@ fn write_run_info(root: &Path, out: &Path, console: &str, env: &[(String, OsStri
         .output()
         .is_ok_and(|o| !o.stdout.is_empty());
     let mut text = format!(
-        "commit {commit}\nbranch {branch}\ndirty {}\nconsole {console}\n",
-        if dirty { "yes" } else { "no" }
+        "commit {commit}\nbranch {branch}\ndirty {}\nconsole {console}\nconfig {}\n",
+        if dirty { "yes" } else { "no" },
+        config.display()
     );
     for (name, value) in env {
         text += &format!("env {name}={}\n", value.to_string_lossy().replace(['\r', '\n'], " "));
     }
     std::fs::write(out.join("run.txt"), text).context("writing run.txt")
+}
+
+/// The config file the title will read (`victory_core::Config::load`:
+/// `VICTORY_CONFIG`, else `victory.toml` in its working folder, which is
+/// ours), refused when it is missing or has no `[paths]`. Without it the
+/// title still runs, on defaults (no PC upscaler among them), and takes
+/// another path, which `compare` then reports as a regression. A git
+/// worktree has no such file: git ignores it, so it stays in the main
+/// checkout.
+fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<PathBuf> {
+    let named = envs
+        .iter()
+        .rev()
+        .find(|(n, _)| n == "VICTORY_CONFIG")
+        .map(|(_, v)| OsString::from(v))
+        .or_else(|| std::env::var_os("VICTORY_CONFIG"));
+    check_config(cwd, named, main_checkout(root).as_deref())
+}
+
+fn check_config(cwd: &Path, named: Option<OsString>, main: Option<&Path>) -> Result<PathBuf> {
+    // An empty `VICTORY_CONFIG` is unset, as `Config::load` reads it.
+    let path = cwd.join(named.filter(|v| !v.is_empty()).unwrap_or_else(|| "victory.toml".into()));
+    let fix = match main.map(|m| m.join("victory.toml")).filter(|m| m.is_file() && *m != path) {
+        Some(main) => format!(
+            "copy {} and victory.hardware.toml beside it into {}, or set VICTORY_CONFIG={}",
+            main.display(),
+            cwd.display(),
+            main.display()
+        ),
+        None => "run `cargo xtask setup --game-dir <folder>`, or set VICTORY_CONFIG".into(),
+    };
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        anyhow::anyhow!(
+            "the title would read no config: {} does not exist (a git worktree has none, \
+             git ignores it); a run on defaults takes another path: {fix}",
+            path.display()
+        )
+    })?;
+    let table: toml::Table = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    ensure!(
+        table.get("paths").is_some_and(toml::Value::is_table),
+        "{} has no [paths]: a run on defaults takes another path: {fix}",
+        path.display()
+    );
+    Ok(std::path::absolute(path)?)
+}
+
+/// The main checkout's folder, which holds the files git ignores.
+fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    out.status.success().then(|| dir.parent().map(Path::to_owned)).flatten()
 }
 
 fn create(dir: &Path) -> Result<()> {
@@ -269,6 +335,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     // script never accepts the title's terms unasked.
     let set_up = args.data_from.as_ref().or(args.data_dir.as_ref());
     check_terms(&keys, set_up.map(PathBuf::as_path), args.accept_terms)?;
+    let config = title_config(root, &std::env::current_dir()?, &args.envs)?;
     // Held until the title ends: two runs can reset the display driver. Waits
     // for the lock and for GPU processes to end, see `take_gpu`.
     let _only = take_gpu(&lock_path(), &|| others(&[]), PATIENCE)?;
@@ -344,7 +411,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         set.retain(|(n, _)| n != name);
         set.push((name.clone(), value.into()));
     }
-    write_run_info(root, &out, &args.console, &set)?;
+    write_run_info(root, &out, &args.console, &config, &set)?;
     for (name, value) in &set {
         command.env(name, value);
     }
@@ -1202,6 +1269,28 @@ mod tests {
         std::fs::write(dir.join("settings"), "x").unwrap();
         check_terms(&keys, Some(&dir), false).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_without_a_config_with_paths_is_refused() {
+        let base =
+            std::env::temp_dir().join(format!("causeway-config-test-{}", std::process::id()));
+        let (worktree, main) = (base.join("worktree"), base.join("main"));
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("victory.toml"), "[paths]\ngame_dir = 'x'\n").unwrap();
+        let error = check_config(&worktree, None, Some(&main)).unwrap_err().to_string();
+        assert!(error.contains("no config") && error.contains("VICTORY_CONFIG="), "{error}");
+        // Named by the environment, it is read instead.
+        let named = Some(main.join("victory.toml").into_os_string());
+        assert!(check_config(&worktree, named, Some(&main)).is_ok());
+        assert!(check_config(&worktree, Some(OsString::new()), None).is_err());
+        std::fs::write(worktree.join("victory.toml"), "").unwrap();
+        let error = check_config(&worktree, None, Some(&main)).unwrap_err().to_string();
+        assert!(error.contains("no [paths]"), "{error}");
+        std::fs::write(worktree.join("victory.toml"), "[paths]\n").unwrap();
+        assert!(check_config(&worktree, None, Some(&main)).unwrap().ends_with("victory.toml"));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
