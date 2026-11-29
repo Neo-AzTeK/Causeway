@@ -193,6 +193,33 @@ impl Plan {
     /// ranges of the tiled memory (none: all of it). `fill(to, ranges)`
     /// writes those ranges of the tiled bytes at their offsets from `to`.
     /// False if the host gave no buffers.
+    /// Copies `bytes`, the texture's host bytes in `footprints`' layout (a
+    /// `crate::store` entry), into `texture` through a pooled upload
+    /// buffer the list keeps until it is reset: no conversion. False if no
+    /// buffer is had.
+    pub(crate) fn upload_linear(
+        list: &HostList,
+        resource: This,
+        texture: &ID3D12Resource,
+        footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+        bytes: &[u8],
+    ) -> bool {
+        const COPY_DEST: u32 = 0x400;
+        let Some(from) = host().and_then(|host| Pooled::get(host, bytes.len() as u64, true)) else {
+            return false;
+        };
+        let buffer = from.buffer().resource.clone();
+        // SAFETY: a mapped upload buffer at least `bytes.len()` long, the
+        // list's alone until it is reset.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), from.buffer().data as *mut u8, bytes.len()) };
+        list.keep_pooled(from);
+        crate::list::ensure_state(list, resource, COPY_DEST);
+        for (i, footprint) in footprints.iter().enumerate() {
+            crate::texture::copy_region(list, texture, &buffer, i, footprint);
+        }
+        true
+    }
+
     pub(crate) fn record(
         &self,
         list: &HostList,

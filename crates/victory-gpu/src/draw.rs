@@ -2963,7 +2963,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (out, data) = host.shared_buffer(64 * 64 * 8).unwrap();
         // The depth texture's planes as bytes, read back after.
         // SAFETY: a live resource.
-        let dd = unsafe { copy.texture.GetDesc() };
+        let dd = unsafe { copy.texture().GetDesc() };
         let mut f = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
         let mut total = 0;
         // SAFETY: outputs for two subresources.
@@ -2994,8 +2994,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         // SAFETY: an open list, the texture in the copy source state.
         unsafe {
-            list.list.CopyTextureRegion(&to(f[0]), 0, 0, 0, &at(&copy.texture, 0), None);
-            list.list.CopyTextureRegion(&to(f[1]), 0, 0, 0, &at(&copy.texture, 1), None);
+            list.list.CopyTextureRegion(&to(f[0]), 0, 0, 0, &at(copy.texture(), 0), None);
+            list.list.CopyTextureRegion(&to(f[1]), 0, 0, 0, &at(copy.texture(), 1), None);
         }
         list.close();
         host.execute(&[&list]);
@@ -3026,7 +3026,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };
-        let handle = host.dsv(&copy.texture, Some(&dsv));
+        let handle = host.dsv(copy.texture(), Some(&dsv));
         // SAFETY: an open list, the texture in the depth write state.
         unsafe {
             list.list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5, 0x11, None)
@@ -3036,7 +3036,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let mut g = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
         for (p, plane) in twin.planes.iter().enumerate() {
             // SAFETY: a live resource.
-            let pd = unsafe { plane.texture.GetDesc() };
+            let pd = unsafe { plane.texture().GetDesc() };
             // SAFETY: an output for one subresource.
             unsafe { host.device.GetCopyableFootprints(&pd, 0, 1, f[p].Offset, Some(&mut g[p]), None, None, None) };
             if let Some(b) = list.move_texture(plane, 0x800) {
@@ -3046,8 +3046,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         // SAFETY: an open list, the twin's planes in the copy source state.
         unsafe {
-            list.list.CopyTextureRegion(&to(g[0]), 0, 0, 0, &at(&twin.planes[0].texture, 0), None);
-            list.list.CopyTextureRegion(&to(g[1]), 0, 0, 0, &at(&twin.planes[1].texture, 0), None);
+            list.list.CopyTextureRegion(&to(g[0]), 0, 0, 0, &at(twin.planes[0].texture(), 0), None);
+            list.list.CopyTextureRegion(&to(g[1]), 0, 0, 0, &at(twin.planes[1].texture(), 0), None);
         }
         list.close();
         host.execute(&[&list]);

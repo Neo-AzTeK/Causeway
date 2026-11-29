@@ -9,7 +9,8 @@
 //! (the probes below). Only views the runtime maps are opened, since it
 //! tells us before it unmaps one (`crate::watch::title_memory_remapped`),
 //! and the copies over it are let go first ([`crate::shadow`]). Pools the
-//! title frees itself stay copied.
+//! title frees itself stay copied, unless `VICTORY_IN_PLACE_POOLS=1`,
+//! whose releases wait for their copies to go ([`release`]).
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -35,6 +36,19 @@ pub(crate) struct Region {
 /// from its start. None where `[at, at + n)` leaves the view or the device
 /// opens no existing memory.
 pub(crate) fn window(form: ExistingHeaps, at: u64, n: u64, regions: &[Region]) -> Option<(u64, u64)> {
+    window_of(form, at, n, regions, true)
+}
+
+/// [`window`] for a pool of the runtime's (`VICTORY_IN_PLACE_POOLS`): the
+/// whole private allocation holding `[at, at + n)`, committed throughout
+/// and at most [`RUN_LIMIT`] long.
+pub(crate) fn pool_window(form: ExistingHeaps, at: u64, n: u64, regions: &[Region]) -> Option<(u64, u64)> {
+    window_of(form, at, n, regions, false).filter(|&(_, len)| len <= RUN_LIMIT)
+}
+
+/// The allocation in `regions` as one window, if all of it is committed
+/// and mapped from a section (`mapped`) or private (not).
+fn window_of(form: ExistingHeaps, at: u64, n: u64, regions: &[Region], mapped: bool) -> Option<(u64, u64)> {
     let end = at.checked_add(n.max(1))?;
     let first = regions.first()?;
     if form == ExistingHeaps::None || first.start != first.allocation {
@@ -42,7 +56,7 @@ pub(crate) fn window(form: ExistingHeaps, at: u64, n: u64, regions: &[Region]) -
     }
     let mut covered = first.start;
     for r in regions {
-        if r.start != covered || r.allocation != first.allocation || !r.committed || !r.mapped {
+        if r.start != covered || r.allocation != first.allocation || !r.committed || r.mapped != mapped {
             return None;
         }
         covered = r.start + r.len;
@@ -99,6 +113,60 @@ pub(crate) struct Opened {
 fn wanted() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| std::env::var("VICTORY_IN_PLACE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the runtime's write-watched pools, memory the title's CPU
+/// writes, are opened by address: `VICTORY_IN_PLACE_POOLS=1`. Off by
+/// default until a run shows it safe. Unlike views, the title only frees a
+/// pool, never maps other memory at its addresses, so the release Windows
+/// refuses while a heap pins it waits until the copies over it are gone
+/// ([`release`]).
+fn pools_wanted() -> bool {
+    #[cfg(test)]
+    if POOLS.get() {
+        return true;
+    }
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var("VICTORY_IN_PLACE_POOLS").is_ok_and(|v| v == "1"))
+}
+
+/// Pools whose heap the device refused, by start: copied, not asked again.
+static REFUSED_POOLS: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Pool releases Windows refused while a heap pinned them, by start: done
+/// once their in-place copies are gone ([`retry_releases`]).
+static HELD_RELEASES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The title frees the pool reservation at `at` (`XMemFreeDefault`): the
+/// copies the GPU uses in place over it go first, then it is released;
+/// held if a list or slot still holds its heap, and released later.
+pub fn release(at: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    crate::watch::title_memory_freed(at);
+    if let Some(end) = regions(at as u64).last().map(|r| r.start + r.len) {
+        crate::shadow::let_go(at as u64, end.saturating_sub(at as u64));
+    }
+    REFUSED_POOLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as u64));
+    // SAFETY: the title's own reservation, which it gives up.
+    if unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) } == 0 {
+        tracing::info!(at = format_args!("{at:#x}"), "pool release held while its heap is in use");
+        HELD_RELEASES.lock().unwrap_or_else(|e| e.into_inner()).push(at as u64);
+    }
+}
+
+/// Releases held pools whose heaps have gone since (after a submission
+/// completed: lists that held them may have been reset).
+pub(crate) fn retry_releases() {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    let mut held = HELD_RELEASES.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: reservations the title gave up, released once.
+    held.retain(|&at| unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) } == 0);
+}
+
+/// Pool releases still held (tests).
+#[cfg(test)]
+pub(crate) fn held_releases() -> usize {
+    HELD_RELEASES.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Whether the physical-page sections title memory is mapped from are
@@ -729,11 +797,17 @@ fn placed(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, len: u64) -> Op
 thread_local! {
     /// The form a test's thread opens with (fake caps), whatever the switch.
     pub(crate) static FORM: std::cell::Cell<Option<ExistingHeaps>> = const { std::cell::Cell::new(None) };
+    /// `VICTORY_IN_PLACE_POOLS` on for this thread's test.
+    pub(crate) static POOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Title memory around `[at, at + n)` opened for the GPU, where the device
 /// and the memory allow it; none where a host copy is needed.
 pub(crate) fn open(at: u64, n: u64) -> Option<Opened> {
+    crate::ledger::probe(|| open_here(at, n))
+}
+
+fn open_here(at: u64, n: u64) -> Option<Opened> {
     let host = crate::host::host()?;
     #[cfg(test)]
     let forced = FORM.with(std::cell::Cell::get);
@@ -745,16 +819,32 @@ pub(crate) fn open(at: u64, n: u64) -> Option<Opened> {
     {
         return Some(opened);
     }
+    // A runtime pool, memory the title's CPU writes (`VICTORY_IN_PLACE_POOLS`).
+    let pool = !wanted() && pools_wanted() && crate::watch::is_pool(at as usize);
     let form = match forced {
         Some(form) => form,
-        None if wanted() => host.caps.existing_heaps,
+        None if wanted() || pool => host.caps.existing_heaps,
         None => return None,
     };
-    let (start, len) = window(form, at, n, &regions(at))?;
+    let (start, len) = if pool {
+        let (start, len) = pool_window(form, at, n, &regions(at))?;
+        if REFUSED_POOLS.lock().unwrap_or_else(|e| e.into_inner()).contains(&start) {
+            return None;
+        }
+        (start, len)
+    } else {
+        window(form, at, n, &regions(at))?
+    };
+    let refuse = |start: u64| {
+        if pool {
+            REFUSED_POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(start);
+        }
+    };
     let heap: windows::core::Result<ID3D12Heap> = match form {
         ExistingHeaps::None => return None,
         // SAFETY: committed memory of one section view the runtime mapped,
-        // which it unmaps only after the copies over it are let go.
+        // which it unmaps only after the copies over it are let go, or a
+        // pool, released only through `release`, which waits for them too.
         ExistingHeaps::Part => unsafe {
             host.device.cast::<ID3D12Device13>().ok()?.OpenExistingHeapFromAddress1(start as *const _, len as usize)
         },
@@ -765,6 +855,7 @@ pub(crate) fn open(at: u64, n: u64) -> Option<Opened> {
         Ok(heap) => heap,
         Err(e) => {
             refused(&e, start, len);
+            refuse(start);
             return None;
         }
     };
@@ -787,6 +878,7 @@ pub(crate) fn open(at: u64, n: u64) -> Option<Opened> {
         (Ok(()), Some(buffer)) => Some(Opened { buffer, heap, start, len, pins: true, place: None }),
         (r, _) => {
             refused(&r.err().unwrap_or_else(windows::core::Error::empty), start, len);
+            refuse(start);
             None
         }
     }
@@ -1567,6 +1659,48 @@ mod tests {
             // SAFETY: ours, unused now.
             unsafe { VirtualFree(at, 0, MEM_RELEASE) };
         }
+    }
+
+    /// With `VICTORY_IN_PLACE_POOLS`, a pool (write-watched memory) is
+    /// opened whole by address; the title's release of it waits while the
+    /// copy lives (if Windows refuses it) and is done once it is gone.
+    #[test]
+    fn a_pool_is_used_in_place_and_released_after() {
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 2 * MIB;
+        // SAFETY: a fresh allocation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        assert!(crate::watch::is_pool(at as usize), "write-watched private memory is a pool");
+        FORM.set(Some(ExistingHeaps::Whole));
+        super::POOLS.set(true);
+        let opened = super::open(at as u64 + 0x1234, 256);
+        super::POOLS.set(false);
+        FORM.set(None);
+        let opened = opened.expect("a pool opened in place");
+        assert_eq!((opened.start, opened.len, opened.pins), (at as u64, len as u64, true), "the whole pool, pinned");
+        let before = super::held_releases();
+        super::release(at as usize);
+        let held = super::held_releases() > before;
+        eprintln!("release under an open heap: {}", if held { "held" } else { "done" });
+        drop(opened);
+        super::retry_releases();
+        assert_eq!(super::held_releases(), before, "released once the copy is gone");
+    }
+
+    /// The pool window is the whole private allocation; views are not
+    /// pools, and pools past the run limit are copied.
+    #[test]
+    fn the_pool_window_is_the_whole_allocation() {
+        let v = 0x1_0000_0000u64;
+        let pool = [Region { mapped: false, ..region(v, 0x10000, v) }, Region { mapped: false, ..region(v + 0x10000, 0x10000, v) }];
+        assert_eq!(super::pool_window(ExistingHeaps::Whole, v + 0x100, 16, &pool), Some((v, 0x20000)));
+        assert_eq!(super::pool_window(ExistingHeaps::Whole, v, 16, &[region(v, 0x10000, v)]), None, "a view");
+        let huge = [Region { mapped: false, ..region(v, 2 << 30, v) }];
+        assert_eq!(super::pool_window(ExistingHeaps::Whole, v, 16, &huge), None, "past the run limit");
     }
 
     use super::{ExistingHeaps, FORM, Region, window};

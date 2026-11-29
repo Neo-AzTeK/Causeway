@@ -116,9 +116,12 @@ struct Guards {
     /// for long).
     alias_of: BTreeMap<usize, Vec<usize>>,
     /// Pages left without bytes by disk loads (`crate::lazy`), with no
-    /// access, and where in their load each starts. Each is in
-    /// `protected` too.
-    lazy: BTreeMap<usize, (Arc<crate::lazy::Load>, usize)>,
+    /// access, and what bytes each holds. Each is in `protected` too.
+    lazy: BTreeMap<usize, crate::lazy::Page>,
+    /// Pages filled from their loads and written by nothing since, with
+    /// what bytes each holds: still those loads' bytes (`crate::store`).
+    /// Each stays guarded (read-only), so a write is seen and ends it.
+    filled: BTreeMap<usize, crate::lazy::Page>,
     /// Tracked pages written this frame and the frame before (diagnostics).
     #[cfg(feature = "diagnostics")]
     written: BTreeSet<usize>,
@@ -127,6 +130,13 @@ struct Guards {
     /// Pages [`Tracked::take`] gave to copy this frame (diagnostics).
     #[cfg(feature = "diagnostics")]
     copied: BTreeSet<usize>,
+    /// Pages a take copies whole, not only the parts the system's write
+    /// watch saw written (`VICTORY_WRITE_WATCH`): marked changed by
+    /// anything but a title write fault (loads, kernel and GPU writes,
+    /// unmaps, new copies), until their watch is reset.
+    whole: BTreeSet<usize>,
+    /// Set by the fault handler while it marks a title write.
+    by_fault: bool,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -135,12 +145,15 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
     lazy: BTreeMap::new(),
+    filled: BTreeMap::new(),
     #[cfg(feature = "diagnostics")]
     written: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
     written_before: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
     copied: BTreeSet::new(),
+    whole: BTreeSet::new(),
+    by_fault: false,
 });
 
 #[cfg(not(feature = "diagnostics"))]
@@ -244,6 +257,10 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     let changed = Arc::new(Changed(Mutex::new(pages.clone().collect()), Mutex::default(), AtomicUsize::new(pages.len())));
     let mut g = guards();
     for page in pages {
+        // Its first bytes: all of them.
+        if write_watch() {
+            g.whole.insert(page);
+        }
         g.holders.entry(page).or_default().push(changed.clone());
     }
     Some(Tracked {
@@ -251,6 +268,69 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
         end,
         changed,
     })
+}
+
+/// [`runtime_memory`] with views (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn is_title_memory(at: usize) -> bool {
+    runtime_memory(at, true)
+}
+
+/// The 4 KiB parts of a 64 KiB page.
+const PART: usize = 4 << 10;
+
+/// `VICTORY_WRITE_WATCH=1`: a take copies of a changed page only the 4 KiB
+/// parts the system's write watch saw written since the page was last
+/// clean in every copy (the runtime's pools are write-watched for this,
+/// `victory_hle` xmem), not the whole 64 KiB; pages marked by anything but
+/// a title write fault go whole (`Guards::whole`). Off by default until a
+/// run shows it safe (`VICTORY_COUNT_CHANGED` says what it would save).
+fn write_watch() -> bool {
+    #[cfg(test)]
+    if tests::WRITE_WATCH.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WRITE_WATCH").is_ok_and(|v| v == "1"))
+}
+
+/// The parts of page `page` written since its watch was last reset, a bit
+/// per part; `None` if it is not watched (views, the C heap).
+fn written_parts(page: usize) -> Option<u16> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let mut found = [0usize; PAGE / PART];
+    let (mut count, mut granularity) = (found.len(), 0u32);
+    // SAFETY: room for `count` addresses; no reset.
+    let read = unsafe { GetWriteWatch(0, (page * PAGE) as *const _, PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity) };
+    if read != 0 || granularity as usize != PART {
+        return None;
+    }
+    Some(found[..count].iter().fold(0u16, |m, &at| m | 1 << ((at - page * PAGE) / PART)))
+}
+
+/// Starts page `page`'s watch over; false if it is not watched.
+fn reset_watch(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    // SAFETY: a plain call on our address range.
+    unsafe { ResetWriteWatch((page * PAGE) as *const _, PAGE) == 0 }
+}
+
+/// The address runs of page `page` to copy: its written parts, or all of
+/// it without them.
+fn written_runs(page: usize, parts: Option<u16>) -> Vec<(usize, usize)> {
+    let base = page * PAGE;
+    let Some(mask) = parts else {
+        return vec![(base, base + PAGE)];
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for k in (0..PAGE / PART).filter(|k| mask >> k & 1 != 0) {
+        let (a, b) = (base + k * PART, base + (k + 1) * PART);
+        match runs.last_mut() {
+            Some((_, end)) if *end == a => *end = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
 }
 
 /// Whether memory at `at` is the runtime's GPU memory: a write-watched
@@ -303,9 +383,11 @@ fn open(g: &mut Guards, page: usize) -> bool {
     // A write is coming: the page takes its load's bytes first.
     if let Some(entry) = g.lazy.remove(&page) {
         #[cfg(feature = "diagnostics")]
-        crate::trail::step(page, "filled before a write or an unmap", Some((&entry.0, entry.1)));
+        crate::trail::step(page, "filled before a write or an unmap", entry.a_load());
         fill(g, page, entry);
     }
+    // Written now: no longer the load's bytes.
+    g.filled.remove(&page);
     if !g.protected.remove(&page) {
         return false;
     }
@@ -331,17 +413,21 @@ fn set_protection(page: usize, protection: u32) -> bool {
 /// Addresses showing the same physical page (`alias_of`) left without
 /// bytes by the same load now show the bytes too: their entries go, and
 /// they are guarded as other pages ([`settle`]).
-fn fill(g: &mut Guards, page: usize, entry: (Arc<crate::lazy::Load>, usize)) {
+fn fill(g: &mut Guards, page: usize, entry: crate::lazy::Page) {
     fill_from(g, page, entry, None);
 }
 
 /// [`fill`], with the load's bytes read already where `read` is given
 /// (false: they could not be read).
-fn fill_from(g: &mut Guards, page: usize, (load, at): (Arc<crate::lazy::Load>, usize), read: Option<(&[u8], bool)>) {
+fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option<(&[u8], bool)>) {
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     use crate::ledger::{Owner, add};
     add(Owner::LazyPages, -(PAGE as i64));
     add(Owner::LazyFilled, PAGE as i64);
+    #[cfg(feature = "diagnostics")]
+    if entry.gpu_written() {
+        crate::copystat::add(crate::copystat::C::OwedFilled, 1);
+    }
     // invariant(a_fill_reads_its_bytes_before_the_page_opens): the bytes
     // are read before the page opens: once it is read-write the title's
     // threads use it without faulting, and a disk read or a decode takes
@@ -351,7 +437,7 @@ fn fill_from(g: &mut Guards, page: usize, (load, at): (Arc<crate::lazy::Load>, u
         Some(read) => read,
         None => {
             fetched.resize(PAGE, 0);
-            let ok = load.bytes(at, &mut fetched);
+            let ok = entry.read(0, &mut fetched);
             (&fetched[..], ok)
         }
     };
@@ -365,20 +451,24 @@ fn fill_from(g: &mut Guards, page: usize, (load, at): (Arc<crate::lazy::Load>, u
     // also not seen by trackers until `settle`); writing the page while it
     // stays without access would need a second address showing it.
     if ok {
-        out.copy_from_slice(bytes);
+        entry.copy_loads(bytes, out);
+        g.filled.insert(page, entry.clone());
     } else {
         #[cfg(feature = "diagnostics")]
-        crate::trail::step(page, "filled with zeros: the load could not be read", Some((&load, at)));
+        crate::trail::step(page, "filled with zeros: the load could not be read", entry.a_load());
         tracing::warn!(page = format_args!("{:#x}", page * PAGE), "a disk load's bytes could not be read again: zeros");
-        out.fill(0);
+        entry.zero_loads(out);
     }
     let others = g.alias_of.get(&page).cloned().unwrap_or_default();
     for other in others {
-        if g.lazy.get(&other).is_some_and(|(l, a)| Arc::ptr_eq(l, &load) && *a == at) {
+        if g.lazy.get(&other).is_some_and(|p| p.same(&entry)) {
             #[cfg(feature = "diagnostics")]
-            crate::trail::step(other, "filled at another address", Some((&load, at)));
+            crate::trail::step(other, "filled at another address", entry.a_load());
             g.lazy.remove(&other);
             add(Owner::LazyPages, -(PAGE as i64));
+            if ok {
+                g.filled.insert(other, entry.clone());
+            }
             settle(g, other);
         }
     }
@@ -388,7 +478,7 @@ fn fill_from(g: &mut Guards, page: usize, (load, at): (Arc<crate::lazy::Load>, u
 /// (read-only), others become plain read-write memory.
 fn settle(g: &mut Guards, page: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
-    if g.holders.contains_key(&page) {
+    if g.holders.contains_key(&page) || g.filled.contains_key(&page) {
         set_protection(page, PAGE_READONLY);
     } else {
         g.protected.remove(&page);
@@ -403,43 +493,202 @@ fn settle(g: &mut Guards, page: usize) {
 /// caller writes it then. The runtime calls it for every address showing
 /// the page.
 pub fn title_memory_lazy(load: &Arc<crate::lazy::Load>, at: usize, offset: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, PAGE_NOACCESS};
-    // Only the runtime's GPU memory: its views, and its write-watched
-    // pools (the C heap's own accesses must never fault here). Asked
-    // without `VirtualQuery`, which walks a whole view ([`allocation`]).
-    let ours = match allocation(at) {
+    title_memory_lazy_run(load, at, 1, offset) == 1
+}
+
+/// [`title_memory_lazy`] for `count` pages from `at`, the load's bytes from
+/// `offset` on, under one lock and with one discard and one protection
+/// change for the run where the system takes them whole (a run within one
+/// allocation). How many pages from `at` were left so: a run stops at its
+/// allocation's end or before a page that cannot be left, and the caller
+/// calls again from there (0: the page at `at` could not be left, and the
+/// caller writes it).
+pub fn title_memory_lazy_run(load: &Arc<crate::lazy::Load>, at: usize, count: usize, offset: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, PAGE_NOACCESS, VirtualProtect};
+    if !at.is_multiple_of(PAGE) || count == 0 {
+        return 0;
+    }
+    let first = at / PAGE;
+    // Asked once for the run, which stops where its allocation ends (what
+    // memory it is holds for the whole allocation).
+    let Some((end, private)) = allocation(at) else {
+        return 0;
+    };
+    if private && !runtime_memory(at, false) {
+        return 0;
+    }
+    let count = count.min((end - at) / PAGE);
+    // The handler fills them on access.
+    install();
+    let mut g = guards();
+    let mut n = (0..count).position(|k| g.busy.iter().any(|&(a, b)| (a..b).contains(&(first + k)))).unwrap_or(count);
+    if n == 0 {
+        return 0;
+    }
+    // Loaded over again: the older load's bytes are not wanted.
+    let again: Vec<usize> = g.lazy.range(first..first + n).map(|(&p, _)| p).collect();
+    for page in again {
+        g.lazy.remove(&page);
+        crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
+    }
+    changed_here(&mut g, first, first + n, true, true);
+    // What the pages held goes back to the system; the protection below
+    // keeps them from being read before they are filled.
+    // SAFETY: committed title pages whose bytes are replaced.
+    if unsafe { DiscardVirtualMemory(at as *mut _, n * PAGE) } != 0 {
+        for k in 0..n {
+            // SAFETY: as above, one page.
+            unsafe { DiscardVirtualMemory((at + k * PAGE) as *mut _, PAGE) };
+        }
+    }
+    let mut old = 0;
+    // SAFETY: title memory; only its protection changes (failing
+    // harmlessly where the run spans allocations or is not committed).
+    if unsafe { VirtualProtect(at as *const _, n * PAGE, PAGE_NOACCESS, &mut old) } == 0 {
+        // Fails where nothing is committed: the caller writes it then.
+        n = (0..n).position(|k| !set_protection(first + k, PAGE_NOACCESS)).unwrap_or(n);
+    }
+    for k in 0..n {
+        let page = first + k;
+        g.protected.insert(page);
+        g.lazy.insert(page, crate::lazy::Page::whole(load.clone(), offset + k * PAGE, PAGE));
+        #[cfg(feature = "diagnostics")]
+        crate::trail::step(page, "left without bytes", Some((load, offset + k * PAGE)));
+    }
+    crate::ledger::add(crate::ledger::Owner::LazyPages, (n * PAGE) as i64);
+    n
+}
+
+/// Whether disk loads may leave title memory at `at` without bytes: only
+/// the runtime's GPU memory, its views and its write-watched pools (the C
+/// heap's own accesses must never fault here). Asked without
+/// `VirtualQuery`, which walks a whole view ([`allocation`]).
+fn lazy_memory(at: usize) -> bool {
+    match allocation(at) {
         Some((_, false)) => true,
         Some((_, true)) => runtime_memory(at, false),
         None => false,
-    };
-    if !at.is_multiple_of(PAGE) || !ours {
+    }
+}
+
+/// [`title_memory_lazy`] for part of a page: a disk load's bytes from
+/// `offset` on go to `[at, at + len)`, within one page. What the page holds
+/// elsewhere stays in memory, or what earlier loads left it, so a later
+/// load can cover the rest. False as there: the caller writes its part.
+pub fn title_memory_lazy_part(load: &Arc<crate::lazy::Load>, at: usize, len: usize, offset: usize) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+    let page = at / PAGE;
+    let view = matches!(allocation(at), Some((_, false)));
+    if !crate::lazy::parts_wanted(view) || len == 0 || (at + len).div_ceil(PAGE) != page + 1 || !lazy_memory(at) {
         return false;
     }
-    // The handler fills it on access.
     install();
-    let page = at / PAGE;
     let mut g = guards();
     if g.busy.iter().any(|&(a, b)| (a..b).contains(&page)) {
         return false;
     }
-    // Loaded over again: the older load's bytes are not wanted.
-    if g.lazy.remove(&page).is_some() {
-        crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
+    let (from, to) = (at % PAGE, at % PAGE + len);
+    if let Some(entry) = g.lazy.get_mut(&page) {
+        entry.put(from, to, load.clone(), offset);
+        // Nothing can have read the old bytes without filling the page:
+        // trackers only learn it changed.
+        mark_holders(&mut g, page, page + 1, false);
+        return true;
     }
+    // Filled from loads and unwritten since: those pieces stay theirs.
+    let was = g.filled.get(&page).cloned();
     changed_here(&mut g, page, page + 1, true, true);
-    // What the page held goes back to the system; the protection below
-    // keeps it from being read before it is filled.
-    // SAFETY: a committed title page whose bytes are replaced.
-    unsafe { DiscardVirtualMemory(at as *mut _, PAGE) };
-    // Fails where nothing is committed: the caller writes it then.
+    // Its memory stays: what it holds outside the load is still there
+    // when it is filled. Fails where nothing is committed: the caller
+    // writes it then.
     if !set_protection(page, PAGE_NOACCESS) {
         return false;
     }
+    let entry = crate::lazy::Page::part(PAGE, was.as_ref(), from, to, load.clone(), offset);
     g.protected.insert(page);
-    g.lazy.insert(page, (load.clone(), offset));
+    g.lazy.insert(page, entry);
     #[cfg(feature = "diagnostics")]
-    crate::trail::step(page, "left without bytes", Some((load, offset)));
+    crate::trail::step(page, "left without bytes in part", Some((load, offset)));
     crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
+    true
+}
+
+/// Lazy copy-back (`crate::shadow`): shaders wrote title memory `[at, at +
+/// len)`, within one page, into the host copy `owner` tracks it for, whose
+/// bytes `load` reads from `offset` on. Instead of being written back, the
+/// page and every address showing it are left without access, as pages a
+/// disk load left without bytes: whatever touches them first fills them
+/// from the copy (the handler, [`open`], [`fill_lazy`]; our reads take the
+/// bytes from it, [`read_lazy`]). The copy keeps the page taken (it holds
+/// what title memory is to hold), other trackers holding it learn it
+/// changed. False where it cannot be left so (not the runtime's memory, a
+/// write under way, bytes of a disk load or of another copy, the protection
+/// failed): the caller writes it back now.
+pub(crate) fn title_memory_owed(load: &Arc<crate::lazy::Load>, at: usize, len: usize, offset: usize, owner: &Tracked) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+    let page = at / PAGE;
+    let Some(copy) = load.copy() else {
+        return false;
+    };
+    if len == 0 || (at + len).div_ceil(PAGE) != page + 1 || !lazy_memory(at) {
+        return false;
+    }
+    install();
+    let mut g = guards();
+    // The page first: an alias that cannot be left so shows nothing.
+    let mut pages = vec![page];
+    pages.extend(g.alias_of.get(&page).into_iter().flatten().copied());
+    if pages
+        .iter()
+        .any(|&p| g.busy.iter().any(|&(a, b)| (a..b).contains(&p)) || g.lazy.get(&p).is_some_and(|e| !e.owed_by(copy)))
+    {
+        return false;
+    }
+    // Written by the title since the copy took it: the caller merges.
+    if owner.changed(page) {
+        return false;
+    }
+    let (from, to) = (at % PAGE, at % PAGE + len);
+    // One entry for every address, so that filling one fills them all
+    // (`fill_from`): filled apart, a later fill of an alias would put the
+    // copy's bytes over what the title wrote at the page since.
+    let entry = match g.lazy.get(&page) {
+        Some(e) => {
+            let mut e = e.clone();
+            e.put(from, to, load.clone(), offset);
+            e
+        }
+        None => crate::lazy::Page::part(PAGE, g.filled.get(&page), from, to, load.clone(), offset),
+    };
+    let mut left = 0u64;
+    for &p in &pages {
+        let again = g.lazy.contains_key(&p);
+        if !again && !set_protection(p, PAGE_NOACCESS) {
+            if p == page {
+                return false;
+            }
+            continue;
+        }
+        if !again {
+            crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
+        }
+        g.protected.insert(p);
+        g.filled.remove(&p);
+        g.lazy.insert(p, entry.clone());
+        mark_holders(&mut g, p, p + 1, false);
+        left += 1;
+    }
+    // The copy holds what title memory is to hold there (marked above
+    // with the others).
+    let mut set = owner.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+    set.remove(&page);
+    owner.changed.taken(page);
+    owner.changed.count(&set);
+    drop(set);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::OwedPages, left);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = left;
     true
 }
 
@@ -452,6 +701,12 @@ pub fn memory_kind(at: usize) -> &'static str {
         Some((_, true)) => "plain",
         None => "unknown",
     }
+}
+
+/// Whether `at` is in a pool of the runtime's: private memory it
+/// write-watches, which the title's CPU writes.
+pub(crate) fn is_pool(at: usize) -> bool {
+    matches!(allocation(at), Some((_, true))) && runtime_memory(at, false)
 }
 
 /// The runtime releases the title reservation holding `at`: pages disk
@@ -470,6 +725,59 @@ pub fn title_memory_freed(at: usize) {
         g.protected.remove(&page);
         crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
     }
+    let filled: Vec<usize> = g.filled.range(at / PAGE..end.div_ceil(PAGE)).map(|(&p, _)| p).collect();
+    for page in filled {
+        g.filled.remove(&page);
+        if !g.holders.contains_key(&page) {
+            g.protected.remove(&page);
+        }
+    }
+}
+
+/// [`lazy_span`]'s answer: bytes `[from, to)` of the range (from its
+/// start) are `load`'s decoded bytes from `at` on.
+pub(crate) struct SpanPart {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) load: Arc<crate::lazy::Load>,
+    pub(crate) at: usize,
+}
+
+/// Title memory `[at, at + len)` as pieces of disk loads (`crate::store`'s
+/// recipes), in order and whole, if every page of it is still left without
+/// bytes by loads, or filled from them and unwritten since, and loads
+/// cover every byte of it there. Else why not.
+pub(crate) fn lazy_span(at: usize, len: usize) -> Result<Vec<SpanPart>, crate::store::Unfit> {
+    use crate::lazy::Bytes;
+    use crate::store::Unfit;
+    let end = at.checked_add(len).ok_or(Unfit::WrittenInside)?;
+    let g = guards();
+    let mut parts: Vec<SpanPart> = Vec::new();
+    let mut loaded = false;
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        let base = page * PAGE;
+        let Some(entry) = g.lazy.get(&page).or_else(|| g.filled.get(&page)) else {
+            return Err(if loaded { Unfit::WrittenInside } else { Unfit::NoLoadPage });
+        };
+        for p in entry.pieces() {
+            let (a, b) = ((base + p.from).max(at), (base + p.to).min(end));
+            if a >= b {
+                continue;
+            }
+            let Bytes::Load(load, load_at) = &p.bytes else {
+                return Err(Unfit::WrittenInside);
+            };
+            loaded = true;
+            let (from, to, load_at) = (a - at, b - at, load_at + (a - base - p.from));
+            match parts.last_mut() {
+                Some(last) if Arc::ptr_eq(&last.load, load) && last.to == from && last.at + (from - last.from) == load_at => {
+                    last.to = to;
+                }
+                _ => parts.push(SpanPart { from, to, load: load.clone(), at: load_at }),
+            }
+        }
+    }
+    Ok(parts)
 }
 
 /// Reads title memory `[src, src + len)` into `dst` where disk loads left
@@ -477,14 +785,14 @@ pub fn title_memory_freed(at: usize) {
 /// memory: what a kernel read that stopped at such a page reads. False if
 /// no page of the range was left so, or a piece cannot be read.
 pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
-    let entries: Vec<(usize, Arc<crate::lazy::Load>, usize)> = {
+    let entries: Vec<(usize, crate::lazy::Page)> = {
         let g = guards();
         if g.lazy.is_empty() {
             return false;
         }
         g.lazy
             .range(src / PAGE..src.saturating_add(len).div_ceil(PAGE))
-            .map(|(&p, (l, a))| (p, l.clone(), *a))
+            .map(|(&p, e)| (p, e.clone()))
             .collect()
     };
     if entries.is_empty() {
@@ -497,7 +805,12 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
         // SAFETY: the caller's destination holds `len` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(dst.add(at - src), to - at) };
         let read = match entries.iter().find(|e| e.0 == page) {
-            Some((_, load, offset)) => load.bytes(offset + at % PAGE, out),
+            Some((_, entry)) if entry.loaded(at % PAGE, at % PAGE + out.len()) => entry.read(at % PAGE, out),
+            // Part of it is in memory, behind the protection: filled first.
+            Some(_) => {
+                fill_unlocked(page);
+                crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len())
+            }
             None => crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len()),
         };
         if !read {
@@ -506,6 +819,27 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
         at = to;
     }
     true
+}
+
+/// The pages of `[at, at + len)` disk loads left without bytes, by
+/// address (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lazy_pages(at: usize, len: usize) -> std::collections::HashSet<usize> {
+    let g = guards();
+    g.lazy.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, _)| p * PAGE).collect()
+}
+
+/// The GPU writes `[at, at + len)` in place (past the guard): those
+/// pages are no longer their load's bytes (`Guards::filled`).
+pub(crate) fn gpu_writes(at: usize, len: usize) {
+    let mut g = guards();
+    let pages: Vec<usize> = g.filled.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, _)| p).collect();
+    for page in pages {
+        g.filled.remove(&page);
+        // Guarded only to see a write end it: no longer, unless trackers
+        // hold it.
+        settle(&mut g, page);
+    }
 }
 
 /// Whether a page of `[at, at + len)` is one a disk load left without
@@ -541,23 +875,23 @@ pub(crate) fn fill_lazy(at: usize, len: usize) {
 /// False if the page was not left without bytes.
 fn fill_unlocked(page: usize) -> bool {
     loop {
-        let Some((load, at)) = guards().lazy.get(&page).cloned() else {
+        let Some(entry) = guards().lazy.get(&page).cloned() else {
             return false;
         };
         let mut bytes = vec![0u8; PAGE];
-        let ok = load.bytes(at, &mut bytes);
+        let ok = entry.read(0, &mut bytes);
         let mut g = guards();
         match g.lazy.get(&page) {
             // Filled by another thread meanwhile.
             None => return true,
-            Some((l, a)) if Arc::ptr_eq(l, &load) && *a == at => {}
+            Some(e) if e.same(&entry) => {}
             // Loaded over again meanwhile: read that load.
             Some(_) => continue,
         }
         g.lazy.remove(&page);
         #[cfg(feature = "diagnostics")]
-        crate::trail::step(page, "filled on access", Some((&load, at)));
-        fill_from(&mut g, page, (load, at), Some((&bytes, ok)));
+        crate::trail::step(page, "filled, read without the lock", entry.a_load());
+        fill_from(&mut g, page, entry, Some((&bytes, ok)));
         settle(&mut g, page);
         return true;
     }
@@ -569,70 +903,130 @@ impl Tracked {
     /// `[from, to)`, in order. A page whose part in the tracked memory lies
     /// only partly in `[from, to)` is copied in part and stays changed.
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        let (from, to) = (from.max(self.start), to.min(self.end));
-        if from >= to {
-            return Vec::new();
+        Tracked::take_many(&[(self, from, to)]).pop().unwrap_or_default()
+    }
+
+    /// [`Tracked::take`] of each request, under one hold of the guard lock
+    /// and one protection pass for all of them (a flush asks for dozens of
+    /// copies; one hold each was most of the guard-lock wait). Requests
+    /// with no changed page never take the guard lock. The same pages are
+    /// taken and guarded as by the takes one by one.
+    pub(crate) fn take_many(requests: &[(&Tracked, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+        // Per request: its range cut to the tracker, its changed pages, and
+        // those wholly inside the range.
+        let mut asked: Vec<(usize, usize, Vec<usize>, Vec<usize>)> = Vec::with_capacity(requests.len());
+        for &(t, from, to) in requests {
+            let (from, to) = (from.max(t.start), to.min(t.end));
+            let pages: Vec<usize> = if from < to && t.changed.2.load(Ordering::Acquire) != 0 {
+                #[cfg(feature = "diagnostics")]
+                let waited = Timed::new(crate::copystat::C::GuardWaitUs);
+                let changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                drop(waited);
+                changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
+            } else {
+                Vec::new()
+            };
+            let whole = pages
+                .iter()
+                .copied()
+                .filter(|&p| (p * PAGE).max(t.start) >= from && ((p + 1) * PAGE).min(t.end) <= to)
+                .collect();
+            asked.push((from, to, pages, whole));
         }
-        let pages: Vec<usize> = {
-            #[cfg(feature = "diagnostics")]
-            let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(feature = "diagnostics")]
-            drop(waited);
-            changed.range(from / PAGE..to.div_ceil(PAGE)).copied().collect()
-        };
-        if pages.is_empty() {
-            return Vec::new();
+        if asked.iter().all(|a| a.2.is_empty()) {
+            return vec![Vec::new(); requests.len()];
         }
-        let whole: Vec<usize> = pages
-            .iter()
-            .copied()
-            .filter(|&p| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to)
-            .collect();
+        let mut all: Vec<usize> = asked.iter().flat_map(|a| a.3.iter().copied()).collect();
+        all.sort_unstable();
+        all.dedup();
         // Every address showing the same pages is guarded too. A write in
         // between marks them changed again; the copy, made after, has it.
         #[cfg(feature = "diagnostics")]
-        let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
+        let waited = Timed::new(crate::copystat::C::GuardWaitUs);
         let mut g = guards();
-        let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         drop(waited);
         #[cfg(feature = "diagnostics")]
-        let asked = Timed(std::time::Instant::now(), crate::copystat::C::AliasUs);
-        let others = aliases(&g, &whole);
+        let looked = Timed::new(crate::copystat::C::AliasUs);
+        let others = aliases(&g, &all);
         guard_aliases(&mut g, &others);
         #[cfg(feature = "diagnostics")]
-        drop(asked);
-        #[cfg(feature = "diagnostics")]
-        let mut guarded = 0;
-        for page in protect(&mut g, &whole) {
-            changed.remove(&page);
-            self.changed.taken(page);
+        drop(looked);
+        let taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
+        // The parts written of each page asked for, read once guarded:
+        // nothing writes a guarded page without the lock we hold.
+        let parts: BTreeMap<usize, u16> = if write_watch() {
+            let mut asked_pages: Vec<usize> = asked.iter().flat_map(|a| a.2.iter().copied()).collect();
+            asked_pages.sort_unstable();
+            asked_pages.dedup();
+            asked_pages
+                .into_iter()
+                .filter(|p| !g.whole.contains(p))
+                .filter_map(|p| written_parts(p).map(|m| (p, m)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        for (&(t, ..), (_, _, _pages, whole)) in requests.iter().zip(&asked) {
+            if whole.is_empty() {
+                continue;
+            }
+            let mut changed = t.changed.0.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
-            {
-                guarded += 1;
+            let mut guarded = 0;
+            for page in whole.iter().filter(|p| taken.contains(p)) {
+                changed.remove(page);
+                t.changed.taken(*page);
+                #[cfg(feature = "diagnostics")]
+                {
+                    guarded += 1;
+                }
+            }
+            t.changed.count(&changed);
+            drop(changed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::UnguardedPages, (whole.len() - guarded) as u64);
+        }
+        // Pages no tracker holds changed any more: every copy matches them
+        // and they are guarded, so their watch starts over.
+        if write_watch() {
+            for &page in &taken {
+                let clean = g.holders.get(&page).is_none_or(|holders| {
+                    holders.iter().all(|c| !c.0.lock().unwrap_or_else(|e| e.into_inner()).contains(&page))
+                });
+                if clean && reset_watch(page) {
+                    g.whole.remove(&page);
+                }
             }
         }
-        self.changed.count(&changed);
-        drop(changed);
         #[cfg(feature = "diagnostics")]
-        {
+        for (_, _, pages, whole) in &asked {
             use crate::copystat::{C, add};
             add(C::TakenPages, pages.len() as u64);
             add(C::PartPages, (pages.len() - whole.len()) as u64);
-            add(C::UnguardedPages, (whole.len() - guarded) as u64);
-            g.copied.extend(&pages);
+            g.copied.extend(pages);
         }
         drop(g);
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        for p in pages {
-            let (a, b) = ((p * PAGE).max(from), ((p + 1) * PAGE).min(to));
-            match runs.last_mut() {
-                Some((_, end)) if *end == a => *end = b,
-                _ => runs.push((a, b)),
-            }
-        }
-        runs
+        asked
+            .into_iter()
+            .map(|(from, to, pages, _)| {
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for p in pages {
+                    for (a, b) in written_runs(p, parts.get(&p).copied()) {
+                        let (a, b) = (a.max(from), b.min(to));
+                        if a >= b {
+                            continue;
+                        }
+                        match runs.last_mut() {
+                            Some((_, end)) if *end == a => *end = b,
+                            _ => runs.push((a, b)),
+                        }
+                    }
+                }
+                runs
+            })
+            .collect()
     }
 
     /// Whether page `page` (a page number) changed since it was taken.
@@ -795,7 +1189,7 @@ fn protect(g: &mut Guards, pages: &[usize]) -> Vec<usize> {
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery,
     };
     #[cfg(feature = "diagnostics")]
-    let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
+    let _timed = Timed::new(crate::copystat::C::ProtectUs);
     let set = |from: usize, to: usize| {
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
@@ -878,11 +1272,26 @@ fn changed_in(g: &mut Guards, first: usize, last: usize, save: bool, open_guarde
 /// [`changed_in`] of `[first, last)` alone. With `save`, before the write
 /// lands: trackers armed for a page they had taken keep its bytes.
 fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guarded: bool) -> bool {
+    let filled: Vec<usize> = g.filled.range(first..last).map(|(&p, _)| p).collect();
+    for page in filled {
+        g.filled.remove(&page);
+    }
     let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
     if open_guarded {
         for &page in &guarded {
             open(g, page);
         }
+    }
+    mark_holders(g, first, last, save);
+    !guarded.is_empty()
+}
+
+/// Marks pages `[first, last)` changed in every tracker holding them (with
+/// `save`, as [`changed_here`]).
+fn mark_holders(g: &mut Guards, first: usize, last: usize, save: bool) {
+    if !g.by_fault && write_watch() {
+        let held: Vec<usize> = g.holders.range(first..last).map(|(&p, _)| p).collect();
+        g.whole.extend(held);
     }
     for (&page, holders) in g.holders.range(first..last) {
         for c in holders {
@@ -897,7 +1306,6 @@ fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guar
         #[cfg(feature = "diagnostics")]
         g.written.insert(page);
     }
-    !guarded.is_empty()
 }
 
 /// At each presented frame (diagnostics): counts the tracked pages written
@@ -1031,6 +1439,9 @@ pub(crate) fn try_shown_elsewhere(at: usize) -> Option<Vec<usize>> {
 fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // Pages a disk load left without bytes take them first, read without
+    // the guard lock ([`fill_lazy`]): a read may wait on the disk.
+    fill_lazy(at, len);
     let mut g = guards();
     g.busy.push((first, last));
     changed(&mut g, first, last, true);
@@ -1054,30 +1465,51 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::trail::step_if_seen(first, last, "mapped or unmapped");
     #[cfg(feature = "diagnostics")]
     crate::trail::wrote(at, len, "mapped or unmapped", None);
-    let mut g = guards();
     // A page a disk load left without bytes that another address still
     // shows, left so by the same load, keeps its bytes there; the others
-    // are filled before they go (`open`, below): the physical page may be
-    // mapped again later.
+    // are filled before they go: the physical page may be mapped again
+    // later. They are read without the guard lock first ([`fill_unlocked`]):
+    // a read may wait on the disk or decode a whole load, and every guarded
+    // write in the process waits on that lock. One loaded again meanwhile
+    // is filled under it (`open`, below).
+    if crate::ledger::bytes(crate::ledger::Owner::LazyPages) > 0 {
+        let fill: Vec<usize> = {
+            let g = guards();
+            g.lazy.range(first..last).filter(|&(&p, e)| !load_shown_elsewhere(&g, p, e, first, last)).map(|(&p, _)| p).collect()
+        };
+        for page in fill {
+            fill_unlocked(page);
+        }
+    }
+    let mut g = guards();
+    // Diagnostics: a remap holding the lock long says where the time went.
+    #[cfg(feature = "diagnostics")]
+    let (started, counts) = (
+        std::time::Instant::now(),
+        (
+            g.lazy.range(first..last).count(),
+            g.protected.range(first..last).count(),
+            g.holders.range(first..last).map(|(_, h)| h.len()).sum::<usize>(),
+            g.alias_of.range(first..last).count(),
+        ),
+    );
     let lazy: Vec<usize> = g.lazy.range(first..last).map(|(&p, _)| p).collect();
     for page in lazy {
-        let (load, offset) = g.lazy[&page].clone();
-        let shown = g.alias_of.get(&page).is_some_and(|others| {
-            others.iter().any(|o| {
-                !(first..last).contains(o)
-                    && g.lazy.get(o).is_some_and(|(l, a)| Arc::ptr_eq(l, &load) && *a == offset)
-            })
-        });
-        if shown {
+        let entry = g.lazy[&page].clone();
+        if load_shown_elsewhere(&g, page, &entry, first, last) {
             #[cfg(feature = "diagnostics")]
-            crate::trail::step(page, "unmapped without a fill: shown at another address", Some((&load, offset)));
+            crate::trail::step(page, "unmapped without a fill: shown at another address", entry.a_load());
             g.lazy.remove(&page);
             g.protected.remove(&page);
             crate::ledger::add(crate::ledger::Owner::LazyPages, -(PAGE as i64));
         }
     }
-    // What it showed is gone already: nothing to keep.
-    changed(&mut g, first, last, false);
+    // What it showed is gone already: nothing to keep. Only here: another
+    // address showing the same page shows what it showed before (marking
+    // it would also fill it under the lock if a load left it without bytes).
+    changed_here(&mut g, first, last, false, true);
+    #[cfg(feature = "diagnostics")]
+    let marked = started.elapsed();
     // What it showed is not what it shows now: its links go, both ways.
     let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
     for page in stale {
@@ -1090,6 +1522,29 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    if started.elapsed() > std::time::Duration::from_millis(2) {
+        let (lazy, protected, holders, aliased) = counts;
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            pages = last - first,
+            lazy,
+            protected,
+            holders,
+            aliased,
+            changed_ms = marked.as_secs_f64() * 1e3,
+            all_ms = started.elapsed().as_secs_f64() * 1e3,
+            "a remap held the guard lock long"
+        );
+    }
+}
+
+/// Whether page `page`, which load `entry` left without bytes, is shown
+/// outside `[first, last)` by an address the same load left so.
+fn load_shown_elsewhere(g: &Guards, page: usize, entry: &crate::lazy::Page, first: usize, last: usize) -> bool {
+    g.alias_of.get(&page).is_some_and(|others| {
+        others.iter().any(|o| !(first..last).contains(o) && g.lazy.get(o).is_some_and(|e| e.same(entry)))
+    })
 }
 
 /// The runtime mapped the page at `at` where `others` show it already: the
@@ -1112,7 +1567,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     if let Some(entry) = lazy {
         use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
         #[cfg(feature = "diagnostics")]
-        crate::trail::step(page, "mapped where a load left the page without bytes", Some((&entry.0, entry.1)));
+        crate::trail::step(page, "mapped where a load left the page without bytes", entry.a_load());
         if set_protection(page, PAGE_NOACCESS) {
             g.protected.insert(page);
             if g.lazy.insert(page, entry).is_none() {
@@ -1130,7 +1585,7 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-fn install() {
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -1139,6 +1594,14 @@ fn install() {
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // A fault of our own copies (`crate::safecopy`), whatever it is: the
+        // copy fails, as the kernel's did. First and without a lock, so a
+        // copy made while holding one cannot wait on itself.
+        if let Some(exit) = crate::safecopy::failing_exit(r.ExceptionAddress as usize) {
+            // SAFETY: the context the system passes, to go on from.
+            unsafe { (*(*info).ContextRecord).Rip = exit as u64 };
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         const WRITE: usize = 1;
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -1153,7 +1616,7 @@ fn install() {
         }
         let at = r.ExceptionInformation[1];
         #[cfg(feature = "diagnostics")]
-        let _timed = Timed(std::time::Instant::now(), crate::copystat::C::HandlerUs);
+        let _timed = Timed::new(crate::copystat::C::HandlerUs);
         // Any access to a page a disk load left without bytes fills it; a
         // write then faults again on the guard as any other.
         if lazy_seen && fill_unlocked(at / PAGE) {
@@ -1174,7 +1637,10 @@ fn install() {
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
-        if changed(&mut g, at / PAGE, at / PAGE + 1, true) {
+        g.by_fault = true;
+        let marked = changed(&mut g, at / PAGE, at / PAGE + 1, true);
+        g.by_fault = false;
+        if marked {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             #[cfg(feature = "diagnostics")]
@@ -1222,15 +1688,28 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
-/// Adds the time since it was made to a counter when dropped (diagnostics).
+/// Adds the time since it was made to a counter when dropped, and the
+/// page faults meanwhile to that counter's faults (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) struct Timed(pub(crate) std::time::Instant, pub(crate) crate::copystat::C);
+pub(crate) struct Timed(std::time::Instant, crate::copystat::C, u64);
+
+#[cfg(feature = "diagnostics")]
+impl Timed {
+    pub(crate) fn new(c: crate::copystat::C) -> Self {
+        Self::since(std::time::Instant::now(), c)
+    }
+
+    /// Timed from `started`; faults from now.
+    pub(crate) fn since(started: std::time::Instant, c: crate::copystat::C) -> Self {
+        Self(started, c, crate::copystat::page_faults())
+    }
+}
 
 #[cfg(feature = "diagnostics")]
 impl Drop for Timed {
     fn drop(&mut self) {
-        let c = std::mem::replace(&mut self.1, crate::copystat::C::Submissions);
-        crate::copystat::add(c, self.0.elapsed().as_micros() as u64);
+        crate::copystat::add(self.1, self.0.elapsed().as_micros() as u64);
+        crate::copystat::add_faults(self.1, crate::copystat::page_faults().saturating_sub(self.2));
     }
 }
 
@@ -1245,6 +1724,40 @@ pub(crate) mod tests {
     thread_local! {
         /// `plain_pages`' region queries on this thread.
         pub(super) static REGION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// `VICTORY_WRITE_WATCH` on for takes on this thread.
+        pub(super) static WRITE_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// With the write watch, takes copy only the 4 KiB parts written since
+    /// every copy was last clean: a part another copy still owes stays in
+    /// both, and a write the guards do not fault on goes whole.
+    #[test]
+    fn takes_copy_only_the_parts_written() {
+        WRITE_WATCH.set(true);
+        let p = pool(2);
+        let a = track(p, 2 * PAGE, true).expect("tracked");
+        let b = track(p + PAGE, PAGE, true).expect("tracked");
+        let rel = |r: Vec<(usize, usize)>| r.into_iter().map(|(x, y)| (x - p, y - p)).collect::<Vec<_>>();
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(0, 2 * PAGE)], "new copies take all");
+        assert_eq!(rel(b.take(p + PAGE, p + 2 * PAGE)), [(PAGE, 2 * PAGE)]);
+        let write = |at: usize| {
+            // SAFETY: our pool, guarded since the takes.
+            unsafe { ((p + at) as *mut u8).write_volatile(1) };
+        };
+        write(8);
+        write(PAGE + 2 * PART + 8);
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(0, PART), (PAGE + 2 * PART, PAGE + 3 * PART)]);
+        assert_eq!(rel(b.take(p + PAGE, p + 2 * PAGE)), [(PAGE + 2 * PART, PAGE + 3 * PART)]);
+        // Both clean: the watch started over.
+        write(PAGE + 5 * PART);
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(PAGE + 5 * PART, PAGE + 6 * PART)]);
+        assert_eq!(rel(b.take(p + PAGE, p + 2 * PAGE)), [(PAGE + 5 * PART, PAGE + 6 * PART)]);
+        // A kernel write: whole.
+        drop(kernel_will_write(p + 16, 4));
+        assert_eq!(rel(a.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        drop((a, b));
+        free(p);
+        WRITE_WATCH.set(false);
     }
 
     /// A page of a big committed view (the runtime's pool view of its
@@ -1362,6 +1875,80 @@ pub(crate) mod tests {
         free(p);
     }
 
+    /// A range is loads' bytes, in order, while every byte of it is in a
+    /// page left without bytes, or filled and unwritten since, and a
+    /// load's there; pages loads cover in part keep the rest aside until
+    /// other loads cover it.
+    #[test]
+    fn a_span_of_lazy_pages_names_its_loads() {
+        struct Pattern(usize, u8);
+        impl crate::lazy::Source for Pattern {
+            fn size(&self) -> usize {
+                self.0
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, at: usize, out: &mut [u8]) -> bool {
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = ((at + i) % 251) as u8 ^ self.1;
+                }
+                true
+            }
+        }
+        use crate::store::Unfit;
+        let parts = |at: usize, len: usize| {
+            lazy_span(at, len).map(|s| s.iter().map(|p| (p.from, p.to, p.load.size(), p.at)).collect::<Vec<_>>())
+        };
+        let p = pool(4);
+        // SAFETY: committed pool memory nothing else uses.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0xee, 4 * PAGE) };
+        let a = crate::lazy::Load::new(Box::new(Pattern(8 * PAGE, 0)));
+        // Pages 1 and 2 are a's bytes from 5 pages in; 0 and 3 in memory.
+        assert!(title_memory_lazy(&a, p + PAGE, 5 * PAGE));
+        assert!(title_memory_lazy(&a, p + 2 * PAGE, 6 * PAGE));
+        assert_eq!(parts(p + PAGE, 2 * PAGE), Ok(vec![(0, 2 * PAGE, 8 * PAGE, 5 * PAGE)]));
+        assert_eq!(parts(p + PAGE + 100, 10), Ok(vec![(0, 10, 8 * PAGE, 5 * PAGE + 100)]));
+        assert_eq!(parts(p + 100, PAGE).err(), Some(Unfit::NoLoadPage), "its first page in memory");
+        assert_eq!(parts(p + PAGE, 3 * PAGE).err(), Some(Unfit::WrittenInside), "its last page in memory");
+        // b covers the head of page 3, c its tail: a load at 1000 bytes in.
+        let b = crate::lazy::Load::new(Box::new(Pattern(PAGE, 1)));
+        assert!(title_memory_lazy_part(&b, p + 3 * PAGE, 1000, 7));
+        assert_eq!(
+            parts(p + PAGE, 2 * PAGE + 1000),
+            Ok(vec![(0, 2 * PAGE, 8 * PAGE, 5 * PAGE), (2 * PAGE, 2 * PAGE + 1000, PAGE, 7)])
+        );
+        assert_eq!(parts(p + 3 * PAGE, 1001).err(), Some(Unfit::WrittenInside), "byte 1000 is put aside");
+        // Our read: b's bytes, then what the page held.
+        let mut out = vec![0u8; 1002];
+        assert!(crate::host::read_into((p + 3 * PAGE) as *const u8, &mut out));
+        assert_eq!((out[0], out[999], out[1000], out[1001]), (7 ^ 1, (1006 % 251) as u8 ^ 1, 0xee, 0xee));
+        let c = crate::lazy::Load::new(Box::new(Pattern(2 * PAGE, 2)));
+        assert!(title_memory_lazy_part(&c, p + 3 * PAGE + 1000, PAGE - 1000, 0));
+        assert_eq!(parts(p + 3 * PAGE, PAGE), Ok(vec![(0, 1000, PAGE, 7), (1000, PAGE, 2 * PAGE, 0)]));
+        assert!(!title_memory_lazy_part(&c, p + 3 * PAGE + 10, PAGE, 0), "past its page");
+        // A title read fills page 3 from both, in order: still theirs.
+        // SAFETY: a committed page of ours without access: the handler
+        // fills it.
+        let read = |at: usize| unsafe { (at as *const u8).read_volatile() };
+        assert_eq!((read(p + 3 * PAGE + 999), read(p + 3 * PAGE + 1000)), ((1006 % 251) as u8 ^ 1, 2));
+        assert_eq!(parts(p + 3 * PAGE, PAGE), Ok(vec![(0, 1000, PAGE, 7), (1000, PAGE, 2 * PAGE, 0)]));
+        // A load over part of a filled page: the rest is what it holds.
+        assert!(title_memory_lazy_part(&b, p + 3 * PAGE + 500, 100, 0));
+        assert_eq!(parts(p + 3 * PAGE + 400, 300), Ok(vec![(0, 100, PAGE, 407), (100, 200, PAGE, 0), (200, 300, PAGE, 607)]));
+        assert_eq!((read(p + 3 * PAGE + 550), read(p + 3 * PAGE + 650)), (50 ^ 1, (657 % 251) as u8 ^ 1));
+        // A title write ends it; the GPU writing in place too.
+        // SAFETY: filled and guarded read-only: the handler opens it.
+        unsafe { ((p + 3 * PAGE + 9) as *mut u8).write_volatile(4) };
+        assert_eq!(parts(p + 3 * PAGE, 10).err(), Some(Unfit::NoLoadPage));
+        let _ = read(p + PAGE);
+        assert_eq!(parts(p + PAGE, PAGE), Ok(vec![(0, PAGE, 8 * PAGE, 5 * PAGE)]), "filled, unwritten");
+        gpu_writes(p + PAGE, 10);
+        assert_eq!(parts(p + PAGE, 2 * PAGE).err(), Some(Unfit::NoLoadPage));
+        title_memory_freed(p);
+        free(p);
+    }
+
     /// Pages a disk load leaves without bytes: changed for trackers, read
     /// from the load by our reads without being filled, filled by a title
     /// access (then guarded as before), and filled before our writes.
@@ -1417,6 +2004,211 @@ pub(crate) mod tests {
         title_memory_freed(p);
         assert!(!guards().lazy.range(p / PAGE..p / PAGE + 3).any(|_| true));
         drop(t);
+        free(p);
+    }
+
+    /// What shaders wrote into a host copy, for the lazy copy-back tests:
+    /// `bytes` as host copy number `id` holds them.
+    struct Wrote(Vec<u8>, usize);
+
+    impl crate::lazy::Source for Wrote {
+        fn size(&self) -> usize {
+            self.0.len()
+        }
+        fn whole(&self) -> bool {
+            false
+        }
+        fn read(&self, at: usize, out: &mut [u8]) -> bool {
+            out.copy_from_slice(&self.0[at..at + out.len()]);
+            true
+        }
+        fn copy(&self) -> Option<usize> {
+            Some(self.1)
+        }
+    }
+
+    /// Lazy copy-back: a page left owing a copy's bytes stays taken for that
+    /// copy and changed for the others; our reads take the copy's bytes
+    /// without filling it, a title access fills it (then it is guarded as
+    /// before), and the same copy may leave it owing again.
+    #[test]
+    fn owed_pages_take_the_copys_bytes_when_touched() {
+        let p = pool(2);
+        let owner = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        let other = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(owner.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert_eq!(other.take(p, p + PAGE), [(p, p + PAGE)]);
+        let bytes: Vec<u8> = (0..2 * PAGE).map(|i| (i % 253) as u8 ^ 0x5a).collect();
+        let load = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 1)));
+        // Part of the page: the rest stays what memory holds.
+        assert!(title_memory_owed(&load, p + 16, PAGE - 16, 16, &owner));
+        assert!(owner.take(p, p + 2 * PAGE).is_empty(), "the copy holds what title memory is to hold");
+        assert_eq!(other.take(p, p + PAGE), [(p, p + PAGE)], "the others learn it changed");
+        let mut out = vec![0u8; 48];
+        assert!(crate::host::read_into((p + 16) as *const u8, &mut out));
+        assert_eq!(out[..], bytes[16..64]);
+        assert!(guards().lazy.contains_key(&(p / PAGE)), "a read of owed bytes alone does not fill");
+        // One reaching what memory holds fills the page first.
+        let mut out = vec![9u8; 32];
+        assert!(crate::host::read_into(p as *const u8, &mut out));
+        assert_eq!(out[..16], [0u8; 16], "memory where nothing is owed");
+        assert_eq!(out[16..], bytes[16..32]);
+        assert!(owner.take(p, p + PAGE).is_empty(), "the fill put back what the copy holds");
+        // Owed again by the same copy; another copy's bytes are refused.
+        assert!(title_memory_owed(&load, p, PAGE, 0, &owner));
+        let theirs = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 2)));
+        assert!(!title_memory_owed(&theirs, p, PAGE, 0, &other), "owed to another copy");
+        // SAFETY: a committed page of ours without access: the handler fills it.
+        let v = unsafe { ((p + 9) as *const u8).read_volatile() };
+        assert_eq!(v, bytes[9]);
+        assert!(!guards().lazy.contains_key(&(p / PAGE)));
+        // SAFETY: filled, guarded read-only for the trackers: a write is seen.
+        unsafe { ((p + 9) as *mut u8).write_volatile(1) };
+        assert_eq!(owner.take(p, p + PAGE), [(p, p + PAGE)]);
+        // Written by the title since the copy took it: refused (merged now).
+        // SAFETY: the second page, taken by the owner: guarded read-only.
+        unsafe { ((p + PAGE + 3) as *mut u8).write_volatile(3) };
+        assert!(!title_memory_owed(&load, p + PAGE, PAGE, PAGE, &owner), "the title wrote it since");
+        // Our writes fill an owed page first.
+        assert_eq!(owner.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(title_memory_owed(&load, p + PAGE, PAGE, PAGE, &owner));
+        drop(writing(p + PAGE + 1, 1));
+        // SAFETY: filled and open now.
+        assert_eq!(unsafe { ((p + PAGE + 2) as *const u8).read_volatile() }, bytes[PAGE + 2]);
+        assert!(!guards().lazy.range(p / PAGE..p / PAGE + 2).any(|_| true));
+        // A disk load's page is not owed.
+        assert_eq!(owner.take(p, p + 2 * PAGE).len(), 1);
+        let disk = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 0)));
+        assert!(title_memory_lazy_part(&disk, p, 100, 0) || title_memory_lazy(&disk, p, 0));
+        assert!(!title_memory_owed(&load, p, PAGE, 0, &owner), "bytes of a disk load there");
+        title_memory_freed(p);
+        drop((owner, other));
+        free(p);
+    }
+
+    /// An owed page shown at another address too: both are without access,
+    /// and touching either fills both.
+    #[test]
+    fn owed_pages_fill_at_every_address_showing_them() {
+        let (a, b) = twin_views(1);
+        title_memory_aliased(b, &[a]);
+        let owner = track(a, PAGE, true).expect("views are tracked");
+        assert_eq!(owner.take(a, a + PAGE), [(a, a + PAGE)]);
+        let bytes: Vec<u8> = (0..PAGE).map(|i| (i % 249) as u8 | 1).collect();
+        let load = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 1)));
+        assert!(title_memory_owed(&load, a, PAGE, 0, &owner));
+        assert!(guards().lazy.contains_key(&(b / PAGE)), "the other address owes it too");
+        // SAFETY: the other view, without access: the handler fills both.
+        assert_eq!(unsafe { ((b + 5) as *const u8).read_volatile() }, bytes[5]);
+        assert!(!guards().lazy.contains_key(&(a / PAGE)) && !guards().lazy.contains_key(&(b / PAGE)));
+        // SAFETY: the tracked view, filled through the other.
+        assert_eq!(unsafe { ((a + 7) as *const u8).read_volatile() }, bytes[7]);
+        drop(owner);
+    }
+
+    /// A run of pages left in one call: each takes its own part of the
+    /// load, the run stops before a page under a write (none of it left)
+    /// and at its allocation's end, and the pages fill on access as one at
+    /// a time do.
+    #[test]
+    fn a_run_of_pages_is_left_in_one_call() {
+        struct Pattern;
+        impl crate::lazy::Source for Pattern {
+            fn size(&self) -> usize {
+                4 * PAGE
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, at: usize, out: &mut [u8]) -> bool {
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = ((at + i) % 251) as u8;
+                }
+                true
+            }
+        }
+        let byte = |at: usize| (at % 251) as u8;
+        let p = pool(4);
+        let t = track(p, 4 * PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)]);
+        let load = crate::lazy::Load::new(Box::new(Pattern));
+        let w = writing(p + 2 * PAGE, 1);
+        assert_eq!(title_memory_lazy_run(&load, p, 4, 0), 2, "stops before the page under a write");
+        assert!(!guards().lazy.contains_key(&(p / PAGE + 2)));
+        drop(w);
+        assert_eq!(title_memory_lazy_run(&load, p + 2 * PAGE, 8, 2 * PAGE), 2, "stops at the pool's end");
+        assert_eq!(t.take(p, p + 4 * PAGE), [(p, p + 4 * PAGE)], "every page changed");
+        assert_eq!(guards().lazy.range(p / PAGE..p / PAGE + 4).count(), 4);
+        for k in 0..4 {
+            // SAFETY: committed pages of ours without access: the handler
+            // fills each from its part of the load.
+            let v = unsafe { ((p + k * PAGE + 7) as *const u8).read_volatile() };
+            assert_eq!(v, byte(k * PAGE + 7), "page {k}");
+        }
+        assert!(!guards().lazy.range(p / PAGE..p / PAGE + 4).any(|_| true));
+        drop(t);
+        free(p);
+    }
+
+    /// A remap fills the pages a disk load left without bytes before they
+    /// go, and a kernel write before it lands, reading the load without the
+    /// guard lock: every guarded write in the process waits on that lock,
+    /// and a read may wait on the disk. Another address showing the page
+    /// keeps it as it was.
+    #[test]
+    fn remaps_and_kernel_writes_read_loads_without_the_guard_lock() {
+        static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        struct Free;
+        impl crate::lazy::Source for Free {
+            fn size(&self) -> usize {
+                2 * PAGE
+            }
+            fn whole(&self) -> bool {
+                false
+            }
+            fn read(&self, at: usize, out: &mut [u8]) -> bool {
+                // Another thread takes the lock while this read runs.
+                READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    drop(guards());
+                    let _ = tx.send(());
+                });
+                if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+                    HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = ((at + i) % 251) as u8;
+                }
+                true
+            }
+        }
+        let byte = |at: usize| (at % 251) as u8;
+        let p = pool(2);
+        let load = crate::lazy::Load::new(Box::new(Free));
+        assert!(title_memory_lazy(&load, p, 0));
+        title_memory_remapped(p, PAGE);
+        assert!(!guards().lazy.contains_key(&(p / PAGE)), "filled before it goes");
+        // SAFETY: our pool page, read-write after the remap.
+        assert_eq!(unsafe { ((p + 7) as *const u8).read_volatile() }, byte(7));
+        assert!(title_memory_lazy(&load, p + PAGE, PAGE));
+        drop(kernel_will_write(p + PAGE + 1, 1));
+        // SAFETY: filled and open after the kernel write.
+        assert_eq!(unsafe { ((p + PAGE + 2) as *const u8).read_volatile() }, byte(PAGE + 2));
+        assert!(!HELD.load(std::sync::atomic::Ordering::Relaxed), "a load was read under the guard lock");
+        // An address showing a page another address shows, both left
+        // without bytes by the same load: remapping one leaves the other
+        // as it was (not read, not filled).
+        let reads = || READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(title_memory_lazy(&load, p, 0));
+        title_memory_aliased(p + PAGE, &[p]);
+        assert!(guards().lazy.contains_key(&(p / PAGE + 1)), "left so there too");
+        let before = reads();
+        title_memory_remapped(p + PAGE, PAGE);
+        assert!(guards().lazy.contains_key(&(p / PAGE)), "the other address keeps it");
+        assert_eq!(reads(), before, "not read");
+        title_memory_freed(p);
         free(p);
     }
 
@@ -1494,6 +2286,43 @@ pub(crate) mod tests {
         assert!(!t.any_changed(start, end));
         drop(t);
         free(p);
+    }
+
+    /// [`Tracked::take_many`] takes, guards and leaves changed the same
+    /// pages as the same takes one by one: two trackers sharing pages, a
+    /// range ending inside a page, a request with nothing changed.
+    #[test]
+    fn take_many_is_the_takes_one_by_one() {
+        // Runs, protections and what stays changed, relative to the pool.
+        let outcome = |together: bool| {
+            let p = pool(6);
+            let a = track(p, 4 * PAGE, true).expect("tracked");
+            let b = track(p + 2 * PAGE, 4 * PAGE, true).expect("tracked");
+            let quiet = track(p + 5 * PAGE, PAGE, true).expect("tracked");
+            quiet.take(p + 5 * PAGE, p + 6 * PAGE);
+            a.take(p, p + 4 * PAGE);
+            b.take(p + 2 * PAGE, p + 6 * PAGE);
+            for page in [1, 2, 3, 4] {
+                // SAFETY: our pool, guarded since the takes.
+                unsafe { ((p + page * PAGE + 8) as *mut u8).write_volatile(1) };
+            }
+            let requests = [(&a, p + PAGE, p + 3 * PAGE + 100), (&b, p + 2 * PAGE, p + 6 * PAGE), (&quiet, p + 5 * PAGE, p + 6 * PAGE)];
+            let runs = if together {
+                Tracked::take_many(&requests)
+            } else {
+                requests.iter().map(|&(t, from, to)| t.take(from, to)).collect()
+            };
+            let runs: Vec<Vec<(usize, usize)>> = runs.into_iter().map(|r| r.into_iter().map(|(x, y)| (x - p, y - p)).collect()).collect();
+            let protections: Vec<u32> = (0..6).map(|i| protection(p + i * PAGE)).collect();
+            let left = [a.any_changed(p, p + 4 * PAGE), a.changed((p + 3 * PAGE) / PAGE), b.any_changed(p + 2 * PAGE, p + 6 * PAGE)];
+            drop((a, b, quiet));
+            free(p);
+            (runs, protections, left)
+        };
+        let (one_by_one, together) = (outcome(false), outcome(true));
+        assert_eq!(together, one_by_one);
+        assert_eq!(together.0[0], [(PAGE, 3 * PAGE + 100)], "pages 1, 2 and part of 3");
+        assert!(together.0[2].is_empty() && together.2[1], "nothing for the quiet one; a's page 3 stays changed");
     }
 
     /// Every way a page is marked changed reaches the check, also on a

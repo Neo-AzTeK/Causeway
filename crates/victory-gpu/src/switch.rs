@@ -16,9 +16,34 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
+/// Whether speed change `name` is in use: on unless `VICTORY_OFF` lists it
+/// (comma separated), so that each new change can be compared with the old
+/// path on one build.
+pub(crate) fn kept(name: &str) -> bool {
+    static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let off = OFF.get_or_init(|| off_list(std::env::var("VICTORY_OFF").ok().as_deref()));
+    !off.iter().any(|o| o == name)
+}
+
+fn off_list(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;
+
+    #[test]
+    fn off_lists_names() {
+        assert_eq!(super::off_list(Some(" a1, a2,,")), ["a1", "a2"]);
+        assert!(super::off_list(None).is_empty());
+    }
     use std::ffi::OsStr;
 
     #[test]

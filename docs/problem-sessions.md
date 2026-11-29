@@ -27,20 +27,17 @@ stability (or "unknown"), **Scope** (every sub-cause and case in, and what is
 out) and **Done when**.
 
 "Done when" is measurable: which build, run or command, flags, scene, length and
-adapter, what number or picture must come out, and which test. The session
-proposes it, the owner agrees it together with **Scope**, and
-`agree --owner "<their words>"` records both. "Done when" stays the last
-section, and `problem.md` has no other `## ` heading: everything from "Done
-when" to the end is part of the agreement. Until then the
-session only does what writing the definition needs.
+adapter, what number or picture must come out, and which test. It stays the last
+section, and `problem.md` has no other `## ` heading. The session quotes "Scope"
+and "Done when" to the owner in its next report; only the owner changes them
+afterwards (log their words).
 
 None of these is "fixed": diagnostics, logging, a workaround, a skip or limit
 switch, a refusal made cleaner, or some of the cases. A problem with several
 sub-causes stays open until every one is closed; new ones found on the way are
-added to the list in `notes.md`. If one turns out to belong to another problem
-or another owner, or the test cannot be met, the session blocks and asks. Only
-the owner changes "Done when" or the scope, or lets a problem go unfixed (log
-their words).
+added to the list in `notes.md`. If one turns out to belong to another problem,
+or the test cannot be met, the session blocks and asks. Only the owner lets a
+problem go unfixed (log their words).
 
 ## Until fixed
 
@@ -57,6 +54,10 @@ their words).
   owner at the next report, do not chase it. If it prevents the work, block.
 - The session debugs itself. No agents by default (`docs/agent-workflow.md`);
   the `reviewer` at the end is required.
+- GPU tests, smoke runs and the title check: `docs/debugging.md`, "Sharing the
+  GPU". `smoke --problem <id>` writes the run folder into the problem's log;
+  put each run in a new folder outside the repository, named for the problem,
+  and keep those the proof cites.
 
 ## Notes
 
@@ -68,9 +69,8 @@ it is ever copied into the repository, a commit message or a PR.
 | File | Holds | Written |
 |------|-------|---------|
 | `problem.md` | the definition | at the start |
-| `agreed.md` | "Scope" and "Done when" as the owner agreed them | by `agree` |
 | `notes.md` | now, next step, sub-causes, hypotheses, ruled out with evidence, commits, runs, questions | after each step and run |
-| `log.md` | dated history, append only | by the commands and `log` |
+| `log.md` | dated history, append only; each line names its session | by the commands and `log` |
 | `proof.md` | the proof | before `proven` |
 | `state.txt` | state, branch, proven commit | by the commands only |
 
@@ -81,82 +81,25 @@ symbol, what result means what. Update the notes **before** a long run or build,
 not only after. The test: a fresh session given only this folder, the branch and
 the repository can go on without redoing a ruled-out step.
 
-**Not handoff files** (dropped by the owner). A handoff was written at the end,
-to move the work into a new session. These notes are a lab book written as the
-work goes: compaction is still how a session continues, and the notes are what
-it reads back to check its summary, and what survives if the session dies.
+These are a lab book written as the work goes, not handoff files: compaction is
+how a session continues, and the notes are what it reads back to check its
+summary, and what survives if the session dies. After a compaction, a restart or
+a long wait: `problem resume <id>` first, then read the files it names, before
+acting on memory. Where they disagree with the summary, check the evidence.
 
-After a compaction, a restart or a long wait: `problem resume <id>` first, then
-read the files it names, before acting on memory. Where they disagree with the
-summary, check the evidence.
-
-## Working in parallel
-
-**No locks.** Nothing stops two sessions from working on one problem or on the
-same files. Each log line names its session, and `list` shows each problem's
-state and the branch it was last logged from. Before working on a problem,
-`resume` it and read the log: if another session logged recently, build on its
-branch, or tell the owner. Whoever merges second first merges `main` into its
-branch and redoes the check chain and the proof run.
-
-**Each session has its own worktree and branch.** Do not share a checkout.
-
-**The GPU.** One title or GPU test at a time on the machine. `cargo xtask smoke`
-and `cargo xtask alone -- <command>` take the same machine-wide lock, and both
-refuse to start while a `victory.exe` (`census`, or `translate` without
-`--pipelines`, apart), the testbed or any cargo test binary runs. Run every test that may use the GPU
-through `alone` (`victory-gpu`,
-`victory-shader`, `victory-hle`, the whole workspace, testbed `--hardware`):
-
-```powershell
-cargo xtask alone -- cargo test -q -p victory-gpu --locked
-```
-
-When it refuses, wait for the other run and try again later. A plain
-`cargo test` or build still starts during a run: before one, or before an
-offline scan, check that no title is running. This must print nothing (it needs
-no cargo):
-
-```powershell
-Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object CommandLine -notmatch '^("[^"]*"|[^"\s]\S*)\s+(translate|census)(\s|$)'
-```
-
-It lists every `victory.exe` except the offline scans (`translate`, `census`),
-so a title, or one whose command line cannot be read, still makes you wait. An
-offline scan alone does not hold up a build. It does take CPU, and a build in
-the scan's own worktree cannot replace the `victory.exe` it runs. `smoke` and
-`alone` start beside `census` and `translate` too, unless it has
-`--pipelines`: that one uses the GPU, makes them wait and runs through
-`alone`. `--quiet` refuses beside any scan. This is the `xtask` of the
-worktree you run them from: a branch without this rule still waits for every
-`victory.exe`.
-
-A branch made before `alone` existed has no such command: merge `main` into it
-first.
+Before working on a problem, `resume` it and read the log: if another session
+logged recently, build on its branch, or tell the owner. Whoever merges second
+first merges `main` into its branch and redoes the check chain and the proof run.
 
 A damaged `state.txt` stops every command on that problem until it is mended:
 what it held is not guessed.
 
-**Quiet machine.** Pass `--quiet` to every run whose timings matter. It refuses
-to start while a compiler, linker, test binary or title runs. Every launched run
-is sampled every 5 s, and `run.txt` and the digest's header say
-`machine: quiet`, `NOT QUIET: ...` or `unknown`. Timings from a run that is not
-`quiet` are not evidence, for or against; neither is a log without the line.
-The sampling does not see short builds, `cargo` waiting alone, or other load
-(browser, game, indexer). Before a long timing run, tell the other sessions or
-the owner.
-
-Pass `--problem <id>` to smoke: it refuses a problem this session does not hold
-and writes the run folder into the log. Put each run in a new folder outside the
-repository, named for the problem, and keep those the proof cites.
-
 ## Proof
 
-`proven` refuses until `proof.md` is filled, "Scope" and "Done when" are as
-agreed, every sub-cause is a ticked `- [x]` line (details indented under it),
-the tree is clean and the branch is not `main` and
-changes something `main` lacks. So prove before the merge. It cannot judge what
-the text says. The session writes:
+`proven` refuses until `proof.md` is filled, the definition is whole, every
+sub-cause is a ticked `- [x]` line (details indented under it), the tree is
+clean and the branch is not `main` and changes something `main` lacks. So prove
+before the merge. It cannot judge what the text says. The session writes:
 
 - **Before and after**, same flags and adapter, from quiet runs, on the commit
   before and the commit with the fix. Same scene: say how it is known (same
@@ -177,26 +120,23 @@ the text says. The session writes:
 Then the session reports to the owner and asks for the merge. It never merges or
 pushes without their explicit yes.
 
-**After the merge**, someone other than the fixer verifies: a new session told
-`/problem-session confirm <id>`, or the owner. It runs "Done when" on `main` and
-records `confirm --evidence "..."`. `confirm` checks that the proven commit is
-in `main` and the agreement unchanged, and refuses the fixing session without
-`--owner`. If the test fails on `main` or the owner rejects the proof,
-`reopen --evidence "..."`: before `confirm` the problem goes back to active.
+**After the merge**, "Done when" is run on `main` (`/problem-session confirm
+<id>`, or the owner) and recorded with `confirm --evidence "..."`, which checks
+that the proven commit is in `main`. If the test fails on `main` or the owner
+rejects the proof, `reopen --evidence "..."`: the problem goes back to active.
 
 **Regression.** Anyone who sees a fixed problem's symptom again `reopen`s it with
-the run that shows it, and tells the owner. The agreed "Done when" stands, the
-old proof is kept aside, and work starts again. Whoever reads a run's
-digest compares it with the fixed problems of `problem list`.
+the run that shows it, and tells the owner. "Done when" stands, the old proof is
+kept aside, and work starts again. Whoever reads a run's digest compares it with
+the fixed problems of `problem list`.
 
 ## What code enforces and what only these rules do
 
 | Enforced by `xtask` | Written rule only |
 |---|---|
 | nothing about who works on what (no locks) | that a session reads a problem's log before working on it, stays until fixed, and asks when blocked |
-| "Scope" and "Done when" compared with the agreed copy at `proven` and `confirm` | that the test is a good one; editing `agreed.md` or `state.txt` by hand |
-| `proven` needs filled proof, ticked sub-causes, a clean branch that changes something | that the proof is true, the runs quiet, the review done |
-| `confirm` needs the commit in `main` and another session id | that the id is not set by hand, and "Done when" was really run on `main` |
-| one of smoke and `alone` at a time; neither starts beside a title, testbed or cargo test; `--quiet` | that GPU tests go through `alone`; builds, plain tests or `victory run` started during a run |
-| load recorded in `run.txt` and the digest | that contended timings are thrown away |
+| `proven` needs a whole definition, filled proof, ticked sub-causes, a clean branch that changes something | that the test is a good one, the proof true, the runs quiet, the review done |
+| `confirm` needs the proven commit in `main` | that "Done when" was really run on `main` |
 | notes sections present, at most 150 lines | that notes are updated after each step |
+
+GPU locks and run sampling: `docs/debugging.md`, "Sharing the GPU".

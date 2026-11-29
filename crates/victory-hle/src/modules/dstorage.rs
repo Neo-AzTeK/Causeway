@@ -973,6 +973,68 @@ impl victory_gpu::lazy::Source for Disk {
         out.copy_from_slice(&whole[at..at + out.len()]);
         true
     }
+
+    /// [`KEY_TAG`], then the file's path, size and last write (so a game
+    /// update names other bytes), then the request's range and encoding.
+    fn key(&self) -> Option<Vec<u8>> {
+        let path = final_path(&self.file)?;
+        let meta = self.file.metadata().ok()?;
+        let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+        let mut key = KEY_TAG.to_vec();
+        key.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        key.extend_from_slice(path.as_bytes());
+        for n in [meta.len(), written, self.offset, self.source_size as u64, self.len as u64, self.options, self.intermediate as u64] {
+            key.extend_from_slice(&n.to_le_bytes());
+        }
+        Some(key)
+    }
+}
+
+/// Starts a [`Disk`] load's key; a new encoding takes a new tag.
+const KEY_TAG: &[u8] = b"dstorage-file-1\0";
+
+/// The full path of an open file.
+fn final_path(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    let mut name = vec![0u16; 1024];
+    // SAFETY: a live handle and a buffer of the length given.
+    let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, FILE_NAME_NORMALIZED) };
+    if n == 0 || n as usize >= name.len() {
+        return None;
+    }
+    String::from_utf16(&name[..n as usize]).ok()
+}
+
+/// A load's decoded bytes read again from its key ([`Disk`]'s
+/// `Source::key`), with no title running (`victory textures`): `None` if
+/// the key is not one of ours, or the file changed since or does not read.
+pub fn read_again(key: &[u8]) -> Option<Vec<u8>> {
+    let rest = key.strip_prefix(KEY_TAG)?;
+    let (len, rest) = rest.split_first_chunk::<4>()?;
+    let (path, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    let path = std::str::from_utf8(path).ok()?;
+    let mut numbers = rest.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c));
+    let [size, written, offset, source_size, len, options, intermediate] = std::array::from_fn(|_| numbers.next().unwrap_or(u64::MAX));
+    if rest.len() != 7 * 8 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let now = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    if meta.len() != size || now != written {
+        return None;
+    }
+    let disk = Disk {
+        file: Arc::new(file),
+        offset,
+        source_size: usize::try_from(source_size).ok()?,
+        len: usize::try_from(len).ok()?,
+        options,
+        intermediate: usize::try_from(intermediate).ok()?,
+    };
+    let mut out = vec![0; disk.len];
+    victory_gpu::lazy::Source::read(&disk, 0, &mut out).then_some(out)
 }
 
 /// The first loads that could leave pages without bytes but left none:
@@ -1015,25 +1077,54 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
     let mut now: Vec<(usize, usize)> = Vec::new();
     let mut left = false;
     let mut written_to = 0;
-    let mut leave = |start: usize, now: &mut Vec<(usize, usize)>| {
+    let mut leave = |start: usize, end: usize, now: &mut Vec<(usize, usize)>| {
         if written_to < start {
             now.push((written_to, start));
         }
-        written_to = start + PAGE;
+        written_to = end;
     };
     if request.options & PAGE_DESTINATION == 0 {
-        let d = request.destination as usize;
-        let mut p = d.next_multiple_of(PAGE);
-        while p + PAGE <= d + len {
+        let (d, end) = (request.destination as usize, request.destination as usize + len);
+        let mut p = d;
+        while p < end {
+            // Pages the load covers in part (off the page grid: the title
+            // streams textures in 64 KiB requests) are left in part: the
+            // rest of the page is put aside until other loads cover it.
+            let (page, to) = (p / PAGE * PAGE, ((p / PAGE + 1) * PAGE).min(end));
             // An address showing physical pages shown elsewhere too is
             // written: the other addresses would not be left so.
             let mut aliases = Vec::new();
-            super::xmem::aliases(p, PAGE, &mut aliases);
-            if aliases.is_empty() && victory_gpu::title_memory_lazy(&load, p, p - d) {
-                leave(p - d, &mut now);
+            super::xmem::aliases(page, PAGE, &mut aliases);
+            if !aliases.is_empty() {
+                p = to;
+                continue;
+            }
+            if p != page || to - p != PAGE {
+                if victory_gpu::title_memory_lazy_part(&load, p, to - p, p - d) {
+                    leave(p - d, to - d, &mut now);
+                    left = true;
+                }
+                p = to;
+                continue;
+            }
+            // Whole pages shown nowhere else, left in one call.
+            let mut run = 1;
+            while p + (run + 1) * PAGE <= end && {
+                aliases.clear();
+                super::xmem::aliases(p + run * PAGE, PAGE, &mut aliases);
+                aliases.is_empty()
+            } {
+                run += 1;
+            }
+            let n = victory_gpu::title_memory_lazy_run(&load, p, run, p - d);
+            if n > 0 {
+                leave(p - d, p + n * PAGE - d, &mut now);
                 left = true;
             }
-            p += PAGE;
+            // A run stops at its allocation's end or at a page that could not
+            // be left: the next call starts there, and such a page is written
+            // with the rest.
+            p += n.max(1) * PAGE;
         }
         if !left {
             refused(victory_gpu::memory_kind(d), d, len, 0);
@@ -1062,19 +1153,34 @@ fn lazily(request: &Request, len: usize) -> Option<Result<(), HRESULT>> {
         return None;
     }
     let shown = super::xmem::shown_each(pages);
-    for (k, addresses) in shown.iter().enumerate() {
-        let Some(start) = (k * PAGE).checked_sub(offset) else {
+    // Whole pages of the destination: from the first one the load starts,
+    // to the last it covers.
+    let (mut k, last) = (offset.div_ceil(PAGE), (offset + len) / PAGE);
+    while k < last {
+        let start = k * PAGE - offset;
+        let addresses = &shown[k];
+        if addresses.len() == 1 {
+            // Pages each shown at one address, at addresses in a row, are
+            // left in one call.
+            let at = addresses[0];
+            let run = 1 + (k + 1..last).take_while(|&j| shown[j].as_slice() == [at + (j - k) * PAGE]).count();
+            let n = victory_gpu::title_memory_lazy_run(&load, at, run, start);
+            if n > 0 {
+                leave(start, start + n * PAGE, &mut now);
+                left = true;
+            }
+            // As for a plain destination: the next call starts where the
+            // run stopped, and a page that could not be left is written.
+            k += n.max(1);
             continue;
-        };
-        if start + PAGE > len {
-            break;
         }
         // Left so where every address showing it is; a page shown nowhere
         // is written (nothing would fill it).
         if !addresses.is_empty() && addresses.iter().all(|&at| victory_gpu::title_memory_lazy(&load, at, start)) {
-            leave(start, &mut now);
+            leave(start, start + PAGE, &mut now);
             left = true;
         }
+        k += 1;
     }
     if !left {
         refused("pages", pages.first().copied().unwrap_or(0), len, shown.iter().filter(|s| !s.is_empty()).count());

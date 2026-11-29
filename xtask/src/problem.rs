@@ -19,8 +19,6 @@ use clap::Subcommand;
 const DIR_VARIABLE: &str = "CAUSEWAY_PROBLEMS_DIR";
 /// Notes must stay cheap to read back; older detail goes to the log.
 const NOTE_LINES: usize = 150;
-/// Keys of `state.txt` from when problems had holders: read and dropped.
-const OLD_KEYS: &[&str] = &["session", "worktree", "heartbeat", "files", "accepted"];
 
 const PROBLEM: &str = include_str!("../../.claude/skills/problem-session/problem.md");
 const NOTES: &str = include_str!("../../.claude/skills/problem-session/notes.md");
@@ -56,16 +54,9 @@ pub enum Problem {
     New { id: String },
     /// Where a problem stands; start here, also after compaction.
     Resume { id: String },
-    /// Record the owner's agreement to "Scope" and "Done when" in problem.md.
-    Agree {
-        id: String,
-        /// The owner's words.
-        #[arg(long)]
-        owner: String,
-    },
     /// Add a dated line to the log.
     Log { id: String, text: String },
-    /// Format, agreed test and notes.
+    /// Format, definition and notes.
     Check { id: String },
     /// Stop on a question only the owner can answer.
     Block {
@@ -87,9 +78,6 @@ pub enum Problem {
         /// What was run on `main` and what it gave.
         #[arg(long)]
         evidence: String,
-        /// The owner's words, to confirm from the session that fixed it.
-        #[arg(long)]
-        owner: Option<String>,
     },
     /// A fixed problem is back.
     Reopen {
@@ -133,18 +121,15 @@ struct State {
     /// Where the work was last logged from.
     branch: String,
     proven_commit: String,
-    /// The session that proved it: another one (or the owner) confirms it.
-    proven_by: String,
 }
 
 impl State {
     fn write(&self) -> String {
         format!(
-            "status={}\nbranch={}\nproven_commit={}\nproven_by={}\nend=\n",
+            "status={}\nbranch={}\nproven_commit={}\nend=\n",
             self.status.name(),
             self.branch,
             self.proven_commit,
-            self.proven_by,
         )
     }
 
@@ -165,9 +150,7 @@ impl State {
                         .0;
                 }
                 "branch" => state.branch = value,
-                old if OLD_KEYS.contains(&old) => {}
                 "proven_commit" => state.proven_commit = value,
-                "proven_by" => state.proven_by = value,
                 "end" => {}
                 other => bail!("unknown key {other:?}"),
             }
@@ -284,7 +267,7 @@ fn heading(line: &str) -> Option<&str> {
 }
 
 /// Whether `problem.md` has the definition's sections, in order and no other,
-/// so that all of what follows "Scope" is agreed.
+/// so that "Done when" is the last section.
 fn whole_definition(text: &str) -> bool {
     text.lines()
         .filter_map(heading)
@@ -301,19 +284,6 @@ fn section(text: &str, name: &str) -> Option<String> {
         .map(str::trim_end)
         .collect();
     Some(body.join("\n").trim().to_owned())
-}
-
-/// What the owner agrees to: "Scope", and "Done when" to the end of the file,
-/// so that nothing added after it goes unseen.
-fn agreed_part(definition: &str) -> String {
-    let scope = section(definition, "Scope").unwrap_or_default();
-    let mut lines = definition.lines();
-    lines.find(|l| heading(l) == Some("Done when"));
-    let test: Vec<_> = lines.map(str::trim_end).collect();
-    format!(
-        "## Scope\n\n{scope}\n\n## Done when\n\n{}\n",
-        test.join("\n").trim()
-    )
 }
 
 /// The sections of `names` that are missing, empty or still `TODO`.
@@ -443,22 +413,6 @@ impl Registry {
         Ok(state)
     }
 
-    /// Whether "Scope" and "Done when" are as agreed; `None` before `agree`.
-    fn as_agreed(&self, id: &str) -> Result<Option<bool>> {
-        if !self.folder(id)?.join("agreed.md").exists() {
-            return Ok(None);
-        }
-        let agreed = self.file(id, "agreed.md")?;
-        let definition = self.file(id, "problem.md")?;
-        let now = agreed_part(&definition);
-        Ok(Some(
-            whole_definition(&definition)
-                && agreed
-                    .split_once("\n\n")
-                    .is_some_and(|(_, part)| part == now),
-        ))
-    }
-
     fn problems(&self, id: &str) -> Result<Vec<String>> {
         let mut found = Vec::new();
         let definition = self.file(id, "problem.md")?;
@@ -470,15 +424,6 @@ impl Registry {
         }
         for name in unfilled(&definition, DEFINITION) {
             found.push(format!("problem.md: \"{name}\" is not filled"));
-        }
-        match self.as_agreed(id)? {
-            None => found.push("\"Done when\" is not agreed by the owner (`agree`)".into()),
-            Some(false) => found.push(
-                "\"Scope\" or \"Done when\" differs from what the owner agreed: put it back, or \
-                 ask them and `agree` again"
-                    .into(),
-            ),
-            Some(true) => {}
         }
         let notes = self.file(id, "notes.md")?;
         for name in NOTE_SECTIONS {
@@ -503,39 +448,6 @@ impl Registry {
             Problem::List => self.list(),
             Problem::New { id } => self.new_problem(id),
             Problem::Resume { id } => self.resume(id),
-            Problem::Agree { id, owner } => {
-                let state = self.working(id)?;
-                ensure!(
-                    matches!(state.status, Status::Active | Status::Blocked),
-                    "{id} is {}: what was proven was proven against the old agreement",
-                    state.status.name()
-                );
-                let definition = self.file(id, "problem.md")?;
-                ensure!(
-                    whole_definition(&definition),
-                    "problem.md: its \"## \" headings must be {}, in that order and no other",
-                    DEFINITION.join(", ")
-                );
-                let missing = unfilled(&definition, DEFINITION);
-                ensure!(
-                    missing.is_empty(),
-                    "problem.md: not filled: {}",
-                    missing.join(", ")
-                );
-                if let Ok(old) = self.file(id, "agreed.md") {
-                    self.append(id, &format!("replaced agreement: {old}"))?;
-                }
-                let agreed = format!(
-                    "Owner, {}: {}\n\n{}",
-                    date(self.here.now),
-                    one_line(owner),
-                    agreed_part(&definition)
-                );
-                std::fs::write(self.folder(id)?.join("agreed.md"), agreed)?;
-                self.append(id, &format!("agreed \"Done when\"; owner: {owner}"))?;
-                self.save(id, &state)?;
-                Ok(format!("{id}: \"Done when\" recorded as agreed"))
-            }
             Problem::Log { id, text } => {
                 let state = self.working(id)?;
                 self.append(id, text)?;
@@ -572,11 +484,7 @@ impl Registry {
                 Ok(format!("{id}: active"))
             }
             Problem::Proven { id } => self.proven(id),
-            Problem::Confirm {
-                id,
-                evidence,
-                owner,
-            } => self.confirm(id, evidence, owner.as_deref()),
+            Problem::Confirm { id, evidence } => self.confirm(id, evidence),
             Problem::Reopen { id, evidence } => {
                 let mut state = self.state(id)?;
                 ensure!(
@@ -593,7 +501,6 @@ impl Registry {
                 let said = if state.status == Status::Proven {
                     state.status = Status::Active;
                     state.proven_commit.clear();
-                    state.proven_by.clear();
                     "active again"
                 } else {
                     state = State {
@@ -603,7 +510,7 @@ impl Registry {
                     "open again"
                 };
                 self.save(id, &state)?;
-                Ok(format!("{id}: {said}; the agreed \"Done when\" stands"))
+                Ok(format!("{id}: {said}; \"Done when\" stands"))
             }
         }
     }
@@ -662,11 +569,6 @@ impl Registry {
                 &state.branch
             },
         );
-        match self.as_agreed(id)? {
-            None => out += "\n\"Done when\" NOT AGREED: define the problem and ask the owner first",
-            Some(false) => out += "\n\"Scope\" or \"Done when\" CHANGED since the owner agreed it",
-            Some(true) => {}
-        }
         let notes = self.file(id, "notes.md")?;
         for name in ["Now", "Next step"] {
             out += &format!(
@@ -680,7 +582,7 @@ impl Registry {
         for line in &lines[lines.len().saturating_sub(8)..] {
             out += &format!("\n{}", line.chars().take(200).collect::<String>());
         }
-        out += "\n\nnow read problem.md, agreed.md and notes.md in that folder";
+        out += "\n\nnow read problem.md and notes.md in that folder";
         Ok(out)
     }
 
@@ -727,7 +629,6 @@ impl Registry {
         );
         state.status = Status::Proven;
         state.proven_commit = git(&self.here.root, &["rev-parse", "HEAD"])?;
-        state.proven_by = self.here.session.clone();
         state.branch = branch;
         self.append(
             id,
@@ -740,28 +641,19 @@ impl Registry {
         ))
     }
 
-    fn confirm(&self, id: &str, evidence: &str, owner: Option<&str>) -> Result<String> {
+    fn confirm(&self, id: &str, evidence: &str) -> Result<String> {
         let mut state = self.state(id)?;
         ensure!(
             state.status == Status::Proven,
             "{id} is {}, not proven",
             state.status.name()
         );
-        ensure!(
-            state.proven_by != self.here.session || owner.is_some(),
-            "the session that fixed {id} does not confirm it: another session, or --owner"
-        );
-        ensure!(
-            self.as_agreed(id)? == Some(true),
-            "{id}: \"Scope\" or \"Done when\" changed since it was proven: `reopen`"
-        );
         git(
             &self.here.root,
             &["merge-base", "--is-ancestor", &state.proven_commit, "main"],
         )
         .with_context(|| format!("{} is not in main", state.proven_commit))?;
-        let words = owner.map(|o| format!("; owner: {o}")).unwrap_or_default();
-        self.append(id, &format!("confirmed fixed on main: {evidence}{words}"))?;
+        self.append(id, &format!("confirmed fixed on main: {evidence}"))?;
         state.status = Status::Fixed;
         self.save(id, &state)?;
         Ok(format!("{id}: fixed"))

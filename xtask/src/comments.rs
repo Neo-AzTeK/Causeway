@@ -43,7 +43,7 @@ const KINDS: [Kind; 3] = [
 ];
 
 /// How many of each of [`KINDS`] are left in comments. Lower one when it drops.
-pub const LIMITS: [usize; KINDS.len()] = [35, 2, 2];
+pub const LIMITS: [usize; KINDS.len()] = [35, 1, 2];
 
 /// Words that split the work by who does it; descriptor work, say, is ours.
 const SPLITS: [&str; 4] = [

@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum C {
     Submissions,
     Copies,
@@ -59,6 +60,26 @@ pub(crate) enum C {
     SnapshotUs,
     FaultsPrep,
     FaultsBack,
+    /// Of the faults in refresh copies: those reading title memory (each
+    /// 4 KiB page touched first), and those in the copy after (writing the
+    /// host copy). Other threads' faults meanwhile count too.
+    CopyFaultsTitle,
+    CopyFaultsCopy,
+    /// Of the 4 KiB pages refresh copies touch, those out of the working
+    /// set just before ([`pages_out`]): title memory read, the host copy
+    /// written on its first refresh, and on a later one.
+    CopyOutTitle,
+    /// Of those title pages: disk loads left them without bytes (read from
+    /// the load, no fault); in the working set at an earlier refresh (left
+    /// it since: trimmed or mapped again); never seen in it.
+    CopyOutLazy,
+    CopyOutLeft,
+    CopyOutNever,
+    CopyOutFirst,
+    CopyOutLater,
+    /// Time reading pages disk loads left without bytes from their loads
+    /// (`watch::read_lazy`), inside copies.
+    LazyReadUs,
     /// Pages marked changed because a write landed on another mapping of
     /// them.
     AliasMarks,
@@ -115,6 +136,10 @@ pub(crate) enum C {
     /// slots those made again.
     SyncSlots,
     SyncMade,
+    /// Of [C::SyncHeapsUs]: checking the written slots' records, and making
+    /// the changed ones.
+    SyncScanUs,
+    SyncMakeUs,
     /// Refresh batches: time bringing ranges up to date where no shader
     /// writes, and under ranges shaders write.
     UpdateFreeUs,
@@ -140,12 +165,51 @@ pub(crate) enum C {
     PartPages,
     UnguardedPages,
     DistinctTakenPages,
+    /// Lazy copy-back: pages (with their aliases) left owing what shaders
+    /// wrote, and owed pages filled since (by a touch, our write or a
+    /// remap).
+    OwedPages,
+    OwedFilled,
+    /// The title asking its fences how far the GPU is (completed values),
+    /// and waiting for one (events): how often it needs GPU results, against
+    /// submissions (`mem_opti.md` phase 3).
+    FenceReads,
+    FenceWaits,
+    /// With `VICTORY_COUNT_CHANGED=1`: bytes refreshes copied and compared
+    /// with what the copy held, and the bytes of the 64-byte chunks, 4 KiB
+    /// and 64 KiB pages among them that differ: how much finer tracking or
+    /// a changed-bytes upload would leave to move.
+    ChangedCompared,
+    Changed64B,
+    Changed4K,
+    Changed64K,
+    /// The heaps step: heaps whose slots were walked again for the ranges
+    /// they reach (a view changed), the time that took, then the ranges
+    /// added to the batch and their bytes (the rest of the step is the
+    /// batch it flushes).
+    HeapWalks,
+    HeapWalkUs,
+    HeapRanges,
+    HeapRangeBytes,
+    /// With `VICTORY_MERGE=1`: title lists held back to run with the next.
+    MergedLists,
 }
-const COUNTERS: usize = 96;
+const COUNTERS: usize = 112;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+/// Page faults (every thread's) while each timer ran ([`crate::watch::Timed`]),
+/// by timer: which of our steps the faults coincide with.
+static FAULTS_IN: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+static FAULT_NAMES: [std::sync::OnceLock<C>; COUNTERS] = [const { std::sync::OnceLock::new() }; COUNTERS];
+
+pub(crate) fn add_faults(c: C, n: u64) {
+    FAULT_NAMES[c as usize].get_or_init(|| c);
+    FAULTS_IN[c as usize].fetch_add(n, Relaxed);
 }
 
 /// Recording on the title's threads (`list::with_state`): state calls, then
@@ -195,6 +259,45 @@ pub(crate) fn mode() -> u8 {
         Ok("none") => 2,
         _ => 0,
     })
+}
+
+/// `VICTORY_COPY_WORKING_SET=1`: refresh copies ask which of their pages are
+/// out of the working set ([`pages_out`]); it doubles preparing time.
+/// `VICTORY_COUNT_CHANGED=1`: refreshes compare what they copy with what
+/// the copy held (`C::ChangedCompared`); a copy of each refreshed range
+/// first, so preparing is slower.
+pub(crate) fn changed_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COUNT_CHANGED").is_ok_and(|v| v == "1"))
+}
+
+/// Counts a refresh of title address `from`: `was` the copy's bytes
+/// before, `now` after.
+pub(crate) fn count_changed(from: usize, was: &[u8], now: &[u8]) {
+    add(C::ChangedCompared, now.len() as u64);
+    for (unit, c) in [(64, C::Changed64B), (0x1000, C::Changed4K), (0x10000, C::Changed64K)] {
+        add(c, differing(from, was, now, unit) as u64);
+    }
+}
+
+/// Bytes of the `unit`-aligned blocks (by title address, cut to the range)
+/// where `was` and `now` differ, for a range starting at `from`.
+fn differing(from: usize, was: &[u8], now: &[u8], unit: usize) -> usize {
+    let mut bytes = 0;
+    let mut i = 0;
+    while i < now.len() {
+        let end = ((from + i) / unit * unit + unit - from).min(now.len());
+        if was[i..end] != now[i..end] {
+            bytes += end - i;
+        }
+        i = end;
+    }
+    bytes
+}
+
+pub(crate) fn working_set_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COPY_WORKING_SET").is_ok_and(|v| v == "1"))
 }
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
@@ -286,6 +389,38 @@ pub(crate) fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// The 4 KiB pages of `[from, to)` not in our working set now: a touch of
+/// each faults (zero-filled on first touch, or brought back from the
+/// standby or modified lists after a trim). Asked of the system for those
+/// pages alone, unlike [`page_faults`], which counts every thread's.
+pub(crate) fn pages_out(from: usize, to: usize) -> u64 {
+    out_pages(from, to).len() as u64
+}
+
+/// [`pages_out`]: their addresses.
+pub(crate) fn out_pages(from: usize, to: usize) -> Vec<usize> {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (address, attributes), attributes bit 0 the page is valid (resident
+    // in the working set).
+    let mut out = Vec::new();
+    let mut entries = [[0usize; 2]; 1024];
+    let mut page = from & !0xfff;
+    while page < to {
+        let n = ((to - page).div_ceil(0x1000)).min(entries.len());
+        for (i, e) in entries[..n].iter_mut().enumerate() {
+            *e = [page + i * 0x1000, 0];
+        }
+        // SAFETY: our own process and `n` entries of the documented layout.
+        let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(), (n * size_of::<[usize; 2]>()) as u32) };
+        if ok == 0 {
+            return out;
+        }
+        out.extend(entries[..n].iter().filter(|e| e[1] & 1 == 0).map(|e| e[0]));
+        page += n * 0x1000;
+    }
+    out
+}
 /// Logs the counters per frame over `frames` frames, and the ranges that
 /// took most bytes.
 pub(crate) fn log(frames: f64) {
@@ -299,20 +434,22 @@ pub(crate) fn log(frames: f64) {
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
-        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
+        "copies per frame: {:.1} submissions, title fences {:.0} read {:.0} waited on; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
-         changed, {:.1} MB hashed, {:.1} MB of them changed; watch time: kernel {:.1} ms, view queries {:.1} ms, protecting {:.1} ms; copied whole (not tracked) {:.1} MB in {:.1} ms; snapshots {:.1} MB in {:.1} ms; page faults {:.0} preparing, {:.0} copying back; {:.0} tracked pages marked through another mapping; \
+         changed, {:.1} MB hashed, {:.1} MB of them changed; watch time: kernel {:.1} ms, view queries {:.1} ms, protecting {:.1} ms; copied whole (not tracked) {:.1} MB in {:.1} ms; snapshots {:.1} MB in {:.1} ms; page faults {:.0} preparing (with VICTORY_COPY_WORKING_SET: {:.0} reading title memory, {:.0} writing copies in refreshes; pages out of the working set: {:.0} of title memory ({:.0} left by loads without bytes, {:.0} in it at an earlier refresh, {:.0} never seen in it), {:.0} of copies on their first refresh, {:.0} later), {:.0} copying back; {:.0} tracked pages marked through another mapping; \
          guards: {:.2} ms in the handler, {:.0} protect calls for {:.0} pages, {:.0} pages opened; \
          {:.0} tracked pages written ({:.0} of them the frame before too); change checks: {:.1} ms \
          asking for other mappings, {:.1} ms waiting for the guard lock; preparing: {:.1} ms in \
          refresh batches, steps (each with the batch it flushes): refresh {:.1} ms, copy {:.1} ms, \
          work {:.1} ms, GPU writes {:.1} ms, textures {:.1} ms, heaps {:.1} ms, title memory {:.1} ms; \
-         heap texture uploads {:.1} ms, state preludes {:.1} ms, heaps synced {:.1} ms, textures touched {:.1} ms, last batch {:.1} ms, residency {:.1} ms, mark reads {:.1} ms, in all {:.1} ms; heap slots synced {:.0}, \
-         made {:.0}; refreshes free {:.1} ms, busy {:.1} ms; copying back compared {:.1} MB          in {:.1} ms; marked pages: {:.0} compared, {:.1} MB written back in {:.1} ms, {:.0} kept the title's, {:.0} saved; working set {:.0} MB, \
+         heap texture uploads {:.1} ms, state preludes {:.1} ms, heaps synced {:.1} ms, textures touched {:.1} ms, last batch {:.1} ms, residency {:.1} ms, mark reads {:.1} ms, in all {:.1} ms; heap slots synced {:.0} (checked in {:.1} ms), \
+         made {:.0} (in {:.1} ms); refreshes free {:.1} ms, busy {:.1} ms; copying back compared {:.1} MB          in {:.1} ms; marked pages: {:.0} compared, {:.1} MB written back in {:.1} ms, {:.0} kept the title's, {:.0} saved; working set {:.0} MB, \
          {:.0} hard faults",
         c[C::Submissions as usize],
+        c[C::FenceReads as usize],
+        c[C::FenceWaits as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
         c[C::Refreshes as usize],
@@ -343,6 +480,14 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::SnapshotBytes as usize]),
         ms(c[C::SnapshotUs as usize]),
         c[C::FaultsPrep as usize],
+        c[C::CopyFaultsTitle as usize],
+        c[C::CopyFaultsCopy as usize],
+        c[C::CopyOutTitle as usize],
+        c[C::CopyOutLazy as usize],
+        c[C::CopyOutLeft as usize],
+        c[C::CopyOutNever as usize],
+        c[C::CopyOutFirst as usize],
+        c[C::CopyOutLater as usize],
         c[C::FaultsBack as usize],
         c[C::AliasMarks as usize],
         ms(c[C::HandlerUs as usize]),
@@ -370,7 +515,9 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::MarksUs as usize]),
         ms(c[C::PrepareUs as usize]),
         c[C::SyncSlots as usize],
+        ms(c[C::SyncScanUs as usize]),
         c[C::SyncMade as usize],
+        ms(c[C::SyncMakeUs as usize]),
         ms(c[C::UpdateFreeUs as usize]),
         ms(c[C::UpdateBusyUs as usize]),
         mb(c[C::CompareBytes as usize]),
@@ -396,14 +543,35 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "copy-back per frame: {:.1} MB in pieces the GPU changed; compare {:.1} ms, title reads \
-         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms",
+         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms; owed {:.0} pages, {:.0} filled",
         mb(c[C::BackDiffBytes as usize]),
         ms(c[C::BackCompareUs as usize]),
         ms(c[C::BackReadUs as usize]),
         ms(c[C::BackMergeUs as usize]),
         ms(c[C::BackWriteUs as usize]),
         ms(c[C::BackWatchUs as usize]),
+        c[C::OwedPages as usize],
+        c[C::OwedFilled as usize],
     );
+    tracing::info!(
+        "heaps step per frame: {:.0} heaps walked again in {:.1} ms; {:.0} ranges added, {:.1} MB",
+        c[C::HeapWalks as usize],
+        ms(c[C::HeapWalkUs as usize]),
+        c[C::HeapRanges as usize],
+        mb(c[C::HeapRangeBytes as usize]),
+    );
+    if c[C::MergedLists as usize] > 0.0 {
+        tracing::info!("merging per frame: {:.0} title lists held back to run with the next", c[C::MergedLists as usize]);
+    }
+    if c[C::ChangedCompared as usize] > 0.0 {
+        tracing::info!(
+            "refresh changes per frame: {:.1} MB compared; changed {:.1} MB by 64-byte chunk, {:.1} MB by 4 KiB page, {:.1} MB by 64 KiB page",
+            mb(c[C::ChangedCompared as usize]),
+            mb(c[C::Changed64B as usize]),
+            mb(c[C::Changed4K as usize]),
+            mb(c[C::Changed64K as usize]),
+        );
+    }
     let kinds = ["constant", "shader", "unordered", "sampler", "placed buffer", "placed texture", "placed texture left for draws", "placed unordered"];
     let made: Vec<String> = MADE
         .iter()
@@ -458,6 +626,16 @@ pub(crate) fn log(frames: f64) {
         c[C::PendingScanned as usize],
         ms(c[C::PendingUs as usize]),
     );
+    // Page faults by the timer running (nested timers both count them).
+    let mut during: Vec<(String, f64)> = FAULTS_IN
+        .iter()
+        .zip(&FAULT_NAMES)
+        .filter_map(|(n, c)| Some((format!("{:?}", c.get()?), n.swap(0, Relaxed) as f64 / frames)))
+        .filter(|&(_, n)| n >= 1.0)
+        .collect();
+    during.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let during: Vec<String> = during.iter().take(16).map(|(c, n)| format!("{c} {n:.0}")).collect();
+    tracing::info!("page faults per frame while our timers ran: {}", during.join(", "));
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
@@ -483,5 +661,22 @@ pub(crate) struct OnDrop<F: FnMut()>(pub(crate) F);
 impl<F: FnMut()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         (self.0)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn changed_blocks_are_counted_by_title_address() {
+        // A range from 0x30: its first 64-byte block is cut to 16 bytes.
+        let was = vec![0u8; 0x2000];
+        let mut now = was.clone();
+        now[0] = 1; // block 0x00-0x40: 16 bytes of it here
+        now[0x10] = 1; // block 0x40-0x80
+        now[0x1fff] = 1; // address 0x202f: the last 48 bytes, from 0x2000
+        assert_eq!(super::differing(0x30, &was, &now, 64), 16 + 64 + 48);
+        assert_eq!(super::differing(0x30, &was, &now, 0x1000), (0x1000 - 0x30) + 0x30, "page 0x1000 unchanged");
+        assert_eq!(super::differing(0x30, &was, &now, 0x10000), 0x2000);
+        assert_eq!(super::differing(0x30, &was, &was, 64), 0);
     }
 }

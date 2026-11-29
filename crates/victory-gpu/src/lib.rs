@@ -25,7 +25,11 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod wsfaults;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
+#[cfg(windows)]
+mod copyqueue;
 #[cfg(windows)]
 mod detile;
 pub mod descriptor;
@@ -48,6 +52,7 @@ pub mod lazy;
 #[cfg(windows)]
 pub mod ledger;
 pub mod list;
+mod lossy;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod memclass;
 #[cfg(windows)]
@@ -62,11 +67,17 @@ pub mod queue;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod pool;
+#[cfg(windows)]
+mod safecopy;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub mod store;
 pub mod signature;
 mod switch;
 #[cfg(windows)]
@@ -89,7 +100,7 @@ mod watch;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use inplace::title_memory_section;
+pub use inplace::{release as title_memory_release, title_memory_section};
 
 /// Reads title memory at `src` into `dst` without faulting: false if a page
 /// of it is not readable (pages disk loads left without bytes are read from
@@ -100,6 +111,6 @@ pub fn read_title_memory(src: *const u8, dst: &mut [u8]) -> bool {
 }
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, memory_kind, title_memory_aliased, title_memory_freed, title_memory_lazy, title_memory_remapped,
+    Writing as KernelWrite, memory_kind, title_memory_aliased, title_memory_freed, title_memory_lazy, title_memory_lazy_part, title_memory_lazy_run, title_memory_remapped,
     kernel_will_write,
 };

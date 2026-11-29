@@ -52,13 +52,12 @@ A run is the slowest feedback there is, so make each one answer something.
 
 - Run a **base** before stacking more changes: with many untried changes, a new
   crash or picture has no known cause.
-- Use the same scene each time, so runs can be compared. A frame replay tool
-  would shorten this loop most; none exists yet.
+- Use the same scene each time, so runs can be compared
+  (`docs/frame-replay.md` is the plan that would shorten this loop most).
 - Never two real-GPU launches at once.
 - **While a run plays:** read, research and write code. Do not build, test or
   scan: it spoils the run's timings, and a compile during the boot can starve
-  the title into a long black screen. `cargo xtask queue wait-idle` returns once
-  no queued run is booting (`docs/debugging.md`, "Sharing the GPU").
+  the title into a long black screen (`docs/debugging.md`, "Sharing the GPU").
 - Match a run's errors, grouped by cause (count, do not print), to
   `docs/problems.md`; give an unlisted one a row (the owner ranks it). If the
   owner says not to read a run's logs, ask what they saw.
@@ -84,7 +83,6 @@ rather than patches.
   the message and the comments; a clean-up in a later commit leaves them in
   history. So never plain-merge such a history into a branch that will be
   pushed.
-- Leave descriptor and view-heap changes to their owner.
 - A fix written for another GPU is checked against the hardware range here
   before it is taken (next section).
 
@@ -123,7 +121,9 @@ one evening, one agent 32%).
   header gives its design. Do not read a file again after an edit.
 - Skip `target/`, `Cargo.lock`, `LICENSE`, `bcpack-tables.bin`. `README.md`
   only for status, `docs/debugging.md` only for debug variables and smoke runs,
-  `docs/architecture.md` only for cross-crate flow or import resolution.
+  `docs/architecture.md` only for cross-crate flow or import resolution,
+  `docs/frame-cost.md` and `docs/memory-design.md` only for speed or memory
+  work.
 - At most 60 lines per command: `-q`, `--stat` before a diff, `--name-only`
   before a full one, `gh ... --json <fields> -q <filter>`. Count and group
   logs; never print them, nor control-flow listings and disassembly, whole.

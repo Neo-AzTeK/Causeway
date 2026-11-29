@@ -16,5 +16,7 @@ Answer in the review, in writing. "None" is an answer.
    not verified (wave64, no mesh shaders, small view heap, UMA, low VRAM).
 5. **Is the conservative portable path the default?** A faster path needs a
    capability proven by the query, not by the owner's GPU.
-6. **Timing.** A speed claim has before and after numbers on a named adapter.
-7. **Rule #1.** No game-derived data in the diff, tests, logs or notes.
+6. **Vendor and device.** Nothing branches on vendor or driver outside
+   `WORKAROUNDS`, and no result is cached across device creation.
+7. **Timing.** A speed claim has before and after numbers on a named adapter.
+8. **Rule #1.** No game-derived data in the diff, tests, logs or notes.

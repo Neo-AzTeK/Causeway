@@ -108,17 +108,7 @@ planner result in a `static`/`OnceLock`; that is stale after the first loss.
 
 ## Review checklist
 
-Answer each in the commit message or the review:
-
-- Which capability does this assume (wave size, tier, shader model, format,
-  memory size, UMA)? Is it a `Caps` field, or a constant?
-- What does the code do when it is `None`, and when it is worse than the
-  owner's card (wave64 only, tier 1, 2 GiB, no mesh shaders)?
-- Where is the fallback or refusal tested, and does the test fail without it?
-- Is the refusal text of the form `lacks <feature>: needs <x>, has <y>`?
-- Which adapters ran for real, which as fakes, which not at all?
-- Does anything branch on vendor or driver outside `WORKAROUNDS`?
-- Is a result cached across device creation?
+`docs/gpu-review-checklist.md`; answer it in the commit message or the review.
 
 ## Who may ask the device
 

@@ -1,6 +1,7 @@
 //! Fences: a 64-bit value and the events waiting for it. Only signal calls
-//! move one: the title's, and the queue's, which signals at once because every
-//! submission is waited for (`host`).
+//! move one: the title's, and the queue's, which signals at once because its
+//! submissions are waited for, or once the one left running is complete
+//! (`VICTORY_ASYNC`, `Host::defer_signal`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
@@ -84,9 +85,13 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 extern "system" fn completed(this: This) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::FenceReads, 1);
     fence(this).value.load(Ordering::Acquire)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::FenceWaits, 1);
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -116,6 +121,17 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
         !reached
     });
     S_OK
+}
+
+/// Keeps a fence alive for a signal held back (`Host::defer_signal`).
+pub(crate) fn hold(this: This) {
+    object::add_ref(this);
+}
+
+/// A held-back signal: given now, then the hold let go.
+pub(crate) fn signal_held(this: This, value: u64) {
+    signal(this, value);
+    release(this);
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {

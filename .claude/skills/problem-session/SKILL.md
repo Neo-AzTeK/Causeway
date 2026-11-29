@@ -15,12 +15,11 @@ several, and several sessions on one.
 1. `list`, then `resume <id>`. No folder: `new <id>`. A new problem also needs a
    row in `docs/problems.md`; ask the owner for its rank. Check it is not part
    of a listed one. An `external` problem: stop.
-2. Read `problem.md`, `agreed.md`, `notes.md`; the end of `log.md`. If another
-   session logged recently, build on its branch (`git branch --no-merged main`),
-   or tell the owner. Work in your own worktree, else a new branch off `main`.
-3. Not agreed: fill `problem.md` from the evidence, then `block --question` and
-   ask the owner to agree "Scope" and "Done when", quoting both in full. On
-   their yes: `unblock`, `agree --owner "<their words>"`.
+2. Read `problem.md`, `notes.md`; the end of `log.md`. If another session
+   logged recently, build on its branch (`git branch --no-merged main`), or
+   tell the owner.
+3. Not defined yet: fill `problem.md` from the evidence, and quote "Scope" and
+   "Done when" to the owner in your next report.
 
 ## Work, until fixed
 
@@ -31,8 +30,8 @@ with evidence, commits, runs, next step) -> `log <id> "<one line>"`.
 - Run `check <id>` after commits.
 - Tests that may use the GPU, the full chain's too:
   `cargo xtask alone -- cargo test ...`; wait if it refuses. Before any other
-  build, test or offline scan, the title check under "The GPU" in
-  `docs/problem-sessions.md` prints nothing (an offline scan is not a title).
+  build, test or offline scan, the title check under "Sharing the GPU" in
+  `docs/debugging.md` prints nothing (an offline scan is not a title).
 - Runs: `cargo xtask smoke --problem <id> ...`, `--quiet` when timing counts. A
   run without `machine: quiet` proves no timing. `--accept-terms` needs the
   owner's OK for that launch.

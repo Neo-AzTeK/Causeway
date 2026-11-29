@@ -53,7 +53,9 @@ Each item names its problem in the ranked table below.
       appeared on the object's page about 1 s before, during tiny in-place
       dispatches. Elsewhere the GPU writes bounds only into its own buffers
       (exact copy-back probe, in-place off; control in place). Next: GPU or
-      title thread on those record pages (`VICTORY_PROBE_EMPTY_BOUNDS`)
+      title thread on those record pages (`VICTORY_PROBE_EMPTY_BOUNDS`).
+      Before the 2026-11-29 merge, our main: 3 crashes in 6 world runs at
+      +0x10823c (read -1), +0x108557 (read 0x8) and +0x32672e2 (read -1)
 - [ ] The title's code wrote to memory reserved but never committed and the
       run stopped (0xc0000005 in the title's image, one quiet run of `main`
       before the `descriptor-slots` merge; `image-uncommitted-write`). Not a
@@ -113,6 +115,68 @@ Each item names its problem in the ranked table below.
 - [ ] Refusals with no fix found yet (`untranslated-shaders`): structured
       buffer of unknown stride; a descriptor read as data (may need the
       descriptor heap's contents; that work is ours too)
+- [ ] trustno1-coder/VIctory-NVIDIA (fxceless lineage, same upstream base,
+      GPL-3.0; read 2026-11-28 at 63b902f): its docs give 28 ms frames,
+      preparing ~21 ms, on an RTX 5080 (~400 ms on a 12 GB laptop), against
+      our ~1070 ms. Same design as ours (watch, shadow, host copies), 114k
+      lines in victory-gpu against our 41k. Measured levers there that map to
+      our run-A costs: guard faults rest and open one view (`7bc7c07`,
+      `3f55056`; our handler 57 ms), draws' own records left to the draws in
+      the heap sync (`1f1a433`; our heaps 27 + 30 ms), lighter refreshes
+      (`2aa8134`; our refresh batches 181 ms), preparing on its own thread,
+      list calls translated on threads (`VICTORY_THIN`). Shaders:
+      `descriptor_data` also sizes views nothing uses (`sized_view`,
+      `unused_descriptor_kind`, lane-copied descriptors), our largest
+      untranslated loss; it comes from fxceless's 32k-line squash `6fa814f`,
+      so it does not port as one function. Checked 2026-11-28: none of these
+      ports as a diff. Our draws read tables through the mirrored host slots
+      (only tables past the host heap are made fresh), so `1f1a433` would be
+      a redesign of `draw.rs` `tables`; their `shadow.rs` keeps an asking
+      number per page, worker threads and copies in video memory, so `2aa8134`
+      is ideas only. Ported (owner chose piece by piece, 2026-11-28): its
+      safe copy (`7fa0128`, `safecopy.rs`, `rep movsb` that fails where
+      `ReadProcessMemory` does) for every title copy; `VICTORY_SAFE_COPY=0`
+      goes back. A/B on one build (smoke-safecopy1 vs smoke-kernelcopy2):
+      preparing median 359 against 414 ms, refresh moves ~57 against
+      ~106 ms a frame (within noise by `compare`). Left of a refresh run
+      (~35 µs, ~4.5-6.4k a frame): the watch's take (~12 µs: guard lock
+      wait, protect calls, aliases), moves that spike to 140-340 ms on some
+      lines with both copies (faults, not the copy). Next from `2aa8134`:
+      a range's partly covered end pages copied at every refresh, and
+      runs of nothing changed skipped before the guard lock.
+      Done since (d7418bf, c83d1cf): one guard take per flush, end pages
+      whole, refreshes and copy-back on `crate::pool`, copy-back puts only
+      changed dwords. Refresh batches ~45 ms a frame, watches ~14-28 ms
+      (was ~50), guard wait 1-4 ms (was ~36). The pool gives nothing
+      measurable (smoke-nopool1, `VICTORY_POOL_THREADS=0`: preparing 269
+      against 279 ms); its summed thread time is 5-10x the serial time.
+      Preparing is now spread (world, pool off, ms a frame): GPU-write
+      snapshots 38, heaps synced 30-45 (slots made ~20, checked ~10),
+      heap texture uploads 18-36 (1198 textures checked per submission),
+      heap step 25, last batch 17-40, refresh batches ~50.
+      Tried next, A/B on one build (smoke-cutsoff1 against smoke-cutsA4,
+      within noise): heap textures with nothing changed skipped before their
+      lookups (kept, `VICTORY_OFF=a2`); copy-back's page buffer kept per
+      thread (kept). Dropped: heaps' ranges added once per batch (not
+      exactly the old path where a later range of the same copy replaced the
+      current one; the two runs with it crashed, +0x4da6315 int3 new and
+      +0x27c195d read -1), copy lookups cached per thread (87% hits, no
+      gain: ~230k lookups a frame at ~0.5 µs, mostly on title threads, not
+      the lock), snapshots before GPU writes (only ~8 ms of the 38 ms step;
+      the rest is the refresh flush the step runs first). GPU, timed per
+      command (smoke-gputime2): 420 of 504 ms in dispatches, our texture
+      uploads ~10 ms, so the GPU cost is shaders; one 1x1x1 dispatch took
+      120 ms reading a null heap slot. Preparing while the GPU runs without
+      more memory gains at most the title's own time between submissions,
+      ~37 ms a frame; the rest needs two versions of the busiest copies.
+      A run ending itself ("did not finish suspending in time") shows in
+      5 runs since smoke-noparts1, with and without these changes.
+      Its docs and history name the
+      title: never copy them.
+      xcl-dev/xcl (GPL-2.0-only, ideas only), 1729 commits since the last
+      look: split wave64 groups on wave32 hosts, descriptors published
+      outside heap locks, title texture uploads on the submitting queue
+      without a CPU wait
 - [ ] Reach one fixed test scene that every run can repeat (`scene-blocker`)
 - [ ] When shader changes stop: make pipelines ahead of time again, with the
       same build that plays (`compile-backlog`)
@@ -129,46 +193,63 @@ Each item names its problem in the ranked table below.
 - [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
       likely when a snapshot stalls the submitting thread for seconds
       (9 recordings, no other run); being fixed on its own branch
+- [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28.
+      First runs, 2026-11-29 (smoke-mem0..3): default clean for 300 s;
+      every run with switches crashed at `+0x23cf683` (write to 0, the
+      recording-run crash above) 100-130 s in, near world entry, before
+      any world line: all seven on; async, write watch, spread uploads and
+      copy queue; write watch, spread uploads and copy queue. Next: one
+      switch at a time among those three. Runs to make, each against a default run
+      of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
+      pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
+      copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
+      submissions left running, off by default; judge by dumps and frame
+      medians, fence reads and waits on the copies line); one with
+      `VICTORY_COUNT_CHANGED=1` for the bytes refreshes really change.
+      Also `VICTORY_WRITE_WATCH=1` (copies only the 4 KiB parts written) and
+      `VICTORY_SPREAD_UPLOADS=1` (heap texture uploads spread on the pool),
+      `VICTORY_MERGE=1` (title lists nothing waits on run with the next),
+      `VICTORY_COPY_QUEUE=1` (CPU-way texture copies on a copy queue) and
+      `VICTORY_IN_PLACE_POOLS=1` (CPU-written pools used in place; watch
+      the log for "pool release held" and for pools refused), all off by
+      default.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,
       GPU-only memory lives only there, the title's pages for both stay
       unbacked and guarded, and textures are made when read and evicted
-      when not. Next: step 0, one run measuring memory by class and owner,
-      CPU reads of loaded data, and GPU bytes per frame. Built: sections
+      when not. Built 2026-11-28: the texture store (textures detiled once
+      and kept on disk, `victory textures` makes them offline; design
+      section "Textures detiled once"); idle host textures nothing else
+      holds are evicted (one run: 42-76 MB, while 2.3 GB of idle ones stay
+      held: every idle resident texture has 1-4+ references beyond its
+      own, diagnostics line "idle resident host textures by references");
+      lossy BC7, opt-in (one run: 75 textures, 95 MB in RGBA made in 26 MB,
+      112 copies into them dropped). Potential upgrade, not now (owner
+      2026-11-28): find what holds idle textures
+      (heap slots of CPU-only heaps, retired lists, kept references), so
+      eviction can free them. Eviction alone frees no RAM: the driver
+      commits each host texture's size whether resident or not (memory
+      census, 2026-11-28: 9.3 GB live, lists use 2.9 GB, 5 GB resident), so
+      only releasing a texture frees its commit. Host textures are now made
+      on first reach (2026-11-28): ~4.0-4.7 GB of them never are; private
+      25.8 -> 22.8 GB in plain runs (smoke-merged2 vs smoke-lazytex4), making
+      them 0.5-1 ms/frame; page faults not fewer (37-43k preparing). Those faults are not on host copies (2026-11-28, `VICTORY_COPY_WORKING_SET=1`, smoke-wsout2/4): copies' pages are in the working set before each refresh writes them (0-30 out a frame); faults during the copy are other threads', at the same rate (~50-65 per ms) in every preparing step, ~10x the rate outside preparing. Refreshes read 4-31k title pages a frame out of the working set, most never in it at an earlier refresh. Which threads (2026-11-28, `VICTORY_WS_FAULTS=1`, smoke-wsfaults1/3): the title's, preparing or not: DirectStorage workers writing loads into title pages touched first (memcpy, and our zlib inflate in `dstorage.rs`), and title code filling fresh memory; our own code is a small share. Faults are not a preparing lever: they run on other threads at the same time. Next: a run to fill the store's `wanted` list, then
+      `victory textures`. Also: after a crashed run ~45 GB of
+      commit stayed held with no process owning it (reboot clears it).
+      Draws are not the cost (2026-11-28, quiet, `VICTORY_PROFILE` world
+      medians): default 1067 ms (preparing 338, GPU 398, ~3400 draws, ~3700
+      dispatches); with `VICTORY_DRAW_BUDGET_MS=33` (32 draws drawn) 834 ms,
+      preparing 361, GPU 352; `+VICTORY_LOSSY=1` 867 ms. GPU time is the
+      dispatches, preparing is per submission, not per draw. With the budget
+      the smoke judge counts only drawn draws and stops the run at 150 s.
+      Built before: sections
       used in place (median frame 500 ms against ~880-980, but 6.1 GB
       committed up front, to decide after step 0). Remaining hypotheses in
-      `docs/frame-cost.md`, one at a time, writing each result there. Order
-      (cheap tests first, then by bytes touched):
-      - [x] H6.2 the slow GPU copy programs read a wrong or stale count:
-            refuted (counts sane); second-long commands are H6.6
-            (also correctness)
-      - [x] H0.2 the title marks GPU-only memory: partly (protection bit 0x800
-            never written; the GPU heap is one class). Old wording: CPU
-            writes into buffers on default heaps
-      - [x] H0.1 bytes by writer: confirmed (title code writes ~3% of
-            tracked memory; ~44% written by nobody in two minutes)
-      - [x] H0.4 streaming volume is real: ~4.4 GB of DirectStorage loads per
-            ~2 minutes standing still, ~18% reloads of the same data
-      - [x] H0.5 our memory answers make the title evict and reload: mostly
-            refuted (it never asks for working-set statistics)
-      - [ ] H0.6 the title's own streaming churns (not retries: tested);
-            parked until its streaming inputs are known
-      - [ ] H0.3 CPU reads of pages the GPU writes
-      - [x] H1.2 our own write-backs refreshed back in: small (~1% of pages)
-      - [ ] H1.3 one title page in several host copies
-      - [ ] H1.1 changed 64-byte pieces per copied page
-      - [ ] H3.1 / H3.2 changed and equal-rewritten heap slots per page
-      - [ ] H5.1 views per frame seen the frame before
-      - [ ] H1.4 kernel read against plain copy (offline benchmark)
-      - [ ] H1.5 / H5.4 the same scene with the release build
-      - [x] H6.1 buffers in video memory: mostly refuted (GPU time about
-            unchanged with every copy in video memory)
-      - [ ] H6.6 second-long one-off stalls (paging, GPU faults, device
-            drift); redo the GPU ranking from runs without removal
-      - [ ] H6.3 / H6.4 / H6.5 wave 64, translated code, idle gaps
-      - [ ] H2.1 refresh cost per byte with and without shader writes
-      - [ ] H7.1 overlap preparing with the GPU, if H0.x hold
+      `docs/frame-cost.md`, one at a time, results written there only. Next
+      (cheap tests first): H0.3 CPU reads of pages the GPU writes, H1.3 one
+      title page in several host copies, H1.1, H3.1 / H3.2, H5.1, then H6.6
+      second-long one-off stalls
 - [ ] Ideas from xcl-dev/xcl (GPL-2.0-only: ideas only, our own code), by
       measured cost (world frame ~1.3 s: 709 ms preparing on the submitting
       thread, 550 ms GPU): (1) changed-bytes upload: copy only 64-byte chunks

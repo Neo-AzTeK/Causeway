@@ -66,6 +66,10 @@ pub(crate) struct Shadow {
     /// video memory instead (diagnostics probe, `crate::vramcopy`).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     home: Option<ID3D12Resource>,
+    /// Whether a refresh has copied into it yet (diagnostics: page faults
+    /// on first touch).
+    #[cfg(feature = "diagnostics")]
+    refreshed: std::sync::atomic::AtomicBool,
 }
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
@@ -114,6 +118,59 @@ const POOL_BYTES: usize = 2 << 30;
 unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
+
+/// Lazy copy-back (`VICTORY_LAZY_BACK`): what pages shaders marked do after
+/// a submission. Most of them are never read by the CPU (`docs/frame-cost.md`
+/// H0.3), so writing them back each time is mostly wasted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LazyBack {
+    /// Written back at once (the default until runs show the others safe).
+    Off,
+    /// Left without access, owing the copy's bytes until touched
+    /// ([`crate::watch::title_memory_owed`]).
+    On,
+    /// Written back at once, then left so all the same: the touches are
+    /// counted (`OwedFilled`) and the fills put back equal bytes.
+    Probe,
+}
+
+pub(crate) fn lazy_back() -> LazyBack {
+    static MODE: std::sync::OnceLock<LazyBack> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| lazy_back_from(std::env::var("VICTORY_LAZY_BACK").ok().as_deref()))
+}
+
+fn lazy_back_from(value: Option<&str>) -> LazyBack {
+    match value.map(str::trim) {
+        Some("1") => LazyBack::On,
+        Some("probe") => LazyBack::Probe,
+        _ => LazyBack::Off,
+    }
+}
+
+/// What shaders wrote into a host copy, as title memory is to hold it until
+/// it takes it: the bytes a page left owing reads (`crate::lazy`).
+struct Owed(Arc<Shadow>);
+
+impl crate::lazy::Source for Owed {
+    fn size(&self) -> usize {
+        self.0.len as usize
+    }
+    fn whole(&self) -> bool {
+        false
+    }
+    fn read(&self, at: usize, out: &mut [u8]) -> bool {
+        // SAFETY: inside the mapping (`Load::bytes` checks the size); the
+        // GPU may be writing it again, as it may title memory on the console.
+        unsafe { std::ptr::copy_nonoverlapping(self.0.data.add(at), out.as_mut_ptr(), out.len()) };
+        true
+    }
+    fn describe(&self) -> String {
+        format!("shader writes in the host copy of {:#x}", self.0.start)
+    }
+    fn copy(&self) -> Option<usize> {
+        Some(Arc::as_ptr(&self.0) as usize)
+    }
+}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
@@ -302,6 +359,8 @@ impl Shadow {
             place: None,
             let_go: Default::default(),
             home,
+            #[cfg(feature = "diagnostics")]
+            refreshed: Default::default(),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -329,6 +388,8 @@ impl Shadow {
             place: o.place,
             let_go: Default::default(),
             home: None,
+            #[cfg(feature = "diagnostics")]
+            refreshed: Default::default(),
         })
     }
 
@@ -394,7 +455,10 @@ impl Shadow {
         if self.in_place.is_some() {
             // A GPU write lands past the guard: the load's bytes go in
             // first, or a later fill would cover what the GPU wrote.
-            crate::watch::fill_lazy(address as usize, len.min(self.left(address)) as usize);
+            let n = len.min(self.left(address)) as usize;
+            crate::watch::fill_lazy(address as usize, n);
+            // Nor are they the load's bytes after (`crate::store`).
+            crate::watch::gpu_writes(address as usize, n);
             list.keep_in_place_write(self, address, len);
             return;
         }
@@ -445,7 +509,7 @@ impl Shadow {
         let start = segments.get(first).filter(|_| first < last).map_or(from, |s| s.0.min(from));
         let end = segments[first..last].last().map_or(to, |(at, bytes)| (at + bytes.len()).max(to));
         #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SnapshotUs);
+        let _timed = crate::watch::Timed::new(crate::copystat::C::SnapshotUs);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::SnapshotBytes, (end - start) as u64);
         #[cfg(feature = "diagnostics")]
@@ -504,7 +568,7 @@ impl Shadow {
         {
             let before = &before[from - taken..to - taken];
             #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::CompareUs);
+            let _timed = crate::watch::Timed::new(crate::copystat::C::CompareUs);
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission, title memory read only where the GPU wrote.
             const PIECE: usize = 64 << 10;
@@ -616,7 +680,10 @@ impl Shadow {
     // shortcut: a page the title wrote that was not armed (a write through
     // the heap's views no list declared) keeps the title's bytes, losing
     // the shaders' there (counted).
-    pub(crate) fn copy_back_marked(&self, page: usize) -> usize {
+    ///
+    /// `alone`: no other copy of the page was marked with it; only then may
+    /// the page be left owing the copy's bytes ([`lazy_back`]).
+    pub(crate) fn copy_back_marked(self: &Arc<Self>, page: usize, alone: bool) -> usize {
         let Some(t) = &self.tracked else {
             return 0;
         };
@@ -625,19 +692,40 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let watching = crate::watch::Timed::new(crate::copystat::C::BackWatchUs);
         // Our own write below must not save the page for this copy again.
         t.unarm(page / PAGE);
         let saved = t.saved(page / PAGE);
+        #[cfg(feature = "diagnostics")]
+        drop(watching);
         if saved.is_none() && t.changed(page / PAGE) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::MarkedKept, 1);
             return 0;
         }
+        let mode = if alone { lazy_back() } else { LazyBack::Off };
+        // Nothing written now: whatever touches the page takes the copy's
+        // bytes then. Not over the title's writes since (those merge now).
+        if mode == LazyBack::On && saved.is_none() && self.owe(t, from, to) {
+            return 0;
+        }
         let n = to - from;
         // SAFETY: inside the mapping; only the submitting thread writes it.
         let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
-        let mut title = vec![0u8; n];
-        if !crate::host::read_into(from as *const u8, &mut title) {
+        // A page at a time on each pool thread: kept, not allocated per page.
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut title = TITLE.take();
+        title.resize(n, 0);
+        #[cfg(feature = "diagnostics")]
+        let reading = crate::watch::Timed::new(crate::copystat::C::BackReadUs);
+        let read = crate::host::read_into(from as *const u8, &mut title);
+        #[cfg(feature = "diagnostics")]
+        drop(reading);
+        if !read {
+            TITLE.set(title);
             return 0;
         }
         #[cfg(feature = "diagnostics")]
@@ -645,26 +733,57 @@ impl Shadow {
             let before = saved.as_ref().map_or(&title[..], |b| &b[from - page..to - page]);
             crate::trail::gpu_wrote_empty_bounds(from, host, before, (self.start, self.len));
         }
+        #[cfg(feature = "diagnostics")]
+        let comparing = crate::watch::Timed::new(crate::copystat::C::BackCompareUs);
+        // What title memory is to hold: the copy, or with `saved` the
+        // title's bytes with the shaders' put in (the copy takes the same).
+        let mut merged = None;
         let written = match &saved {
             // The title's bytes are the copy's from before: what differs is
             // the shaders'.
-            None => (*host != title[..]).then_some(host.as_ptr()),
+            None => *host != title[..],
             Some(before) => {
                 let before = &before[from - page..to - page];
+                let mut now = title.clone();
                 let mut changed = false;
-                for ((t, h), b) in title.iter_mut().zip(host.iter_mut()).zip(before) {
+                for ((t, h), b) in now.iter_mut().zip(host.iter_mut()).zip(before) {
                     if *h != *b && *t != *h {
                         *t = *h;
                         changed = true;
                     }
                     *h = *t;
                 }
-                changed.then_some(title.as_ptr())
+                merged = Some(now);
+                changed
             }
         };
-        if let Some(bytes) = written {
+        #[cfg(feature = "diagnostics")]
+        drop(comparing);
+        if written {
+            let now: &[u8] = merged.as_deref().unwrap_or(&*host);
+            #[cfg(feature = "diagnostics")]
+            let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
             let _writing = crate::watch::gpu_writing(from, n);
-            crate::host::write_mapped(from as *mut u8, bytes, n);
+            if crate::safecopy::on() {
+                // Only the dwords that differ from what was read: the
+                // title's threads may write the rest meanwhile, and a whole
+                // page put back undid their writes. A page it cannot write
+                // (unmapped since): 4 KiB at a time, the others still go.
+                let put = |a: usize, b: usize| {
+                    // SAFETY: title memory; a page that faults fails the put.
+                    unsafe { crate::safecopy::put_changed((from + a) as *mut u8, &title[a..b], &now[a..b]) }
+                };
+                if !put(0, n) {
+                    let mut a = 0;
+                    while a < n {
+                        let b = ((from + a) / 4096 * 4096 + 4096 - from).min(n);
+                        put(a, b);
+                        a = b;
+                    }
+                }
+            } else {
+                crate::host::write_mapped(from as *mut u8, now.as_ptr(), n);
+            }
             #[cfg(feature = "diagnostics")]
             crate::trail::wrote(from, n, "written back (marked page)", Some((self.start, self.len)));
             #[cfg(feature = "diagnostics")]
@@ -674,7 +793,18 @@ impl Shadow {
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
-        written.map_or(0, |_| n)
+        if mode == LazyBack::Probe {
+            self.owe(t, from, to);
+        }
+        TITLE.set(title);
+        if written { n } else { 0 }
+    }
+
+    /// Leaves title memory `[from, to)` (within one page) owing this copy's
+    /// bytes ([`crate::watch::title_memory_owed`]); false where it cannot.
+    fn owe(self: &Arc<Self>, t: &crate::watch::Tracked, from: usize, to: usize) -> bool {
+        let load = crate::lazy::Load::new(Box::new(Owed(self.clone())));
+        crate::watch::title_memory_owed(&load, from, to - from, from - self.start as usize, t)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` has anything
@@ -693,134 +823,177 @@ impl Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    #[cfg(test)]
+    pub(crate) fn update(self: &Arc<Self>, address: usize, len: usize) -> usize {
+        Shadow::update_many(&[(self, address, len)])[0]
+    }
+
+    /// [`Shadow::update`] of each `(copy, address, len)`, as one step: the
+    /// changed pages of all of them are taken under one hold of the guard
+    /// lock ([`crate::watch::Tracked::take_many`]), then copied, spread over
+    /// [`crate::pool`] when there is enough to copy. Returns the bytes
+    /// copied for each.
+    pub(crate) fn update_many(refreshes: &[(&Arc<Shadow>, usize, usize)]) -> Vec<usize> {
+        #[cfg(feature = "diagnostics")]
+        let _timed = crate::watch::Timed::new(crate::copystat::C::UpdateFreeUs);
+        // Pieces (refresh, from, to, under a range shaders write).
+        let mut pieces: Vec<(usize, usize, usize, bool)> = Vec::new();
+        for (i, &(shadow, address, len)) in refreshes.iter().enumerate() {
+            pieces.extend(shadow.pieces(address, len).into_iter().map(|(a, b, busy)| (i, a, b, busy)));
+        }
+        let requests: Vec<(&crate::watch::Tracked, usize, usize)> = pieces
+            .iter()
+            .filter_map(|&(i, a, b, _)| refreshes[i].0.tracked.as_ref().map(|t| (t, a, b)))
+            .collect();
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let mut taken = crate::watch::Tracked::take_many(&requests).into_iter();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
+        // Copies (refresh, from, to), and the pieces under shader writes
+        // whose snapshot takes the copied bytes too.
+        let mut copies: Vec<(usize, usize, usize)> = Vec::new();
+        for &(i, a, b, busy) in &pieces {
+            if refreshes[i].0.tracked.is_some() {
+                let runs = taken.next().unwrap_or_default();
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    let copied: usize = runs.iter().map(|(x, y)| y - x).sum();
+                    add(C::Watches, u64::from(!busy));
+                    add(C::Checked, (b - a) as u64);
+                    add(C::Unchanged, (b - a).saturating_sub(copied) as u64);
+                }
+                copies.extend(runs.into_iter().map(|(x, y)| (i, x, y)));
+            } else if !busy {
+                // Not tracked: all of it, but never over what shaders write
+                // (nothing tells what the title wrote there).
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WholeBytes, (b - a) as u64);
+                copies.push((i, a, b));
+            }
+        }
+        let mut bytes = vec![0; refreshes.len()];
+        for &(i, a, b) in &copies {
+            bytes[i] += b - a;
+        }
+        // Long copies in pieces, so the pool shares them.
+        const PIECE: usize = 256 << 10;
+        let total: usize = bytes.iter().sum();
+        let spread = crate::pool::threads() > 0 && total >= 2 * PIECE;
+        if spread {
+            let cut: Vec<(usize, usize, usize)> = copies
+                .iter()
+                .flat_map(|&(i, a, b)| (a..b).step_by(PIECE).map(move |x| (i, x, (x + PIECE).min(b))))
+                .collect();
+            crate::pool::for_each(cut.len(), &|k| {
+                let (i, a, b) = cut[k];
+                refreshes[i].0.copy(a, b);
+            });
+        } else {
+            for &(i, a, b) in &copies {
+                refreshes[i].0.copy(a, b);
+            }
+        }
+        // The snapshot `writing` took holds the refreshed bytes too, so
+        // copy-back neither takes them for the GPU's nor puts them back over
+        // a later title write (under shader writes; elsewhere only bytes of
+        // ranges done with, which nothing compares).
+        #[cfg(feature = "diagnostics")]
+        let _snapshots = crate::watch::Timed::new(crate::copystat::C::UpdateBusyUs);
+        for &(i, a, b) in &copies {
+            refreshes[i].0.to_snapshot(a, b);
+        }
+        bytes
+    }
+
+    /// The pieces of a refresh of `[address, address + len)`: (from, to,
+    /// under a range a list submitted earlier declared that shaders
+    /// write). Around those ranges, the gaps (in the world most submissions
+    /// have such ranges; copying the gaps whole cost ~1 s per frame). Under
+    /// them, what the title wrote since it was taken: a submission waits
+    /// for the one before it, so none of this submission's shaders has run
+    /// yet. Skipped there, the title's constants stayed stale for the whole
+    /// submission (a dispatch read its sizes as zeros and looped until the
+    /// device was removed).
     ///
-    /// Used in place, nothing is copied: the pages there that disk loads
-    /// left without bytes take them, as a host copy's update reads them
-    /// from their loads (`host::read`). The GPU reads such a page through
-    /// the section without faulting, so it would see what the page held
-    /// before the load, and a later fill would cover what it wrote. The
-    /// ranges heap-indexed views and the page table reach come this way
-    /// only, at submission.
-    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+    /// A tracked piece at either end of the range goes on to its page's
+    /// end (in the buffer) where no shader-write range touches that part:
+    /// cut to the range, a page partly in it stayed changed and made every
+    /// later refresh of the range copy again.
+    fn pieces(&self, address: usize, len: usize) -> Vec<(usize, usize, bool)> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        // Used in place, nothing is copied: the pages there that disk loads
+        // left without bytes take them, as a host copy's update reads them
+        // from their loads (`host::read`). The GPU reads such a page through
+        // the section without faulting, so it would see what the page held
+        // before the load, and a later fill would cover what it wrote.
         if self.in_place.is_some() {
             if from < to {
                 crate::watch::fill_lazy(from, to - from);
             }
-            return 0;
+            return Vec::new();
         }
         if from >= to {
-            return 0;
+            return Vec::new();
         }
+        let (wide_from, wide_to) = if self.tracked.is_some() {
+            ((from & !(PAGE - 1)).max(start), to.next_multiple_of(PAGE).min(end))
+        } else {
+            (from, to)
+        };
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::PendingScanned, pending.len() as u64);
-        let mut busy: Vec<(usize, usize)> = pending
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = pending.iter().copied().filter(|&(a, e)| a < wide_to && e > wide_from).collect();
         drop(pending);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::PendingUs, scanning.elapsed().as_micros() as u64);
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame). Under them, what the title
-            // wrote since it was taken (`update_busy`).
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                let (a, e) = (a.max(from), e.min(to));
-                if a > at {
-                    bytes += self.update_free(at, a);
-                }
-                if e > a.max(at) {
-                    #[cfg(feature = "diagnostics")]
-                    let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UpdateBusyUs);
-                    bytes += self.update_busy(a.max(at), e);
-                }
-                at = at.max(e);
+        let head = if busy.iter().any(|&(a, e)| a < from && e > wide_from) { from } else { wide_from };
+        let tail = if busy.iter().any(|&(a, e)| a < wide_to && e > to) { to } else { wide_to };
+        busy.retain(|&(a, e)| a < to && e > from);
+        busy.sort_unstable();
+        let mut pieces = Vec::new();
+        let mut at = from;
+        for (a, e) in busy {
+            let (a, e) = (a.max(from), e.min(to));
+            if a > at {
+                pieces.push((at, a, false));
             }
-            if at < to {
-                bytes += self.update_free(at, to);
+            if e > a.max(at) {
+                pieces.push((a.max(at), e, true));
             }
-            return bytes;
+            at = at.max(e);
         }
-        self.update_free(from, to)
+        if at < to {
+            pieces.push((at, to, false));
+        }
+        if let Some(first) = pieces.first_mut().filter(|p| !p.2 && p.0 == from) {
+            first.0 = head;
+        }
+        if let Some(last) = pieces.last_mut().filter(|p| !p.2 && p.1 == to) {
+            last.1 = tail;
+        }
+        pieces
     }
 
-    /// [`Shadow::update`] of `[from, to)` where a list submitted earlier
-    /// declared that shaders write. A submission waits for the one before it,
-    /// so none of this submission's shaders has run yet: the pages the title
-    /// wrote since they were taken are copied as anywhere else. Skipped, the
-    /// title's constants there stayed stale for the whole submission (a
-    /// dispatch read its sizes as zeros and looped until the device was
-    /// removed). The same bytes go into the snapshot `writing` took, so
-    /// copy-back neither takes them for the GPU's nor puts them back over a
-    /// later title write.
-    fn update_busy(&self, from: usize, to: usize) -> usize {
-        let Some(t) = &self.tracked else {
-            return 0;
-        };
-        let runs = t.take(from, to);
-        if runs.is_empty() {
-            return 0;
-        }
+    /// Bytes `[from, to)` of title memory, just copied into the copy, into
+    /// the snapshot `writing` took where it covers them.
+    fn to_snapshot(&self, from: usize, to: usize) {
         let start = self.start as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let mut copied = 0;
-        for (a, b) in runs {
-            copied += self.copy(a, b);
-            let (a, b) = (a - start, b - start);
-            for (at, bytes) in before.0.iter_mut() {
-                let (s, e) = ((*at).max(a), (*at + bytes.len()).min(b));
-                if s < e {
-                    // SAFETY: inside the mapping.
-                    let host = unsafe { std::slice::from_raw_parts(self.data.add(s), e - s) };
-                    bytes[s - *at..e - *at].copy_from_slice(host);
-                }
+        let (a, b) = (from - start, to - start);
+        for (at, bytes) in before.0.iter_mut() {
+            let (s, e) = ((*at).max(a), (*at + bytes.len()).min(b));
+            if s < e {
+                // SAFETY: inside the mapping.
+                let host = unsafe { std::slice::from_raw_parts(self.data.add(s), e - s) };
+                bytes[s - *at..e - *at].copy_from_slice(host);
             }
         }
-        copied
-    }
-
-    /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
-    /// shader writes: the pages changed since taken, or all of it where the
-    /// memory is not tracked.
-    fn update_free(&self, from: usize, to: usize) -> usize {
-        #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::UpdateFreeUs);
-        if let Some(t) = &self.tracked {
-            #[cfg(feature = "diagnostics")]
-            let started = std::time::Instant::now();
-            let runs = t.take(from, to);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
-            // Cut to the range: next to it shaders may be writing the copy.
-            let copied: usize = runs.into_iter().map(|(a, b)| self.copy(a, b)).sum();
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::Watches, 1);
-                add(C::Checked, (to - from) as u64);
-                add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-            }
-            return copied;
-        }
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        self.copy(from, to);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::WholeBytes, (to - from) as u64);
-            add(C::WholeUs, started.elapsed().as_micros() as u64);
-        }
-        to - from
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -829,7 +1002,64 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // Diagnostics: which side of the copy faults, title memory (each
+        // 4 KiB page read first) or the host copy (the copy after). Only
+        // with the probe: a kernel read per page costs preparing time.
+        #[cfg(feature = "diagnostics")]
+        let probe = crate::copystat::working_set_probe();
+        #[cfg(feature = "diagnostics")]
+        if probe {
+            use crate::copystat::{C, add, pages_out};
+            // Title pages seen in the working set at a refresh: one out of
+            // it later has left it since.
+            static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> = std::sync::LazyLock::new(Default::default);
+            let out = crate::copystat::out_pages(from, to);
+            let lazy = if out.is_empty() { Default::default() } else { crate::watch::lazy_pages(from, to - from) };
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut on_lazy, mut left) = (0, 0);
+            for &page in &out {
+                if lazy.contains(&(page & !(PAGE - 1))) {
+                    on_lazy += 1;
+                } else if seen.contains(&page) {
+                    left += 1;
+                }
+            }
+            add(C::CopyOutTitle, out.len() as u64);
+            add(C::CopyOutLazy, on_lazy);
+            add(C::CopyOutLeft, left);
+            add(C::CopyOutNever, out.len() as u64 - on_lazy - left);
+            let out: std::collections::HashSet<usize> = out.into_iter().collect();
+            seen.extend((from & !0xfff..to).step_by(0x1000).filter(|p| !out.contains(p)));
+            drop(seen);
+            let first = !self.refreshed.swap(true, std::sync::atomic::Ordering::Relaxed);
+            add(if first { C::CopyOutFirst } else { C::CopyOutLater }, pages_out(at as usize, at as usize + (to - from)));
+        }
+        #[cfg(feature = "diagnostics")]
+        let faults = probe.then(|| {
+            let before = crate::copystat::page_faults();
+            let mut byte = 0u8;
+            for page in (from & !0xfff..to).step_by(0x1000) {
+                // As the copy reads: an unmapped page fails, not faults.
+                crate::host::read_kernel(page.max(from) as *const u8, &mut byte, 1);
+            }
+            let read = crate::copystat::page_faults();
+            crate::copystat::add(crate::copystat::C::CopyFaultsTitle, read.saturating_sub(before));
+            read
+        });
+        // What the copy held, to count what the refresh changed.
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: inside the mapping; system memory the GPU is done with.
+        let was = crate::copystat::changed_probe().then(|| unsafe { std::slice::from_raw_parts(at, to - from) }.to_vec());
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        if let Some(was) = was {
+            // SAFETY: as above.
+            crate::copystat::count_changed(from, &was, unsafe { std::slice::from_raw_parts(at, to - from) });
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(faults) = faults {
+            crate::copystat::add(crate::copystat::C::CopyFaultsCopy, crate::copystat::page_faults().saturating_sub(faults));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(home) = &self.home {
             crate::vramcopy::copied(&self.buffer, home, (from - start) as u64, (to - from) as u64);
@@ -996,7 +1226,7 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
         return;
     };
     #[cfg(feature = "diagnostics")]
-    let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarkedUs);
+    let _timed = crate::watch::Timed::new(crate::copystat::C::MarkedUs);
     let words = (victory_shader::emit::VIEW_WRITE_BITS / 32) as usize;
     // SAFETY: the mapped bitmap; the GPU is done with it (one submission
     // runs at a time).
@@ -1030,22 +1260,37 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
             })
             .collect()
     };
-    for (copy, page) in pages {
-        if withheld
-            .iter()
-            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
-        {
-            continue;
+    let mut pages: Vec<(Arc<Shadow>, usize)> = pages
+        .into_iter()
+        .filter(|&(ref copy, page)| {
+            !withheld
+                .iter()
+                .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + n)
+        })
+        .collect();
+    // Pages are independent but for the copies of one title page (several
+    // copies may show it): those go one after another, in one call.
+    pages.sort_by_key(|(_, page)| *page);
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, (_, page)) in pages.iter().enumerate() {
+        match groups.last_mut() {
+            Some(g) if pages[g.start].1 == *page => g.end = i + 1,
+            _ => groups.push(i..i + 1),
         }
-        let written = copy.copy_back_marked(page);
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, 1);
-            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = written;
     }
+    crate::pool::for_each(groups.len(), &|g| {
+        let alone = groups[g].len() == 1;
+        for (copy, page) in &pages[groups[g].clone()] {
+            let written = copy.copy_back_marked(*page, alone);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::MarkedPages, 1);
+                crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = written;
+        }
+    });
 }
 
 struct Entry {
@@ -1562,7 +1807,7 @@ fn placed_buffer() -> Option<(ID3D12Resource, *mut u8, Block)> {
         };
         let mut heap = None;
         // SAFETY: plain creation.
-        let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+        let made = crate::ledger::probe(|| unsafe { device.CreateHeap(&desc, &mut heap) });
         #[cfg(test)]
         let made = if tests::REFUSE_HEAP.load(std::sync::atomic::Ordering::Relaxed) {
             heap = None;
@@ -1622,6 +1867,20 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
     let mut all: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
+}
+
+/// For the memory census (diagnostics): where buffer copies (not view
+/// copies) are mapped, as (CPU address, bytes); and the view-copy heaps
+/// made, with their blocks free and cooling.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> (Vec<(usize, usize)>, [usize; 3]) {
+    let mapped = all()
+        .iter()
+        .filter(|s| s.in_place.is_none() && s.block.is_none())
+        .map(|s| (s.data as usize, s.host_len() as usize))
+        .collect();
+    let b = blocks();
+    (mapped, [b.heaps.len(), b.free.len(), b.cooling.len()])
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -1702,6 +1961,14 @@ fn merge_gpu_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_back_modes() {
+        assert_eq!(lazy_back_from(None), LazyBack::Off);
+        assert_eq!(lazy_back_from(Some("0")), LazyBack::Off);
+        assert_eq!(lazy_back_from(Some(" 1")), LazyBack::On);
+        assert_eq!(lazy_back_from(Some("probe")), LazyBack::Probe);
+    }
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     /// The host refuses view-copy heaps, placed buffers (as if).
@@ -1873,6 +2140,69 @@ pub(crate) mod tests {
         unsafe {
             assert_eq!(title(10).read_volatile(), 0xaa, "the shader's write goes back");
             assert_eq!(title(PAGE + 20).read_volatile(), 0x66, "the title's later write stays");
+        }
+        unregister(p, p as u64);
+    }
+
+    /// A refresh ending inside a page copies the whole page, which is then
+    /// taken (the range is no longer stale), unless a range shaders write
+    /// touches the rest of the page: then it is cut there and never copied
+    /// over the shaders' bytes.
+    #[test]
+    fn end_pages_go_whole_unless_shaders_write_beside() {
+        let p = crate::watch::tests::pool(3);
+        let len = 3 * PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let title = |at: usize| (p + at) as *mut u8;
+        let host = |at: usize| copy.read_host((p + at) as u64 & !3, 1)[0].to_le_bytes()[at % 4];
+        copy.update(p, len);
+        // SAFETY: (all title writes below) bytes of our pool.
+        unsafe {
+            title(PAGE + 10).write_volatile(1);
+            title(PAGE + 5000).write_volatile(2);
+        }
+        assert!(copy.stale(p + PAGE, 16));
+        copy.update(p + PAGE, 16);
+        assert!(!copy.stale(p + PAGE, 16), "the page was copied whole and taken");
+        assert_eq!((host(PAGE + 10), host(PAGE + 5000)), (1, 2), "the rest of the page too");
+        // An earlier list declares bytes of page 2 as written by shaders,
+        // and they write one.
+        copy.writing(p + 2 * PAGE + 100, 100, false);
+        copy.write_host((p + 2 * PAGE + 150) as u64, &[0xaa]);
+        // SAFETY: a byte of our pool.
+        unsafe { title(2 * PAGE + 10).write_volatile(3) };
+        copy.update(p + 2 * PAGE, 16);
+        assert_eq!(host(2 * PAGE + 10), 3, "the title's write is copied");
+        assert_eq!(host(2 * PAGE + 150), 0xaa, "not over the shaders' byte");
+        assert!(copy.stale(p + 2 * PAGE, 16), "cut at the range: the page stays changed");
+        copy.copy_back(p + 2 * PAGE + 100, 100);
+        unregister(p, p as u64);
+    }
+
+    /// A refresh large enough to be spread over the pool copies every byte.
+    #[test]
+    fn a_large_refresh_on_the_pool_copies_everything() {
+        let pages = 24;
+        let p = crate::watch::tests::pool(pages);
+        let len = pages * PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        copy.update(p, len);
+        for i in (0..len).step_by(4093) {
+            // SAFETY: bytes of our pool.
+            unsafe { ((p + i) as *mut u8).write_volatile((i / 4093 % 251) as u8 + 1) };
+        }
+        assert_eq!(copy.update(p + 7, len - 9), len, "whole pages, all changed");
+        for i in (0..len).step_by(4093) {
+            let word = copy.read_host((p + i) as u64 & !3, 1)[0].to_le_bytes()[i % 4];
+            assert_eq!(word, (i / 4093 % 251) as u8 + 1, "byte {i}");
         }
         unregister(p, p as u64);
     }

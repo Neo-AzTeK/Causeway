@@ -8,6 +8,7 @@ mod inspect;
 mod prebuild;
 mod run;
 mod shader;
+mod textures;
 mod translate;
 
 use std::path::PathBuf;
@@ -122,6 +123,14 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Make the texture store's entries that runs listed as wanted
+    /// (textures detiled once, kept in the cache folder's `textures`), from
+    /// the game's files, with no title running.
+    Textures {
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -194,6 +203,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Textures { jobs } => textures::run(jobs),
         Command::Config => show_config(),
     }
 }

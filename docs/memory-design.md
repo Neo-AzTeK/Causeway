@@ -95,6 +95,40 @@ the next frame from its source; a texture no shader read for a while is
 evicted and its slot made empty again. Over budget, textures go to system
 memory instead of being left out.
 
+### Textures detiled once, kept on disk
+
+A texture's host bytes depend only on where its tiled bytes come from and
+how they are laid out, so they are made once and kept (`store.rs`, under
+the cache folder's `textures`, never in the repository):
+
+- **Recipe.** A texture whose memory is still, page for page, the
+  untouched bytes of one disk load (`watch`'s lazy pages) has a recipe:
+  the load's source (file path, size and time, offset, compression, which
+  `dstorage` gives as the load's key), where in the load the texture
+  starts, the console layout (`victory_formats::texture::Desc`) and the
+  host's footprints. Its hash names the entry, so a changed file, layout,
+  host GPU or store format never serves an old entry.
+- **Entry.** The host's bytes in the footprints' layout, as an upload
+  copies them, compressed losslessly (deflate). The GPU can only sample
+  block formats, so this saves disk and reads, not video memory.
+- **At run time** a texture with a recipe is uploaded from its entry: no
+  decode of the load, no detiling, no read of title memory. Without an
+  entry it goes the old way, and its recipe is added to the store's
+  `wanted` list. Memory the title wrote is never served from the store
+  (its pages are no longer lazy).
+- **Before run time** `victory textures` makes the entries the `wanted`
+  list names, from the game's files, in parallel, with no title running.
+- **Lossy, optional** (`VICTORY_LOSSY=1`, `crate::lossy`): sampled 8-bit
+  RGBA 2D textures are made in BC7 on the host, a quarter of the bytes in
+  video memory, their texels encoded on upload (BC7 mode 6,
+  `victory_formats::bc7`, on the CPU). It changes the picture, so it is off
+  by default. Not yet from the store: entries hold uncompressed bytes, and
+  `victory textures --lossy` is not built.
+
+What this makes possible: a texture that can be made again cheaply can
+have its video memory given up when idle, not only lowered in priority
+(next step below).
+
 ### CPU-written memory stays in RAM
 
 The ~3% the title's CPU writes keeps today's path: the GPU uses it in place
@@ -124,6 +158,17 @@ per change.
   keep them for CPU-written memory only, or reserved by default.
 - **Pipeline library** saved less often when big, and never by aborting.
 - **Read marks** in shaders, opt-in.
+- **Idle host textures evicted** (`vram.rs`, `resource.rs`; `VICTORY_EVICT=0`
+  lowers only): one idle 2 s or more that nothing else holds (no heap slot,
+  no list) is evicted when over the pressure mark, the rest lowered; the
+  next use makes it resident before its submission. One world run: 76 MB
+  evicted while 2.3 GB of idle textures stayed held by other references;
+  making textures resident cost 0.2-0.6 ms per frame.
+- **Lossy textures**, opt-in (`VICTORY_LOSSY=1`, `lossy.rs`,
+  `victory_formats::bc7`): sampled RGBA textures made in BC7 mode 6,
+  encoded on the CPU when uploaded. One run: only 75 textures qualify
+  (95 MB in RGBA made in 26 MB); the title's textures are mostly block
+  formats already.
 
 ## Unknowns that decide the order
 

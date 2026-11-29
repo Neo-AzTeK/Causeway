@@ -35,7 +35,7 @@ pub const QUIET_RAM_GB: u64 = 4;
 const BUSY_OTHER: f64 = 20.0;
 const BUSY_PART: f64 = 0.25;
 /// Processes that mean a build is going on. Not cargo: the one that runs this
-/// run, and the queue runner's, wait for it.
+/// run waits for it.
 const COMPILERS: &[&str] = &["rustc.exe", "clippy-driver.exe", "link.exe", "rust-lld.exe", "cl.exe"];
 
 /// Processor time since boot over all cores, in 100 ns.
