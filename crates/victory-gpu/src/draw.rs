@@ -1204,7 +1204,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_window(list);
         #[cfg(feature = "diagnostics")]
-        self.probe_count(list, [x, y, z]);
+        self.probe_count(list, [x, y, z], None);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -1824,9 +1824,11 @@ impl State {
     /// and as its host copy once the list has run (what the GPU read, unless
     /// a later command in the list wrote it). Tests whether a program that
     /// loops over a count it reads from memory got a sane count
-    /// (`docs/memory.md`, H6.2). Words in hex.
+    /// (`docs/memory.md`, H6.2). Words in hex. An indirect dispatch
+    /// (`indirect`: its records' title address and bytes) also logs its
+    /// records as title memory and as the host copy the GPU read them from.
     #[cfg(feature = "diagnostics")]
-    fn probe_count(&self, list: &HostList, groups: [u32; 3]) {
+    fn probe_count(&self, list: &HostList, groups: [u32; 3], indirect: Option<(u64, u64)>) {
         static SPEC: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
         let Some(hashes) = SPEC.get_or_init(|| {
             std::env::var("VICTORY_PROBE_COUNT").ok().map(|s| s.split(',').map(|h| h.trim().to_owned()).collect())
@@ -1859,16 +1861,32 @@ impl State {
                 _ => {}
             }
         }
-        let who = format!(
-            "{} groups {groups:?} frame {} constants {constants:x?}",
-            stage.shader.hash,
-            crate::queue::presented() + 1
-        );
+        let who = match indirect {
+            None => format!("{} groups {groups:?} frame {} constants {constants:x?}", stage.shader.hash, crate::queue::presented() + 1),
+            Some((at, _)) => format!(
+                "{} indirect at {at:#x} frame {} constants {constants:x?}",
+                stage.shader.hash,
+                crate::queue::presented() + 1
+            ),
+        };
+        // An indirect dispatch's records: title memory when recorded.
+        let records = indirect.map(|(at, len)| (at, len, head(at, len.clamp(16, 256) / 4 * 4)));
         list.defer_after(move || {
             let mut text = who.clone();
+            use std::fmt::Write as _;
+            if let Some((at, len, recorded)) = &records {
+                let len = (*len).clamp(16, 256) / 4 * 4;
+                // What ExecuteIndirect read: the host copy holding the records.
+                let copy = crate::shadow::find(*at, len).and_then(|s| s.peek_bytes(*at, len)).map(|b| words(&b));
+                let _ = write!(
+                    text,
+                    " | records {at:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
+                    head(*at, len),
+                    crate::shadow::holding(*at).unwrap_or_else(|| "held by no copy".to_owned())
+                );
+            }
             for (address, recorded) in &views {
                 let copy = crate::shadow::find(*address, 16).and_then(|s| s.peek_bytes(*address, bytes)).map(|b| words(&b));
-                use std::fmt::Write as _;
                 let _ = write!(
                     text,
                     " | view {address:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
@@ -2298,6 +2316,10 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            self.probe_count(list, [0; 3], Some((arguments, len)));
+        }
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
         unsafe {
