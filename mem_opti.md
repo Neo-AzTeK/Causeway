@@ -188,3 +188,10 @@ Target: uploads 22 → 1–3 ms on the path.
   uploads a frame, ~135 ms a frame making them resident. Cutting that
   cost (residency in batches, fewer slots given back and made again) is
   the next texture step.
+- The ~135 ms a frame of residency is `MakeResident` paging: ~13 GB of
+  host textures made for an 8 GB adapter, so each one made resident
+  pushes another out. `VICTORY_LOSSY=1` (smoke-x-lossy) did not help:
+  about as much made (~10 GB), residency ~520 ms a frame, and a crash at
+  the known title address. The cut needs less texture memory per frame
+  (the Series S build this adapter should run, black here so far; or
+  `docs/memory-design.md` streaming), not a faster call.
