@@ -274,6 +274,8 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        loose_use::wrote(page);
         self.bring_back(from, to - from, Back::Page);
         if let Some(t) = &self.tracked
             && t.changed(page / PAGE)
@@ -1626,6 +1628,76 @@ const WINDOW: u64 = 4 << 20;
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// Probe (diagnostics, `VICTORY_PROBE_LOOSE_USE=1`): what loose copies are
+/// used for, to size their windows (`docs/memory-design.md`, step 4 item
+/// 3): the title pages views asked of them and the pages shaders wrote
+/// back through the page table (`crate::memory`).
+// shortcut: pages shaders only read through the page table are not marked,
+// so not counted.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod loose_use {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::{LOOSE, PAGE};
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_LOOSE_USE").is_ok_and(|v| v == "1"))
+    }
+
+    /// Title pages (address / 64 KiB) views asked of loose memory, and
+    /// pages written back through the page table, since the start.
+    static PAGES: Mutex<(BTreeSet<u64>, BTreeSet<u64>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
+
+    /// A view asked loose memory for `[address, end)`.
+    pub(crate) fn asked(address: u64, end: u64) {
+        if on() {
+            let mut p = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            p.0.extend(address / PAGE as u64..end.div_ceil(PAGE as u64));
+        }
+    }
+
+    /// Shaders wrote the title page at `page` through the page table.
+    pub(crate) fn wrote(page: usize) {
+        if on() {
+            PAGES.lock().unwrap_or_else(|e| e.into_inner()).1.insert((page / PAGE) as u64);
+        }
+    }
+
+    /// Logs the loose copies' pages and what of them was used.
+    pub(crate) fn log() {
+        if !on() {
+            return;
+        }
+        let (mut held, mut copies, mut bytes, mut video) = (BTreeSet::new(), 0u64, 0u64, 0u64);
+        for ((start, len), copy) in LOOSE.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            held.extend(start / PAGE as u64..(start + len) / PAGE as u64);
+            copies += 1;
+            bytes += len;
+            if copy.home.is_some() {
+                video += len;
+            }
+        }
+        let p = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = p.0.iter().filter(|q| held.contains(q)).count();
+        let wrote = p.1.iter().filter(|q| held.contains(q)).count();
+        let either = p.0.union(&p.1).filter(|q| held.contains(q)).count();
+        let wrote_only = p.1.iter().filter(|q| held.contains(q) && !p.0.contains(q)).count();
+        let mb = |pages: usize| (pages * PAGE) as f64 / 1e6;
+        tracing::info!(
+            "loose copies (probe): {copies} copies, {:.0} MB ({:.0} MB of distinct pages, {:.0} MB in video memory);              pages views asked {:.0} MB, written through the page table {:.0} MB ({:.0} MB not asked), either {:.0} MB",
+            bytes as f64 / 1e6,
+            mb(held.len()),
+            video as f64 / 1e6,
+            mb(asked),
+            mb(wrote),
+            mb(wrote_only),
+            mb(either)
+        );
+    }
+}
+
 /// Diagnostics, for the crash report: the copies that hold title address
 /// `at` now (title buffers', loose memory's, in-place ones): whether the
 /// GPU could have written there. None where no copy holds it, or another
@@ -1666,6 +1738,8 @@ pub(crate) fn holding(at: u64) -> Option<String> {
 }
 
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    loose_use::asked(address, end);
     let start = address & !(WINDOW - 1);
     let len = end.next_multiple_of(WINDOW) - start;
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());

@@ -3887,6 +3887,7 @@ impl Meter {
                 crate::levels::sample();
                 crate::shadow::log_views(copy_frames);
                 crate::vramcopy::log(copy_frames);
+                crate::shadow::loose_use::log();
                 let [refused, compiling, other] =
                     crate::pipeline::drops_by_cause(&drops).map(|n| n as f64 / frames);
                 tracing::info!(
