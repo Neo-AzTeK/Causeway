@@ -169,3 +169,22 @@ Target: uploads 22 → 1–3 ms on the path.
   again. Unit tests: a pool opened whole and pinned, its release held
   while the copy lives and done once it is gone; the pool window. Not yet
   run.
+- Runs 2026-11-29, Series X (Series S is black on this adapter). Every
+  run with spread uploads or the copy queue crashed at `+0x23cf683` near
+  world entry: `bindless::uploads` keeps each heap's lock to the end on
+  those paths, and a heap two lists of a submission bind came twice, so
+  the submitting thread waited on its own lock; after ~31 s with no log
+  line the title crashed itself. Thread stacks of a hung run
+  (`VICTORY_STACKS`) showed the submitter in `uploads`, waiting on a
+  mutex, and title threads waiting on the heaps. Fixed in 47c66be (each
+  heap once, in address order; unit test). After it, spread uploads and
+  the copy queue each ran past that point and then crashed at other title
+  addresses, as default runs also do (title-crash family). Their speed
+  is not judged yet: too few world lines.
+- The default frame after the merges (~2,175 ms, textures ~455 ms) is
+  mostly textures that were never made before: the texture queue used to
+  serve nothing while video memory was short, so shaders read null slots.
+  Now read slots are served past the budget line: ~256 a frame, ~400
+  uploads a frame, ~135 ms a frame making them resident. Cutting that
+  cost (residency in batches, fewer slots given back and made again) is
+  the next texture step.

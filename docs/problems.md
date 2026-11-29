@@ -187,20 +187,34 @@ Each item names its problem in the ranked table below.
       dispatch whose reads leave the run's copies, and which input differs
 - [ ] Recording runs crash the title at `+0x23cf683` (write to 0), most
       likely when a snapshot stalls the submitting thread for seconds
-      (9 recordings, no other run); being fixed on its own branch
+      (9 recordings, no other run); being fixed on its own branch. The
+      address is the title crashing itself after ~30 s with its threads
+      stalled: the memory-move runs below that hit it logged nothing for
+      31 s first, and their thread stacks showed the stall
+      (`VICTORY_STACKS`).
 - [ ] Memory moves (`mem_opti.md`, plan and results): built 2026-11-28.
-      First runs, 2026-11-29 (smoke-mem0..3): default clean for 300 s;
-      every run with switches crashed at `+0x23cf683` (write to 0, the
-      recording-run crash above) 100-130 s in, near world entry, before
-      any world line: all seven on; async, write watch, spread uploads and
-      copy queue; write watch, spread uploads and copy queue. Write watch
-      alone (smoke-mem4) reached the world with no crash, so it is spread
-      uploads or the copy queue. After the 2026-11-29 merges the default
-      Series X frame is ~2,175 ms against ~1,000 (smoke-x4,
-      `docs/frame-cost.md`): textures ~455 ms a frame (was ~30) lead it;
-      Series S shows a black frame from the first on the RTX 2060 SUPER
-      on every build, so runs here use Series X. Next: spread uploads
-      alone, then the copy queue alone. Runs to make, each against a default run
+      The switch crash is fixed (47c66be): with spread uploads or the copy
+      queue, `bindless::uploads` keeps every heap's lock to the end, and a
+      heap two lists bound came twice, so the submitting thread waited on
+      its own lock; ~31 s later the title crashed at `+0x23cf683`. Seen in
+      smoke-mem1..3 and smoke-x-spread / -copyq, pinned by thread stacks;
+      unit test. After the fix both ran past it (smoke-x-spread2,
+      -copyq2, to frame 2808), then crashed at other title addresses, as
+      default runs do (smoke-x1, -x3: the title-crash family, problem
+      18). After the 2026-11-29 merges the default Series X frame is
+      ~2,175 ms against ~1,000 (smoke-x4, `docs/frame-cost.md`), textures
+      ~455 ms a frame (was ~30): that is new picture work, not lost speed.
+      Before, the texture queue served no slot while video memory was
+      short (smoke-mem0: served 0, ~3 textures uploaded a frame, 3,600
+      host textures), so shaders read those slots null. Now read slots
+      are served past the budget line (`vram::room_for_read`): ~256 a
+      frame, ~400 uploads a frame, host textures growing to ~14,000,
+      ~135 ms a frame making them resident and ~40 ms making them. Give-back
+      also returns up to ~265 slots a frame then, which are made again
+      once read. Series S shows a black frame from the first on the RTX
+      2060 SUPER on every build, so runs here use Series X. Next: judge the
+      switches' speed on runs that last in the world (copyq2 had 2 world
+      lines). Runs to make, each against a default run
       of the stable scene: `VICTORY_LAZY_BACK=probe` (copy-back line: owed
       pages and how many get read), then `=1`; `VICTORY_OFF=found` (one
       copy lookup per slot made, on by default); `VICTORY_ASYNC=1` (title
