@@ -149,6 +149,7 @@ pub(crate) mod miss_probe {
                 if first.len() < 4 {
                     first.push(at);
                 }
+                describe(program_name(programs), at);
             }
         }
         let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
@@ -164,6 +165,42 @@ pub(crate) mod miss_probe {
                 e.alone.extend(first.iter().take(8 - e.alone.len()));
             }
         }
+    }
+
+    fn program_name(programs: &BTreeSet<String>) -> &str {
+        programs.iter().next().map_or("?", String::as_str)
+    }
+
+    /// Allocations (or free ranges) already described.
+    static DESCRIBED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+    /// Logs once per allocation (free memory: per 256 MiB) what the address
+    /// space holds at `at`, a page shaders missed that is not committed:
+    /// the title's reservation, or no allocation (a wrong address).
+    fn describe(program: &str, at: u64) {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space into a local.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let key = if got == 0 || info.State == MEM_FREE { at >> 28 << 28 } else { info.AllocationBase as u64 };
+        let mut d = DESCRIBED.lock().unwrap_or_else(|e| e.into_inner());
+        if d.len() >= 64 || !d.insert(key) {
+            return;
+        }
+        let state = match info.State {
+            _ if got == 0 => "unknown",
+            MEM_FREE => "free",
+            MEM_RESERVE => "reserved",
+            _ => "committed",
+        };
+        tracing::info!(
+            "misses (probe): {program} reached {at:#x}, not committed: {state}, allocation {:#x}, region {:#x}+{:#x}, type {:#x}, protect {:#x}",
+            info.AllocationBase as u64,
+            info.BaseAddress as u64,
+            info.RegionSize,
+            info.Type,
+            info.AllocationProtect
+        );
     }
 
     /// Logs the tally since the start, programs whose lists missed first.
