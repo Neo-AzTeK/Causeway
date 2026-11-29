@@ -969,9 +969,8 @@ impl HostHeap {
         self.set_mark(index + 1, None);
     }
 
-    /// Diagnostics: slot `index` of a pair made by [`Self::raw_pair_at`]
-    /// becomes a null raw UAV (writes through it are dropped).
-    #[cfg(feature = "diagnostics")]
+    /// Slot `index` of a pair made by [`Self::raw_pair_at`] becomes a null
+    /// raw UAV (writes through it are dropped).
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         let Some(host) = host() else { return };
         let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {

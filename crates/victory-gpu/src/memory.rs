@@ -127,12 +127,7 @@ pub(crate) mod miss_probe {
         *ON.get_or_init(|| std::env::var("VICTORY_PROBE_WITHHOLD_ALL").is_ok_and(|v| v == "1"))
     }
 
-    /// `VICTORY_PROBE_INPLACE_READ_ONLY=1`: page tables name in-place
-    /// copies for reads only (their UAV is null: writes dropped).
-    pub(crate) fn in_place_read_only() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_INPLACE_READ_ONLY").is_ok_and(|v| v == "1"))
-    }
+
 
     #[derive(Default)]
     struct Tally {
@@ -342,6 +337,8 @@ struct Stats {
     missed_pages: u64,
     /// Of them, pages the title has not committed (they withhold nothing).
     missed_uncommitted: u64,
+    /// Pages written through an in-place copy's null view (dropped).
+    dropped_in_place: u64,
     missed_regions: u64,
     first_missed: Vec<u64>,
     /// Missed pages given a copy, left out (not committed), and missed
@@ -382,7 +379,7 @@ pub(crate) fn log_frame() {
     tracing::info!(
         "title memory this frame: {} draws/dispatches ({}), {} page tables, {} pages \
          copied back, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
-         ({} not committed) and {} 256 MiB regions with no copy (first: {}); {} missed pages given a copy, {} not committed, \
+         ({} not committed) and {} 256 MiB regions with no copy, {} pages written in place dropped (first: {}); {} missed pages given a copy, {} not committed, \
          {} regions given a block",
         s.uses.values().sum::<u64>(),
         uses.join(", "),
@@ -393,6 +390,7 @@ pub(crate) fn log_frame() {
         s.missed_pages,
         s.missed_uncommitted,
         s.missed_regions,
+        s.dropped_in_place,
         missed.join(" "),
         s.covered,
         s.uncommitted,
@@ -520,8 +518,10 @@ impl Shared {
                         continue;
                     };
                     heap.raw_pair_at(slot, Some(&c.buffer), c.range().1.next_multiple_of(4));
-                    #[cfg(feature = "diagnostics")]
-                    if miss_probe::in_place_read_only() && c.is_in_place() {
+                    // In place, the GPU would write title memory itself,
+                    // where a list's writes cannot be withheld: they are
+                    // dropped, and the list's withheld ([`Missed`]).
+                    if !writes_in_place() && c.is_in_place() {
                         heap.null_raw_uav_at(slot + 1);
                     }
                     self.pairs.insert(key, slot);
@@ -573,6 +573,21 @@ struct Misses {
 static MISSES: Mutex<Misses> =
     Mutex::new(Misses { pages: BTreeSet::new(), new_regions: BTreeSet::new(), regions: BTreeSet::new(), seen: BTreeSet::new() });
 
+/// Whether page tables let shaders write in-place copies
+/// (`VICTORY_PROBE_INPLACE_WRITES=1`, diagnostics). Off: such writes broke
+/// the title (2 of 2 runs read a pointer of -1 within a minute of the
+/// world; none with them dropped), and unlike a host copy's they land at
+/// once, so a list that computed from missed memory cannot be withheld.
+fn writes_in_place() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_INPLACE_WRITES").is_ok_and(|v| v == "1"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
 /// Whether to cover missed pages (`VICTORY_COVER_MISSES=0`: no).
 fn covering() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -603,13 +618,15 @@ struct Missed {
     committed: Vec<u64>,
     uncommitted: Vec<u64>,
     regions: Vec<usize>,
+    /// Pages written through an in-place copy's null UAV: dropped.
+    dropped: Vec<u64>,
 }
 
 impl Missed {
     /// The misses `marks` (a list's bitmap, left as it is) show against
     /// table `l`.
     fn of(marks: &[u32], l: &Layout) -> Missed {
-        let (mut pages, mut regions) = (Vec::new(), Vec::new());
+        let (mut pages, mut regions, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
         for (w, &mark) in marks.iter().enumerate() {
             let mut bits = mark;
             while bits != 0 {
@@ -618,21 +635,25 @@ impl Missed {
                 let (block, page) = (entry / BLOCK, entry % BLOCK);
                 match l.blocks.get(block).filter(|_| block != 0) {
                     None => regions.push(entry),
-                    Some(&l1) if l.owner.get(entry).is_none_or(|o| o.is_none()) => {
-                        pages.push((l1 << 28 | page << 16) as u64)
-                    }
-                    Some(_) => {}
+                    Some(&l1) => match l.owner.get(entry).copied().flatten() {
+                        None => pages.push((l1 << 28 | page << 16) as u64),
+                        // A mark where a copy is: a write.
+                        Some(k) if !writes_in_place() && l.copies.get(k).is_some_and(|c| c.is_in_place()) => {
+                            dropped.push((l1 << 28 | page << 16) as u64)
+                        }
+                        Some(_) => {}
+                    },
                 }
             }
         }
         let (committed, uncommitted) = split_committed(pages);
-        Missed { committed, uncommitted, regions }
+        Missed { committed, uncommitted, regions, dropped }
     }
 
     /// Whether the list read memory the console would have read real data
     /// from: a committed page with no copy, or a region that names no page.
     fn real(&self) -> bool {
-        !self.committed.is_empty() || !self.regions.is_empty()
+        !self.committed.is_empty() || !self.regions.is_empty() || !self.dropped.is_empty()
     }
 }
 
@@ -858,6 +879,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
             s.withheld += withheld;
             s.missed_pages += (missed.committed.len() + missed.uncommitted.len()) as u64;
             s.missed_uncommitted += missed.uncommitted.len() as u64;
+            s.dropped_in_place += missed.dropped.len() as u64;
             s.missed_regions += missed.regions.len() as u64;
             let first = missed
                 .committed
@@ -938,6 +960,40 @@ mod tests {
             VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
             VirtualFree(committed as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    /// A page shaders wrote through an in-place copy is dropped (its UAV is
+    /// null) and withholds the list's writes; a read of it is no miss.
+    #[test]
+    fn writes_in_place_are_dropped_and_withhold() {
+        use crate::caps::ExistingHeaps;
+        use crate::inplace::FORM;
+        use crate::inplace::tests::{unmap, view};
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 2 << 20;
+        let at = view(len);
+        FORM.set(Some(ExistingHeaps::Part));
+        let copy = crate::shadow::cover(at as u64, 1 << 16).expect("a copy");
+        FORM.set(None);
+        assert!(copy.is_in_place());
+        // A table naming the copy at one page of block 1 (section views lie
+        // above the 2^40 tables reach; the marks are what is tested).
+        let mut owner = vec![None; 2 * BLOCK];
+        owner[BLOCK + 5] = Some(0);
+        let l = Layout { copies: vec![copy.clone()], blocks: vec![usize::MAX, 0x12], owner };
+        let mut marks = vec![0u32; 2 * BLOCK / 32];
+        assert!(!Missed::of(&marks, &l).real(), "read: no mark, no miss");
+        let entry = BLOCK + 5;
+        marks[entry / 32] |= 1 << (entry % 32);
+        let m = Missed::of(&marks, &l);
+        assert_eq!(m.dropped, vec![0x12 << 28 | 5 << 16]);
+        assert!(m.real(), "a dropped write withholds the list");
+        crate::shadow::let_go(at as u64, len as u64);
+        drop((l, copy));
+        assert!(unmap(at));
     }
 
     /// A page shaders missed that the title committed has a copy before the

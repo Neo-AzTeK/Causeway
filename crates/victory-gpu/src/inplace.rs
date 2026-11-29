@@ -1829,7 +1829,7 @@ pub(crate) mod tests {
 
     /// A committed pagefile view of `len` bytes, as the runtime maps the
     /// title's physical pages.
-    fn view(len: usize) -> usize {
+    pub(crate) fn view(len: usize) -> usize {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         // SAFETY: a pagefile section mapped once; the view keeps it.
@@ -1844,7 +1844,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn unmap(at: usize) -> bool {
+    pub(crate) fn unmap(at: usize) -> bool {
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         // SAFETY: a view of ours.
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) != 0 }
