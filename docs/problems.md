@@ -234,6 +234,17 @@ Each item names its problem in the ranked table below.
       `VICTORY_IN_PLACE_POOLS=1` (CPU-written pools used in place; watch
       the log for "pool release held" and for pools refused), all off by
       default.
+      Spread uploads, 2026-11-29 (build c24bc64, Series X, world lines
+      only, median ms/frame of heap texture uploading, line "heap texture
+      uploads per frame"): smoke-tilesD 547 (default) against
+      smoke-tilesF 125 and -F2 240 (spread); preparing 1359 against 959
+      and 1125. F crashed at a title address not seen before
+      (`+0x469627`) after 16 world lines, F2 ran through: two runs, not
+      yet "safe". Heap texture uploads are ~half of preparing: ~250 MB of
+      changed textures detiled a frame at ~0.5 GB/s, ~4 µs per texture
+      looked at (~140,000 a frame), not served by the store (memory the
+      title wrote since its load). Next: upload only textures a read mark
+      reached (the owner's idea, to decide), then more spread runs.
 - [ ] Speed and memory (`frame-preparing-cost`): the design agreed with the
       owner is `docs/memory-design.md` (rewritten 2026-11-27): each byte
       lives where its users are; assets stream from disk to video memory,

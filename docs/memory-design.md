@@ -180,8 +180,8 @@ per change.
   host textures resident 4.9 GB against 6.0 GB, video memory 5.9 of 7.0 GB
   against 7.2 of 7.3 GB; residency 6 ms per frame against 81; slots read
   null 12.0% against 14.8%; median world frame 2066 ms against 2164 (GPU
-  874 against 1032, preparing 1038 against 947: the rise not explained
-  yet).
+  874 against 1032, preparing 1038 against 947: the rise is ~17% more
+  heap textures looked at a frame, at the same ~4 µs each, smoke-tilesD/E).
 
 ## Unknowns that decide the order
 
