@@ -5187,37 +5187,23 @@ impl<'a> Lower<'a> {
         }
         let bitmap = self.s.memory_dirty_handle();
         let at = self.begin_guarded(marks);
-        for (i, &n) in bits.iter().enumerate() {
-            let c = self.cur;
-            let (k5, k31, k2, one) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1));
-            // Byte offset of the bitmap dword.
+        let c = self.cur;
+        let (k5, k31, k2, one) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1));
+        let iu = self.s.m.undef(self.s.t.i32);
+        for n in bits {
+            // Byte offset of the bitmap dword; operation 2 is OR.
             let word = self.s.m.bin(c, Bin::LShr, n, k5);
             let word = self.s.m.bin(c, Bin::Shl, word, k2);
             let bit = self.s.m.bin(c, Bin::And, n, k31);
             let bit = self.s.m.bin(c, Bin::Shl, one, bit);
-            // Most writes find their page marked (every lane of a copy loop
-            // writes the same page each turn): a load, not an atomic on one
-            // dword from every lane. Bits are only set within a list.
-            let old = self.raw_dword(bitmap, word);
-            let c = self.cur;
-            let set = self.s.m.bin(c, Bin::And, old, bit);
-            let mut clear = self.s.m.cmp(c, pred::EQ, set, zero);
-            if i == 1 {
-                let other = self.s.m.cmp(c, pred::NE, n, bits[0]);
-                clear = self.s.m.bin(c, Bin::And, clear, other);
-            }
-            let inner = self.begin_guarded(Some(clear));
-            let iu = self.s.m.undef(self.s.t.i32);
-            // Operation 2 is OR.
             self.s.op(
-                self.cur,
+                c,
                 "atomicBinOp.i32",
                 Attr::NoUnwind,
                 self.s.t.i32,
                 78,
                 &[bitmap, k2, word, iu, iu, bit],
             );
-            self.end_guarded(inner, &[]);
         }
         self.end_guarded(at, &[]);
         (e.handle, e.offset)
