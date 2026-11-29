@@ -52,8 +52,7 @@ problem go unfixed (log their words).
   with what was tried. Do not carry on with a smaller goal.
 - A different error met on the way is not this problem's: note it, tell the
   owner at the next report, do not chase it. If it prevents the work, block.
-- The session debugs itself. No agents by default (`docs/agent-workflow.md`);
-  the `reviewer` at the end is required.
+- The session debugs itself; no subagents unless the owner asks.
 - GPU tests, smoke runs and the title check: `docs/debugging.md`, "Sharing the
   GPU". `smoke --problem <id>` writes the run folder into the problem's log;
   put each run in a new folder outside the repository, named for the problem,
@@ -109,7 +108,8 @@ before the merge. It cannot judge what the text says. The session writes:
   how often the failure showed before.
 - **A failing test** without the fix, for a bug. Say that you saw it fail.
 - **The full check chain** of `CONTRIBUTING.md`, after the last change.
-- **The `reviewer` agent** on the final diff; every finding fixed or answered.
+- **A review of your own final diff**: each changed function read whole with its
+  callers and tests; every finding fixed or answered.
 - **Portability**: `Caps` queried, the path without the capability tested,
   adapters verified and not verified (`docs/gpu-review-checklist.md`,
   `docs/adapters.md`).

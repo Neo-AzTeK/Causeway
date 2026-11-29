@@ -122,11 +122,7 @@ a missing feature ends as a clean refusal. Review with
 - Delegate only a separate task with a clear test, or when the owner asks; brief
   it with `task-brief`. A separate session that takes a listed problem follows
   `docs/problem-sessions.md`.
-- Agents: none by default. Only for a large read with a short answer (`scout`)
-  or the independent review of a finished diff (`reviewer`); never to run in
-  parallel what one session can do in order. One small job each with a clear
-  end; stop one that drifts. Cheap model for lookups, log summaries and
-  mechanical edits.
+- No subagents unless the owner asks.
 
 ## Cost: reading and output
 

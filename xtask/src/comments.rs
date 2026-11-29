@@ -1,4 +1,4 @@
-//! The comment rules a machine can hold (CONTRIBUTING.md, "Comments"), run
+//! The comment rules a machine can hold, run
 //! as part of `cargo xtask policy` and so by the workspace tests:
 //!
 //! - a comment line `// invariant(<test>): why` must name a test that exists,
@@ -10,8 +10,8 @@
 //!   owner, session or AI (a split once kept the earliest wrong step unfixed).
 //!
 //! shortcut: a named test is only checked to exist, not to prove the claim;
-//! that is the reviewer's part (`.claude/agents/reviewer.md`). Whether a
-//! comment still says what its code does is the reviewer's part too.
+//! that, and whether a comment still says what its code does, is the
+//! author's review of their own diff.
 
 use std::collections::HashSet;
 

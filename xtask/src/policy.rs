@@ -95,7 +95,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         for p in &problems {
             eprintln!("POLICY: {p}");
         }
-        bail!("{} comment-rule violation(s); see CONTRIBUTING.md, \"Comments\"", problems.len())
+        bail!("{} comment-rule violation(s)", problems.len())
     }
     println!("comment rules ok");
     let problems = capability::check(&sources);

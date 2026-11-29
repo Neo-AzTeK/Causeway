@@ -22,7 +22,7 @@ TODO: the four commands of CONTRIBUTING's full chain with their results.
 
 ## Review
 
-TODO: the `reviewer` agent's findings and what was done about each.
+TODO: what reviewing your own diff found and what was done about each.
 
 ## Portability
 

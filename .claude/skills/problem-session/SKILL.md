@@ -44,7 +44,7 @@ with evidence, commits, runs, next step) -> `log <id> "<one line>"`.
 ## Finish
 
 Meet every point of "Proof" in `docs/problem-sessions.md`, fill `proof.md`, run
-the full chain and the `reviewer`, then `proven <id>`. Report: what was wrong,
+the full chain and review your own diff, then `proven <id>`. Report: what was wrong,
 before and after, what was not verified, the branch. Ask to merge. Never merge
 or push without the owner's explicit yes.
 
