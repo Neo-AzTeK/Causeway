@@ -120,6 +120,20 @@ pub(crate) mod miss_probe {
         *ON.get_or_init(|| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"))
     }
 
+    /// `VICTORY_PROBE_WITHHOLD_ALL=1`: every list's page-table writes and
+    /// declared ranges stay out of title memory, as if it missed.
+    pub(crate) fn withhold_all() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_WITHHOLD_ALL").is_ok_and(|v| v == "1"))
+    }
+
+    /// `VICTORY_PROBE_INPLACE_READ_ONLY=1`: page tables name in-place
+    /// copies for reads only (their UAV is null: writes dropped).
+    pub(crate) fn in_place_read_only() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_INPLACE_READ_ONLY").is_ok_and(|v| v == "1"))
+    }
+
     #[derive(Default)]
     struct Tally {
         lists: u64,
@@ -506,6 +520,10 @@ impl Shared {
                         continue;
                     };
                     heap.raw_pair_at(slot, Some(&c.buffer), c.range().1.next_multiple_of(4));
+                    #[cfg(feature = "diagnostics")]
+                    if miss_probe::in_place_read_only() && c.is_in_place() {
+                        heap.null_raw_uav_at(slot + 1);
+                    }
                     self.pairs.insert(key, slot);
                     slot
                 }
@@ -775,6 +793,8 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         let missed = Missed::of(marks, &l);
         let real = missed.real();
         *first_look.lock().unwrap_or_else(|e| e.into_inner()) = Some(missed);
+        #[cfg(feature = "diagnostics")]
+        let real = real || miss_probe::withhold_all();
         real
     });
     list.defer_after(move || {
@@ -818,7 +838,10 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         if covering() {
             note_missed(missed.committed.clone(), missed.regions.clone());
         }
-        let withheld = if missed.real() { writes.len() as u64 } else { 0 };
+        let real = missed.real();
+        #[cfg(feature = "diagnostics")]
+        let real = real || miss_probe::withhold_all();
+        let withheld = if real { writes.len() as u64 } else { 0 };
         let mut written = 0;
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
             let n = copies[k].copy_back_page(at as usize);

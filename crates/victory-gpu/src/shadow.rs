@@ -422,6 +422,12 @@ impl Shadow {
         self.let_go.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether the GPU uses its title memory in place (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_in_place(&self) -> bool {
+        self.in_place.is_some()
+    }
+
     /// Whether the GPU uses its title memory in place (tests).
     #[cfg(test)]
     pub(crate) fn in_place(&self) -> bool {

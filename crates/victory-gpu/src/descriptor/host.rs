@@ -969,6 +969,23 @@ impl HostHeap {
         self.set_mark(index + 1, None);
     }
 
+    /// Diagnostics: slot `index` of a pair made by [`Self::raw_pair_at`]
+    /// becomes a null raw UAV (writes through it are dropped).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        // SAFETY: a slot of our heap; a null view.
+        unsafe { host.device.CreateUnorderedAccessView(None, None, Some(&uav), self.cpu(index)) };
+        self.keep(index, None);
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
