@@ -3755,7 +3755,7 @@ pub(crate) mod tests {
         commit(level0.0, level0.1);
         // SAFETY: committed above.
         unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, size) };
-        crate::tiles::remapped();
+        crate::tiles::remapped(base + level0.0, level0.1 - level0.0);
         let before = copy.size();
         assert!(host_resource(image).is_some());
         assert!(copy.size() > before, "level 0 backed");

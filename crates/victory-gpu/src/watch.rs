@@ -1457,7 +1457,7 @@ fn writing(at: usize, len: usize) -> Writing {
 pub fn title_memory_remapped(at: usize, len: usize) {
     // Reserved host textures look at their levels again.
     #[cfg(windows)]
-    crate::tiles::remapped();
+    crate::tiles::remapped(at, len);
     // Copies the GPU uses in place go first, before the runtime unmaps:
     // those opened by address pin the pages, and the addresses will show
     // other memory. Their section views are forgotten with them.

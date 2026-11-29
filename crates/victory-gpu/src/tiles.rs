@@ -68,18 +68,65 @@ fn holds(at: usize, len: usize) -> bool {
 }
 
 /// Title memory mapped or unmapped so far (`crate::watch::title_memory_remapped`):
-/// a reserved texture looks at its levels again when this moved.
+/// a reserved texture looks at its levels again when a remap since it last
+/// looked touched its memory ([`Remaps`]). Looking reads the page table and
+/// takes the guard lock title writes wait on, and the title remaps pages
+/// somewhere all the time, which would have every partly backed texture
+/// look on every reach (with this, ~15,000 looks in a run, 0.6 s in all).
 static MAPS: AtomicU64 = AtomicU64::new(0);
 
-/// The title mapped or unmapped memory.
-pub(crate) fn remapped() {
-    MAPS.fetch_add(1, Relaxed);
+/// The last remaps' spans, numbered as [`MAPS`] counts them; adjacent ones
+/// merged under the last number. Remaps up to `lost` were dropped: a
+/// texture that last looked before then looks again.
+struct Remaps {
+    spans: std::collections::VecDeque<(u64, usize, usize)>,
+    lost: u64,
 }
+
+static REMAPS: std::sync::Mutex<Remaps> =
+    std::sync::Mutex::new(Remaps { spans: std::collections::VecDeque::new(), lost: 0 });
+
+/// Spans kept: enough for the remaps between two looks of a texture in
+/// one submission's worth of streaming.
+const KEPT_REMAPS: usize = 1024;
+
+/// The title mapped or unmapped `[at, at + len)`.
+pub(crate) fn remapped(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    let mut r = REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = MAPS.load(Relaxed) + 1;
+    match r.spans.back_mut() {
+        Some(last) if at <= last.2 && end >= last.1 => *last = (n, last.1.min(at), last.2.max(end)),
+        _ => {
+            r.spans.push_back((n, at, end));
+            if r.spans.len() > KEPT_REMAPS {
+                let (gone, _, _) = r.spans.pop_front().expect("kept spans");
+                r.lost = gone;
+            }
+        }
+    }
+    // Under the lock: a reader that sees `n` finds its span.
+    MAPS.store(n, Relaxed);
+}
+
+/// Whether a remap after number `since` touched `[start, end)`, and the
+/// last remap's number looked at.
+fn remapped_since(since: u64, start: usize, end: usize) -> (bool, u64) {
+    let r = REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let last = MAPS.load(Relaxed);
+    let touched = since < r.lost
+        || r.spans.iter().rev().take_while(|&&(n, _, _)| n > since).any(|&(_, a, b)| a < end && start < b);
+    (touched, last)
+}
+
+/// Looks at a reserved texture's levels since the start, and microseconds
+/// they took.
+static LOOKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Milliseconds after which a reserved texture reached looks at its levels
 /// again though nothing was remapped (memory the title maps without the
 /// runtime's notice).
-const LOOK_AGAIN_MS: u64 = 500;
+const LOOK_AGAIN_MS: u64 = 5000;
 
 /// Reserved textures made, the bytes they would have taken committed and
 /// those backed when made, and bytes backed since as the title mapped more.
@@ -99,10 +146,11 @@ pub(crate) fn note_grown(bytes: u64) {
 }
 
 /// For the host textures line: reserved textures made since the start, the
-/// MB they would have taken committed, MB backed when made and since.
-pub(crate) fn counts() -> (u64, u64, u64, u64) {
+/// MB they would have taken committed, MB backed when made and since; looks
+/// at their levels and the ms they took.
+pub(crate) fn counts() -> (u64, u64, u64, u64, u64, u64) {
     let m = |i: usize| MADE[i].load(Relaxed);
-    (m(0), m(1) >> 20, m(2) >> 20, GROWN.load(Relaxed) >> 20)
+    (m(0), m(1) >> 20, m(2) >> 20, GROWN.load(Relaxed) >> 20, LOOKS[0].load(Relaxed), LOOKS[1].load(Relaxed) / 1000)
 }
 
 /// Bytes of a tile.
@@ -222,8 +270,21 @@ impl Tiles {
         if self.done.load(Relaxed) {
             return false;
         }
-        let seen = self.state.lock().unwrap_or_else(|e| e.into_inner()).seen;
-        seen.0 != MAPS.load(Relaxed) || now_ms.saturating_sub(seen.1) >= LOOK_AGAIN_MS
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if now_ms.saturating_sub(state.seen.1) >= LOOK_AGAIN_MS {
+            return true;
+        }
+        if state.seen.0 == MAPS.load(Relaxed) {
+            return false;
+        }
+        let start = self.memory;
+        let end = start.saturating_add((u64::from(self.layout.slices.max(1)) * self.layout.slice_size) as usize);
+        let (touched, last) = remapped_since(state.seen.0, start, end);
+        // Remaps elsewhere: nothing to look at for them.
+        if !touched {
+            state.seen.0 = last;
+        }
+        touched
     }
 
     /// Backs the levels the title holds now and that are not backed yet,
@@ -250,7 +311,10 @@ impl Tiles {
         }
         // Seen before looking: a remap after this is looked at next time.
         state.seen = (maps, now_ms);
+        let looking = std::time::Instant::now();
         let held = held(self.memory as *const u8, &self.layout);
+        LOOKS[0].fetch_add(1, Relaxed);
+        LOOKS[1].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
         let new: Vec<u32> =
             (0..self.packed_first).filter(|&m| !state.mapped[m as usize] && held[m as usize]).collect();
         let packed = first && self.packed_tiles > 0;
@@ -356,6 +420,21 @@ mod tests {
             swizzle: Swizzle(swizzle),
         })
         .expect("a valid layout")
+    }
+
+    /// A texture looks again only for remaps of its own memory; adjacent
+    /// remaps merge and still count. Addresses far from any other test's.
+    #[test]
+    fn only_remaps_of_its_memory_are_looked_at() {
+        let base = 0x7ff0_0000_0000usize;
+        let since = MAPS.load(Relaxed);
+        remapped(base, 0x10000);
+        remapped(base + 0x10000, 0x10000);
+        assert!(remapped_since(since, base + 0x8000, base + 0x9000).0);
+        assert!(remapped_since(since, base + 0x18000, base + 0x19000).0);
+        assert!(!remapped_since(since, base + 0x40000, base + 0x50000).0);
+        let (_, last) = remapped_since(since, base + 0x40000, base + 0x50000);
+        assert!(!remapped_since(last, base, base + 0x20000).0);
     }
 
     #[test]

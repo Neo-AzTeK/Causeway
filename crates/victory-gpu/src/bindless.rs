@@ -270,7 +270,11 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
             // Asking for it stamps it used and makes it resident again if
             // eviction took it: a shader may pick it by index in this
             // submission, and no list tracks it (`crate::resource`).
-            let Some(texture) = crate::resource::host_resource(r as This) else {
+            let reaching = std::time::Instant::now();
+            let reached = crate::resource::host_resource(r as This);
+            SPLIT[0].fetch_add(1, Relaxed);
+            SPLIT[1].fetch_add(reaching.elapsed().as_micros() as u64, Relaxed);
+            let Some(texture) = reached else {
                 continue;
             };
             if !crate::texture::title_written(texture) {
@@ -287,7 +291,10 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                     crate::texture::UploadWay::Gpu => {}
                 }
             }
-            if crate::texture::upload_changed(list, r as This, texture) {
+            let uploading = std::time::Instant::now();
+            let changed = crate::texture::upload_changed(list, r as This, texture);
+            SPLIT[2].fetch_add(uploading.elapsed().as_micros() as u64, Relaxed);
+            if changed {
                 crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
                 recorded = true;
                 #[cfg(feature = "diagnostics")]
@@ -409,6 +416,17 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
         crate::copystat::add(crate::copystat::C::HeapRangeBytes, len);
         add(&shadow, address as usize, len as usize);
     }
+}
+
+/// Of [`uploads`]: textures looked at, microseconds reaching them
+/// (`resource::host_resource`: residency, levels backed, made if not yet)
+/// and uploading them where their memory changed.
+static SPLIT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// [`SPLIT`] since the last call: textures, ms reaching, ms uploading.
+pub(crate) fn take_split() -> (u64, f64, f64) {
+    let [n, reach, upload] = [0, 1, 2].map(|i| SPLIT[i].swap(0, Relaxed));
+    (n, reach as f64 / 1e3, upload as f64 / 1e3)
 }
 
 /// Draws and dispatches run with heap-indexing shaders, those of them

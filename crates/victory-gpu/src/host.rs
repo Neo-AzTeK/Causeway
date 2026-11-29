@@ -3725,6 +3725,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let (looked, reach_ms, upload_ms) = crate::bindless::take_split();
         let indirect = crate::list::take_indirect() as f64 / frames;
         let root_views = crate::draw::take_root_view_slots() as f64 / frames;
         // Over the same frames as the counts above.
@@ -3776,9 +3777,17 @@ impl Meter {
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
             );
             tracing::info!("texture uploads not from the store since the start: {}", crate::store::unfit_line());
-            let (reserved, whole, backed, grown) = crate::tiles::counts();
+            let (reserved, whole, backed, grown, looks, looks_ms) = crate::tiles::counts();
             tracing::info!(
-                "reserved host textures since the start: {reserved} ({whole} MB committed whole, {backed} MB backed when made, {grown} MB more as the title mapped levels)"
+                "reserved host textures since the start: {reserved} ({whole} MB committed whole, {backed} MB backed when made, {grown} MB more as the title mapped levels; {looks} looks at their levels in {looks_ms} ms)"
+            );
+            #[cfg(feature = "diagnostics")]
+            crate::texture::log_uploads();
+            tracing::info!(
+                "heap texture uploads per frame: {:.0} textures looked at, {:.1} ms reaching them, {:.1} ms uploading them",
+                looked as f64 / frames,
+                reach_ms / frames,
+                upload_ms / frames
             );
             #[cfg(feature = "diagnostics")]
             {

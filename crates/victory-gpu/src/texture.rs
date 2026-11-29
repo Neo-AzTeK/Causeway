@@ -122,6 +122,51 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Uploads of tracked texture memory since the last [`log_uploads`], per
+/// texture memory: uploads, bytes of the texture, changed bytes, GPU way
+/// (diagnostics): which textures are detiled again and again, and how much
+/// of each changed.
+#[cfg(feature = "diagnostics")]
+type Uploaded = (u64, u64, u64, bool);
+#[cfg(feature = "diagnostics")]
+static UPLOADS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploaded>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn note_upload(memory: usize, size: usize, dirty: usize, gpu: bool) {
+    let mut u = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = u.get_or_insert_with(Default::default).entry(memory).or_insert((0, 0, 0, gpu));
+    e.0 += 1;
+    e.1 += size as u64;
+    e.2 += dirty as u64;
+}
+
+/// Logs and clears [`UPLOADS`]: textures uploaded, those more than once,
+/// their MB and changed MB, and the five with the most MB (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_uploads() {
+    let Some(u) = UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let mb = |b: u64| b as f64 / 1e6;
+    let again = u.values().filter(|e| e.0 > 1).count();
+    let (bytes, dirty) = u.values().fold((0, 0), |(a, b), e| (a + e.1, b + e.2));
+    let mut top: Vec<(&usize, &Uploaded)> = u.iter().collect();
+    top.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.1));
+    let top: Vec<String> = top
+        .iter()
+        .take(5)
+        .map(|(m, e)| format!("{m:#x} {}x {:.1}/{:.1} MB{}", e.0, mb(e.2), mb(e.1), if e.3 { " gpu" } else { "" }))
+        .collect();
+    tracing::info!(
+        "tracked texture uploads since the last line: {} textures, {again} more than once, {:.0} MB detiled for {:.0} MB changed; most: {}",
+        u.len(),
+        mb(bytes),
+        mb(dirty),
+        top.join(", ")
+    );
+}
+
 /// Copies [`alias_copy`] recorded since the last frame-rate line.
 pub(crate) static ALIAS_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -680,8 +725,15 @@ impl Staging {
             }
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            let dirty = (!last.retry).then(|| changed.iter().map(|&(a, b)| (a - start, b - start)).collect());
+            let dirty: Option<Vec<(usize, usize)>> =
+                (!last.retry).then(|| changed.iter().map(|&(a, b)| (a - start, b - start)).collect());
+            #[cfg(feature = "diagnostics")]
+            let dirty_bytes = dirty.as_ref().map_or(size, |d| d.iter().map(|&(a, b)| b - a).sum());
             let taken = use_it(Changed::Mapped(self.memory, dirty), &mut last.read);
+            #[cfg(feature = "diagnostics")]
+            if taken {
+                note_upload(start, size, dirty_bytes, self.on_gpu());
+            }
             last.retry = !taken;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
