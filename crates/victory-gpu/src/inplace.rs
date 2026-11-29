@@ -255,9 +255,63 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
         }
         entry.insert(Section { handle: own, size, heap: None, view: 0 });
     }
+    let own = s.sections.get(&section).map_or(0, |x| x.handle.0 as isize);
     s.views.insert(at as u64, SectionView { len: len as u64, section, offset });
+    own_views().insert(at as u64, (len as u64, own, offset));
     #[cfg(feature = "diagnostics")]
     history::mapped(at as u64, len as u64, section, offset);
+}
+
+/// The title's section views by address, each with our own handle to its
+/// section and its offset there: [`write_beside`] writes their pages
+/// through a view of ours. A lock of its own taken last: nothing else is
+/// taken while it is held, so it serves under the guard lock
+/// (`crate::watch`), which [`lend`] takes while holding [`SECTIONS`].
+#[allow(clippy::type_complexity)]
+static OWN_VIEWS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<u64, (u64, isize, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn own_views() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, (u64, isize, u64)>> {
+    OWN_VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hands `write` the 64 KiB section page title page `at` shows, through a
+/// view of ours, while the title's own page keeps its protection: a disk
+/// load's bytes go in before any title thread can touch the page
+/// (`crate::watch`'s fills). False, with `write` not called, where no
+/// section view the runtime mapped holds `at` or ours cannot be mapped.
+/// shortcut: only section views the runtime told us of
+/// ([`title_memory_section`], with in-place sections on); other memory is
+/// opened first and filled then.
+pub(crate) fn write_beside(at: usize, write: impl FnOnce(&mut [u8])) -> bool {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+    // `VICTORY_FILL_BESIDE=0`: every fill opens the page first, as before.
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*WANTED.get_or_init(|| std::env::var("VICTORY_FILL_BESIDE").map_or(true, |v| v != "0")) {
+        return false;
+    }
+    let at = at as u64 / PAGE * PAGE;
+    let found = own_views()
+        .range(..=at)
+        .next_back()
+        .filter(|(base, (len, handle, _))| at < **base + len && *handle != 0)
+        .map(|(base, &(_, handle, offset))| (handle, offset + (at - base)));
+    let Some((handle, offset)) = found else {
+        return false;
+    };
+    let len = PAGE as usize;
+    // SAFETY: our own handle to a live section (kept for the process's
+    // life); `offset` is a multiple of 64 KiB, the system's granularity.
+    let view = unsafe { MapViewOfFile(handle as _, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) }.Value;
+    if view.is_null() {
+        return false;
+    }
+    // SAFETY: the page of our new view, committed where the title's view
+    // of it is; nothing else uses this view.
+    write(unsafe { std::slice::from_raw_parts_mut(view.cast::<u8>(), len) });
+    // SAFETY: the view just mapped.
+    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view }) };
+    true
 }
 
 /// The runtime unmaps or remaps `[at, at + len)`: the section views there
@@ -270,8 +324,10 @@ pub(crate) fn forget(at: u64, len: u64) {
     let end = at.saturating_add(len);
     let first = s.views.range(..=at).next_back().filter(|(b, v)| **b + v.len > at).map(|(b, _)| *b);
     let hit: Vec<u64> = first.into_iter().chain(s.views.range(at.saturating_add(1)..end).map(|(b, _)| *b)).collect();
+    let mut own = own_views();
     for b in hit {
         s.views.remove(&b);
+        own.remove(&b);
     }
 }
 

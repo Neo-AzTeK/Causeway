@@ -170,6 +170,11 @@ pub(crate) enum C {
     /// remap).
     OwedPages,
     OwedFilled,
+    /// Pages a disk load left without bytes, filled through a view of ours
+    /// of their section before they open, and filled once open (memory no
+    /// such view shows).
+    FillsBeside,
+    FillsInPlace,
     /// The title asking its fences how far the GPU is (completed values),
     /// and waiting for one (events): how often it needs GPU results, against
     /// submissions (`mem_opti.md` phase 3).
@@ -194,7 +199,7 @@ pub(crate) enum C {
     /// With `VICTORY_MERGE=1`: title lists held back to run with the next.
     MergedLists,
 }
-const COUNTERS: usize = 112;
+const COUNTERS: usize = C::MergedLists as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -543,7 +548,8 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "copy-back per frame: {:.1} MB in pieces the GPU changed; compare {:.1} ms, title reads \
-         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms; owed {:.0} pages, {:.0} filled",
+         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms; owed {:.0} pages, {:.0} filled; \
+         load fills {:.1} beside, {:.1} once open",
         mb(c[C::BackDiffBytes as usize]),
         ms(c[C::BackCompareUs as usize]),
         ms(c[C::BackReadUs as usize]),
@@ -552,6 +558,8 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::BackWatchUs as usize]),
         c[C::OwedPages as usize],
         c[C::OwedFilled as usize],
+        c[C::FillsBeside as usize],
+        c[C::FillsInPlace as usize],
     );
     tracing::info!(
         "heaps step per frame: {:.0} heaps walked again in {:.1} ms; {:.0} ranges added, {:.1} MB",
