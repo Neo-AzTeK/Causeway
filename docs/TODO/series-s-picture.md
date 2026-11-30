@@ -16,6 +16,11 @@ under it in the world is not seen yet (see the blockers below).
 
 ## Next
 
+What is left is tracked in its own files: `world-white` (the world draws
+white), `vkd3d-compute-recursion` (the skip list), `title-null-write` (runs
+end a few minutes in), `other-machine-runs`. The items below are this
+task's history.
+
 - [x] Composite every plane, bottom first, scaled to the largest, each above
       blended by its alpha (`queue::present`, `Host::present`); one plane is
       still copied as it is. (8b35877, unverified on the title)
