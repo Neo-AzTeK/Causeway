@@ -9,6 +9,9 @@ Not a ranked problem.
 - [ ] In-place tests that unmap a view right after letting its copy go
       (`inplace::tests::loose_memory_of_a_view_is_in_page_tables`,
       `memory::tests::writes_in_place_are_dropped_and_withhold`), about one
-      suite run in eight: another test's page table names the copy until its
+      suite run in five: another test's page table names the copy until its
       next submission. Tests that make tables name copies take
-      `memory::tests::tables()`; draw tests' tables do not.
+      `memory::tests::tables()`; draw tests' tables do not. Compare two
+      builds by alternating their runs: rates drift over minutes.
+- [ ] `resource::tests::title_textures_are_resident_once_the_gpu_may_reach_them`,
+      about one suite run in 20; passes alone.
