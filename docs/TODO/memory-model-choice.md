@@ -19,7 +19,23 @@ heaps pin their pages, and the title's unmaps then fail.
 **Decides:** the probes (the buffer made, the cost of mapping tiles, unmapped
 tiles reading zeros) and H0.3 (CPU reads of what shaders wrote).
 
+**Status:** waiting on `memory-probes`, which has no numbers yet. Nothing to
+choose today.
+
+## Decision rules (set before the numbers, so they are not fitted after)
+
+- Reserved buffer if the buffer is made over all title addresses below 2^40
+  on the dev adapter and on the GTX 1070, and unmapped tiles read zeros on
+  both.
+- Otherwise in place for memory the title never unmaps, and the reserved
+  buffer for the rest (the mix), if the opened heaps' unmaps do not fail.
+- In place alone only if H0.3 shows the CPU rarely touches shader-written
+  pages (the copy-back line, owed vs filled), so the copy-back can be lazy.
+- If none holds, report it; do not pick by cost alone.
+
 ## Next
 
 - [ ] With the probes' results, write the choice and its steps into
       `docs/memory.md`.
+- [ ] Each step of the chosen model gets its own branch off `main`, one
+      problem per branch, its test failing without it.
