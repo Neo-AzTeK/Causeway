@@ -2328,6 +2328,92 @@ fn a_descriptor_word_read_behind_a_whole_wave_section_stays_refused() {
     );
 }
 
+/// As [`a_number_where_a_descriptor_was`], then four branches on bits of
+/// s20, each of which on one side writes s8 again (5, which the flag says to
+/// read) and on the other a register of its own: sixteen ways, more than the
+/// proof follows apart, and on all but one the stale word is read no more.
+fn a_stale_word_overwritten_on_most_ways() -> Vec<u32> {
+    let loaded = [
+        &load_descriptor(0x40)[..],
+        &[
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xBE9E_0380, // s_mov_b32 s30, 0
+        ],
+    ]
+    .concat();
+    let number = [
+        0xBE88_03FF,
+        0x0000_004D, // s_mov_b32 s8, 77
+        0xBE9E_0381, // s_mov_b32 s30, 1
+    ];
+    let mut body = if_else(0xBF06_8014, &loaded, &number);
+    body.push(0x7E12_0208); // v_mov_b32 v9, s8
+    for k in 0..4u32 {
+        let overwrite = [
+            0xBE88_0385, // s_mov_b32 s8, 5
+            0xBE9E_0381, // s_mov_b32 s30, 1
+        ];
+        let keep = [0xBEA0_0381 + (k << 16)]; // s_mov_b32 s(32+k), 1
+        // s_bitcmp1_b32 s20, k
+        body.extend(if_else(0xBF0D_0014 | (0x80 + k) << 8, &overwrite, &keep));
+    }
+    body.extend([
+        0xBF06_811E, // s_cmp_eq_u32 s30, 1
+        0xBF84_0001, // s_cbranch_scc0 END
+        0x7E10_0208, // v_mov_b32 v8, s8
+    ]);
+    let selector = [
+        0xF408_0302,
+        0xFA00_00C0, // s_load_dwordx4 s[12:15], s[4:5], 0xc0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_0506,
+        0xFA00_0000, // s_buffer_load_dword s20, s[12:15], null
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    [&STORE_SETUP[..], &selector, &body, &STORE[..]].concat()
+}
+
+#[test]
+fn ways_that_read_a_stale_word_no_more_take_no_proof_state() {
+    let words = a_stale_word_overwritten_on_most_ways();
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    // The loaded way (0) overwrites nothing; of the others, bit 0 writes s8
+    // again and bit 4 is one no branch tests.
+    for choice in [0u32, 1, 16] {
+        let selector = [choice, 0, 0, 0];
+        let buffer = || View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        };
+        let views = [
+            buffer(),
+            View::RawUav(32),
+            buffer(),
+            buffer(),
+            buffer(),
+            buffer(),
+            View::Cbv(&selector),
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+            let want: Vec<u32> = (0..32)
+                .map(|l| match choice {
+                    0 => 700 + l,
+                    1 => 5,
+                    _ => 77,
+                })
+                .collect();
+            assert_eq!(out[0][..32], want, "{label}, choice {choice}");
+        }
+    }
+}
+
 /// `v_permlanex16_b32 v8, v1, src1, src2` with the FI and BOUND_CTRL bits
 /// (the first two OP_SEL bits).
 fn permlanex16(fi: bool, bound_ctrl: bool, src1: u32, src2: u32) -> [u32; 2] {
