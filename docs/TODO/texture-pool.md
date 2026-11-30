@@ -43,6 +43,13 @@ heap of its own (`take` wants one heap).
       committed whole whatever the pool does. Reserving textures the title
       holds whole when the pool is on moved 7 to 8: not kept. Judge it in
       the world, where the large mipmapped surfaces are.
+- [~] First world run (s-pool-w1: Series S on the laptop, with the
+      `series-s-picture` skips; about 0.1 fps through swap): the pool works
+      and nothing breaks (no device removal), but it has nothing to do: a
+      hundred-odd textures reserved, a sliver of the first heap used, video
+      memory far under budget, nothing given back. Judge it where video
+      memory is short: a long world run, Series X settings, or a 4 GB
+      profile (`caps::reference`).
 - [ ] Under vkd3d-proton a tile mapping call costs a fixed amount far above
       its per-tile cost (`memory-probes`): grow and give back once per
       texture each, so count calls per frame on a world run.
