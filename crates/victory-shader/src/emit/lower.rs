@@ -528,6 +528,21 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     }
 }
 
+/// Whether a `v_permlanex16` is lowered lane by lane, outside every
+/// whole-wave section (what a section leaves is made by wave operations).
+fn permutes_lane_by_lane(p: &Program) -> bool {
+    (0..p.blocks.len()).any(|b| {
+        let mut found = None;
+        p.blocks[b].insts.iter().enumerate().any(|(i, inst)| {
+            inst.name() == "v_permlanex16_b32"
+                && !found
+                    .get_or_insert_with(|| super::wave::sections(p, b))
+                    .iter()
+                    .any(|(&start, s)| start < i && i < s.end)
+        })
+    })
+}
+
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -667,11 +682,12 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            // Swizzles stay inside 32 lanes, DPP inside a row of 16.
+            // Swizzles and `v_permlanex16` stay inside 32 lanes, DPP inside
+            // a row of 16.
             let local = insts().any(|i| {
                 i.name().starts_with("ds_swizzle")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-            });
+            }) || permutes_lane_by_lane(p);
             let global = insts().any(|i| {
                 let n = i.name();
                 n.contains("permute")
@@ -6187,6 +6203,9 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
+        if name == "v_permlanex16_b32" {
+            return self.permlanex16(inst, b, i);
+        }
         let mut guard = self.register_guard(b, i)?;
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d)?;
@@ -6199,6 +6218,87 @@ impl<'a> Lower<'a> {
         let r = self.valu_op(inst, guard);
         self.src0 = None;
         r
+    }
+
+    /// `v_permlanex16_b32` outside the whole-wave sections: each lane reads
+    /// `src0` in the other row of 16 lanes of its 32 (rows 0 and 1 swap, as
+    /// do 2 and 3), lane n of a row the one that nibble n of {src2, src1}
+    /// names. The first two OP_SEL bits are FI and BOUND_CTRL: without FI a
+    /// lane EXEC leaves out gives nothing, and the destination then reads 0
+    /// (BOUND_CTRL) or is not written. The last bit, the destination's half,
+    /// says nothing of a 32-bit result and is taken as the console
+    /// compiler's prefix scans use it, without effect; the third is refused.
+    // shortcut: a lane the host has taken elsewhere (a per-lane branch, a
+    // loop it has left) counts as off, which it is without FI; with FI the
+    // console reads the register it still holds, and this gives whatever the
+    // host's lane read does (as `v_readlane_b32` and DPP do). A dispatch
+    // counted in threads takes the lanes past its count as off even where
+    // the code has turned every lane on.
+    fn permlanex16(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.opsel & 4 != 0 {
+            return Err("a v_permlanex16 modifier");
+        }
+        // A VGPR to read, and two selects that are scalars.
+        let scalar = |o: &Operand| {
+            matches!(o, Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_))
+        };
+        if !matches!(&v.src[..], [Operand::Vector { .. }, lo, hi] if scalar(lo) && scalar(hi)) {
+            return Err("a v_permlanex16 operand");
+        }
+        let (fi, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+        let mut guard = self.register_guard(b, i)?;
+        self.cross_lane(false)?;
+        let x = self.src(inst, 0)?;
+        let (low, high) = (self.src(inst, 1)?, self.src(inst, 2)?);
+        let c = self.cur;
+        let lane = self.lane_index();
+        let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+        // The host's lane differs from the console's by a multiple of 32 at
+        // most (two halves), which the other row and the pick keep.
+        let (row_bits, row, low4) = (k(self, !15), k(self, 16), k(self, 15));
+        let other = self.s.m.bin(c, Bin::Xor, lane, row);
+        let other = self.s.m.bin(c, Bin::And, other, row_bits);
+        let n = self.s.m.bin(c, Bin::And, lane, low4);
+        let (eight, seven, two) = (k(self, 8), k(self, 7), k(self, 2));
+        let first = self.s.m.cmp(c, pred::IULT, n, eight);
+        let word = self.s.m.select(c, first, low, high);
+        let place = self.s.m.bin(c, Bin::And, n, seven);
+        let sh = self.s.m.bin(c, Bin::Shl, place, two);
+        let pick = self.s.m.bin(c, Bin::LShr, word, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, low4);
+        let from = self.s.m.bin(c, Bin::Or, other, pick);
+        let mut r = self.read_lane(x, from);
+        if !fi {
+            // The console's EXEC of the lane read: the host lanes here where
+            // it holds (a ballot leaves out the rest).
+            let on = match self.guard(b, i)? {
+                Some(on) => on,
+                None => self.s.m.bool(true),
+            };
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (lo, hi) = (
+                self.s.m.extract(c, ballot, 0),
+                self.s.m.extract(c, ballot, 1),
+            );
+            let there = self.lane_bit_of(c, from, lo, hi);
+            if bound_ctrl {
+                let zero = k(self, 0);
+                r = self.s.m.select(c, there, r, zero);
+            } else {
+                guard = Some(match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, there),
+                    None => there,
+                });
+            }
+        }
+        self.write_i(inst, r, guard)
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their

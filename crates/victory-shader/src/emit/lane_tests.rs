@@ -1799,3 +1799,265 @@ fn a_loop_counter_copy_read_after_lanes_leave_apart_takes_the_first_lane() {
         assert_eq!(got, vec![0; 64]);
     }
 }
+
+/// `v_permlanex16_b32 v8, v1, src1, src2` with the FI and BOUND_CTRL bits
+/// (the first two OP_SEL bits).
+fn permlanex16(fi: bool, bound_ctrl: bool, src1: u32, src2: u32) -> [u32; 2] {
+    [
+        0xD778_0008 | u32::from(fi) << 11 | u32::from(bound_ctrl) << 12,
+        0x101 | src1 << 9 | src2 << 18,
+    ]
+}
+
+/// The lanes [`permlanex16_body`] leaves on: bit `lane & 31` of this, the
+/// other way round in a wave's upper 32 lanes. Rows 0 and 1 differ.
+const PERM_LANES: u32 = 0x9A5C_3C96;
+
+fn perm_lane_on(lane: u32) -> bool {
+    ((PERM_LANES >> (lane & 31)) ^ (lane >> 5)) & 1 != 0
+}
+
+/// `s_mov_b32 s10, lo; s_mov_b32 s11, hi`, then `permutes` under an EXEC of
+/// the [`perm_lane_on`] lanes. v1 holds 100 + lane, and 1100 + lane in the
+/// lanes left on, so what a lane EXEC leaves out holds can be told apart;
+/// v8, the destination, holds 7000 + lane.
+fn permlanex16_body(wave64: bool, (lo, hi): (u32, u32), permutes: &[u32]) -> Vec<u32> {
+    // s_mov_b32 s23, exec_lo and back; the 64-bit forms.
+    let (save, restore) = if wave64 {
+        (0xBE96_047E, 0xBEFE_0416)
+    } else {
+        (0xBE97_037E, 0xBEFE_0317)
+    };
+    let mut body = vec![
+        0x4A02_00FF,
+        100, // v_add_nc_u32 v1, 100, v0
+        0x4A10_00FF,
+        7000, // v_add_nc_u32 v8, 7000, v0
+        0xBE8A_03FF,
+        lo, // s_mov_b32 s10, lo
+        0xBE8B_03FF,
+        hi, // s_mov_b32 s11, hi
+        0x7E04_02FF,
+        PERM_LANES,  // v_mov_b32 v2, PERM_LANES
+        0x2C04_0500, // v_lshrrev_b32 v2, v0, v2
+        0x2C06_0085, // v_lshrrev_b32 v3, 5, v0
+        0x3A04_0702, // v_xor_b32 v2, v2, v3
+        0x3604_0481, // v_and_b32 v2, 1, v2
+        save,
+        0x7DAA_0480, // v_cmpx_ne_u32 exec, 0, v2
+        0x4A02_02FF,
+        1000, // v_add_nc_u32 v1, 1000, v1
+    ];
+    body.extend_from_slice(permutes);
+    body.push(restore);
+    body
+}
+
+/// What the console leaves in v8 of lane `l` after one permute in
+/// [`permlanex16_body`], or `None` where it fetches (FI) from a lane the
+/// group does not hold.
+fn permlanex16_wants(l: u32, threads: u32, fi: bool, bound_ctrl: bool, sel: u64) -> Option<u32> {
+    let old = 7000 + l;
+    if !perm_lane_on(l) {
+        return Some(old);
+    }
+    // The other row of the lane's 32, at the lane's nibble of the selects.
+    let other_row = (l / 32) * 32 + (((l % 32) / 16) ^ 1) * 16;
+    let s = other_row + ((sel >> (4 * (l % 16))) & 15) as u32;
+    let off = if bound_ctrl { 0 } else { old };
+    if s >= threads {
+        return (!fi).then_some(off);
+    }
+    Some(if fi || perm_lane_on(s) {
+        100 + s + if perm_lane_on(s) { 1000 } else { 0 }
+    } else {
+        off
+    })
+}
+
+/// Lane selects: every row mirrored, a pick across its groups of 4 and 8,
+/// and every lane the same one.
+const PERM_SELECTS: [(u32, u32); 3] = [
+    (0x89AB_CDEF, 0x0123_4567),
+    (0x72E5_A1C8, 0x3F94_0BD6),
+    (0xFFFF_FFFF, 0xFFFF_FFFF),
+];
+
+fn both(sel: (u32, u32)) -> u64 {
+    u64::from(sel.1) << 32 | u64::from(sel.0)
+}
+
+/// What the lanes of one console wave of `threads` stored, of a program that
+/// must ask for waves of 32 (its lanes are the console's), on hardware with
+/// such waves (WARP runs no fixed wave size of 32).
+fn stored_on_pinned_waves(body: &[u32], wave64: bool, threads: u32) -> Option<Vec<u32>> {
+    let words = [&STORE_SETUP[..], body, &STORE[..]].concat();
+    let shader =
+        translate_group(&words, (ResourceType::Srv, 8, 0), wave64, threads, 0).unwrap();
+    check(&shader);
+    assert_eq!(crate::emit::required_waves(&shader.dxil), Some((32, 32)));
+    if !Host::new(false).is_ok_and(|h| h.has_waves_of(32)) {
+        return None;
+    }
+    let dummy = [[0.0f32; 4]];
+    let views = [View::Texture(1, 1, &dummy), View::RawUav(threads.max(64))];
+    let got = run_on(&shader, &views, &[("hardware", false)]).remove(0).1.remove(0);
+    Some(got[..threads as usize].to_vec())
+}
+
+/// One permute under a partial EXEC against the console's rule, lane by lane.
+fn check_permlanex16(wave64: bool, threads: u32, fi: bool, bound_ctrl: bool, sel: (u32, u32)) {
+    // v_permlanex16_b32 v8, v1, s10, s11
+    let body = permlanex16_body(wave64, sel, &permlanex16(fi, bound_ctrl, 10, 11));
+    let Some(got) = stored_on_pinned_waves(&body, wave64, threads) else {
+        return;
+    };
+    for l in 0..threads {
+        if let Some(want) = permlanex16_wants(l, threads, fi, bound_ctrl, both(sel)) {
+            assert_eq!(
+                got[l as usize], want,
+                "lane {l} of {threads}, wave64 {wave64}, fi {fi}, bound_ctrl {bound_ctrl}, \
+                 selects {:#018x}",
+                both(sel)
+            );
+        }
+    }
+}
+
+#[test]
+fn permlanex16_reads_the_other_row_as_exec_fi_and_bound_ctrl_say() {
+    for fi in [false, true] {
+        for bound_ctrl in [false, true] {
+            for sel in PERM_SELECTS {
+                check_permlanex16(false, 32, fi, bound_ctrl, sel);
+            }
+        }
+    }
+}
+
+#[test]
+fn permlanex16_stays_in_its_32_lanes_of_a_wave_of_64() {
+    for fi in [false, true] {
+        for bound_ctrl in [false, true] {
+            // 48 threads: the last row of 16 does not exist.
+            for threads in [64, 48] {
+                check_permlanex16(true, threads, fi, bound_ctrl, PERM_SELECTS[1]);
+            }
+        }
+    }
+}
+
+/// The destination's OP_SEL bit changes nothing a 32-bit permute writes.
+#[test]
+fn permlanex16_ignores_the_destinations_op_sel_bit() {
+    for fi in [false, true] {
+        let [w0, w1] = permlanex16(fi, false, 10, 11);
+        let body = permlanex16_body(false, PERM_SELECTS[1], &[w0 | 1 << 14, w1]);
+        let Some(got) = stored_on_pinned_waves(&body, false, 32) else {
+            return;
+        };
+        let want: Vec<u32> = (0..32)
+            .map(|l| permlanex16_wants(l, 32, fi, false, both(PERM_SELECTS[1])).unwrap())
+            .collect();
+        assert_eq!(got, want, "fi {fi}");
+    }
+}
+
+/// The selects as a literal and the inline constant -1: lanes 0-7 of a row
+/// pick by nibble, lanes 8-15 all pick lane 15.
+#[test]
+fn permlanex16_takes_literal_and_inline_selects() {
+    let [w0, w1] = permlanex16(false, true, 255, 193);
+    let body = permlanex16_body(false, (0, 0), &[w0, w1, 0x72E5_A1C8]);
+    let Some(got) = stored_on_pinned_waves(&body, false, 32) else {
+        return;
+    };
+    let want: Vec<u32> = (0..32)
+        .map(|l| permlanex16_wants(l, 32, false, true, 0xFFFF_FFFF_72E5_A1C8).unwrap())
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// Beside a lane read of the other half of a console wave of 64, which makes
+/// its two host waves exchange, the permute still reads its own 32 lanes.
+#[test]
+fn permlanex16_beside_an_exchange_between_halves() {
+    let read = [
+        0xD760_000C,
+        0x0001_5100, // v_readlane_b32 s12, v0, 40
+    ];
+    let permute = permlanex16_body(true, PERM_SELECTS[1], &permlanex16(false, false, 10, 11));
+    let body = [&read[..], &permute].concat();
+    let Some(got) = stored_on_pinned_waves(&body, true, 64) else {
+        return;
+    };
+    let want: Vec<u32> = (0..64)
+        .map(|l| permlanex16_wants(l, 64, false, false, both(PERM_SELECTS[1])).unwrap())
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// A host with waves of 64 gets one wave: translated and validated here (this
+/// machine may not run it).
+#[test]
+fn permlanex16_translates_for_a_host_with_waves_of_64() {
+    use super::image_tests::translate_host;
+    let body = permlanex16_body(true, PERM_SELECTS[0], &permlanex16(true, false, 10, 11));
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader =
+        translate_host(&words, (ResourceType::Srv, 8, 0), (true, 64, 0), (true, true)).unwrap();
+    check(&shader);
+    assert_eq!(crate::emit::required_waves(&shader.dxil), Some((64, 64)));
+}
+
+/// A lane past a dispatch's thread count is off on the console: without FI
+/// the permute reads 0 from it.
+#[test]
+fn permlanex16_takes_lanes_past_the_thread_count_as_off() {
+    let body = [
+        &[0x4A02_00FF, 100][..], // v_add_nc_u32 v1, 100, v0
+        // v_permlanex16_b32 v8, v1, -1, -1 bound_ctrl:1
+        &permlanex16(false, true, 193, 193),
+    ]
+    .concat();
+    // Row 1 reads lane 15, which was launched; row 0 reads lane 31, past the
+    // 20 launched. Lanes past the count store nothing.
+    if let Some(got) = stored_when_launched(&body, (false, 32, 0), 20) {
+        let want: Vec<u32> = (0..32)
+            .map(|l| if (16..20).contains(&l) { 115 } else { 0 })
+            .collect();
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn permlanex16_refuses_what_it_cannot_do() {
+    let refused = |words: [u32; 2]| {
+        let all = [&STORE_SETUP[..], &words, &STORE[..]].concat();
+        translate(&all, ResourceType::Srv).err().map(|e| e.to_string())
+    };
+    let [w0, w1] = permlanex16(false, false, 10, 11);
+    assert_eq!(refused([w0, w1]), None);
+    // The destination's OP_SEL bit.
+    assert_eq!(refused([w0 | 1 << 14, w1]), None);
+    // abs, neg, clamp, omod, and the third OP_SEL bit.
+    for bad in [
+        [w0 | 1 << 8, w1],
+        [w0, w1 | 1 << 29],
+        [w0 | 1 << 15, w1],
+        [w0, w1 | 1 << 27],
+        [w0 | 1 << 13, w1],
+    ] {
+        let why = refused(bad);
+        assert!(why.as_deref().is_some_and(|w| w.contains("permlanex16 modifier")), "{why:?}");
+    }
+    // A source in an SGPR, a select in a VGPR.
+    for bad in [
+        [w0, w1 & !0x1FF | 12],
+        [w0, w1 & !(0x1FF << 9) | 0x103 << 9],
+        [w0, w1 & !(0x1FF << 18) | 0x103 << 18],
+    ] {
+        let why = refused(bad);
+        assert!(why.as_deref().is_some_and(|w| w.contains("permlanex16 operand")), "{why:?}");
+    }
+}
