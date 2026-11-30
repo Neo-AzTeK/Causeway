@@ -251,8 +251,18 @@ pub fn run(
                                     .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                     .flatten(),
                             };
+                            // `VICTORY_TRANSLATE_TRACE=1`: each container's start and end, by
+                            // thread, to name one that never ends or ends its thread.
+                            let trace = std::env::var_os("VICTORY_TRANSLATE_TRACE").is_some();
+                            let me = format!("{:?}", std::thread::current().id());
                             while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                if trace {
+                                    eprintln!("TRACE start {me} {}", job.label());
+                                }
                                 translate(job, entry.path(), &seen, &mut t, &mut checks);
+                                if trace {
+                                    eprintln!("TRACE end {me}");
+                                }
                             }
                             lock(&total).merge(t);
                         })
