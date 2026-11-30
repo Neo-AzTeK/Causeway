@@ -60,6 +60,8 @@ mod mesh;
 pub mod object;
 pub mod pause;
 pub mod pipeline;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod planes;
 #[cfg(windows)]
 mod pool;
 #[cfg(windows)]

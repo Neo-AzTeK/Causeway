@@ -25,6 +25,17 @@
 /cache/
 /out/
 
+# Run output (smoke runs, logs, frame and target dumps): derived from the
+# game, never committed. `cargo xtask smoke --out runs/<name>`.
+/runs/
+
+# vkd3d-proton (Wine) writes its pipeline cache to the current folder.
+/vkd3d-proton.cache*
+
+# The Wine prefix runs on Linux use (vkd3d-proton and DXVK installed):
+# `WINEPREFIX=$PWD/wineprefix cargo xtask smoke ...`.
+/wineprefix/
+
 # Executables, libraries, symbols
 *.exe
 *.dll

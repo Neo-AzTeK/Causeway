@@ -26,6 +26,7 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_COPY_WORKING_SET=1` | refresh copies log their pages out of the working set: title memory (loads left without bytes, left since an earlier refresh, never seen in) and the copies (first refresh, later), in the copies line (diagnostics build; preparing about doubles). The line "page faults per frame while our timers ran" is always on: faults are every thread's, so a long step collects others' |
 | `VICTORY_WS_FAULTS=1` | every frame-rate line, the page faults that brought pages into our working set (the system's working-set watch, no rights needed), while preparing and otherwise: by thread (the submitting one named), by code (module offset; our functions by name) and by memory (title or host, allocation); the submitting thread's own code apart (diagnostics build) |
 | `VICTORY_DRAW_BUDGET_MS=33` | test mode: skips draws past what should fit in that many ms (small draws, compute and copies run); H in the game window draws one whole frame in full (a few more while pipelines are being made) and holds the game at it until H is pressed again |
+| `VICTORY_TRANSLATE_TRACE=1` | `victory translate`: each container's start and end on stderr, by thread, to name one that never ends or whose thread dies (a start with no end) |
 | `VICTORY_PROFILE=<file>` | writes a CSV line of times and draw counts for each presented frame (outside the repository) |
 | `VICTORY_KEYS=30:Enter,12-280/4:Enter,285-300:W` | presses keys at those seconds, every 4 s in a range, or holds them through one, focus or not |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
@@ -86,7 +87,7 @@ Crashes and host GPU failures append to `crashes.log` in the title's data folder
 ## Smoke runs
 
 ```powershell
-cargo xtask smoke --exe <title exe> --out <folder outside the repository>
+cargo xtask smoke --exe <title exe> --out runs\<name>   # runs/ is git-ignored
 ```
 
 Runs a title unattended (`--seconds`, default `300`; `--console`, default `series-s`, where the title picks its 1080p settings: compare only runs of the same console), drives menus via `VICTORY_KEYS` (`--keys` overrides; ineffective with XInput connected), and judges graphics areas in `report.txt` and `report.json` (`--log <file>` judges an existing log). Exits non-zero on failed areas; missing log data is `"unknown"`.
@@ -96,6 +97,7 @@ Runs a title unattended (`--seconds`, default `300`; `--console`, default `serie
 - A memory-starved boot is reported **STARVED machine, rerun on a quiet machine** (in "world reached" and first in the digest's "Next"): rerun, do not debug. `load.txt` samples CPU every 2 s; "machine load" warns **MACHINE BUSY** when other processes often took > 20% of all cores.
 - `digest.md` (<= 60 lines): switches the game saw, the `--baseline <report.json>` delta, frame cost, draws lost by cause, refusals ranked by draws lost, contact sheet, top 3 next items.
 - The title reads `VICTORY_CONFIG`, else `victory.toml` in the folder `cargo xtask smoke` runs from. Without that file the title still runs, on defaults (no PC upscaler), and takes another path that `compare` reports as a regression, so a run whose config is missing or has no `[paths]` is refused. A git worktree has neither `victory.toml` nor `victory.hardware.toml` (git ignores both): copy them from the main checkout, or set `VICTORY_CONFIG` to its `victory.toml`; the refusal names it. `run.txt` and the digest's build line say which config a run used; compare only runs with the same one.
+- On Linux (Wine): `smoke` cannot build the title for the host, so build it with `cargo xwin build --profile diag -p victory --features diagnostics --target x86_64-pc-windows-msvc` and pass `--exe-victory target/x86_64-pc-windows-msvc/diag/victory.exe`; run with `WINEPREFIX=$PWD/wineprefix` (git-ignored; vkd3d-proton's `d3d12` and DXVK's `dxgi` installed as native). Without that prefix Wine's own `d3d12` refuses the device ("no host D3D12 device"). With `HKCU\Software\Wine\WineDbg\ShowCrashDialog` 0 in it, a crash logs instead of opening a hidden dialog; a thread out of stack logs `virtual_setup_exception stack overflow ... addr <address>`, which `/proc/<pid>/maps` of the same run turns into a module and offset. Tests run the same way: `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine cargo xwin test ...`.
 - `--env NAME=VALUE` forwards `VICTORY_*` variables only (all others are cleared).
 - Scripted keys can accept first-run legal terms, so `--data-from <folder>` (copies) or `--data-dir <folder>` (in place) is required, unless `--keys ""` (manual) or `--accept-terms` (owner's OK for that launch).
 

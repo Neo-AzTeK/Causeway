@@ -4011,7 +4011,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -4057,6 +4057,8 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     copy: HostList,
+    /// What several planes are blended into (`crate::planes`), once made.
+    blend: Option<crate::planes::Blend>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -4266,17 +4268,35 @@ impl Meter {
 }
 
 impl Host {
-    /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        // SAFETY: a live resource.
-        let desc = unsafe { texture.GetDesc() };
+    /// Shows `planes` (host textures, bottom first, each in its host state,
+    /// which it stays in) as frame `frame` (saved if captures are on). One
+    /// plane is copied as it is; several are blended (`crate::planes`) at
+    /// the size of the largest. `None` if nothing was shown; else, in
+    /// diagnostics builds, whether the frame was black.
+    pub(crate) fn present(&self, planes: &[(&ID3D12Resource, u32)], frame: u64) -> Option<bool> {
+        let &(top, _) = planes.last()?;
+        // SAFETY: live resources.
+        let descs: Vec<D3D12_RESOURCE_DESC> = planes.iter().map(|(t, _)| unsafe { t.GetDesc() }).collect();
+        let desc = *descs.last()?;
         let Some(format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        let blended = planes.len() > 1
+            && crate::planes::blendable(&descs, format)
+            && crate::planes::pass(&self.device).is_some();
+        if planes.len() > 1 && !blended {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let formats: Vec<i32> = descs.iter().map(|d| d.Format.0).collect();
+                tracing::warn!(?formats, "planes not blended: only the top one is shown");
+            });
+        }
+        let (width, height) = if blended {
+            descs.iter().fold((0, 0), |(w, h), d| (w.max(d.Width as u32), h.max(d.Height)))
+        } else {
+            (desc.Width as u32, desc.Height)
+        };
         // Its copy list and the swap chain are reused: nothing of the last
         // frame still runs (`VICTORY_ASYNC`).
         self.settle();
@@ -4315,8 +4335,29 @@ impl Host {
                 }
             }
         }
-        let state = D3D12_RESOURCE_STATES(state as i32);
-        // SAFETY: our swap chain, list and a live source texture.
+        if blended && !p.blend.as_ref().is_some_and(|b| (b.width, b.height, b.format) == (width, height, format)) {
+            p.blend = crate::planes::Blend::new(&self.device, width, height, format)
+                .inspect_err(|e| tracing::warn!(error = %e, width, height, "no texture to blend planes into"))
+                .ok();
+        }
+        let blend = p.blend.as_ref().filter(|_| blended).zip(crate::planes::pass(&self.device));
+        // Blended planes are read by the pass and the output copied; else the
+        // top plane alone is copied.
+        let (shown, read) = match blend {
+            Some((b, _)) => (
+                &b.output,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            None => (top, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        };
+        let sources: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES)> = match blend {
+            Some(_) => crate::planes::kept(planes.len())
+                .into_iter()
+                .map(|i| (planes[i].0, D3D12_RESOURCE_STATES(planes[i].1 as i32)))
+                .collect(),
+            None => vec![(top, D3D12_RESOURCE_STATES(planes[planes.len() - 1].1 as i32))],
+        };
+        // SAFETY: our swap chain, list, blend and live source textures.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
@@ -4324,36 +4365,54 @@ impl Host {
             };
             p.copy.reset();
             let list = &p.copy.list;
-            list.ResourceBarrier(&[
-                transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ]);
-            list.CopyResource(&back, texture);
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = sources
+                .iter()
+                .filter(|(_, s)| *s != read)
+                .map(|(t, s)| transition(t, *s, read))
+                .collect();
+            barriers.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST));
+            list.ResourceBarrier(&barriers);
+            if let Some((b, pass)) = blend {
+                let kept: Vec<&ID3D12Resource> = sources.iter().map(|(t, _)| *t).collect();
+                b.record(&self.device, list, pass, &kept, crate::planes::PREMULTIPLIED);
+            }
+            list.CopyResource(&back, shown);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
+                .then(|| crate::capture::read_back(&self.device, list, shown))
+                .flatten();
+            // The top plane's alpha, which decides how planes blend.
+            #[cfg(feature = "diagnostics")]
+            let census = (blend.is_some() && crate::capture::wanted(frame))
+                .then(|| crate::capture::read_back(&self.device, list, top))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = crate::capture::probe(&self.device, list, texture);
+            let probe = crate::capture::probe(&self.device, list, shown);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
-            list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
-            ]);
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = sources
+                .iter()
+                .filter(|(_, s)| *s != read)
+                .map(|(t, s)| transition(t, read, *s))
+                .collect();
+            if let Some((b, _)) = blend {
+                barriers.push(transition(
+                    &b.output,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            barriers.push(transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
+            list.ResourceBarrier(&barriers);
             p.copy.close();
             self.execute(&[&p.copy]);
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((buffer, footprint)) = census {
+                crate::planes::log_census(frame, &buffer, &footprint);
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
@@ -4404,6 +4463,7 @@ impl Host {
                 height,
                 format,
                 copy,
+                blend: None,
                 hwnd,
                 meter: Meter::new(),
             })
@@ -4932,11 +4992,19 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&class);
+        // A frame larger than the screen (a 3840x2160 interface plane)
+        // gets a window that fits, halved until it does; the swap chain
+        // keeps the frame's size and is stretched to it.
+        let (mut w, mut h) = (width as i32, height as i32);
+        let (screen_w, screen_h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        while screen_w > 0 && screen_h > 0 && (w > screen_w || h > screen_h) && w > 1 && h > 1 {
+            (w, h) = (w / 2, h / 2);
+        }
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: width as i32,
-            bottom: height as i32,
+            right: w,
+            bottom: h,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
         CreateWindowExW(

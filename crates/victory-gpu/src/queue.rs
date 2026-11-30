@@ -137,12 +137,43 @@ extern "system" fn execute(_: This, count: u32, lists: *const This) {
     }
 }
 
+/// Bytes between two present planes' descriptions (measured: the second
+/// plane's token follows nine words after the first's).
+const PLANE_BYTES: usize = 72;
+
 /// The start of a present plane: frame token, then the plane's resources.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+}
+
+/// The first resource of each of `planes` plane descriptions at
+/// `parameters`, bottom first, each named once (a plane naming none, or one
+/// named below, is left out).
+///
+/// # Safety
+///
+/// `parameters` holds `planes` descriptions [`PLANE_BYTES`] apart, each
+/// listing `count` resources.
+unsafe fn plane_resources(planes: u32, parameters: *const Plane) -> Vec<This> {
+    let mut found: Vec<This> = Vec::new();
+    for i in 0..planes as usize {
+        // SAFETY: within the caller's descriptions.
+        let Some(plane) = (unsafe { parameters.byte_add(i * PLANE_BYTES).as_ref() }) else {
+            break;
+        };
+        if plane.count == 0 || plane.resources.is_null() {
+            continue;
+        }
+        // SAFETY: the plane lists `count` resources.
+        let resource = unsafe { *plane.resources };
+        if !resource.is_null() && !found.contains(&resource) {
+            found.push(resource);
+        }
+    }
+    found
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -273,10 +304,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// Shows the planes' first resources in our window, bottom first, blended
+/// where there are several (`Host::present`, `crate::planes`). In Series S
+/// mode the title presents two: its scene at 1920x1080 under its interface
+/// at 3840x2160, both over the whole screen.
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: a plane's other resources and its placement are not read.
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -323,25 +356,30 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
+    if let Some(host) = crate::host::host() {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
-        crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        // SAFETY: the title passes `planes` plane descriptions.
+        let resources = unsafe { plane_resources(planes, plane_parameters) };
+        // Each with the host state it leaves for the present and is put back in.
+        let shown: Vec<(This, &windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> = resources
+            .into_iter()
+            .filter_map(|r| {
+                let texture = crate::resource::host_resource(r)?;
+                let state = crate::resource::host_transition(r, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+                Some((r, texture, state))
+            })
+            .collect();
+        if let Some(&(top, _, top_state)) = shown.last() {
+            let planes: Vec<_> = shown.iter().map(|&(_, texture, state)| (texture, state)).collect();
+            let result = host.present(&planes, frame);
+            for &(r, _, state) in &shown {
+                crate::resource::host_transition(r, state);
+            }
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, top, top_state, result);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (top, top_state, result);
+        }
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -620,6 +658,34 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Series S mode: a scene plane under an interface plane, their
+    /// descriptions [`PLANE_BYTES`] apart. Both are shown, bottom first; a
+    /// plane naming no resource, or one named below, is left out.
+    #[test]
+    fn every_plane_is_shown_bottom_first() {
+        let (scene, interface) = (0x1000 as This, 0x2000 as This);
+        let lists = [[scene], [interface], [scene]];
+        let words = PLANE_BYTES / 8;
+        let mut memory = vec![0u64; 4 * words];
+        let mut describe = |i: usize, count: u32, resources: *const This| {
+            // SAFETY: within `memory`, aligned for a `Plane`.
+            unsafe {
+                memory.as_mut_ptr().add(i * words).cast::<Plane>().write(Plane { token: 7, count, resources });
+            }
+        };
+        describe(0, 1, lists[0].as_ptr());
+        describe(1, 0, std::ptr::null());
+        describe(2, 1, lists[1].as_ptr());
+        describe(3, 1, lists[2].as_ptr());
+        let planes = memory.as_ptr().cast::<Plane>();
+        // SAFETY: four descriptions as the title lays them out.
+        assert_eq!(unsafe { plane_resources(4, planes) }, vec![scene, interface]);
+        // SAFETY: as above, the first one alone.
+        assert_eq!(unsafe { plane_resources(1, planes) }, vec![scene]);
+        // SAFETY: no description is read.
+        assert!(unsafe { plane_resources(0, std::ptr::null()) }.is_empty());
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's

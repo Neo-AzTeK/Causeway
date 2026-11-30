@@ -434,18 +434,35 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    first_listed(skip_hashes(), &p.shaders)
+}
+
+/// The hashes of `VICTORY_SKIP_PIPELINES`, read once.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+/// The first of `shaders` whose hash `hashes` lists.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn first_listed<'a>(hashes: &[String], shaders: &'a [Arc<Shader>]) -> Option<&'a str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    shaders.iter().find(|shader| hashes.contains(&shader.hash)).map(|shader| shader.hash.as_str())
+}
+
+/// Whether `VICTORY_SKIP_PIPELINES` lists one of `shaders`: such a pipeline
+/// is never made either (`make::start`), so the device never compiles it
+/// (one large compute program's compile recursed without end in
+/// vkd3d-proton, `docs/TODO/series-s-picture.md`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn skips_any(shaders: &[Arc<Shader>]) -> bool {
+    first_listed(skip_hashes(), shaders).is_some()
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -902,6 +919,19 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    /// A pipeline is skipped, and so never made, when one of its shaders is
+    /// listed; none is when the list is empty.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn a_listed_shader_skips_its_pipeline() {
+        let (a, b) = (super::Shader::new("compute", b"one"), super::Shader::new("pixel", b"two"));
+        let shaders = [std::sync::Arc::new(a), std::sync::Arc::new(b)];
+        let b_hash = shaders[1].hash.clone();
+        assert_eq!(super::first_listed(&[], &shaders), None);
+        assert_eq!(super::first_listed(&["0000000000000000".into()], &shaders), None);
+        assert_eq!(super::first_listed(std::slice::from_ref(&b_hash), &shaders), Some(b_hash.as_str()));
     }
 
     use super::*;
