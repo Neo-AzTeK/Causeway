@@ -13,6 +13,9 @@ ranks the rest.
 - [ ] Find the pass that should put lit people and ground into the scene's
       colour before tonemap: most surfaces have no base colour (empty texture
       slots), and lit surfaces come out far too dark.
+- [ ] Find which old saved host pipelines darken an interior shot: in like runs
+      it was lit with a fresh library, dark with the old (few runs, one GPU;
+      lit may be wrong too). Compare pictures with fresh libraries.
 - [ ] Reach one fixed test scene that every run can repeat.
 
 ## Method
