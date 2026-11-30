@@ -151,6 +151,11 @@ impl Drop for State {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        for ((heap, words), &first) in &self.fresh_tables {
+            let _ = first;
+            held::twin(false, &(*heap, words.clone()), words.len() as u32 / 3);
+        }
         let used = self.root_slots.keys().filter(|&&(heap, _, _)| heap != MEMORY_HEAP).count();
         held::add(Use::RootUsed, -(used as i64));
         if title_heaps {
@@ -1622,6 +1627,8 @@ impl State {
                 continue;
             };
             self.hold(heap_key, first, n, Use::Tables);
+            #[cfg(feature = "diagnostics")]
+            held::twin(true, &key, n);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
