@@ -19,5 +19,6 @@ owner.
 - [ ] The faulting site's caller chain (crash report frames) and the
       pointer it wrote through: where the title read that null.
 - [x] Not the skipped programs: with none skipped (vkd3d-proton fixed,
-      s-noskip-1, s-noskip-2) it still happens, once at the loading screen.
-      Now the blocker for every laptop world run.
+      s-noskip-1, -2, -3) it still happens, once at the loading screen,
+      and in s-noskip-3 at a second site of the title's code (also a write
+      to 0). Now the blocker for every laptop world run.
