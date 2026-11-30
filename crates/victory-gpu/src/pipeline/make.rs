@@ -280,6 +280,11 @@ pub(crate) fn counted(p: &Pending) -> Option<&HostPipeline> {
 /// Queues `p` for the workers: once, and once more ahead of the early
 /// starts if a draw waits for it (`now`) while it is still queued.
 fn start(p: &Arc<Pending>, now: bool) {
+    // Never made: its draws and dispatches are dropped (`pipeline::is_skipped`).
+    #[cfg(feature = "diagnostics")]
+    if super::skips_any(&p.shaders) {
+        return;
+    }
     if let Some(now) = enqueue(p, now) {
         queue(p.clone(), now);
     }
