@@ -597,10 +597,10 @@ fn together(
     Some(structure::wave_flow(p))
 }
 
-/// [`emit`] made as `options` say. A program of waves of 64 that still asks
-/// the host for them is made once more with the skips left out that keep a
-/// host wave from exchanging with its partner (module `skips`), and that is
-/// kept if it asks for no more than 32 lanes.
+/// [`emit`] made as `options` say. A program no form below translates is
+/// made once more with the longer proofs that a lane reads nothing of a join
+/// (module `unread`): a proof that holds changes which form is taken, so no
+/// program the shorter ones translate may see them.
 pub fn emit_with(
     c: &Container,
     native: &NativeProgram,
@@ -610,7 +610,27 @@ pub fn emit_with(
     res: &resource::Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
-    let mut first = emit_once(c, native, p, st, io, res, options);
+    let forms = |long| emit_forms(c, native, p, st, io, res, options, long);
+    // The last attempt decides the refusal: its reason is the one.
+    forms(false).or_else(|_| forms(true))
+}
+
+/// [`emit_with`] with the longer proofs or without (`long_proofs`). A program
+/// of waves of 64 that still asks the host for them is made once more with the
+/// skips left out that keep a host wave from exchanging with its partner
+/// (module `skips`), and that is kept if it asks for no more than 32 lanes.
+#[allow(clippy::too_many_arguments)]
+fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+    long_proofs: bool,
+) -> Result<HostShader, ShaderError> {
+    let mut first = emit_once(c, native, p, st, io, res, options, long_proofs);
     let needs64 = |s: &HostShader| {
         s.stage == HwStage::Cs && required_waves(&s.dxil).is_some_and(|(least, _)| least > 32)
     };
@@ -623,7 +643,7 @@ pub fn emit_with(
                 let (p, st) = crate::range::build(&alt.patched_code(), alt.wave64, alt.vgprs)?;
                 let res = resource::track(&p, &alt.layout, alt.stage, st.as_ref().ok())?;
                 let io = io::raise(&p, &alt)?;
-                emit_once(c, &alt, &p, &st?, &io, &res, options)
+                emit_once(c, &alt, &p, &st?, &io, &res, options, long_proofs)
             };
             match again() {
                 Ok(s) if !needs64(&s) => return Ok(s),
@@ -642,7 +662,8 @@ pub fn emit_with(
         && first.as_ref().is_ok_and(needs64)
         && let Some(together) = together(native, p)
     {
-        let why = match together.and_then(|st| emit_once(c, native, p, &st, io, res, options)) {
+        let form = |st| emit_once(c, native, p, &st, io, res, options, long_proofs);
+        let why = match together.and_then(form) {
             Ok(s) if !needs64(&s) => return Ok(s),
             Ok(s) => s.wave64_why,
             Err(e) => Some(format!("with both halves together: {e}")),
@@ -655,6 +676,7 @@ pub fn emit_with(
     first
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_once(
     c: &Container,
     native: &NativeProgram,
@@ -663,6 +685,7 @@ fn emit_once(
     io: &io::Io,
     res: &resource::Resources,
     options: Options,
+    long_proofs: bool,
 ) -> Result<HostShader, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -720,7 +743,7 @@ fn emit_once(
     };
     let lowered = |io: &io::Io| {
         let with = |st: &structure::Structured, res: &resource::Resources| {
-            lower::lower(&lower::Parts {
+            let parts = lower::Parts {
                 native,
                 p,
                 st,
@@ -737,7 +760,8 @@ fn emit_once(
                 wave64_native: options.wave64_native,
                 thread_totals: options.thread_totals,
                 store_probe: options.store_probe,
-            })
+            };
+            lower::lower_with(&parts, long_proofs)
         };
         match with(st, res) {
             // Discarded lanes kept on as helpers can read what no surviving

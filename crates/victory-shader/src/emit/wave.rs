@@ -490,9 +490,13 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     })
                     .collect()
             }
-            ("v_permlanex16_b32", Some(a)) => {
+            ("v_permlanex16_b32", Some(a)) if v.opsel & 4 == 0 => {
                 // Lanes of each row read the other row of their half; lane
-                // i's pick is nibble i of {src2, src1}.
+                // i's pick is nibble i of {src2, src1}. The first two OP_SEL
+                // bits are FI and BOUND_CTRL: without FI a lane EXEC leaves
+                // out gives 0 (BOUND_CTRL), or the destination is not written.
+                // The last, the destination's half, says nothing of a 32-bit
+                // result (the console compiler sets it on prefix scans).
                 let sel = |k: usize| match v.src.get(k) {
                     Some(&Operand::Const(c)) => crate::resource::inline(c),
                     Some(&Operand::Literal(x)) => Some(x),
@@ -504,8 +508,15 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                         (0..wave)
                             .map(|l| {
                                 let other = (l & !31) | ((l & 16) ^ 16);
-                                let pick = (s >> (4 * (l & 15)) & 15) as u32;
-                                a[(other | pick) as usize]
+                                let from = other | (s >> (4 * (l & 15)) & 15) as u32;
+                                if v.opsel & 1 != 0 || exec >> from & 1 != 0 {
+                                    a[from as usize]
+                                } else if v.opsel & 2 != 0 {
+                                    Sym::K(0)
+                                } else {
+                                    writes &= !(1u64 << l);
+                                    Sym::Unknown
+                                }
                             })
                             .collect()
                     }
@@ -973,6 +984,57 @@ mod tests {
         let sec = &sections(&p, 0)[&0];
         assert_eq!(sec.shapes.get(&v2_val), Some(&Shape::K(7)));
         assert_eq!(sec.shapes.get(&v3_val), Some(&Shape::K(7)));
+    }
+
+    /// Lane 16 reads lane 15 while EXEC holds lanes 16-31 only: FI fetches
+    /// what it holds, else BOUND_CTRL gives 0, else lane 16 keeps its own.
+    #[test]
+    fn permlanex16_in_a_section_follows_exec_fi_and_bound_ctrl() {
+        for wave64 in [false, true] {
+            // The destination's OP_SEL bit changes none of them.
+            for (fi, bound_ctrl, dst_bit, want) in [
+                (false, false, false, 9),
+                (false, true, false, 0),
+                (true, false, false, 5),
+                (true, true, false, 5),
+                (true, false, true, 5),
+                (false, false, true, 9),
+            ] {
+                let (save_op, mov_exec) = if wave64 { (0x25, 0x04) } else { (0x3D, 0x03) };
+                // v_permlanex16_b32 v3, v1, -1, -1
+                let mut permute = vop3(3, 0x378, 257, 193, 193);
+                permute[0] |= u32::from(fi) << 11
+                    | u32::from(bound_ctrl) << 12
+                    | u32::from(dst_bit) << 14;
+                let mut w = vec![
+                    sop1(0, save_op, 193),
+                    vop1(1, 0x01, 133), // v_mov_b32 v1, 5
+                    vop1(3, 0x01, 137), // v_mov_b32 v3, 9
+                    sop1(EXEC, mov_exec, 255),
+                    0xFFFF_0000,
+                ];
+                w.extend(permute);
+                w.push(sop1(EXEC, mov_exec, 193));
+                w.extend(vop3(4, 0x360, 259, 128 + 16, 0)); // v_readlane_b32 s4, v3, 16
+                w.extend(vop3(5, 0x360, 259, 128, 0)); // v_readlane_b32 s5, v3, 0
+                w.push(sop1(EXEC, mov_exec, 0));
+
+                let p = build(&w, wave64);
+                let insts = &p.blocks[0].insts;
+                let read = |s: u8| {
+                    insts
+                        .iter()
+                        .find_map(|i| i.write(Reg::S(s)))
+                        .expect("a lane read")
+                };
+                let sec = &sections(&p, 0)[&0];
+                let case =
+                    format!("wave64 {wave64}, fi {fi}, bound_ctrl {bound_ctrl}, dst {dst_bit}");
+                assert_eq!(sec.shapes.get(&read(4)), Some(&Shape::K(want)), "{case}");
+                // Lane 0 is off: it keeps its 9.
+                assert_eq!(sec.shapes.get(&read(5)), Some(&Shape::K(9)), "{case}");
+            }
+        }
     }
 
     #[test]

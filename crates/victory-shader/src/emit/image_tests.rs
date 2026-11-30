@@ -112,15 +112,14 @@ pub(super) fn translate_together(body: &[u32], threads: u32) -> Result<HostShade
     translate_form(body, view, (true, threads, 0), (true, false), (Form::Together, false))
 }
 
-fn translate_form(
+/// The compute program the translations here lower: `body` after [`TABLES`],
+/// with `view` (its kind, dwords and stride) at dword 0 of the table at s0;
+/// `group` is wave64, threads and LDS blocks.
+pub(super) fn program(
     body: &[u32],
-    view: (ResourceType, u8, u32),
-    group: (bool, u32, u32),
-    (min_lod_clamp, wave64_native): (bool, bool),
-    (form, thread_totals): (Form, bool),
-) -> Result<HostShader, ShaderError> {
-    let (wave64, threads, lds) = group;
-    let (image, dwords, stride) = view;
+    (image, dwords, stride): (ResourceType, u8, u32),
+    (wave64, threads, lds): (bool, u32, u32),
+) -> NativeProgram {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -139,7 +138,7 @@ fn translate_form(
         user_data,
         slot: user_data,
     };
-    let native = NativeProgram {
+    NativeProgram {
         stage: HwStage::Cs,
         wave64,
         vgprs: 32,
@@ -159,13 +158,23 @@ fn translate_form(
             .chain(&[S_ENDPGM])
             .flat_map(|w| w.to_le_bytes())
             .collect(),
-    };
+    }
+}
+
+fn translate_form(
+    body: &[u32],
+    view: (ResourceType, u8, u32),
+    group: (bool, u32, u32),
+    (min_lod_clamp, wave64_native): (bool, bool),
+    (form, thread_totals): (Form, bool),
+) -> Result<HostShader, ShaderError> {
+    let native = program(body, view, group);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lower_as = |st: &structure::Structured| {
-        lower::lower(&lower::Parts {
+        let parts = lower::Parts {
             native: &native,
             p: &p,
             st,
@@ -182,7 +191,9 @@ fn translate_form(
             wave64_native,
             thread_totals,
             store_probe: None,
-        })
+        };
+        // As `emit_with` ends: with the longer proofs, where nothing else did.
+        lower::lower_with(&parts, false).or_else(|_| lower::lower_with(&parts, true))
     };
     let mut lowered = if form == Form::Together {
         lower_as(&super::together(&native, &p).expect("one wave per group")?)?
