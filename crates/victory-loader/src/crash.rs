@@ -557,6 +557,13 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // First, before anything with a large frame: see `report_overflow`.
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_STACK_OVERFLOW {
+        // SAFETY: called from an exception handler.
+        unsafe { report_overflow() };
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
@@ -579,7 +586,87 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_STACK_OVERFLOW {
+        // SAFETY: called from an exception filter.
+        unsafe { report_overflow() };
+        return;
+    }
+    // SAFETY: forwarded from the caller.
     unsafe { report(UNHANDLED, info, true) };
+}
+
+/// Return addresses one stack overflow's line names, at most.
+const OVERFLOW_FRAMES: usize = 32;
+
+/// Held by the thread writing an overflow's line: two at once would mix.
+static OVERFLOW_LINE: AtomicBool = AtomicBool::new(false);
+
+/// A stack overflow: one line on stderr, the executable's base and the
+/// return addresses at the top of the stack, which are those of the code
+/// that recursed. The thread has only the few KiB the system keeps for its
+/// handlers; [`report`]'s frame overran them and the thread ended with
+/// nothing logged. So nothing here allocates, the frame stays small, and
+/// the line goes to the handle as bytes (Rust's `stderr` takes a large
+/// buffer for a console).
+///
+/// # Safety
+/// Called from an exception handler or filter.
+unsafe fn report_overflow() {
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    if OVERFLOW_LINE.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let mut frames = [null_mut(); OVERFLOW_FRAMES];
+    // SAFETY: room for as many frames as asked; no hash wanted.
+    let n = unsafe { RtlCaptureStackBackTrace(0, OVERFLOW_FRAMES as u32, frames.as_mut_ptr(), null_mut()) };
+    // SAFETY: the executable's own handle; nothing is kept.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let mut line = [0u8; OVERFLOW_LINE_BYTES];
+    let len = overflow_line(base, frames[..usize::from(n)].iter().map(|&f| f as usize), &mut line);
+    let mut written = 0;
+    // SAFETY: `len` bytes of `line`, to the process's error handle.
+    unsafe {
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), line.as_ptr(), len as u32, &mut written, null_mut());
+    }
+    OVERFLOW_LINE.store(false, Ordering::Release);
+}
+
+/// Room for an overflow's line: the words, the base and every frame.
+const OVERFLOW_LINE_BYTES: usize = 64 + OVERFLOW_FRAMES * 19;
+
+/// `VIctory: stack overflow, exe 0x..., frames 0x... 0x...` and a newline
+/// into `out`, cut where `out` ends: the bytes written. Subtract the base
+/// from a frame for its offset in the executable.
+fn overflow_line(base: usize, frames: impl Iterator<Item = usize>, out: &mut [u8]) -> usize {
+    let mut at = 0;
+    let mut put = |bytes: &[u8], at: &mut usize| {
+        let n = bytes.len().min(out.len().saturating_sub(*at));
+        out[*at..*at + n].copy_from_slice(&bytes[..n]);
+        *at += n;
+    };
+    let hex = |v: usize| {
+        let mut digits = [0u8; 18];
+        digits[..2].copy_from_slice(b"0x");
+        let n = (usize::BITS - v.leading_zeros()).div_ceil(4).max(1) as usize;
+        for i in 0..n {
+            digits[2 + n - 1 - i] = b"0123456789abcdef"[(v >> (4 * i)) & 15];
+        }
+        (digits, 2 + n)
+    };
+    put(b"VIctory: stack overflow, exe ", &mut at);
+    let (d, n) = hex(base);
+    put(&d[..n], &mut at);
+    put(b", frames", &mut at);
+    for f in frames {
+        let (d, n) = hex(f);
+        put(b" ", &mut at);
+        put(&d[..n], &mut at);
+    }
+    put(b"\n", &mut at);
+    at
 }
 
 /// What [`report_unhandled`] calls its report.
@@ -969,6 +1056,22 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    /// An overflow's line names the base and each frame in hex, and stops
+    /// where its buffer does.
+    #[test]
+    fn an_overflow_line_names_the_base_and_frames() {
+        let mut out = [0u8; OVERFLOW_LINE_BYTES];
+        let n = overflow_line(0x1_4000_0000, [0x1_4011_9ae4, 0, 0xf].into_iter(), &mut out);
+        assert_eq!(
+            std::str::from_utf8(&out[..n]).unwrap(),
+            "VIctory: stack overflow, exe 0x140000000, frames 0x140119ae4 0x0 0xf\n"
+        );
+        let full = overflow_line(usize::MAX, std::iter::repeat_n(usize::MAX, OVERFLOW_FRAMES), &mut out);
+        assert!(full <= OVERFLOW_LINE_BYTES && out[full - 1] == b'\n', "every frame fits");
+        let mut short = [0u8; 10];
+        assert_eq!(overflow_line(1, [2].into_iter(), &mut short), 10, "cut, not past the end");
+    }
 
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
     type Captured = (Vec<u64>, Vec<usize>);
