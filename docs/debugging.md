@@ -32,6 +32,8 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames; read them with `cargo xtask dumps <run> --frame <n>` (list, `--only <part of a name>`), or measure one dump split by another under masks (`--measure <part> --by <part> --mask <part>:<min>`) |
+| `VICTORY_DUMP_RAW=<MB>` | with the above, up to that many MB of the dumps' bytes as the host holds them (`<name>-p<row pitch>-z<depth slices>.bin`: first subresource, every depth slice), unchanged bytes not saved twice; and every resident 3D title texture at each listed frame (`frame-<n>-volume-...`), such as lookup tables no listed frame writes |
+| `VICTORY_TRACE_BUFFERS=<hash>,...` | with the command trace of listed frames (`VICTORY_D3D12_DRED=1`), the words of each buffer of at most 4 KiB that a table of those programs names, as title memory holds them when the command is recorded |
 | `VICTORY_D3D12_DEBUG=1` | host debug layer |
 | `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
 | `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight; on by default in smoke runs, it formats a note per draw (about 1.5x the draw cost): `--env VICTORY_D3D12_DRED=0` for timing runs |

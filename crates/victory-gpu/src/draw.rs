@@ -2079,6 +2079,40 @@ impl State {
         }
     }
 
+    /// With `VICTORY_TRACE_BUFFERS=<hash>,...`, for the programs listed: the
+    /// words (hex) of a buffer of at most 4 KiB that a table of theirs names,
+    /// as title memory holds them when the command is recorded.
+    #[cfg(feature = "diagnostics")]
+    fn buffer_words(&self, hash: &str, u: &UsedResource, compute: bool) -> Option<String> {
+        use std::fmt::Write;
+        static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let hashes = HASHES.get_or_init(|| {
+            let list = std::env::var("VICTORY_TRACE_BUFFERS").unwrap_or_default();
+            list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()
+        });
+        if !hashes.iter().any(|h| h == hash) {
+            return None;
+        }
+        let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(compute).get(usize::from(u.slot)))
+        else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)?;
+        let (at, len) = match view {
+            View::Constant(address, size) => (address, u64::from(size)),
+            ref v => crate::descriptor::host::buffer_range(v)?,
+        };
+        let mut bytes = vec![0u8; usize::try_from(len).ok().filter(|&n| n <= 4096)?];
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            return None;
+        }
+        let mut text = format!(" bytes at {at:#x}:");
+        for c in bytes.as_chunks::<4>().0 {
+            let _ = write!(text, " {:x}", u32::from_le_bytes(*c));
+        }
+        Some(text)
+    }
+
     /// What a draw's shaders read, one line per used resource (diagnostics
     /// builds).
     #[cfg(feature = "diagnostics")]
@@ -2117,10 +2151,14 @@ impl State {
                     }
                     (root, _) => format!("{root:?}"),
                 };
-                out.push(format!(
+                let mut line = format!(
                     "{} {:?} s{}+{}: {what}",
                     stage.shader.hash, u.kind, u.slot, u.table_offset_dwords
-                ));
+                );
+                if let Some(words) = self.buffer_words(&stage.shader.hash, u, compute) {
+                    line.push_str(&words);
+                }
+                out.push(line);
             }
         }
         out
@@ -2516,10 +2554,20 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
     let placed = crate::descriptor::host::placed_texture(view);
     // A placed view of memory the GPU writes through another title texture
     // reads that one's host copy.
-    if let Some(View::Shader(b, _)) = &placed
-        && let Some(a) = crate::resource::alias_source(*b as This)
-    {
-        crate::texture::alias_copy(list, a, *b as This);
+    if let Some(View::Shader(b, _)) = &placed {
+        if let Some(a) = crate::resource::alias_source(*b as This) {
+            crate::texture::alias_copy(list, a, *b as This);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            for pair in crate::resource::unshared_writers(*b as This) {
+                static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                if logged.len() < 128 && !logged.contains(&pair) {
+                    tracing::warn!("a placed view reads memory the GPU writes through another host texture: {pair}");
+                    logged.push(pair);
+                }
+            }
+        }
     }
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -3210,7 +3258,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// object in one format and read through a placed view in another: a
     /// castable pair shares one host texture (no copy), a pair of other
     /// shapes over the same bytes (block-compressed against plain) is two,
-    /// bridged by a copy at the read.
+    /// bridged by a copy at the read. So is a castable pair whose
+    /// descriptions name no layout, where the host picks one from the uses
+    /// and the two come out apart.
     #[test]
     fn a_texture_written_in_one_format_reads_in_another_through_a_placed_view() {
         let Some(host) = crate::host::host() else {
@@ -3220,19 +3270,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         let read = compile_cs(READ);
         let (out, data) = host.shared_buffer(64 * 64 * 16).unwrap();
         // Format written and size, what the shader writes, format read and
-        // size, the texel expected, whether one host texture.
-        type Case = (u32, u32, &'static str, u32, u32, [f32; 4], bool);
-        let cases: [Case; 2] = [
+        // size, the texel expected, whether one host texture, and the two
+        // descriptions' layout and flags (written, read).
+        type Case = (u32, u32, &'static str, u32, u32, [f32; 4], bool, (u32, u32, u32));
+        const R32_AS_RGB9E5: &str = "RWTexture2D<uint> o : register(u0); void put(uint2 p) { o[p] = 256u | 128u << 9 | 64u << 18 | 16u << 27; }";
+        let cases: [Case; 3] = [
             // R32_UINT holding R9G9B9E5 (1, 0.5, 0.25): the sky's tables.
-            (
-                42,
-                64,
-                "RWTexture2D<uint> o : register(u0); void put(uint2 p) { o[p] = 256u | 128u << 9 | 64u << 18 | 16u << 27; }",
-                67,
-                64,
-                [1.0, 0.5, 0.25, 1.0],
-                true,
-            ),
+            (42, 64, R32_AS_RGB9E5, 67, 64, [1.0, 0.5, 0.25, 1.0], true, (0x105, 4, 0)),
             // R32G32_UINT blocks read as BC1: solid red blocks.
             (
                 17,
@@ -3242,12 +3286,18 @@ void main(uint3 id : SV_DispatchThreadID) {
                 64,
                 [1.0, 0.0, 0.0, 1.0],
                 false,
+                (0x105, 4, 0),
             ),
+            // No layout named; both deny the console's compression, the
+            // written one is also a target and unordered.
+            (42, 64, R32_AS_RGB9E5, 67, 64, [1.0, 0.5, 0.25, 1.0], false, (0, 0x30_0005, 0x30_0000)),
         ];
-        for (round, (written, size, put, format, read_size, want, shared)) in cases.into_iter().enumerate() {
+        for (round, (written, size, put, format, read_size, want, shared, (layout, wrote, reads))) in
+            cases.into_iter().enumerate()
+        {
             let address = title_memory(1 << 20);
-            let object = resource_at_address(address, &texture_words(size, size, written, 0x105, 4));
-            let view = placed_view(address, texture_words(read_size, read_size, format, 0x105, 0));
+            let object = resource_at_address(address, &texture_words(size, size, written, layout, wrote));
+            let view = placed_view(address, texture_words(read_size, read_size, format, layout, reads));
             let Some(View::Shader(placed, _)) = crate::descriptor::host::placed_texture(&view) else {
                 panic!("round {round}: a placed texture");
             };

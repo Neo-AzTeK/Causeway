@@ -27,6 +27,14 @@ pub fn host_texture(
     let host = crate::list::host_list(list)?;
     let texture = crate::resource::host_resource(resource)?.clone();
     crate::list::ensure_state(host, resource, state);
+    // A listed frame's dumps hold what the library reads and writes too.
+    #[cfg(feature = "diagnostics")]
+    {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        crate::capture::binding(if state == UNORDERED_ACCESS { "libraryout" } else { "libraryin" });
+        crate::capture::note_target(host, resource);
+        crate::capture::binding("");
+    }
     let state = crate::host::legal_state(&texture, state);
     Some((texture, state))
 }
