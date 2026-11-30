@@ -10,8 +10,9 @@ and made a window of the frame's size, larger than the screen.
 
 **Status:** commit 8b35877 blends every plane (`planes.rs`, `queue::present`,
 `Host::present`) and halves an oversized window. It is built and unit-tested
-(`every_plane_is_shown_bottom_first`, `planes::tests`); no run has reached
-the world with it yet (see the blocker below).
+(`every_plane_is_shown_bottom_first`, `planes::tests`); on the title the
+interface plane now shows in the menus and loading screens; the scene
+under it in the world is not seen yet (see the blockers below).
 
 ## Next
 
@@ -38,9 +39,9 @@ the world with it yet (see the blocker below).
       took it at 5.6 GB resident + 5.7 GB swap, still growing. Run it on a
       machine with 32 GB, or cut what we hold (`VICTORY_MEMORY_CENSUS=1`
       on a run says which copies).
-- [ ] Run: `cargo xtask smoke` to the menus, then to the world. Confirm the
-      window is the screen size and the interface plane is on top. Count the
-      frames presented as black. Figures stay on the developer's machine.
+- [x] Run to the menus and the loading screen (s-skip-6): the window fits
+      the screen and the interface plane shows (the menus were black before
+      8b35877). The world's frames were not saved before the OOM kill.
 - [ ] Measure whether the interface plane's alpha is premultiplied: the alpha
       census the diagnostics build logs on captured frames (commit 8b35877)
       gives partly transparent pixels against their alpha. Premultiplied means
