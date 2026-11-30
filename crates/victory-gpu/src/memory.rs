@@ -164,11 +164,22 @@ pub(crate) mod miss_probe {
         *ON.get_or_init(|| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"))
     }
 
-    /// `VICTORY_PROBE_WITHHOLD_ALL=1`: every list's page-table writes and
-    /// declared ranges stay out of title memory, as if it missed.
-    pub(crate) fn withhold_all() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_WITHHOLD_ALL").is_ok_and(|v| v == "1"))
+    /// Whether a list's page-table writes and declared ranges stay out of
+    /// title memory, where `real` is what its misses say: always with
+    /// `VICTORY_PROBE_WITHHOLD_ALL=1`, else never with
+    /// `VICTORY_PROBE_WITHHOLD_NONE=1`.
+    pub(crate) fn withholds(real: bool) -> bool {
+        static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+        let on = |name| std::env::var(name).is_ok_and(|v| v == "1");
+        FORCED
+            .get_or_init(|| {
+                if on("VICTORY_PROBE_WITHHOLD_ALL") {
+                    Some(true)
+                } else {
+                    on("VICTORY_PROBE_WITHHOLD_NONE").then_some(false)
+                }
+            })
+            .unwrap_or(real)
     }
 
 
@@ -1257,7 +1268,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         let real = missed.real();
         *first_look.lock().unwrap_or_else(|e| e.into_inner()) = Some(missed);
         #[cfg(feature = "diagnostics")]
-        let real = real || miss_probe::withhold_all();
+        let real = miss_probe::withholds(real);
         real
     });
     list.defer_after(move || {
@@ -1306,7 +1317,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         }
         let real = missed.real();
         #[cfg(feature = "diagnostics")]
-        let real = real || miss_probe::withhold_all();
+        let real = miss_probe::withholds(real);
         let withheld = if real { writes.len() as u64 } else { 0 };
         let mut written = 0;
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
