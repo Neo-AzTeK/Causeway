@@ -430,13 +430,17 @@ fn peek(when: &str) {
 }
 
 /// Parses `VICTORY_DUMP_BUFFERS`: `<hex address>:<bytes>` entries, comma
-/// separated (`0x` optional; bytes decimal or `0x` hex). Malformed entries
-/// and empty ones are dropped.
+/// separated (`0x` optional; bytes decimal or `0x` hex); `*:<bytes>` stands
+/// for every buffer of that size a traced command binds (address 0 here).
+/// Malformed entries and empty ones are dropped.
 fn parse_spans(list: &str) -> Vec<(u64, usize)> {
     list.split(',')
         .filter_map(|e| {
             let (a, n) = e.split_once(':')?;
-            let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+            let a = match a.trim() {
+                "*" => 0,
+                a => u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?,
+            };
             let n = n.trim();
             let n = match n.strip_prefix("0x") {
                 Some(h) => usize::from_str_radix(h, 16).ok()?,
@@ -445,6 +449,25 @@ fn parse_spans(list: &str) -> Vec<(u64, usize)> {
             (n > 0).then_some((a, n))
         })
         .collect()
+}
+
+fn spans() -> &'static Vec<(u64, usize)> {
+    static LIST: std::sync::OnceLock<Vec<(u64, usize)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_spans(&std::env::var("VICTORY_DUMP_BUFFERS").unwrap_or_default()))
+}
+
+/// Buffers traced commands bound whose size a `*:<bytes>` entry names.
+static WILD_FOUND: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// A traced command binds the buffer `at`..`at + len`: kept for
+/// [`dump_buffers`] when a `*:<bytes>` entry names its size.
+pub(crate) fn note_buffer(at: u64, len: u64) {
+    if spans().iter().any(|&(a, n)| a == 0 && n as u64 == len) {
+        let mut found = WILD_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if !found.contains(&(at, len as usize)) {
+            found.push((at, len as usize));
+        }
+    }
 }
 
 /// File name of a buffer dump: `<when>-buf-<address>-<bytes>.bin`.
@@ -459,10 +482,10 @@ fn buffer_dump_name(when: &str, at: u64, len: usize) -> String {
 /// between the passes that write and read it. A span that cannot be read
 /// is logged and left out.
 fn dump_buffers(when: &str) {
-    static LIST: std::sync::OnceLock<Vec<(u64, usize)>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| parse_spans(&std::env::var("VICTORY_DUMP_BUFFERS").unwrap_or_default()));
     let Some(dir) = folder() else { return };
-    for &(at, len) in list {
+    let mut spans: Vec<(u64, usize)> = spans().iter().copied().filter(|s| s.0 != 0).collect();
+    spans.extend(WILD_FOUND.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+    for (at, len) in spans {
         let mut bytes = vec![0u8; len.min(64 << 20)];
         if !crate::host::read_into(at as *const u8, &mut bytes) {
             tracing::warn!("buffer dump {when} {at:#x}: not readable");
@@ -1000,6 +1023,7 @@ mod tests {
             vec![(0xaf7f20000, 115200), (0x95dd9cf10, 0x2058)]
         );
         assert!(super::parse_spans("").is_empty());
+        assert_eq!(super::parse_spans("*:8280"), vec![(0, 8280)]);
         assert_eq!(super::buffer_dump_name("frame-9-s0012", 0xaf7f20000, 16), "frame-9-s0012-buf-af7f20000-16.bin");
     }
 

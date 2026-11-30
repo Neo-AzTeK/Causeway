@@ -2643,12 +2643,18 @@ fn describe(view: Option<&View>) -> String {
         None => "no view".into(),
         Some(v @ View::Shader(r, _)) => texture(*r as This).unwrap_or_else(|| {
             let range = crate::descriptor::host::buffer_range(v);
+            if let Some((at, len)) = range {
+                crate::capture::note_buffer(at, len);
+            }
             format!("buffer {range:?}{}", small(range))
         }),
         // A buffer has no host texture: its title range, as for a shader view.
         Some(v @ View::Unordered(r, ..)) => texture(*r as This).map_or_else(
             || {
                 let range = crate::descriptor::host::buffer_range(v);
+                if let Some((at, len)) = range {
+                    crate::capture::note_buffer(at, len);
+                }
                 format!("uav buffer {range:?}{}", small(range))
             },
             |t| format!("uav {t}"),
