@@ -2409,6 +2409,53 @@ pub(crate) fn castable(format: u32) -> Vec<u32> {
         .collect()
 }
 
+/// The castable formats the host took for textures of a format, where it
+/// refused [`castable`]'s whole list ([`castable_learnt`]).
+#[cfg(windows)]
+static CASTABLE_TAKEN: std::sync::Mutex<Option<std::collections::HashMap<u32, Vec<u32>>>> =
+    std::sync::Mutex::new(None);
+
+/// The castable formats to ask for a texture of `format`: [`castable`]'s,
+/// or those the host took once it refused them together.
+#[cfg(windows)]
+fn castable_known(format: u32) -> Vec<u32> {
+    let taken = CASTABLE_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    match taken.as_ref().and_then(|t| t.get(&format)) {
+        Some(formats) => formats.clone(),
+        None => castable(format),
+    }
+}
+
+/// The host refused `wanted` together for a texture of `format`: the ones
+/// it takes, each tried alone with `takes`, kept for later textures of
+/// `format` ([`castable_known`]). vkd3d-proton refuses
+/// R10G10B10_XR_BIAS_A2_UNORM, and with it every 4-byte colour format's
+/// list: textures of one memory in another format then got a host texture
+/// of their own, which the title's writes in the first never reach.
+#[cfg(windows)]
+fn castable_learnt(format: u32, wanted: &[u32], takes: impl FnMut(&[u32]) -> bool) -> Vec<u32> {
+    let kept = castable_taken(wanted, takes);
+    tracing::info!(
+        format,
+        refused = ?wanted.iter().filter(|f| !kept.contains(f)).collect::<Vec<_>>(),
+        "the host refuses castable formats together: textures of it are made castable to those it takes alone"
+    );
+    let mut taken = CASTABLE_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    taken.get_or_insert_with(Default::default).insert(format, kept.clone());
+    kept
+}
+
+/// The formats of `wanted` that `takes` takes alone, if it takes them
+/// together; else none.
+fn castable_taken(wanted: &[u32], mut takes: impl FnMut(&[u32]) -> bool) -> Vec<u32> {
+    let kept: Vec<u32> = wanted.iter().copied().filter(|&f| takes(&[f])).collect();
+    if !kept.is_empty() && takes(&kept) {
+        kept
+    } else {
+        Vec::new()
+    }
+}
+
 /// Live host textures by texture memory: title textures (resource objects
 /// and placed views) of one memory share one.
 #[cfg(windows)]
@@ -2558,7 +2605,7 @@ fn make_texture(
         value
     });
     let castable_formats = if d.flags & DEPTH == 0 && host.device.cast::<ID3D12Device10>().is_ok() {
-        castable(d.format)
+        castable_known(d.format)
     } else {
         Vec::new()
     };
@@ -2678,22 +2725,31 @@ fn create_reserved(
     if !castable_formats.is_empty()
         && let Ok(device) = host.device.cast::<ID3D12Device10>()
     {
-        let formats: Vec<DXGI_FORMAT> = castable_formats
-            .iter()
-            .map(|&f| DXGI_FORMAT(f as i32))
-            .collect();
-        // SAFETY: a host description and our out pointer; the list lives
-        // through the call.
-        made = crate::ledger::probe(|| unsafe {
-            device.CreateReservedResource2(
-                &p,
-                D3D12_BARRIER_LAYOUT_COMMON,
-                None,
-                None::<&ID3D12ProtectedResourceSession>,
-                Some(&formats),
-                &mut texture,
-            )
-        });
+        let make = |castable: &[u32], texture: &mut Option<ID3D12Resource>| {
+            let formats: Vec<DXGI_FORMAT> =
+                castable.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+            // SAFETY: a host description and our out pointer; the list
+            // lives through the call.
+            crate::ledger::probe(|| unsafe {
+                device.CreateReservedResource2(
+                    &p,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    None,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    Some(&formats),
+                    texture,
+                )
+            })
+        };
+        made = make(&castable_formats, &mut texture);
+        if made.is_err() {
+            texture = None;
+            castable_formats =
+                castable_learnt(d.format, &castable_formats, |some| make(some, &mut None).is_ok());
+            if !castable_formats.is_empty() {
+                made = make(&castable_formats, &mut texture);
+            }
+        }
     }
     if texture.is_none() {
         castable_formats.clear();
@@ -2790,25 +2846,35 @@ fn create_texture(plan: &Plan, castable: &[u32]) -> Made {
             Flags: p.Flags,
             SamplerFeedbackMipRegion: Default::default(),
         };
-        let formats: Vec<DXGI_FORMAT> = castable_formats
-            .iter()
-            .map(|&f| DXGI_FORMAT(f as i32))
-            .collect();
-        let made;
-        // SAFETY: a host description and our out pointer; the list and the
-        // clear value live through the call.
-        (made, resident) = not_resident_first(|flags| unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                flags,
-                &desc1,
-                D3D12_BARRIER_LAYOUT_COMMON,
-                clear_value,
-                None::<&ID3D12ProtectedResourceSession>,
-                Some(&formats),
-                &mut texture,
-            )
-        });
+        let make = |castable: &[u32], texture: &mut Option<ID3D12Resource>| {
+            let formats: Vec<DXGI_FORMAT> =
+                castable.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+            // SAFETY: a host description and our out pointer; the list and
+            // the clear value live through the call.
+            not_resident_first(|flags| unsafe {
+                device.CreateCommittedResource3(
+                    &heap,
+                    flags,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    clear_value,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    Some(&formats),
+                    texture,
+                )
+            })
+        };
+        let mut made;
+        (made, resident) = make(&castable_formats, &mut texture);
+        if made.is_err() {
+            texture = None;
+            castable_formats = castable_learnt(d.format, &castable_formats, |some| {
+                make(some, &mut None).0.is_ok()
+            });
+            if !castable_formats.is_empty() {
+                (made, resident) = make(&castable_formats, &mut texture);
+            }
+        }
         if let Err(e) = made {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -3696,6 +3762,22 @@ pub(crate) mod tests {
         assert!(!bc1.contains(&70) && !bc1.contains(&98) && !bc1.contains(&17));
         assert!(castable(98).contains(&95) && castable(98).contains(&77));
         assert!(castable(53).contains(&56) && !castable(53).contains(&55));
+    }
+
+    /// A host that refuses one castable format refuses the whole list (as
+    /// vkd3d-proton does R10G10B10_XR_BIAS_A2_UNORM): the others are kept,
+    /// the sRGB twin a presented texture needs among them; a host that
+    /// refuses them together but each alone takes none.
+    #[test]
+    fn castable_formats_a_host_takes_are_kept() {
+        let wanted = castable(28);
+        assert!(wanted.contains(&89) && wanted.contains(&29));
+        let vkd3d = |list: &[u32]| !list.contains(&89);
+        let kept = castable_taken(&wanted, vkd3d);
+        assert!(!kept.contains(&89) && kept.contains(&29));
+        assert_eq!(kept.len(), wanted.len() - 1);
+        assert!(castable_taken(&wanted, |list| list.len() == 1).is_empty());
+        assert!(castable_taken(&wanted, |_| false).is_empty());
     }
 
     #[test]
@@ -4754,3 +4836,4 @@ pub(crate) mod tests {
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
     }
 }
+
