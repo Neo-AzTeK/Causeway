@@ -76,8 +76,6 @@ pub(crate) use gpu::*;
 #[cfg(windows)]
 mod gpu {
     use super::MOST;
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::core::s;
@@ -87,21 +85,27 @@ mod gpu {
     const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 cbuffer C : register(b0) { uint count; uint width; uint height; uint premultiplied; };
-Texture2D<float4> planes[4] : register(t0);
+// Four textures, not an array: Wine's HLSL compiler has no shader model 5.1
+// resource arrays. The table's four descriptors are t0 to t3 either way.
+Texture2D<float4> plane0 : register(t0);
+Texture2D<float4> plane1 : register(t1);
+Texture2D<float4> plane2 : register(t2);
+Texture2D<float4> plane3 : register(t3);
 RWTexture2D<float4> output : register(u0);
 SamplerState smooth : register(s0);
+// Plane `p` over colour `c`.
+float3 over(float3 c, float4 p) {
+    return premultiplied != 0 ? p.rgb + c * (1 - p.a) : lerp(c, p.rgb, p.a);
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
     float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
-    float3 c = planes[0].SampleLevel(smooth, uv, 0).rgb;
-    [unroll] for (uint i = 1; i < 4; i++) {
-        if (i < count) {
-            float4 p = planes[i].SampleLevel(smooth, uv, 0);
-            c = premultiplied != 0 ? p.rgb + c * (1 - p.a) : lerp(c, p.rgb, p.a);
-        }
-    }
+    float3 c = plane0.SampleLevel(smooth, uv, 0).rgb;
+    if (count > 1) c = over(c, plane1.SampleLevel(smooth, uv, 0));
+    if (count > 2) c = over(c, plane2.SampleLevel(smooth, uv, 0));
+    if (count > 3) c = over(c, plane3.SampleLevel(smooth, uv, 0));
     output[id.xy] = float4(c, 1);
 }
 "#;
@@ -130,46 +134,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     fn compile(device: &ID3D12Device) -> windows::core::Result<Pass> {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; out pointers ours.
-        let compiled = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                s!("planes"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = compiled {
-            if let Some(errors) = errors {
-                // SAFETY: the blob's own bytes.
-                let text = unsafe {
-                    std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
-                };
-                tracing::warn!("plane blending: {}", String::from_utf8_lossy(text));
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
-        // SAFETY: the blob's own bytes; the root signature is inside the shader.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            })?;
-            Ok(Pass { root, pso })
-        }
+        let (root, pso) = crate::rootsig::compute_pipeline(device, SOURCE, s!("planes"), 0, "plane blending")?;
+        Ok(Pass { root, pso })
     }
 
     /// Whether planes of these descriptions can be blended into an output
@@ -355,6 +321,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blending pass builds with whichever compiler the host has (under
+    /// Wine's, the resource array and the embedded root signature kept it
+    /// from building, and only the top plane was shown).
+    #[cfg(windows)]
+    #[test]
+    fn plane_blending_builds() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        assert!(gpu::pass(&host.device).is_some());
+    }
 
     #[test]
     fn the_bottom_plane_and_the_topmost_are_kept() {
