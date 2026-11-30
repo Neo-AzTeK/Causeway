@@ -1,41 +1,44 @@
 # vkd3d-compute-recursion
 
 rank: 26  
-status: open
+status: cause found; fix is a vkd3d-proton update (unverified in a run)
 
 **Effect:** making the host pipelines of a few large compute programs
-(four so far) recurses without end inside vkd3d-proton's `d3d12core` on our
+(four so far) recursed without end inside vkd3d-proton's `d3d12core` on our
 pipeline worker; every Series S run ended in the menus. Runs go on only
 with `VICTORY_SKIP_PIPELINES=<hashes>` (hashes on the developer's machine),
-which now keeps a listed pipeline from ever being made, and whose passes
-are then missing. One of them likely makes the world white
-(`world-white`): it looks like the scene's culling pass.
+which keeps a listed pipeline from ever being made, and whose passes are
+then missing. One of them likely makes the world white (`world-white`): it
+looks like the scene's culling pass.
 
-**How sure:** the overflow line (`crash::report_overflow`) and the run's
-`/proc/<pid>/maps` put both overflow sites in `d3d12core.dll` (runs
-s-crash-8, s-crash-9); a larger stack only ran into the memory cap, so it is
-not a deep but finite recursion. Not seen on native Windows yet.
+## Cause
 
-## Known
+A bug in dxil-spirv (vkd3d-proton's DXIL to SPIR-V front end), not in our
+DXIL. Until dxil-spirv `694cc67` ("Only run fixup passes after structurizer
+has run", 2026-11-25), a shader using `WaveReadLaneAt` or quad reads ran
+`CFGStructurizer::flatten_subgroup_shuffles` on the CFG *before*
+structurization; on ours, its dominator update (`find_common_dominator` and
+`recompute_immediate_dominator` calling each other over four blocks) never
+ends. Shown on the four dumped programs with dxil-spirv's CLI built outside
+the repository:
 
-- Translation is not what fails: with `VICTORY_DUMP_SHADERS` the skipped
-  programs are now translated and dumped at their first use, their pipeline
-  never made (s-white-3: all four dumped, layout, decoded code and our DXIL,
-  outside the repository).
-- Their decoded code: three of the four (the two image writers and the one
-  buffer writer) have an outer loop with several back-edges to one header,
-  and an inner loop whose header is the outer loop's first latch block. The
-  culling-shaped one is wave64 and has many small loops around atomics; it
-  does not show that pattern as plainly.
-- The `d3d12core.dll` in the prefix (vkd3d-proton 3.2) is stripped: a
-  backtrace of the overflow gives addresses only.
+- the dxil-spirv vkd3d-proton build `2576c0b` pins (the prefix's until now)
+  and the one release v3.1 pins: all four overflow the stack;
+- `694cc67` and later, including the one vkd3d-proton master pins since
+  2026-11-25: all four convert (bisected).
+
+Every vkd3d-proton release up to v3.1 has the bug, so Proton users hit it
+too. Our emitter reads lanes with `waveReadLaneAt`/`quadReadLaneAt`
+(`emit/lower.rs`, `read_lane`, `quad_pick`); not emitting those would mean
+moving every lane read through LDS: not worth it for a bug fixed upstream.
 
 ## Next
 
-- [ ] Run vkd3d-proton's DXIL to SPIR-V front end (dxil-spirv, its CLI,
-      built with symbols, outside the repository) on the dumped DXIL: the
-      recursing function names the construct it cannot take. Needs the
-      owner's OK to build that third-party code here.
-- [ ] Emit that construct otherwise (or refuse it cleanly under
-      vkd3d-proton), with a test; then runs need no skip list.
+- [ ] Install a vkd3d-proton built from master at or after 2026-11-25 in
+      the laptop's prefix (the official CI artifact of `74605aa` was
+      downloaded outside the repository; the old DLLs to be kept aside),
+      then a world run without `VICTORY_SKIP_PIPELINES`: no overflow, and
+      `world-white`'s main depth filled.
+- [ ] `docs/debugging.md`: name that minimum vkd3d-proton once the run
+      confirms it.
 - [ ] Check native Windows drivers make them (other machine).

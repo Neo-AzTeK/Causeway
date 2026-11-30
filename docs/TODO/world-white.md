@@ -36,8 +36,9 @@ owner.
 
 ## Next
 
-- [ ] `vkd3d-compute-recursion`: make the culling-shaped program build, then
-      a world run with only the three others skipped: the main depth should
+- [ ] `vkd3d-compute-recursion` (cause found: a dxil-spirv bug fixed
+      upstream): with a fixed vkd3d-proton, the culling-shaped program builds;
+      a world run without `VICTORY_SKIP_PIPELINES`: the main depth should
       fill and the frame stop being white. That proves or refutes the link.
 - [ ] Which draws write the main depth on Windows (other machine), and
       whether they are indirect with arguments that program writes.
