@@ -237,15 +237,18 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 }
 
 /// Writable stand-ins: (a format the host may lack rendering to or writing,
-/// one of the same texel size it may have both for). A texture the title
-/// renders to or writes in the first is made in the second where the host
-/// needs it; its views and targets take the stand-in (the console's
-/// R9G9B9E5 final colour on NVIDIA, which writes no R9G9B9E5).
+/// one it may have both for that holds what the first does). A texture the
+/// title renders to or writes in the first is made in the second where the
+/// host needs it; its views and targets take the stand-in. On NVIDIA: the
+/// console's R9G9B9E5 final colour (no rendering, no writes), and its
+/// B5G5R5A1 (no unordered access), which compute shaders write and later
+/// passes read; with its writes dropped they read zeros.
 /// shortcut: the texture's bytes are the stand-in's, so what the title
 /// reads of them on the CPU, uploads into it, or copies between it and a
 /// texture of the first format is wrong or left out; R9G9B9E5's 9-bit
-/// mantissas become R11G11B10's 6 and 5 bits.
-const STAND_INS: [(u32, u32); 1] = [(67, 26)];
+/// mantissas become R11G11B10's 6 and 5 bits, and B5G5R5A1 keeps more
+/// bits than the console would (its 1-bit alpha does not round).
+const STAND_INS: [(u32, u32); 2] = [(67, 26), (86, 28)];
 
 /// The format the host makes a texture the title renders to or writes in
 /// `format` in: its stand-in ([`STAND_INS`]) where the host has rendering
@@ -4535,53 +4538,86 @@ pub(crate) mod tests {
 
     #[test]
     fn a_written_texture_in_a_format_the_host_cannot_write_takes_its_stand_in() {
-        let Some(_host) = crate::host::host() else {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
-        let stand_in = written_format(67);
-        if stand_in == 67 {
-            eprintln!("the host writes R9G9B9E5: nothing tested");
-            return;
-        }
         let null = std::ptr::null();
-        let make = |flags| {
-            let mut desc = texture(64, 64, 67, 1);
-            desc.flags = flags;
-            let mut image = null;
-            let clear = [67u32, 0, 0, 0, 0];
-            assert_eq!(
-                create_committed(
-                    null,
-                    &PROPERTIES,
-                    0,
-                    &desc,
-                    0x4,
-                    clear.as_ptr().cast(),
-                    &RESOURCE_IIDS[0],
-                    &mut image
-                ),
-                S_OK
+        for own in STAND_INS.map(|(format, _)| format) {
+            let stand_in = written_format(own);
+            if stand_in == own {
+                eprintln!("format {own}: the host has every use, nothing tested");
+                continue;
+            }
+            let make = |flags| {
+                let mut desc = texture(64, 64, own, 1);
+                desc.flags = flags;
+                let mut image = null;
+                let clear = [own, 0, 0, 0, 0];
+                assert_eq!(
+                    create_committed(
+                        null,
+                        &PROPERTIES,
+                        0,
+                        &desc,
+                        0x4,
+                        clear.as_ptr().cast(),
+                        &RESOURCE_IIDS[0],
+                        &mut image
+                    ),
+                    S_OK
+                );
+                image
+            };
+            // Rendered to and written: the stand-in, with both uses; its
+            // views need no format of their own.
+            let written = make(5);
+            let t = host_resource(written).unwrap();
+            // SAFETY: a live resource.
+            let d = unsafe { t.GetDesc() };
+            assert_eq!((d.Format.0 as u32, d.Flags.0 as u32), (stand_in, 5));
+            assert_eq!(view_format(written), None);
+            assert!(
+                mixes_stand_in(own, stand_in)
+                    && mixes_stand_in(stand_in, own)
+                    && !mixes_stand_in(own, own)
             );
-            image
-        };
-        // Rendered to and written: the stand-in, with both uses; its views
-        // need no format of their own.
-        let written = make(5);
-        let t = host_resource(written).unwrap();
-        // SAFETY: a live resource.
-        let d = unsafe { t.GetDesc() };
-        assert_eq!((d.Format.0 as u32, d.Flags.0 as u32), (stand_in, 5));
-        assert_eq!(view_format(written), None);
-        assert!(
-            mixes_stand_in(67, stand_in) && mixes_stand_in(stand_in, 67) && !mixes_stand_in(67, 67)
-        );
-        // Only sampled: its own format, whose bytes it keeps.
-        let sampled = make(0);
-        let s = host_resource(sampled).unwrap();
-        // SAFETY: a live resource.
-        assert_eq!(unsafe { s.GetDesc() }.Format.0, 67);
-        assert_eq!(resource_release(sampled), 0);
-        assert_eq!(resource_release(written), 0);
+            // The title's unordered view of its own format is made: a null
+            // one would drop every write.
+            let heap = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            };
+            // SAFETY: a plain creation.
+            let heap: ID3D12DescriptorHeap =
+                unsafe { host.device.CreateDescriptorHeap(&heap) }.unwrap();
+            // SAFETY: a live heap.
+            let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+            let view = crate::descriptor::View::Unordered(
+                written as usize,
+                0,
+                Some([own, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+            );
+            // shortcut: a stand-in castable to the format keeps the view in
+            // that format, which the host does not write; checked for the
+            // formats it is not castable to.
+            if !castable(stand_in).contains(&own) {
+                assert!(
+                    crate::descriptor::host::make_view(&view, at).is_some(),
+                    "format {own}: no unordered view"
+                );
+            }
+            // SAFETY: a plain query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            // Only sampled: its own format, whose bytes it keeps.
+            let sampled = make(0);
+            let s = host_resource(sampled).unwrap();
+            // SAFETY: a live resource.
+            assert_eq!(unsafe { s.GetDesc() }.Format.0 as u32, own);
+            assert_eq!(resource_release(sampled), 0);
+            assert_eq!(resource_release(written), 0);
+        }
     }
 
     #[test]
@@ -4611,12 +4647,12 @@ pub(crate) mod tests {
             let t = host_resource(image).unwrap_or_else(|| panic!("format {format} flags {flags}"));
             // SAFETY: a live resource.
             let left = unsafe { t.GetDesc() }.Flags.0 as u32;
-            assert_eq!(left, supported_flags(&host.device, format, flags));
+            assert_eq!(left, supported_flags(&host.device, written_format(format), flags));
             assert_eq!(renderable(t), left & TARGET != 0);
             if format == 28 {
                 assert_eq!(left, flags);
             }
-            if format != 28 && left == flags {
+            if format != 28 && left == flags && written_format(format) == format {
                 eprintln!("format {format} flags {flags}: the host has every use, nothing tested");
             }
             crate::list::tests::clear(image);

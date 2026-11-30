@@ -472,7 +472,13 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) {
     let n = (0..fa.len().min(fb.len()))
         .take_while(|&i| {
             let (x, y) = (fa[i], fb[i]);
-            x.Offset == y.Offset
+            // Elements of one size too: a narrow texture and its wider
+            // stand-in can share a row pitch.
+            let size = |f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+                crate::resource::element(f.Footprint.Format.0 as u32).map(|e| e.0)
+            };
+            size(x) == size(y)
+                && x.Offset == y.Offset
                 && x.Footprint.RowPitch == y.Footprint.RowPitch
                 && ra[i] == rb[i]
                 && x.Footprint.Depth == y.Footprint.Depth
