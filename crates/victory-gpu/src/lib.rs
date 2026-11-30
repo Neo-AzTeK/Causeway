@@ -67,6 +67,7 @@ pub mod query;
 pub mod queue;
 pub mod resource;
 pub mod root;
+mod rootsig;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
