@@ -59,6 +59,8 @@ mod memory;
 mod mesh;
 pub mod object;
 pub mod pipeline;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod planes;
 #[cfg(windows)]
 mod pool;
 #[cfg(windows)]
