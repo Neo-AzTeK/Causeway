@@ -371,6 +371,7 @@ pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
     let Some(host) = crate::host::host() else { return };
     let frame = crate::queue::presented() + 1;
     peek(&format!("frame-{frame}-s{sub:04}"));
+    dump_buffers(&format!("frame-{frame}-s{sub:04}"));
     for (i, (resource, by)) in targets.iter().enumerate() {
         let Some(copy) = crate::resource::host_copy(*resource as crate::object::This) else {
             continue;
@@ -425,6 +426,52 @@ fn peek(when: &str) {
             })
             .collect();
         tracing::info!("peek {when} {at:#x}: {}", words.join(" "));
+    }
+}
+
+/// Parses `VICTORY_DUMP_BUFFERS`: `<hex address>:<bytes>` entries, comma
+/// separated (`0x` optional; bytes decimal or `0x` hex). Malformed entries
+/// and empty ones are dropped.
+fn parse_spans(list: &str) -> Vec<(u64, usize)> {
+    list.split(',')
+        .filter_map(|e| {
+            let (a, n) = e.split_once(':')?;
+            let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+            let n = n.trim();
+            let n = match n.strip_prefix("0x") {
+                Some(h) => usize::from_str_radix(h, 16).ok()?,
+                None => n.parse().ok()?,
+            };
+            (n > 0).then_some((a, n))
+        })
+        .collect()
+}
+
+/// File name of a buffer dump: `<when>-buf-<address>-<bytes>.bin`.
+fn buffer_dump_name(when: &str, at: u64, len: usize) -> String {
+    format!("{when}-buf-{at:x}-{len}.bin")
+}
+
+/// `VICTORY_DUMP_BUFFERS=<hex address>:<bytes>,...` with `VICTORY_CAPTURE`:
+/// those bytes of title memory (up to 64 MiB each; `VICTORY_PEEK` stops at
+/// 256), saved whole after each submission of a listed frame as
+/// `frame-<n>-s<sub>-buf-<address>-<bytes>.bin`, to see what a buffer held
+/// between the passes that write and read it. A span that cannot be read
+/// is logged and left out.
+fn dump_buffers(when: &str) {
+    static LIST: std::sync::OnceLock<Vec<(u64, usize)>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| parse_spans(&std::env::var("VICTORY_DUMP_BUFFERS").unwrap_or_default()));
+    let Some(dir) = folder() else { return };
+    for &(at, len) in list {
+        let mut bytes = vec![0u8; len.min(64 << 20)];
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            tracing::warn!("buffer dump {when} {at:#x}: not readable");
+            continue;
+        }
+        let path = dir.join(buffer_dump_name(when, at, bytes.len()));
+        if let Err(e) = std::fs::write(&path, &bytes) {
+            tracing::warn!("buffer dump {}: {e}", path.display());
+        }
     }
 }
 
@@ -946,6 +993,16 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buffer_spans_parse_and_name_files() {
+        assert_eq!(
+            super::parse_spans("0xAF7F20000:115200, 95dd9cf10:0x2058,bad,12:0,:5"),
+            vec![(0xaf7f20000, 115200), (0x95dd9cf10, 0x2058)]
+        );
+        assert!(super::parse_spans("").is_empty());
+        assert_eq!(super::buffer_dump_name("frame-9-s0012", 0xaf7f20000, 16), "frame-9-s0012-buf-af7f20000-16.bin");
+    }
+
     /// R9G9B9E5 (1, 0.5, 0.25): mantissas 256, 128 and 64 under exponent 16,
     /// since 256 * 2^(16 - 24) is 1.
     #[test]
