@@ -78,38 +78,6 @@ pub(crate) struct Shadow {
 /// Snapshot segments (offset, bytes) and the pieces compared.
 type Snapshot = (Vec<(usize, Vec<u8>)>, std::collections::HashSet<usize>);
 
-/// Blocks ([`KEPT_BLOCK`]) of title memory that lack what shaders wrote in
-/// a tracked copy ([`Shadow::keep_writes`]), by address and copy (its
-/// `data`): the hash of what title memory held there before those writes
-/// (the part the copy holds). Title memory that still hashes to it has
-/// nobody else's bytes to lose to the copy's. A hash and not the bytes:
-/// what withheld lists write can be most of what shaders write.
-/// No lock is taken under its lock.
-static KEPT: Mutex<BTreeMap<(usize, usize), blake3::Hash>> = Mutex::new(BTreeMap::new());
-
-/// What [`KEPT`] counts title memory in: a title write in one block leaves
-/// the others of its page theirs.
-const KEPT_BLOCK: usize = 4096;
-
-fn kept() -> std::sync::MutexGuard<'static, BTreeMap<(usize, usize), blake3::Hash>> {
-    KEPT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Title memory `[at, at + len)` is freed, or shows other memory from now
-/// on: what copies hold for it goes back nowhere. The hashes alone cannot
-/// tell: new memory is zeros, as the old may have been.
-// shortcut: memory the title frees through the host's own `VirtualFree` is
-// not told to us; until a refresh, a block zeroed there before and after
-// looks unchanged.
-pub(crate) fn forget_kept(at: usize, len: usize) {
-    let mut kept = kept();
-    let blocks = (at / KEPT_BLOCK * KEPT_BLOCK, 0)..(at.saturating_add(len), 0);
-    let gone: Vec<(usize, usize)> = kept.range(blocks).map(|(&k, _)| k).collect();
-    for k in gone {
-        kept.remove(&k);
-    }
-}
-
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -366,7 +334,6 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             crate::trail::wrote(from, n, "written back (memory page table)", Some((self.start, self.len)));
         }
-        self.same_as_title(from, to);
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
             t.taken(&[page / PAGE]);
@@ -657,132 +624,9 @@ impl Shadow {
 
     /// After the submission ran: what its shaders wrote in the range stays
     /// in the copy and does not go into title memory (they computed it
-    /// from memory with no copy, `crate::memory`), until a later
-    /// submission's copy-back of a 64 KiB piece its shaders changed (in the
-    /// blocks title memory still holds as it did, [`KEPT`]), or a refresh.
+    /// from memory with no copy, `crate::memory`).
     pub(crate) fn keep_writes(&self, address: usize, len: usize) {
         self.copy_back_or_not(address, len, false);
-    }
-
-    /// The part of [`KEPT`]'s block at `block` this copy holds, as offsets.
-    fn block_part(&self, block: usize) -> (usize, usize) {
-        self.inside(block, KEPT_BLOCK)
-    }
-
-    /// The blocks overlapping title memory `[from, to)` this copy holds
-    /// shaders' writes of that title memory lacks ([`KEPT`]).
-    fn kept_blocks(&self, from: usize, to: usize) -> Vec<(usize, blake3::Hash)> {
-        let blocks = (from / KEPT_BLOCK * KEPT_BLOCK, 0)..(to, 0);
-        let copy = self.data as usize;
-        let kept = kept();
-        let mine = kept.range(blocks).filter(|(key, _)| key.1 == copy);
-        mine.map(|(&(block, _), &hash)| (block, hash)).collect()
-    }
-
-    /// The copy is equal to title memory in `[from, to)` now (or goes): the
-    /// blocks it holds no other bytes of lack nothing.
-    fn same_as_title(&self, from: usize, to: usize) {
-        let start = self.start as usize;
-        for (block, _) in self.kept_blocks(from, to) {
-            let (a, b) = self.block_part(block);
-            if from <= start + a && start + b <= to {
-                kept().remove(&(block, self.data as usize));
-            }
-        }
-    }
-
-    /// [`Shadow::keep_writes`] for the 64 KiB title page at `page`, which
-    /// shaders marked as written.
-    // shortcut: where no snapshot holds the page, what it held before is
-    // what it holds now if no title write was seen, as for the marked pages
-    // that go back.
-    pub(crate) fn keep_page(&self, page: usize) {
-        let Some(t) = &self.tracked else {
-            return;
-        };
-        let (from, to) = self.inside(page, PAGE);
-        let mut title = vec![0u8; to - from];
-        // After the read: what was read holds no write seen later. A page
-        // the title wrote is refreshed before shaders use it again.
-        if from >= to || !crate::host::read_into((self.start as usize + from) as *const u8, &mut title) || t.changed(page / PAGE) {
-            return;
-        }
-        self.bring_back(self.start as usize + from, to - from, Back::Marked);
-        overlay(&mut title, from, &self.before.lock().unwrap_or_else(|e| e.into_inner()).0);
-        self.note_kept(from, to, &[(from, title)]);
-    }
-
-    /// Adds the blocks of `[from, to)` (offsets) the copy holds otherwise
-    /// than `before` to [`KEPT`]. `before` has segments (offset, bytes) of
-    /// what title memory held; nothing is added unless one covers the range.
-    // shortcut: of a block only partly in `before`, the rest counts as title
-    // memory's: if it is not, the block is merged and not put back whole.
-    fn note_kept(&self, from: usize, to: usize, before: &[(usize, Vec<u8>)]) {
-        #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed::new(crate::copystat::C::CompareUs);
-        let Some((taken, bytes)) = before.iter().find(|(at, bytes)| *at <= from && to <= at + bytes.len()) else {
-            return;
-        };
-        // SAFETY: inside the mapping; only the submitting thread writes it.
-        let host = |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
-        let start = self.start as usize;
-        let mut at = from;
-        while at < to {
-            let block = (start + at) / KEPT_BLOCK * KEPT_BLOCK;
-            let end = (block + KEPT_BLOCK - start).min(to);
-            let key = (block, self.data as usize);
-            if *host(at, end) != bytes[at - taken..end - taken] && !kept().contains_key(&key) {
-                let (a, b) = self.block_part(block);
-                let mut title = host(a, b).to_vec();
-                overlay(&mut title, a, before);
-                kept().insert(key, blake3::hash(&title));
-            }
-            at = end;
-        }
-    }
-
-    /// [`merge_gpu`] of the piece at `at` in title memory, except in the
-    /// blocks title memory lacks shaders' writes of ([`KEPT`]). What this
-    /// submission stored there again with the same value does not differ
-    /// from its snapshot: going by that gave title memory (and the copy) a
-    /// structure's changed fields without its constants. Where title memory
-    /// still holds what it did before those writes, all the copy holds
-    /// otherwise is the shaders', and goes back; elsewhere it has the
-    /// title's bytes (or another copy's), seen or not, and the block is
-    /// merged. Whether `title` changed.
-    // shortcut: what a withheld list left in the piece goes back too, the
-    // piece's blocks this submission did not write included; a piece it
-    // left as it was stays withheld; and what was kept in a block the title
-    // wrote, or a page refreshed after its write, is lost (in the block, in
-    // part if this submission stored some of it again).
-    fn merge_kept(&self, at: usize, title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
-        let (start, end) = (self.start as usize, at + title.len());
-        let (mut done, mut changed) = (0, false);
-        for (block, before) in self.kept_blocks(at, end) {
-            let (a, b) = (block.max(at) - at, (block + KEPT_BLOCK).min(end) - at);
-            changed |= merge_gpu(&mut title[done..a], &mut host[done..a], &old[done..a]);
-            done = b;
-            let (t, h) = (&mut title[a..b], &mut host[a..b]);
-            // The block's bytes outside the piece tell as much.
-            let (from, to) = self.block_part(block);
-            let inside = at + a - start - from;
-            let mut whole = vec![0u8; to - from];
-            let readable = whole.len() == t.len() || crate::host::read_into((start + from) as *const u8, &mut whole);
-            whole[inside..][..t.len()].copy_from_slice(t);
-            let key = (block, self.data as usize);
-            if readable && blake3::hash(&whole) == before {
-                changed |= put_copy(t, h);
-                if whole.len() > h.len() {
-                    whole[inside..][..h.len()].copy_from_slice(h);
-                    kept().insert(key, blake3::hash(&whole));
-                    continue;
-                }
-            } else {
-                changed |= merge_gpu(t, h, &old[a..b]);
-            }
-            kept().remove(&key);
-        }
-        changed | merge_gpu(&mut title[done..], &mut host[done..], &old[done..])
     }
 
     fn copy_back_or_not(&self, address: usize, len: usize, back: bool) -> usize {
@@ -807,11 +651,7 @@ impl Shadow {
         let mut first_written = None;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        let segment = segments.iter().find(|(at, bytes)| *at <= from && to <= at + bytes.len());
-        if !back && from < to && self.tracked.is_some() {
-            self.note_kept(from, to, segments);
-        }
-        if let Some((taken, before)) = segment
+        if let Some((taken, before)) = segments.iter().find(|(at, bytes)| *at <= from && to <= at + bytes.len())
             && back
             && from < to
         {
@@ -861,7 +701,7 @@ impl Shadow {
                     // takes the title's bytes in turn.
                     #[cfg(feature = "diagnostics")]
                     let t2 = std::time::Instant::now();
-                    let changed = self.merge_kept(start + at, title, host, old);
+                    let changed = merge_gpu(title, host, old);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::BackMergeUs, t2.elapsed().as_micros() as u64);
                     if changed {
@@ -1072,7 +912,6 @@ impl Shadow {
         let Some(t) = &self.tracked else {
             return 0;
         };
-        self.same_as_title(back.from, back.to);
         // Equal to title memory now: taken, unless it holds the page in part.
         if back.from == back.page && back.to == back.page + PAGE {
             t.taken(&[back.page / PAGE]);
@@ -1186,7 +1025,6 @@ impl Shadow {
         let _snapshots = crate::watch::Timed::new(crate::copystat::C::UpdateBusyUs);
         for &(i, a, b) in &copies {
             refreshes[i].0.to_snapshot(a, b);
-            refreshes[i].0.same_as_title(a, b);
         }
         bytes
     }
@@ -1357,8 +1195,6 @@ impl Drop for Shadow {
         if self.in_place.is_none() {
             crate::ledger::add(crate::ledger::Owner::BufferCopies, -(self.len as i64));
         }
-        // Another copy's buffer may map where this one's did.
-        self.same_as_title(self.start as usize, (self.start + self.len) as usize);
         if let Some(base) = self.marks {
             let mut m = marks();
             m.owners.remove(&base);
@@ -1556,13 +1392,9 @@ pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)]) -> Vec<(Arc<S
     let mut pages: Vec<(Arc<Shadow>, usize)> = pages
         .into_iter()
         .filter(|&(ref copy, page)| {
-            let held = withheld
+            !withheld
                 .iter()
-                .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + n);
-            if held {
-                copy.keep_page(page);
-            }
-            !held
+                .any(|(c, a, n)| Arc::ptr_eq(c, copy) && *a < page + PAGE && page < a + n)
         })
         .collect();
     pages.sort_by_key(|(_, page)| *page);
@@ -2532,26 +2364,6 @@ fn merge_gpu(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     changed
 }
 
-/// Title memory takes the copy's bytes `host`. Whether `title` changed.
-fn put_copy(title: &mut [u8], host: &[u8]) -> bool {
-    let changed = *title != *host;
-    if changed {
-        title.copy_from_slice(host);
-    }
-    changed
-}
-
-/// Puts what `segments` (offset, bytes) hold of the bytes from offset `at`
-/// on into `bytes`.
-fn overlay(bytes: &mut [u8], at: usize, segments: &[(usize, Vec<u8>)]) {
-    for (from, segment) in segments {
-        let (a, b) = (at.max(*from), (at + bytes.len()).min(from + segment.len()));
-        if a < b {
-            bytes[a - at..b - at].copy_from_slice(&segment[a - from..b - from]);
-        }
-    }
-}
-
 fn merge_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     let mut changed = false;
     for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old.iter()) {
@@ -2855,12 +2667,10 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
-    /// After a submission whose writes stay in the copy
-    /// ([`Shadow::keep_writes`]), a later one's copy-back of the same range
-    /// leaves the copy and title memory with all of what it wrote, what it
-    /// wrote again with the same value too.
+    /// A title write that went unseen (while a copy-back has the page open)
+    /// stays in title memory, and the copy takes it.
     #[test]
-    fn kept_writes_outlive_a_later_copy_back() {
+    fn a_copy_back_leaves_an_unseen_title_write() {
         let p = crate::watch::tests::pool(1);
         register(p, p as u64, PAGE as u64);
         let Some(copy) = find(p as u64, PAGE as u64) else {
@@ -2868,96 +2678,6 @@ pub(crate) mod tests {
             return; // no host GPU here
         };
         copy.update(p, PAGE);
-        copy.writing(p, PAGE, false);
-        copy.write_host(p as u64, &[3, 3, 3, 3, 1, 1, 1, 1, 5, 5, 5, 5]);
-        copy.keep_writes(p, PAGE);
-        // The same bytes but for those in the middle.
-        copy.writing(p, PAGE, false);
-        copy.write_host(p as u64, &[3, 3, 3, 3, 2, 2, 2, 2, 5, 5, 5, 5]);
-        copy.copy_back(p, PAGE);
-        assert_eq!(
-            copy.read_host(p as u64, 3),
-            [0x0303_0303, 0x0202_0202, 0x0505_0505],
-            "the copy holds what the shaders wrote"
-        );
-        // SAFETY: bytes of our pool.
-        let title = unsafe { std::slice::from_raw_parts(p as *const u8, 12) };
-        assert_eq!(title, [3, 3, 3, 3, 2, 2, 2, 2, 5, 5, 5, 5], "so does title memory");
-        unregister(p, p as u64);
-    }
-
-    /// The same where the later submission writes only beside them: it may
-    /// have written them again.
-    #[test]
-    fn kept_writes_outlive_a_copy_back_beside_them() {
-        let p = crate::watch::tests::pool(1);
-        register(p, p as u64, PAGE as u64);
-        let Some(copy) = find(p as u64, PAGE as u64) else {
-            unregister(p, p as u64);
-            return; // no host GPU here
-        };
-        copy.update(p, PAGE);
-        copy.writing(p, PAGE, false);
-        copy.write_host(p as u64, &[5, 5, 5, 5, 7, 7, 7, 7]);
-        copy.keep_writes(p, PAGE);
-        copy.writing(p, PAGE, false);
-        copy.write_host((p + 0x8000) as u64, &[9]);
-        copy.copy_back(p, PAGE);
-        copy.update(p, PAGE);
-        assert_eq!(copy.read_host(p as u64, 2), [0x0505_0505, 0x0707_0707], "what was kept");
-        // SAFETY: bytes of our pool.
-        let title = |at: usize| unsafe { ((p + at) as *const u8).read_volatile() };
-        assert_eq!((title(0), title(4), title(0x8000)), (5, 7, 9), "title memory holds it all");
-        unregister(p, p as u64);
-    }
-
-    /// A title write to the page during the later submission stays, in a
-    /// 4 KiB block the shaders wrote too, and leaves its other blocks whole.
-    #[test]
-    fn kept_writes_outlive_a_title_write_beside_them() {
-        let p = crate::watch::tests::pool(1);
-        register(p, p as u64, PAGE as u64);
-        let Some(copy) = find(p as u64, PAGE as u64) else {
-            unregister(p, p as u64);
-            return; // no host GPU here
-        };
-        copy.update(p, PAGE);
-        copy.writing(p, PAGE, false);
-        copy.write_host(p as u64, &[3, 3, 3, 3, 1, 1, 1, 1]);
-        copy.write_host((p + 0x8000) as u64, &[6, 6, 6, 6]);
-        copy.keep_writes(p, PAGE);
-        copy.writing(p, PAGE, false);
-        // SAFETY: a dword of our pool.
-        unsafe { ((p + 0x8000) as *mut u32).write_volatile(0x1234) };
-        copy.write_host(p as u64, &[3, 3, 3, 3, 2, 2, 2, 2]);
-        copy.write_host((p + 0x8010) as u64, &[7, 7, 7, 7]);
-        copy.copy_back(p, PAGE);
-        // SAFETY: dwords of our pool.
-        let title = |at: usize| unsafe { ((p + at) as *const u32).read_volatile() };
-        let want = [0x0303_0303, 0x0202_0202, 0x1234, 0x0707_0707];
-        assert_eq!([title(0), title(4), title(0x8000), title(0x8010)], want, "title memory");
-        let copied = |at: usize| copy.read_host((p + at) as u64, 1)[0];
-        assert_eq!([copied(0), copied(4), copied(0x8000), copied(0x8010)], want, "the copy");
-        assert!(copy.kept_blocks(p, p + PAGE).is_empty(), "nothing kept in a page put back");
-        unregister(p, p as u64);
-    }
-
-    /// A title write that went unseen stays in title memory, and the copy
-    /// takes it, in blocks where writes were kept too (`kept`).
-    fn a_copy_back_leaves_an_unseen_title_write(kept: bool) {
-        let p = crate::watch::tests::pool(1);
-        register(p, p as u64, PAGE as u64);
-        let Some(copy) = find(p as u64, PAGE as u64) else {
-            unregister(p, p as u64);
-            return; // no host GPU here
-        };
-        copy.update(p, PAGE);
-        if kept {
-            copy.writing(p, PAGE, false);
-            copy.write_host((p + 0x8010) as u64, &[7]);
-            copy.keep_writes(p, PAGE);
-            assert_eq!(copy.kept_blocks(p, p + PAGE).len(), 1);
-        }
         copy.writing(p, PAGE, false);
         copy.write_host(p as u64, &[5]);
         // SAFETY: a dword of our pool.
@@ -2971,151 +2691,6 @@ pub(crate) mod tests {
         let title = unsafe { (((p + 0x8000) as *const u32).read_volatile(), (p as *const u8).read_volatile()) };
         assert_eq!(title, (0x1234, 5), "both writers' bytes");
         assert_eq!(copy.read_host((p + 0x8000) as u64, 1), [0x1234], "the copy's");
-        unregister(p, p as u64);
-    }
-
-    #[test]
-    fn a_copy_back_leaves_an_unseen_title_write_alone() {
-        a_copy_back_leaves_an_unseen_title_write(false);
-    }
-
-    #[test]
-    fn a_copy_back_leaves_an_unseen_title_write_in_a_kept_block() {
-        a_copy_back_leaves_an_unseen_title_write(true);
-    }
-
-    /// A copy of `pages` title pages with shaders' writes kept in each
-    /// page's second block; none without a host GPU.
-    fn with_kept_writes(pages: usize) -> Option<(usize, Arc<Shadow>)> {
-        let p = crate::watch::tests::pool(pages);
-        register(p, p as u64, (pages * PAGE) as u64);
-        let Some(copy) = find(p as u64, (pages * PAGE) as u64) else {
-            unregister(p, p as u64);
-            return None;
-        };
-        copy.update(p, pages * PAGE);
-        copy.writing(p, pages * PAGE, false);
-        for page in 0..pages {
-            copy.write_host((p + page * PAGE + KEPT_BLOCK) as u64, &[1]);
-        }
-        copy.keep_writes(p, pages * PAGE);
-        Some((p, copy))
-    }
-
-    fn kept_at(copy: &Shadow, p: usize) -> Vec<usize> {
-        let (from, to) = (copy.start as usize, (copy.start + copy.len) as usize);
-        copy.kept_blocks(from, to).into_iter().map(|(block, _)| block - p).collect()
-    }
-
-    /// Blocks are kept only where shaders changed them, and until a refresh
-    /// after a title write.
-    #[test]
-    fn blocks_are_kept_until_refreshed() {
-        let Some((p, copy)) = with_kept_writes(2) else {
-            return;
-        };
-        let (a, b) = (KEPT_BLOCK, PAGE + KEPT_BLOCK);
-        assert_eq!(kept_at(&copy, p), [a, b], "the blocks written");
-        copy.write_host(p as u64, &[1]);
-        copy.keep_page(p);
-        assert_eq!(kept_at(&copy, p), [0, a, b], "and one marked");
-        copy.update(p, 2 * PAGE);
-        assert_eq!(kept_at(&copy, p).len(), 3, "nothing to refresh");
-        // SAFETY: a dword of our pool.
-        unsafe { ((p + PAGE + 64) as *mut u32).write_volatile(1) };
-        copy.update(p, 2 * PAGE);
-        assert_eq!(kept_at(&copy, p), [0, a], "the other page was refreshed");
-        unregister(p, p as u64);
-    }
-
-    /// A page that goes back whole, marked or through the page table, has
-    /// nothing kept any more.
-    #[test]
-    fn nothing_is_kept_of_a_page_that_went_back() {
-        let Some((p, copy)) = with_kept_writes(2) else {
-            return;
-        };
-        assert_eq!(kept_at(&copy, p), [KEPT_BLOCK, PAGE + KEPT_BLOCK]);
-        assert_eq!(copy.copy_back_page(p), PAGE);
-        assert_eq!(kept_at(&copy, p), [PAGE + KEPT_BLOCK], "through the page table");
-        assert_eq!(copy.copy_back_marked(p + PAGE, false), PAGE);
-        assert_eq!(kept_at(&copy, p), [0; 0], "marked");
-        unregister(p, p as u64);
-    }
-
-    /// What was kept for memory that is freed, or shows other memory now,
-    /// does not go into what is there next, and a copy takes its own along.
-    #[test]
-    fn kept_writes_go_with_their_memory() {
-        let Some((p, copy)) = with_kept_writes(3) else {
-            return;
-        };
-        let [a, b, c] = [0, 1, 2].map(|page| page * PAGE + KEPT_BLOCK);
-        assert_eq!(kept_at(&copy, p), [a, b, c]);
-        crate::watch::title_memory_remapped(p + PAGE, PAGE);
-        assert_eq!(kept_at(&copy, p), [a, c], "remapped");
-        crate::watch::title_memory_freed(p + 2 * PAGE);
-        assert_eq!(kept_at(&copy, p), [a], "freed, to the allocation's end");
-        let data = copy.data as usize;
-        unregister(p, p as u64);
-        drop(copy);
-        assert!(!kept().contains_key(&(p + a, data)), "gone with the copy");
-    }
-
-    /// A block two ranges share goes back in parts, each where title memory
-    /// is still as it was but for the other part.
-    #[test]
-    fn a_kept_block_goes_back_in_parts() {
-        let p = crate::watch::tests::pool(1);
-        register(p, p as u64, PAGE as u64);
-        let Some(copy) = find(p as u64, PAGE as u64) else {
-            unregister(p, p as u64);
-            return; // no host GPU here
-        };
-        let (half, n) = (p + 2048, 2048);
-        copy.update(p, PAGE);
-        copy.writing(p, n, false);
-        copy.writing(half, n, false);
-        copy.write_host(p as u64, &[3, 3, 3, 3, 1]);
-        copy.write_host(half as u64, &[4, 4, 4, 4, 1]);
-        copy.keep_writes(p, n);
-        copy.keep_writes(half, n);
-        assert_eq!(kept_at(&copy, p), [0]);
-        copy.writing(p, n, false);
-        copy.writing(half, n, false);
-        copy.write_host((p + 4) as u64, &[2]);
-        copy.write_host((half + 4) as u64, &[2]);
-        // SAFETY: dwords of our pool.
-        let title = |at: usize| unsafe { (at as *const u32).read_volatile() };
-        copy.copy_back(p, n);
-        assert_eq!([title(p), title(p + 4), title(half)], [0x0303_0303, 2, 0], "the first part");
-        assert_eq!(kept_at(&copy, p), [0], "the other is not back yet");
-        copy.copy_back(half, n);
-        assert_eq!([title(half), title(half + 4)], [0x0404_0404, 2], "the second");
-        unregister(p, p as u64);
-    }
-
-    /// Where the title wrote the page during the submission, its bytes stay
-    /// in title memory and the copy takes them.
-    #[test]
-    fn a_copy_back_takes_what_the_title_wrote_meanwhile() {
-        let p = crate::watch::tests::pool(1);
-        register(p, p as u64, PAGE as u64);
-        let Some(copy) = find(p as u64, PAGE as u64) else {
-            unregister(p, p as u64);
-            return; // no host GPU here
-        };
-        copy.update(p, PAGE);
-        copy.writing(p, PAGE, false);
-        copy.write_host(p as u64, &[5]);
-        // SAFETY: a dword of our pool.
-        unsafe { ((p + 0x8000) as *mut u32).write_volatile(0x1234) };
-        copy.copy_back(p, PAGE);
-        assert_eq!(copy.read_host((p + 0x8000) as u64, 1), [0x1234], "the title's write");
-        // SAFETY: a dword of our pool.
-        assert_eq!(unsafe { ((p + 0x8000) as *const u32).read_volatile() }, 0x1234, "not undone");
-        // SAFETY: a byte of our pool.
-        assert_eq!(unsafe { (p as *const u8).read_volatile() }, 5, "the shaders' write");
         unregister(p, p as u64);
     }
 

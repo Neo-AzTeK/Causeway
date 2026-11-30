@@ -865,7 +865,6 @@ pub fn title_memory_freed(at: usize) {
     let Some((end, _)) = allocation(at) else {
         return;
     };
-    crate::shadow::forget_kept(at, end - at);
     let mut g = guards();
     let pages: Vec<usize> = g
         .lazy
@@ -1757,7 +1756,6 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // those opened by address pin the pages, and the addresses will show
     // other memory. Their section views are forgotten with them.
     crate::shadow::let_go(at as u64, len as u64);
-    crate::shadow::forget_kept(at, len);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     #[cfg(feature = "diagnostics")]
     crate::trail::step_if_seen(first, last, "mapped or unmapped");
