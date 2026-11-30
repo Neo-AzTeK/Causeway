@@ -3763,6 +3763,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+    #[cfg(feature = "diagnostics")]
+    COPY_PATH.set(2);
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
@@ -3804,8 +3806,25 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     copied || {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed::new(crate::copystat::C::LazyReadUs);
+        #[cfg(feature = "diagnostics")]
+        COPY_PATH.set(COPY_PATH.get().max(1));
         crate::watch::read_lazy(src as usize, dst, len)
     }
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The slowest way [`copy_mapped`] went on this thread since
+    /// [`take_copy_path`]: 0 one copy, 1 through `watch::read_lazy`, 2 in
+    /// pieces after a failure (diagnostics).
+    static COPY_PATH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The slowest way copies went on this thread since the last call, and
+/// starts over (diagnostics, see `COPY_PATH`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_copy_path() -> u8 {
+    COPY_PATH.replace(0)
 }
 
 /// [`read`] of memory alone.

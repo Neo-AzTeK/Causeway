@@ -237,6 +237,14 @@ static UPLOADS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploade
 static FILLS: [[std::sync::atomic::AtomicU64; 2]; 2] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
 
+/// The fills from tracked memory by the way their copies went
+/// (`host::take_copy_path`: one copy, through lazy reads, in pieces):
+/// microseconds, bytes and ranges of each; then `watch::take_lazy_split`'s
+/// pages summed over them (diagnostics).
+#[cfg(feature = "diagnostics")]
+static FILL_PATHS: [std::sync::atomic::AtomicU64; 15] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+
 /// Texture uploads that took a change since the last [`log_uploads`], per
 /// way (the CPU detiles, the GPU does): microseconds, and bytes of title
 /// memory read (diagnostics).
@@ -424,6 +432,29 @@ pub(crate) fn log_uploads() {
         fills[1].0,
         fills[1].1,
         by.join(", ")
+    );
+    let p = FILL_PATHS.each_ref().map(|c| c.swap(0, Relaxed));
+    let ms = |us: u64| us as f64 / 1e3;
+    tracing::info!(
+        "tracked memory fills by copy since the last line: one copy {:.0} ms {:.1} MB {} ranges, \
+         through lazy reads {:.0} ms {:.1} MB {} ranges, in pieces {:.0} ms {:.1} MB {} ranges; \
+         lazy-read pages: from their loads {} in {:.0} ms, filled first {} in {:.0} ms, \
+         memory alone {} in {:.0} ms",
+        ms(p[0]),
+        mb(p[1]),
+        p[2],
+        ms(p[3]),
+        mb(p[4]),
+        p[5],
+        ms(p[6]),
+        mb(p[7]),
+        p[8],
+        p[10],
+        ms(p[9]),
+        p[12],
+        ms(p[11]),
+        p[14],
+        ms(p[13]),
     );
     #[cfg(windows)]
     if let Some(line) = origins_line() {
@@ -699,6 +730,30 @@ thread_local! {
     /// While [`Deferred`] lives: the GPU way's copies of title memory into
     /// upload buffers (to, from, bytes), left to run together.
     static DEFERRED: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts timing a fill's copy from tracked memory (diagnostics,
+/// [`FILL_PATHS`]).
+#[cfg(feature = "diagnostics")]
+fn fill_path_start() -> std::time::Instant {
+    crate::host::take_copy_path();
+    crate::watch::take_lazy_split();
+    std::time::Instant::now()
+}
+
+/// Adds a fill's copy of `len` bytes from tracked memory to [`FILL_PATHS`]
+/// by the way it went.
+#[cfg(feature = "diagnostics")]
+fn fill_path_end(copying: std::time::Instant, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let path = usize::from(crate::host::take_copy_path());
+    let f = &FILL_PATHS;
+    f[path * 3].fetch_add(copying.elapsed().as_micros() as u64, Relaxed);
+    f[path * 3 + 1].fetch_add(len as u64, Relaxed);
+    f[path * 3 + 2].fetch_add(1, Relaxed);
+    for (k, v) in crate::watch::take_lazy_split().into_iter().enumerate() {
+        f[9 + k].fetch_add(v, Relaxed);
+    }
 }
 
 /// Queues a copy of title memory into an upload buffer if a [`Deferred`]
@@ -1065,7 +1120,11 @@ impl Staging {
                                 Changed::Mapped(memory, _) => {
                                     let from = memory.wrapping_add(a);
                                     if !defer_copy(to, from, b - a) {
+                                        #[cfg(feature = "diagnostics")]
+                                        let copying = fill_path_start();
                                         crate::host::copy_mapped(to, from, b - a, false);
+                                        #[cfg(feature = "diagnostics")]
+                                        fill_path_end(copying, b - a);
                                     }
                                 }
                                 // Deferred as mapped memory is: the texture's
