@@ -118,7 +118,13 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(any(test, feature = "testbed"))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_with(parts, false)
+}
+
+/// [`lower`], with the longer proofs about joins or without (`emit::unread`).
+pub(crate) fn lower_with(parts: &Parts, long_proofs: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     // A program of waves of 64 that waves of 32 can stand in for goes to the
     // host that way; if that fails, it asks for waves of 64 as before. A host
@@ -126,7 +132,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let mut virt = !parts.wave64_native;
     let mut failed = None;
     loop {
-        let l = Lower::new(parts, &bad, virt);
+        let mut l = Lower::new(parts, &bad, virt);
+        l.long_proofs = long_proofs;
         let tried = l.virt;
         let refused = l.refused.clone();
         match l.run() {
@@ -234,6 +241,10 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// [`Lower::join`]'s arguments: the phi, its IR block and what each way in
+/// brings (value, DXIL block, IR block).
+type DescriptorJoin = (V, usize, Vec<(V, usize, usize)>);
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -259,8 +270,13 @@ struct Lower<'a> {
     phi_at: HashMap<Value, (usize, usize)>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
+    /// Joins of heap indices, filled with the data joins: a group of
+    /// several waves has no host phi for them.
+    descriptor_joins: Vec<DescriptorJoin>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
+    /// [`lower_with`].
+    long_proofs: bool,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -528,6 +544,21 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     }
 }
 
+/// Whether a `v_permlanex16` is lowered lane by lane, outside every
+/// whole-wave section (what a section leaves is made by wave operations).
+fn permutes_lane_by_lane(p: &Program) -> bool {
+    (0..p.blocks.len()).any(|b| {
+        let mut found = None;
+        p.blocks[b].insts.iter().enumerate().any(|(i, inst)| {
+            inst.name() == "v_permlanex16_b32"
+                && !found
+                    .get_or_insert_with(|| super::wave::sections(p, b))
+                    .iter()
+                    .any(|(&start, s)| start < i && i < s.end)
+        })
+    })
+}
+
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -667,11 +698,12 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            // Swizzles stay inside 32 lanes, DPP inside a row of 16.
+            // Swizzles and `v_permlanex16` stay inside 32 lanes, DPP inside
+            // a row of 16.
             let local = insts().any(|i| {
                 i.name().starts_with("ds_swizzle")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-            });
+            }) || permutes_lane_by_lane(p);
             let global = insts().any(|i| {
                 let n = i.name();
                 n.contains("permute")
@@ -843,8 +875,10 @@ impl<'a> Lower<'a> {
             phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
+            descriptor_joins: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            long_proofs: false,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -5676,7 +5710,7 @@ impl<'a> Lower<'a> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
             src
         {
-            return self.used_kind(args.first()?);
+            return self.used_kind(args.iter().find(|a| **a != Source::Never)?);
         }
         if let Source::LanePhi { args, .. } = src {
             return args.iter().flatten().find_map(|a| self.used_kind(a));
@@ -5831,36 +5865,25 @@ impl<'a> Lower<'a> {
                     }
                     let tail = self.tail[q].ok_or("a descriptor chosen by control flow")?;
                     let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    incoming.push((self.s.m.bool(j == 0), at));
+                    incoming.push((self.s.m.bool(j == 0), at, q));
                 }
                 let phi = self.s.m.phi(join, self.s.t.i1);
-                self.s.m.set_phi(phi, incoming);
+                self.descriptor_joins.push((phi, *block, incoming));
                 self.s.sampler_choices.push((ha, hb, phi));
                 Ok(ha)
             }
             Source::Phi { block, args } => {
-                // Each predecessor computes its heap index at its end; the
-                // join picks one with a phi.
                 let _ = site;
-                let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
-                    if self.block[q].is_none() {
-                        continue;
-                    }
-                    let (Some(tail), Source::Loaded { load, first }) = (self.tail[q], arg) else {
-                        return Err("a descriptor chosen by control flow");
-                    };
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
-                    self.cur = here;
-                    incoming.push((index?, at));
-                }
-                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
-                let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, incoming);
-                let index = self.buffer_guard(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                let index = self.joined_heap_index(*block, args, sampler)?;
+                let index = self.buffer_guard(src, index, sampler, props);
+                // Through joins of joins, lanes that came different ways may
+                // differ in the index (a branch on a lane mask is each lane's
+                // own on the host): marked so, which is right either way.
+                // shortcut: a single join is taken as alike in every lane, as
+                // the console's SGPRs are; one reached through a branch each
+                // host lane takes for itself would need the mark too.
+                let differs = args.iter().any(|a| matches!(a, Source::Phi { .. }));
+                Ok(self.s.heap_handle(self.cur, index, sampler, differs, props))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -5889,6 +5912,8 @@ impl<'a> Lower<'a> {
                 let index = self.buffer_guard(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
+            // Only ever one edge of a join.
+            Source::Never => Err("a descriptor on no lane's way"),
         }
     }
 
@@ -5941,6 +5966,42 @@ impl<'a> Lower<'a> {
                 .is_some_and(|p| p.root == RootType::ResourceHeap),
             _ => false,
         })
+    }
+
+    /// The heap index of a descriptor control flow chose at `block`, one
+    /// source per predecessor: each predecessor has its own at its end (a
+    /// table load's computed there, an earlier join's made at that join),
+    /// and a phi here picks one.
+    fn joined_heap_index(&mut self, block: usize, args: &[Source], sampler: bool) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        let mut incoming = Vec::new();
+        for (&q, arg) in self.x.p.blocks[block].preds.iter().zip(args) {
+            if self.block[q].is_none() {
+                continue;
+            }
+            // Not lowered yet: the edge a loop comes round by.
+            let tail = self.tail[q].ok_or(WHY)?;
+            let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+            let index = match arg {
+                Source::Loaded { load, first } => {
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.heap_index(*load, *first, sampler);
+                    self.cur = here;
+                    index?
+                }
+                // The words this edge carries are an earlier join's, which
+                // therefore comes before every way to the edge.
+                Source::Phi { block, args } => self.joined_heap_index(*block, args, sampler)?,
+                // No lane comes this way: any index does.
+                Source::Never => self.s.m.i32(0),
+                _ => return Err(WHY),
+            };
+            incoming.push((index, at, q));
+        }
+        let join = self.block[block].ok_or(WHY)?;
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        self.descriptor_joins.push((phi, block, incoming));
+        Ok(phi)
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -5996,10 +6057,10 @@ impl<'a> Lower<'a> {
                         }
                         None => self.s.m.i32(0),
                     };
-                    incoming.push((index, at));
+                    incoming.push((index, at, q));
                 }
                 let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, incoming);
+                self.descriptor_joins.push((phi, *block, incoming));
                 Ok(phi)
             }
             _ => Err("a per-lane descriptor from neither a heap load nor a choice of them"),
@@ -6187,6 +6248,9 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
+        if name == "v_permlanex16_b32" {
+            return self.permlanex16(inst, b, i);
+        }
         let mut guard = self.register_guard(b, i)?;
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d)?;
@@ -6199,6 +6263,87 @@ impl<'a> Lower<'a> {
         let r = self.valu_op(inst, guard);
         self.src0 = None;
         r
+    }
+
+    /// `v_permlanex16_b32` outside the whole-wave sections: each lane reads
+    /// `src0` in the other row of 16 lanes of its 32 (rows 0 and 1 swap, as
+    /// do 2 and 3), lane n of a row the one that nibble n of {src2, src1}
+    /// names. The first two OP_SEL bits are FI and BOUND_CTRL: without FI a
+    /// lane EXEC leaves out gives nothing, and the destination then reads 0
+    /// (BOUND_CTRL) or is not written. The last bit, the destination's half,
+    /// says nothing of a 32-bit result and is taken as the console
+    /// compiler's prefix scans use it, without effect; the third is refused.
+    // shortcut: a lane the host has taken elsewhere (a per-lane branch, a
+    // loop it has left) counts as off, which it is without FI; with FI the
+    // console reads the register it still holds, and this gives whatever the
+    // host's lane read does (as `v_readlane_b32` and DPP do). A dispatch
+    // counted in threads takes the lanes past its count as off even where
+    // the code has turned every lane on.
+    fn permlanex16(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.opsel & 4 != 0 {
+            return Err("a v_permlanex16 modifier");
+        }
+        // A VGPR to read, and two selects that are scalars.
+        let scalar = |o: &Operand| {
+            matches!(o, Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_))
+        };
+        if !matches!(&v.src[..], [Operand::Vector { .. }, lo, hi] if scalar(lo) && scalar(hi)) {
+            return Err("a v_permlanex16 operand");
+        }
+        let (fi, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+        let mut guard = self.register_guard(b, i)?;
+        self.cross_lane(false)?;
+        let x = self.src(inst, 0)?;
+        let (low, high) = (self.src(inst, 1)?, self.src(inst, 2)?);
+        let c = self.cur;
+        let lane = self.lane_index();
+        let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+        // The host's lane differs from the console's by a multiple of 32 at
+        // most (two halves), which the other row and the pick keep.
+        let (row_bits, row, low4) = (k(self, !15), k(self, 16), k(self, 15));
+        let other = self.s.m.bin(c, Bin::Xor, lane, row);
+        let other = self.s.m.bin(c, Bin::And, other, row_bits);
+        let n = self.s.m.bin(c, Bin::And, lane, low4);
+        let (eight, seven, two) = (k(self, 8), k(self, 7), k(self, 2));
+        let first = self.s.m.cmp(c, pred::IULT, n, eight);
+        let word = self.s.m.select(c, first, low, high);
+        let place = self.s.m.bin(c, Bin::And, n, seven);
+        let sh = self.s.m.bin(c, Bin::Shl, place, two);
+        let pick = self.s.m.bin(c, Bin::LShr, word, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, low4);
+        let from = self.s.m.bin(c, Bin::Or, other, pick);
+        let mut r = self.read_lane(x, from);
+        if !fi {
+            // The console's EXEC of the lane read: the host lanes here where
+            // it holds (a ballot leaves out the rest).
+            let on = match self.guard(b, i)? {
+                Some(on) => on,
+                None => self.s.m.bool(true),
+            };
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (lo, hi) = (
+                self.s.m.extract(c, ballot, 0),
+                self.s.m.extract(c, ballot, 1),
+            );
+            let there = self.lane_bit_of(c, from, lo, hi);
+            if bound_ctrl {
+                let zero = k(self, 0);
+                r = self.s.m.select(c, there, r, zero);
+            } else {
+                guard = Some(match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, there),
+                    None => there,
+                });
+            }
+        }
+        self.write_i(inst, r, guard)
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
@@ -10658,7 +10803,7 @@ impl<'a> Lower<'a> {
         &self,
         b: usize,
         n: usize,
-        votes: &HashMap<usize, Vec<Value>>,
+        proofs: &super::unread::Proofs,
         done: &mut HashMap<(usize, usize), bool>,
     ) -> bool {
         *done.entry((b, n)).or_insert_with(|| {
@@ -10669,7 +10814,7 @@ impl<'a> Lower<'a> {
                 &|v| !matches!(self.vals.get(&v), Some(Val::I32(_) | Val::Bit(_))),
                 &|v| self.pair_high(v).ok().flatten(),
                 &|b| self.sections.contains_key(&b),
-                votes,
+                proofs,
             )
         })
     }
@@ -11066,6 +11211,7 @@ impl<'a> Lower<'a> {
                 votes.entry(b).or_default().push(*lo);
             }
         }
+        let proofs = super::unread::Proofs::new(votes, self.long_proofs);
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -11088,7 +11234,7 @@ impl<'a> Lower<'a> {
                             self.s.m.i32(0)
                         }
                     }
-                    (Some(Val::Missing(_)), _) if read && self.unread(b, n, &votes, &mut unread) => {
+                    (Some(Val::Missing(_)), _) if read && self.unread(b, n, &proofs, &mut unread) => {
                         // No lane from this edge uses it.
                         if bit {
                             self.s.m.bool(false)
@@ -11122,6 +11268,9 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb, q));
             }
             self.join(v, b, incoming);
+        }
+        for (phi, b, incoming) in std::mem::take(&mut self.descriptor_joins) {
+            self.join(phi, b, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

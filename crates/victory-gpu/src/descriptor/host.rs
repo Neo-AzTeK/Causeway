@@ -340,6 +340,21 @@ const PAIR_SLOTS: u32 = 1 << 15;
 /// have while the pool does not.
 const REMAP_SLOTS: u32 = 1 << 15;
 
+/// Dynamic slots a capped view heap has beyond [`MIN_DYNAMIC`] and the pool's
+/// room, taken from the title's own slots (which only the pool reads past
+/// the cap, at about 2% in use at once). Lists hold their tables from being
+/// recorded until their frame has run, seconds behind the GPU on a slow
+/// host, and host copies' view pairs stay; without this room the two
+/// together can fill the dynamic range in a long run.
+const LIST_SLOTS: u32 = 1 << 15;
+
+/// The dynamic slots of a view heap capped at `limit` slots, and the title
+/// slots left of its own.
+const fn capped_split(limit: u32) -> (u32, u32) {
+    let dynamic = MIN_DYNAMIC + REMAP_SLOTS + LIST_SLOTS;
+    (limit - dynamic - NULL_VIEWS, dynamic)
+}
+
 /// Slots at the end of a view heap that are neither the title's nor a
 /// list's: the null raw buffer UAV and, last, the SRV that shaders read
 /// instead of a slot without a buffer view (`victory_shader::emit`, "Buffer
@@ -384,7 +399,8 @@ impl HostHeap {
         // range with the pool's room, the null views.
         let capped = |limit: u32| {
             make(limit).ok().map(|heap| {
-                (heap, limit - MIN_DYNAMIC - REMAP_SLOTS - NULL_VIEWS, MIN_DYNAMIC + REMAP_SLOTS)
+                let (own, dynamic) = capped_split(limit);
+                (heap, own, dynamic)
             })
         };
         let (heap, count, extra) = if sampler {
@@ -1967,14 +1983,46 @@ pub(crate) mod held {
         GIVEN_BACK[1].fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Live lists' tables by (size, content), and how many lists hold each.
+    #[cfg(feature = "diagnostics")]
+    type TwinCounts = std::collections::HashMap<(usize, Box<[u32]>), u32>;
+    /// Tables lists hold, by content: how many slots other live lists
+    /// already hold the same content in (what sharing would save), now.
+    #[cfg(feature = "diagnostics")]
+    static TWINS: std::sync::Mutex<Option<TwinCounts>> = std::sync::Mutex::new(None);
+    #[cfg(feature = "diagnostics")]
+    static TWIN_SLOTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    /// A list made (`made`) or dropped a table of `n` slots with `key`'s content.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn twin(made: bool, key: &(usize, Box<[u32]>), n: u32) {
+        let mut guard = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(Default::default);
+        if made {
+            let c = map.entry(key.clone()).or_insert(0);
+            if *c > 0 {
+                TWIN_SLOTS.fetch_add(i64::from(n), std::sync::atomic::Ordering::Relaxed);
+            }
+            *c += 1;
+        } else if let Some(c) = map.get_mut(key) {
+            *c -= 1;
+            if *c > 0 {
+                TWIN_SLOTS.fetch_sub(i64::from(n), std::sync::atomic::Ordering::Relaxed);
+            } else {
+                map.remove(key);
+            }
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(super) fn line() -> String {
         use std::sync::atomic::Ordering::Relaxed;
+        let twins = TWIN_SLOTS.load(Relaxed);
         let [tables, runs, used, clears, pairs, lists, pool] = [0, 1, 2, 3, 4, 5, 6].map(|k| HELD[k].load(Relaxed));
         let [back, ms] = [0, 1].map(|k| GIVEN_BACK[k].swap(0, Relaxed));
         let age = ms.checked_div(back).unwrap_or(0);
         format!(
-            "tables {tables}, root runs {runs} ({used} used), clears {clears}, pairs {pairs}, pool {pool}, \
+            "tables {tables} ({twins} the same content as another list's), root runs {runs} ({used} used), clears {clears}, pairs {pairs}, pool {pool}, \
              by {lists} lists; \
              {back} lists gave slots back, held {age} ms on average; {} lists executed again before a reset; \
              held by lists not yet executed {} (most {})",
@@ -2433,7 +2481,16 @@ fn make_marked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<Kept>, O
 /// format of its family takes the texture's format unless it is castable.
 /// shortcut: such a view (sRGB of UNORM, say, on a texture the host made
 /// without castable formats) reads without its conversion.
-fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+/// A view in the title's own format (`title`, as the host has formats) of a
+/// texture made in that format's stand-in takes the stand-in, castable to
+/// the title's format or not: the bytes there are the stand-in's.
+fn fits(
+    texture: &ID3D12Resource,
+    castable: &[u32],
+    title: u32,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -2463,7 +2520,7 @@ fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
-    let cast = view != 0 && castable.contains(&view);
+    let cast = view != 0 && castable.contains(&view) && !reads_stand_in(own, title, view);
     // Every unordered view, not only a cast one: a typed unordered view in a
     // format the host cannot store to (B5G5R5A1_UNORM on NVIDIA) is an
     // invalid call, and the host removes the device for it (#1754).
@@ -2491,6 +2548,18 @@ fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI
         *format = d.Format;
     }
     true
+}
+
+/// A title texture's own format as the host has formats (0 for none).
+fn host_title_format(resource: crate::object::This) -> u32 {
+    crate::resource::title_format(resource).map_or(0, crate::resource::pc_format)
+}
+
+/// Whether a view in `view` of a host texture of `own`, made for a title
+/// texture of format `title`, asks for the title's format where the host
+/// texture holds its stand-in ([`crate::resource::written_format`]).
+fn reads_stand_in(own: u32, title: u32, view: u32) -> bool {
+    view == title && view != own && crate::resource::written_format(view) == own
 }
 
 /// The format a texture view of `own` (`typeless`: a family's first format)
@@ -2579,7 +2648,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if desc.is_none() && !default_view(resource) {
                     return None;
                 }
-                if !fits(texture, copy.castable(), desc.as_mut().map(|d| &mut d.Format), false) {
+                let title = host_title_format(resource);
+                if !fits(texture, copy.castable(), title, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -2620,7 +2690,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             if desc.is_none() && !default_view(resource) {
                 return None;
             }
-            if !fits(texture, copy.castable(), desc.as_mut().map(|d| &mut d.Format), true) {
+            let title = host_title_format(resource);
+            if !fits(texture, copy.castable(), title, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -3223,18 +3294,18 @@ mod tests {
     #[test]
     fn title_slots_past_a_capped_heap_take_pool_slots() {
         use victory_shader::emit::VIEW_TABLE_HEADER;
-        // A title heap of 40,000 slots, a host that takes the title's first 4.
-        let limit = MIN_DYNAMIC + REMAP_SLOTS + NULL_VIEWS + 4;
-        let Some(heap) = HostHeap::with_limit(false, 40_000, Some(limit)) else {
+        // A title heap of 140,000 slots, a host that takes the title's first 4.
+        let limit = MIN_DYNAMIC + REMAP_SLOTS + LIST_SLOTS + NULL_VIEWS + 4;
+        let Some(heap) = HostHeap::with_limit(false, 140_000, Some(limit)) else {
             return; // no host GPU
         };
-        assert_eq!((heap.count, heap.title_count, heap.total), (4, 40_000, limit));
+        assert_eq!((heap.count, heap.title_count, heap.total), (4, 140_000, limit));
         let (_, table) = heap.strides.as_ref().unwrap();
         // SAFETY: dwords of the mapped table: the header, a stride per
         // slot, a remap entry per title slot from 4 on.
         let word = |k: u32| unsafe { (*table as *const u32).add(k as usize).read_volatile() };
         let remap = |title: u32| word(VIEW_TABLE_HEADER + limit + title - 4);
-        assert_eq!((word(2), word(3)), (4, 39_996), "title slots 4 on remapped");
+        assert_eq!((word(2), word(3)), (4, 139_996), "title slots 4 on remapped");
         assert!((4..12).all(|t| remap(t) == limit - 1), "all null at first");
         // The title's heap, and a buffer view recorded at its slot 9.
         let mut slots = vec![[0u32; 8]; 12];
@@ -3353,14 +3424,14 @@ mod tests {
         heap.mirror(7, handle(&mut slots, 7), false);
         assert_ne!(remap(7), null);
         // Lists have the pool's free room too.
-        assert_eq!(heap.dynamic, MIN_DYNAMIC + REMAP_SLOTS);
+        assert_eq!(heap.dynamic, MIN_DYNAMIC + REMAP_SLOTS + LIST_SLOTS);
         assert!(heap.dynamic(MIN_DYNAMIC + REMAP_SLOTS / 2).is_some());
     }
 
     /// A heap the host caps after the title's first 4 slots: the smaller
     /// dynamic range with the pool's room, no pair slots.
     fn capped() -> Option<HostHeap> {
-        HostHeap::with_limit(false, 40_000, Some(MIN_DYNAMIC + REMAP_SLOTS + NULL_VIEWS + 4))
+        HostHeap::with_limit(false, 140_000, Some(MIN_DYNAMIC + REMAP_SLOTS + LIST_SLOTS + NULL_VIEWS + 4))
     }
 
     /// A capped heap's host-copy view pairs, held for a copy's life, come
@@ -3561,5 +3632,16 @@ mod tests {
         // fail, leaving the view (test memory).
         // SAFETY: our view; nothing of ours reads it after.
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) };
+    }
+
+    /// A capped view heap gives lists room beyond the minimum and the
+    /// pool's, and every slot of the cap is the title's, a list's or one of
+    /// the null views.
+    #[test]
+    fn a_capped_heap_gives_lists_room_beyond_the_pool() {
+        let limit = 1_000_000;
+        let (own, dynamic) = capped_split(limit);
+        assert!(dynamic > MIN_DYNAMIC + REMAP_SLOTS, "lists' own room: {dynamic}");
+        assert_eq!(own + dynamic + NULL_VIEWS, limit);
     }
 }

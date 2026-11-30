@@ -1,0 +1,64 @@
+# reference-differences
+
+Not a ranked problem: a task. Owner's rule: everything that differs from the
+real game is a defect. This lists the differences found by putting a capture of
+the interior shot next to the owner's reference pictures (kept outside the
+repository), most damaging first, and which problem each belongs to. The
+pictures and numbers stay on the developer's machine (rule #1).
+
+**How sure:** the first five are plain in a pair with the same framing; the
+rest are marked. One shot, one moment, one frame per run: temporal noise,
+flicker and motion blur are not judged.
+
+## Differences, by effect on the picture
+
+1. [ ] Exposure of the whole room: walls, bunk, hair and shirt come out several
+       stops darker than the reference and clip to black, while the sky outside
+       is about right, so the sky-to-room contrast is far too large. The
+       reference has no black: its shadows are lifted and soft. Same cause as
+       the dark-surfaces item of `scene-blocker`.
+2. [ ] The low warm sun through the window is missing: no key light on the hair
+       edge, shirt, window frame, wall or bunk, no gradient across the wall, no
+       bounce light. Only a small grey patch of light lands beside the head.
+       Check which lights and shadow data the lighting pass gets (`scene-blocker`
+       lighting items).
+3. [ ] Base colour and detail missing on the room: no block courses or mortar on
+       the wall, no paint on the window frame and bunk, no papers on the bunk,
+       hair without strands or highlights, no cloth weave on the shirt
+       (`placed-texture-slots`, the base-colour item of `scene-blocker`).
+4. [ ] Colour cast: shadows are neutral to green-grey where the reference is
+       warm rose; the sky is pinker and blotchier than the reference's smooth
+       lavender-to-yellow; the yard is grey-brown where the reference's lawn is
+       green and its people orange. After 1 and 2, compare white balance and
+       the tone/exposure constants again (they differ between lit and dark runs).
+5. [ ] Speckle: hashed dots along the edge of every lit area (wall near the
+       head, shoulders, pillar, bunk metal); the reference has none. Look at
+       what dithers or samples at the lit/unlit border.
+6. [ ] Hard colour steps: with the picture brightened, the bunk panel and hair
+       show flat polygons of a few levels, and the sky coarse bands; the lighting
+       inputs are low-resolution or low-precision, or zero (`scene-blocker`).
+7. [ ] Window glass: the reference has a strong warm veil, glare and bloom over
+       the lower pane, with the lawn and people dissolving into it; ours is
+       crisp, with posterised blocky edges on the blurred people. Check the
+       bloom and depth-of-field passes and their inputs.
+8. [ ] The wire fence is a high-contrast dark diamond grid with a pink fringe;
+       the reference wire is fine and faint (partly video compression: unsure).
+9. [ ] Sunlit faces of buildings seen through the window are dull, not bright
+       (follows from 2). The reference's narrow lit slit left of the window is
+       not seen (unsure).
+10. [ ] Unknown: text on screen (subtitles, the title card) was not seen in any
+        capture; shots after the window shot, and the boot and menu art, are
+        not compared. Capture a subtitle moment and a later shot.
+
+## Confirmed gone on main (do not chase)
+
+- Bottom-edge triangles; blue-white tile blocks (alias reverted); missing
+  frosted glass and yard people. No missing or extra mesh was found once the
+  room has arrived (compare late).
+
+## Method
+
+Compare a capture taken after the room has arrived with the reference frame of
+the same framing: align by the window, put reference, ours and ours brightened
+side by side per region, and measure region medians. A later run that is lit
+must repeat the measures, since 1, 2, 5 and 6 change when the room is lit.

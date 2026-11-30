@@ -3,20 +3,53 @@
 rank: 1  
 status: open
 
-**Effect:** which loss keeps the 3D scene from showing is unknown; the answer
-ranks the rest.
+**Effect:** the interior shot is still wrong: most lit surfaces come out far too
+dark, and rooms differ between runs of one binary. Fixed losses are no longer the
+blocker.
 
-**How sure:** unknown.
+**How sure:** partly. The fixes below are measured on the window shot; the open
+items are not explained.
+
+## Fixed
+
+- False colours and staircase tiles in the composite: fixed (merged).
+- Bottom-edge triangles: fixed. They came from our rectangle completion, which
+  took the fourth corner from the wrong vertex. One title run so far, not yet
+  cleared of regressions.
+- Frosted glass and yard people now show in the shot.
 
 ## Next
 
-- [ ] Find the pass that should put lit people and ground into the scene's
-      colour before tonemap: most surfaces have no base colour (empty texture
-      slots), and lit surfaces come out far too dark.
-- [ ] Find which old saved host pipelines darken an interior shot: in like runs
-      it was lit with a fresh library, dark with the old (few runs, one GPU;
-      lit may be wrong too). Compare pictures with fresh libraries.
+- [ ] Surfaces far too dark in most runs (also no warm sun light and no bounce
+      on them, and no lifted shadows), lit in a few, with one binary; this is
+      not the room's arrival (it stays dark after). Repeat a lit run's settings
+      to see how often lit happens, then compare lit and dark targets.
+- [ ] The room arrives during the early world frames, a few frames earlier or
+      later per run, so a capture taken then shows walls missing or blurry. Our
+      texture queue is ruled out (waiting for it changed nothing). Capture later,
+      once draws per frame have settled, and compare draw counts, not brightness.
+      Open: whether our load speed moves the arrival.
+- [ ] Most surfaces have no base colour (empty texture slots). A missing
+      ambient term on dark walls is inferred, not shown.
+- [ ] Blue-white blocks on a tile grid came with the placed-view alias (a view
+      that only reads reads the writer's image): gone with it reverted, so it is
+      reverted on main. They are already in the lighting pass that reads
+      per-tile light lists, come and go from frame to frame in the interior
+      shot, and the wrong input is not known. Next: dump the light lists and
+      lights of a frame with blocks and compare its tiles with their
+      neighbours'. Restore the alias once that is settled.
+- [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
+      it (measured); the meaning is inferred.
+- [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
+      comparisons prove nothing.
+- [ ] Dynamic descriptor slots: lists now have more room (see descriptor-slots);
+      long runs not checked yet.
 - [ ] Reach one fixed test scene that every run can repeat.
+- [ ] Owner's rule: every difference from the real game is a defect. The
+      differences seen against reference pictures, ranked, are in
+      `reference-differences`: room exposure and the missing sun key light
+      first, then base colour, colour cast, speckle at lit edges, stepped
+      levels, window veil and bloom. Re-measure them on a lit run.
 
 ## Method
 

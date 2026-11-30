@@ -1770,6 +1770,68 @@ fn a_first_lane_read_in_a_loop_lanes_leave_apart_and_a_load_take_both_halves_tog
     }
 }
 
+/// Several console waves in one group (module `linear`) run every block, so
+/// a join there is no host phi: a descriptor joined in such a group is still
+/// the one of the way each console wave took. Wave 0 takes buffer A's load,
+/// the others buffer B's.
+#[test]
+fn a_descriptor_joined_in_a_group_of_several_waves_is_the_waves_own() {
+    // The loop and load of
+    // [`a_first_lane_read_in_a_loop_lanes_leave_apart_and_a_load_take_both_halves_together`],
+    // which make the group run this way.
+    let (mut body, _) = wave_prefix(&[
+        0xF408_0B02,
+        0xFA00_0020, // s_load_dwordx4 s[44:47], s[4:5], 0x20 (unused)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3614_0081, // v_and_b32 v10, 1, v0
+        0x4A14_0F0A, // v_add_nc_u32 v10, v10, v7
+    ]);
+    let exit = body.iter().position(|&w| w == 0x7DA4_0E12).unwrap();
+    body[exit] = 0x7DA4_1412; // v_cmpx_eq_u32 s18, v10
+    body.extend([
+        0xD760_0018,
+        0x0201_0107, // v_readlane_b32 s24, v7, 0 (the console wave's index)
+    ]);
+    // s_cmp_eq_u32 s24, 0
+    body.extend(if_else(0xBF06_8018, &load_descriptor(0x40), &load_descriptor(0x60)));
+    body.extend([
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8002_0C10, // buffer_load_dword v12, v16, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x4A10_1908, // v_add_nc_u32 v8, v8, v12
+    ]);
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader = translate_group(&words, (ResourceType::Srv, 4, 0), true, 256, 1).unwrap();
+    check(&shader);
+    // WARP runs no fixed wave size of 32.
+    if !Host::new(false).is_ok_and(|h| h.has_waves_of(32)) {
+        return;
+    }
+    let buffers: Vec<Vec<u32>> = [10_000, 20_000]
+        .map(|base: u32| (0..256).map(|t| base + t).collect())
+        .into();
+    let buffer = |n: usize| View::Buffer {
+        data: &buffers[n],
+        stride: Stride::Raw,
+    };
+    let dummy = [[0.0f32; 4]];
+    let views = [
+        View::Texture(1, 1, &dummy),
+        View::RawUav(256),
+        buffer(0),
+        buffer(1),
+    ];
+    let out = run_on(&shader, &views, &[("hardware", false)]).remove(0).1.remove(0);
+    let want: Vec<u32> = (0..256u32)
+        .map(|t| match t / 64 {
+            0 => 10_000 + t,
+            w => (0..w + t % 2).map(|j| 10 + j).sum::<u32>() + 20_000 + t,
+        })
+        .collect();
+    assert_eq!(out[..256], want);
+}
+
 /// A value a loop's head writes from its counter, with the upper 32 lanes
 /// going round once more, then a first-lane read of it after the loop: each
 /// lane holds its own last iteration's value, and the console's first lane
@@ -1797,5 +1859,819 @@ fn a_loop_counter_copy_read_after_lanes_leave_apart_takes_the_first_lane() {
     assert_eq!(crate::emit::required_waves(&shader.dxil), Some((32, 32)));
     if let Some(got) = on_waves_of_32(&body, 64) {
         assert_eq!(got, vec![0; 64]);
+    }
+}
+
+/// `condition; s_cbranch_scc0 L; then; s_branch end; L: other; end:`
+fn if_else(condition: u32, then: &[u32], other: &[u32]) -> Vec<u32> {
+    let mut words = vec![condition, 0xBF84_0000 | (then.len() as u32 + 1)];
+    words.extend_from_slice(then);
+    words.push(0xBF82_0000 | other.len() as u32);
+    words.extend_from_slice(other);
+    words
+}
+
+/// A load of one of five buffer descriptors, chosen by the scalar s20 (0 to
+/// 4) through three levels of branches. `leaf(n)` is the load for choice
+/// `n`. Each inner join is followed by an instruction of its own, so that
+/// the joins stay apart: the descriptor at the last one is the first leaf
+/// or a join of two joins of two leaves.
+fn joined_loads(leaf: &dyn Fn(u32) -> Vec<u32>) -> Vec<u32> {
+    let after = 0xBE95_0380; // s_mov_b32 s21, 0
+    let eq = |k: u32| 0xBF06_0014 | (0x80 + k) << 8; // s_cmp_eq_u32 s20, k
+    let two = |k: u32| {
+        let mut w = if_else(eq(k), &leaf(k), &leaf(k + 1));
+        w.push(after);
+        w
+    };
+    // s_cmp_lt_u32 s20, 3
+    let mut rest = if_else(0xBF0A_8314, &two(1), &two(3));
+    rest.push(after);
+    if_else(eq(0), &leaf(0), &rest)
+}
+
+/// `s_load_dwordx4 s[8:11], s[4:5], offset`: a buffer's descriptor.
+fn load_descriptor(offset: u32) -> Vec<u32> {
+    vec![0xF408_0202, 0xFA00_0000 | offset]
+}
+
+/// Where [`joined_loads`]' five descriptors are in the table: heap entries
+/// 0 and 2 to 5 (entry 1 is the UAV the lanes store to).
+const JOINED_AT: [u32; 5] = [0, 0x40, 0x60, 0x80, 0xA0];
+
+/// What a program stores that loads s20 from a constant buffer at heap entry
+/// 6, then `body`, then dword `lane` of the buffer s[8:11] names.
+fn joined_program(body: &[u32]) -> Vec<u32> {
+    let selector = [
+        0xF408_0302,
+        0xFA00_00C0, // s_load_dwordx4 s[12:15], s[4:5], 0xc0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_0506,
+        0xFA00_0000, // s_buffer_load_dword s20, s[12:15], null
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    let load = [
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ];
+    [&STORE_SETUP[..], &selector, body, &load, &STORE[..]].concat()
+}
+
+#[test]
+fn a_descriptor_chosen_through_joins_of_joins_names_the_buffer_of_the_path_taken() {
+    let words = joined_program(&joined_loads(&|n| load_descriptor(JOINED_AT[n as usize])));
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    // The access's index may differ between lanes that came different ways.
+    let native = super::image_tests::program(&words, (ResourceType::Srv, 4, 0), (false, 32, 0));
+    assert_eq!(
+        super::synthetic_tests::lowered(&native).unwrap().nonuniform_handles,
+        1
+    );
+    // Dword `lane` of buffer n holds 1000 (n + 1) + lane.
+    let buffers: Vec<Vec<u32>> = (1..=5)
+        .map(|n| (0..32).map(|l| 1000 * n + l).collect())
+        .collect();
+    let buffer = |n: usize| View::Buffer {
+        data: &buffers[n],
+        stride: Stride::Raw,
+    };
+    for choice in 0..5u32 {
+        let selector = [choice, 0, 0, 0];
+        let views = [
+            buffer(0),
+            View::RawUav(32),
+            buffer(1),
+            buffer(2),
+            buffer(3),
+            buffer(4),
+            View::Cbv(&selector),
+        ];
+        for (label, out) in run(&shader, &views) {
+            let want: Vec<u32> = (0..32).map(|l| 1000 * (choice + 1) + l).collect();
+            assert_eq!(out[0], want, "{label}, choice {choice}");
+        }
+    }
+}
+
+/// A join that carries a descriptor no table load names on one of its ways
+/// stays refused, however deep it is.
+#[test]
+fn a_join_of_joins_with_a_descriptor_that_is_no_table_load_is_refused() {
+    // Choice 2 gives a constant descriptor: s[8:11] = 0.
+    let zeros = [0xBE88_0480, 0xBE8A_0480]; // s_mov_b64 s[8:9], 0; s[10:11], 0
+    let words = joined_program(&joined_loads(&|n| match n {
+        2 => zeros.to_vec(),
+        n => load_descriptor(JOINED_AT[n as usize]),
+    }));
+    let why = translate_with(&words, ResourceType::Srv, 4, 0, false)
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        why.as_deref().is_some_and(|w| w.contains("a descriptor chosen by control flow")),
+        "{why:?}"
+    );
+}
+
+/// A buffer's descriptor loaded only inside a branch no lane that reads it
+/// skips: the console compiler sets one up where the lanes of the dispatch
+/// (`s[26:27]`, EXEC on entry) still are, then reads it in every lane left in
+/// EXEC. With `lanes` below 32 in place of the dispatch's, lanes do skip it,
+/// and read a descriptor they never loaded. Lanes below 16 store dword
+/// `lane` of the buffer, the others 0.
+fn loaded_where_the_lanes_are(wave64: bool, lanes: Option<u32>) -> Vec<u32> {
+    // s_mov_b32/64 s26, exec; s_wqm_b32/64 exec, exec
+    let (live, wqm) = if wave64 {
+        (0xBE9A_047E, 0xBEFE_0A7E)
+    } else {
+        (0xBE9A_037E, 0xBEFE_097E)
+    };
+    // s_and_saveexec_b32/64 into s6, vcc; into s22, s26; or vcc.
+    let (outer, mut inner) = if wave64 {
+        (0xBE86_246A, vec![0xBE96_241A])
+    } else {
+        (0xBE86_3C6A, vec![0xBE96_3C1A])
+    };
+    if let Some(n) = lanes {
+        let inner_word = (inner[0] & !0xFF) | 0x6A;
+        inner = vec![0x7D88_0000 | (0x80 + n), inner_word]; // v_cmp_gt_u32 vcc, n, v0
+    }
+    // s_mov_b32/64 exec, s22; exec, s6
+    let (join, end) = if wave64 {
+        (0xBEFE_0416, 0xBEFE_0406)
+    } else {
+        (0xBEFE_0316, 0xBEFE_0306)
+    };
+    let read = [
+        join,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ];
+    let load = load_descriptor(0x40);
+    // The first branch goes to `end`, past all of this.
+    let skipped = inner.len() + 1 + load.len() + read.len();
+    let body = [
+        &[
+            live,
+            wqm,
+            0x7E10_0280,                     // v_mov_b32 v8, 0
+            0x7D88_0090,                     // v_cmp_gt_u32 vcc, 16, v0
+            outer,
+            0xBF88_0000 | skipped as u32,    // s_cbranch_execz END
+        ][..],
+        &inner,
+        &[0xBF88_0000 | load.len() as u32], // s_cbranch_execz JOIN
+        &load,
+        &read,
+        &[end],
+    ]
+    .concat();
+    [&STORE_SETUP[..], &body, &STORE[..]].concat()
+}
+
+#[test]
+fn a_descriptor_loaded_inside_a_branch_no_reader_skips_is_the_loaded_one() {
+    let data: Vec<u32> = (0..64).map(|l| 700 + l).collect();
+    for wave64 in [false, true] {
+        let words = loaded_where_the_lanes_are(wave64, None);
+        let shader = translate_with(&words, ResourceType::Srv, 4, 0, wave64).unwrap();
+        check(&shader);
+        let dummy = [[0.0f32; 4]];
+        let views = [
+            View::Texture(1, 1, &dummy),
+            View::RawUav(32),
+            View::Buffer {
+                data: &data,
+                stride: Stride::Raw,
+            },
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        let all = run_on(&shader, &views, &[("hardware", false)]);
+        for (label, out) in all {
+            let want: Vec<u32> = (0..32).map(|l| if l < 16 { 700 + l } else { 0 }).collect();
+            assert_eq!(out[0][..32], want, "{label}, wave64 {wave64}");
+        }
+    }
+}
+
+/// [`loaded_where_the_lanes_are`] where some lanes that read the descriptor
+/// do skip its load: what they hold then is no descriptor, and the program
+/// stays refused.
+#[test]
+fn a_descriptor_a_lane_may_not_have_loaded_stays_refused() {
+    for wave64 in [false, true] {
+        let words = loaded_where_the_lanes_are(wave64, Some(8));
+        let native = super::image_tests::program(&words, (ResourceType::Srv, 4, 0), (wave64, 32, 0));
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let lanes = crate::structure::structure(&p).unwrap();
+        let why = crate::resource::track(&p, &native.layout, native.stage, Some(&lanes))
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains("a descriptor neither loaded nor built")),
+            "wave64 {wave64}: {why:?}"
+        );
+    }
+}
+
+/// s20 times, `s[8:11]` is loaded again with buffer B's descriptor in a loop
+/// that first held buffer A's; after it, lanes read what it then names. With
+/// `inside`, the loop's head reads through it too, before the load it comes
+/// round with, and takes its count from what it reads.
+fn reloaded_in_a_loop(inside: bool) -> Vec<u32> {
+    // s_buffer_load_dword s22, s[8:11], null
+    let read: &[u32] = if inside {
+        &[0xF420_0584, 0xFA00_0000]
+    } else {
+        &[]
+    };
+    let again = load_descriptor(0x40);
+    // From the head: its read, the compare and branch, the load, the count
+    // and the branch back.
+    let round = read.len() + 2 + again.len() + 2;
+    let body = [
+        &load_descriptor(0)[..],
+        &[0xBE95_0380], // s_mov_b32 s21, 0
+        read,
+        &[
+            // HEAD: s_cmp_lt_u32 s21, s20 (or s22, just read)
+            if inside { 0xBF0A_1615 } else { 0xBF0A_1415 },
+            0xBF84_0000 | (again.len() as u32 + 2), // s_cbranch_scc0 END
+        ],
+        &again,
+        &[
+            0x8015_8115,                      // s_add_u32 s21, s21, 1
+            0xBF82_0000 | (0x1_0000 - round as u32), // s_branch HEAD
+        ],
+    ]
+    .concat();
+    joined_program(&body)
+}
+
+#[test]
+fn a_descriptor_reloaded_in_a_loop_is_the_last_ones_after_it() {
+    let shader = translate_with(&reloaded_in_a_loop(false), ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let buffers: Vec<Vec<u32>> = (1..=2)
+        .map(|n| (0..32).map(|l| 1000 * n + l).collect())
+        .collect();
+    let buffer = |n: usize| View::Buffer {
+        data: &buffers[n],
+        stride: Stride::Raw,
+    };
+    for rounds in [0u32, 1, 3] {
+        let selector = [rounds, 0, 0, 0];
+        let views = [
+            buffer(0),
+            View::RawUav(32),
+            buffer(1),
+            buffer(0),
+            buffer(0),
+            buffer(0),
+            View::Cbv(&selector),
+        ];
+        for (label, out) in run(&shader, &views) {
+            let base = if rounds == 0 { 1000 } else { 2000 };
+            let want: Vec<u32> = (0..32).map(|l| base + l).collect();
+            assert_eq!(out[0], want, "{label}, {rounds} rounds");
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_a_loop_comes_round_with_stays_refused_in_its_head() {
+    let why = translate_with(&reloaded_in_a_loop(true), ResourceType::Srv, 4, 0, false)
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        why.as_deref()
+            .is_some_and(|w| w.contains("a descriptor chosen by control flow")),
+        "{why:?}"
+    );
+}
+
+/// [`loaded_where_the_lanes_are`] with only the high half of the table's
+/// address set inside the branch: `s[24:25]` is read after it. The other edge
+/// holds what `s25` held before.
+fn high_half_set_where_the_lanes_are(lanes: Option<u32>) -> Vec<u32> {
+    let inner = match lanes {
+        // v_cmp_gt_u32 vcc, n, v0; s_and_saveexec_b32 s22, vcc_lo
+        Some(n) => vec![0x7D88_0000 | (0x80 + n), 0xBE96_3C6A],
+        None => vec![0xBE96_3C1A], // s_and_saveexec_b32 s22, s26
+    };
+    let set = [0xBE99_0380]; // s_mov_b32 s25, 0
+    let read = [
+        0xBEFE_0316, // JOIN: s_mov_b32 exec_lo, s22
+        0xF408_020C,
+        0xFA00_0040, // s_load_dwordx4 s[8:11], s[24:25], 0x40
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ];
+    let skipped = inner.len() + 1 + set.len() + read.len();
+    let body = [
+        &[
+            0xBE9A_037E,                  // s_mov_b32 s26, exec_lo
+            0xBEFE_097E,                  // s_wqm_b32 exec_lo, exec_lo
+            0xBE98_0304,                  // s_mov_b32 s24, s4
+            0xBE99_0381,                  // s_mov_b32 s25, 1
+            0x7E10_0280,                  // v_mov_b32 v8, 0
+            0x7D88_0090,                  // v_cmp_gt_u32 vcc, 16, v0
+            0xBE86_3C6A,                  // s_and_saveexec_b32 s6, vcc_lo
+            0xBF88_0000 | skipped as u32, // s_cbranch_execz END
+        ][..],
+        &inner,
+        &[0xBF88_0000 | set.len() as u32], // s_cbranch_execz JOIN
+        &set,
+        &read,
+        &[0xBEFE_0306], // END: s_mov_b32 exec_lo, s6
+    ]
+    .concat();
+    [&STORE_SETUP[..], &body, &STORE[..]].concat()
+}
+
+#[test]
+fn a_heap_address_completed_inside_a_branch_no_reader_skips_is_tracked() {
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    let words = high_half_set_where_the_lanes_are(None);
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let dummy = [[0.0f32; 4]];
+    let views = [
+        View::Texture(1, 1, &dummy),
+        View::RawUav(32),
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+    ];
+    // shortcut: not on WARP, which reads this bound buffer as zeros in some
+    // runs, with or without branches before the load.
+    for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+        let want: Vec<u32> = (0..32).map(|l| if l < 16 { 700 + l } else { 0 }).collect();
+        assert_eq!(out[0][..32], want, "{label}");
+    }
+}
+
+#[test]
+fn a_heap_address_a_reader_may_not_have_completed_stays_refused() {
+    let words = high_half_set_where_the_lanes_are(Some(8));
+    let native = super::image_tests::program(&words, (ResourceType::Srv, 4, 0), (false, 32, 0));
+    let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let lanes = crate::structure::structure(&p).unwrap();
+    let why = crate::resource::track(&p, &native.layout, native.stage, Some(&lanes))
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        why.as_deref()
+            .is_some_and(|w| w.contains("an address into a descriptor heap")),
+        "{why:?}"
+    );
+}
+
+/// On one way `s[8:11]` holds a buffer's descriptor, which loads v8, on the
+/// other s8 is the number 77. Every lane then copies s8 to v9, which reaches
+/// v8 only where a constant in s30 says the lane came with the number. A
+/// whole-wave section follows. With `after`, v8 takes s8 once more behind it,
+/// whichever way was taken.
+fn a_number_where_a_descriptor_was(after: bool) -> Vec<u32> {
+    let loaded = [
+        &load_descriptor(0x40)[..],
+        &[
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xBE9E_0380, // s_mov_b32 s30, 0
+        ],
+    ]
+    .concat();
+    let number = [
+        0xBE88_03FF,
+        0x0000_004D, // s_mov_b32 s8, 77
+        0xBE9E_0381, // s_mov_b32 s30, 1
+    ];
+    // s_cmp_eq_u32 s20, 0: the loaded way where it holds.
+    let mut body = if_else(0xBF06_8014, &loaded, &number);
+    body.extend([
+        0x7E12_0208, // v_mov_b32 v9, s8
+        0xBF06_811E, // s_cmp_eq_u32 s30, 1
+        0xBF84_0001, // s_cbranch_scc0 SKIP
+        0x7E10_0309, // v_mov_b32 v8, v9
+        0xBE96_3DC1, // SKIP: s_or_saveexec_b32 s22, -1
+        0x7E14_0280, // v_mov_b32 v10, 0
+        0xBEFE_0316, // s_mov_b32 exec_lo, s22
+    ]);
+    if after {
+        body.push(0x4A10_1008); // v_add_nc_u32 v8, s8, v8
+    }
+    let selector = [
+        0xF408_0302,
+        0xFA00_00C0, // s_load_dwordx4 s[12:15], s[4:5], 0xc0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_0506,
+        0xFA00_0000, // s_buffer_load_dword s20, s[12:15], null
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    [&STORE_SETUP[..], &selector, &body, &STORE[..]].concat()
+}
+
+#[test]
+fn a_descriptor_word_no_lane_reads_past_a_whole_wave_section_is_no_data() {
+    let words = a_number_where_a_descriptor_was(false);
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    for choice in [0u32, 1] {
+        let selector = [choice, 0, 0, 0];
+        let buffer = || View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        };
+        let views = [
+            buffer(),
+            View::RawUav(32),
+            buffer(),
+            buffer(),
+            buffer(),
+            buffer(),
+            View::Cbv(&selector),
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+            let want: Vec<u32> = (0..32)
+                .map(|l| if choice == 0 { 700 + l } else { 77 })
+                .collect();
+            assert_eq!(out[0][..32], want, "{label}, choice {choice}");
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_word_read_behind_a_whole_wave_section_stays_refused() {
+    let words = a_number_where_a_descriptor_was(true);
+    let why = translate_with(&words, ResourceType::Srv, 4, 0, false)
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        why.as_deref()
+            .is_some_and(|w| w.contains("a descriptor's address or format read as data")),
+        "{why:?}"
+    );
+}
+
+/// As [`a_number_where_a_descriptor_was`], then four branches on bits of
+/// s20, each of which on one side writes s8 again (5, which the flag says to
+/// read) and on the other a register of its own: sixteen ways, more than the
+/// proof follows apart, and on all but one the stale word is read no more.
+fn a_stale_word_overwritten_on_most_ways() -> Vec<u32> {
+    let loaded = [
+        &load_descriptor(0x40)[..],
+        &[
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xBE9E_0380, // s_mov_b32 s30, 0
+        ],
+    ]
+    .concat();
+    let number = [
+        0xBE88_03FF,
+        0x0000_004D, // s_mov_b32 s8, 77
+        0xBE9E_0381, // s_mov_b32 s30, 1
+    ];
+    let mut body = if_else(0xBF06_8014, &loaded, &number);
+    body.push(0x7E12_0208); // v_mov_b32 v9, s8
+    for k in 0..4u32 {
+        let overwrite = [
+            0xBE88_0385, // s_mov_b32 s8, 5
+            0xBE9E_0381, // s_mov_b32 s30, 1
+        ];
+        let keep = [0xBEA0_0381 + (k << 16)]; // s_mov_b32 s(32+k), 1
+        // s_bitcmp1_b32 s20, k
+        body.extend(if_else(0xBF0D_0014 | (0x80 + k) << 8, &overwrite, &keep));
+    }
+    body.extend([
+        0xBF06_811E, // s_cmp_eq_u32 s30, 1
+        0xBF84_0001, // s_cbranch_scc0 END
+        0x7E10_0208, // v_mov_b32 v8, s8
+    ]);
+    let selector = [
+        0xF408_0302,
+        0xFA00_00C0, // s_load_dwordx4 s[12:15], s[4:5], 0xc0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_0506,
+        0xFA00_0000, // s_buffer_load_dword s20, s[12:15], null
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    [&STORE_SETUP[..], &selector, &body, &STORE[..]].concat()
+}
+
+#[test]
+fn ways_that_read_a_stale_word_no_more_take_no_proof_state() {
+    let words = a_stale_word_overwritten_on_most_ways();
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    // The loaded way (0) overwrites nothing; of the others, bit 0 writes s8
+    // again and bit 4 is one no branch tests.
+    for choice in [0u32, 1, 16] {
+        let selector = [choice, 0, 0, 0];
+        let buffer = || View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        };
+        let views = [
+            buffer(),
+            View::RawUav(32),
+            buffer(),
+            buffer(),
+            buffer(),
+            buffer(),
+            View::Cbv(&selector),
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+            let want: Vec<u32> = (0..32)
+                .map(|l| match choice {
+                    0 => 700 + l,
+                    1 => 5,
+                    _ => 77,
+                })
+                .collect();
+            assert_eq!(out[0][..32], want, "{label}, choice {choice}");
+        }
+    }
+}
+
+/// `v_permlanex16_b32 v8, v1, src1, src2` with the FI and BOUND_CTRL bits
+/// (the first two OP_SEL bits).
+fn permlanex16(fi: bool, bound_ctrl: bool, src1: u32, src2: u32) -> [u32; 2] {
+    [
+        0xD778_0008 | u32::from(fi) << 11 | u32::from(bound_ctrl) << 12,
+        0x101 | src1 << 9 | src2 << 18,
+    ]
+}
+
+/// The lanes [`permlanex16_body`] leaves on: bit `lane & 31` of this, the
+/// other way round in a wave's upper 32 lanes. Rows 0 and 1 differ.
+const PERM_LANES: u32 = 0x9A5C_3C96;
+
+fn perm_lane_on(lane: u32) -> bool {
+    ((PERM_LANES >> (lane & 31)) ^ (lane >> 5)) & 1 != 0
+}
+
+/// `s_mov_b32 s10, lo; s_mov_b32 s11, hi`, then `permutes` under an EXEC of
+/// the [`perm_lane_on`] lanes. v1 holds 100 + lane, and 1100 + lane in the
+/// lanes left on, so what a lane EXEC leaves out holds can be told apart;
+/// v8, the destination, holds 7000 + lane.
+fn permlanex16_body(wave64: bool, (lo, hi): (u32, u32), permutes: &[u32]) -> Vec<u32> {
+    // s_mov_b32 s23, exec_lo and back; the 64-bit forms.
+    let (save, restore) = if wave64 {
+        (0xBE96_047E, 0xBEFE_0416)
+    } else {
+        (0xBE97_037E, 0xBEFE_0317)
+    };
+    let mut body = vec![
+        0x4A02_00FF,
+        100, // v_add_nc_u32 v1, 100, v0
+        0x4A10_00FF,
+        7000, // v_add_nc_u32 v8, 7000, v0
+        0xBE8A_03FF,
+        lo, // s_mov_b32 s10, lo
+        0xBE8B_03FF,
+        hi, // s_mov_b32 s11, hi
+        0x7E04_02FF,
+        PERM_LANES,  // v_mov_b32 v2, PERM_LANES
+        0x2C04_0500, // v_lshrrev_b32 v2, v0, v2
+        0x2C06_0085, // v_lshrrev_b32 v3, 5, v0
+        0x3A04_0702, // v_xor_b32 v2, v2, v3
+        0x3604_0481, // v_and_b32 v2, 1, v2
+        save,
+        0x7DAA_0480, // v_cmpx_ne_u32 exec, 0, v2
+        0x4A02_02FF,
+        1000, // v_add_nc_u32 v1, 1000, v1
+    ];
+    body.extend_from_slice(permutes);
+    body.push(restore);
+    body
+}
+
+/// What the console leaves in v8 of lane `l` after one permute in
+/// [`permlanex16_body`], or `None` where it fetches (FI) from a lane the
+/// group does not hold.
+fn permlanex16_wants(l: u32, threads: u32, fi: bool, bound_ctrl: bool, sel: u64) -> Option<u32> {
+    let old = 7000 + l;
+    if !perm_lane_on(l) {
+        return Some(old);
+    }
+    // The other row of the lane's 32, at the lane's nibble of the selects.
+    let other_row = (l / 32) * 32 + (((l % 32) / 16) ^ 1) * 16;
+    let s = other_row + ((sel >> (4 * (l % 16))) & 15) as u32;
+    let off = if bound_ctrl { 0 } else { old };
+    if s >= threads {
+        return (!fi).then_some(off);
+    }
+    Some(if fi || perm_lane_on(s) {
+        100 + s + if perm_lane_on(s) { 1000 } else { 0 }
+    } else {
+        off
+    })
+}
+
+/// Lane selects: every row mirrored, a pick across its groups of 4 and 8,
+/// and every lane the same one.
+const PERM_SELECTS: [(u32, u32); 3] = [
+    (0x89AB_CDEF, 0x0123_4567),
+    (0x72E5_A1C8, 0x3F94_0BD6),
+    (0xFFFF_FFFF, 0xFFFF_FFFF),
+];
+
+fn both(sel: (u32, u32)) -> u64 {
+    u64::from(sel.1) << 32 | u64::from(sel.0)
+}
+
+/// What the lanes of one console wave of `threads` stored, of a program that
+/// must ask for waves of 32 (its lanes are the console's), on hardware with
+/// such waves (WARP runs no fixed wave size of 32).
+fn stored_on_pinned_waves(body: &[u32], wave64: bool, threads: u32) -> Option<Vec<u32>> {
+    let words = [&STORE_SETUP[..], body, &STORE[..]].concat();
+    let shader =
+        translate_group(&words, (ResourceType::Srv, 8, 0), wave64, threads, 0).unwrap();
+    check(&shader);
+    assert_eq!(crate::emit::required_waves(&shader.dxil), Some((32, 32)));
+    if !Host::new(false).is_ok_and(|h| h.has_waves_of(32)) {
+        return None;
+    }
+    let dummy = [[0.0f32; 4]];
+    let views = [View::Texture(1, 1, &dummy), View::RawUav(threads.max(64))];
+    let got = run_on(&shader, &views, &[("hardware", false)]).remove(0).1.remove(0);
+    Some(got[..threads as usize].to_vec())
+}
+
+/// One permute under a partial EXEC against the console's rule, lane by lane.
+fn check_permlanex16(wave64: bool, threads: u32, fi: bool, bound_ctrl: bool, sel: (u32, u32)) {
+    // v_permlanex16_b32 v8, v1, s10, s11
+    let body = permlanex16_body(wave64, sel, &permlanex16(fi, bound_ctrl, 10, 11));
+    let Some(got) = stored_on_pinned_waves(&body, wave64, threads) else {
+        return;
+    };
+    for l in 0..threads {
+        if let Some(want) = permlanex16_wants(l, threads, fi, bound_ctrl, both(sel)) {
+            assert_eq!(
+                got[l as usize], want,
+                "lane {l} of {threads}, wave64 {wave64}, fi {fi}, bound_ctrl {bound_ctrl}, \
+                 selects {:#018x}",
+                both(sel)
+            );
+        }
+    }
+}
+
+#[test]
+fn permlanex16_reads_the_other_row_as_exec_fi_and_bound_ctrl_say() {
+    for fi in [false, true] {
+        for bound_ctrl in [false, true] {
+            for sel in PERM_SELECTS {
+                check_permlanex16(false, 32, fi, bound_ctrl, sel);
+            }
+        }
+    }
+}
+
+#[test]
+fn permlanex16_stays_in_its_32_lanes_of_a_wave_of_64() {
+    for fi in [false, true] {
+        for bound_ctrl in [false, true] {
+            // 48 threads: the last row of 16 does not exist.
+            for threads in [64, 48] {
+                check_permlanex16(true, threads, fi, bound_ctrl, PERM_SELECTS[1]);
+            }
+        }
+    }
+}
+
+/// The destination's OP_SEL bit changes nothing a 32-bit permute writes.
+#[test]
+fn permlanex16_ignores_the_destinations_op_sel_bit() {
+    for fi in [false, true] {
+        let [w0, w1] = permlanex16(fi, false, 10, 11);
+        let body = permlanex16_body(false, PERM_SELECTS[1], &[w0 | 1 << 14, w1]);
+        let Some(got) = stored_on_pinned_waves(&body, false, 32) else {
+            return;
+        };
+        let want: Vec<u32> = (0..32)
+            .map(|l| permlanex16_wants(l, 32, fi, false, both(PERM_SELECTS[1])).unwrap())
+            .collect();
+        assert_eq!(got, want, "fi {fi}");
+    }
+}
+
+/// The selects as a literal and the inline constant -1: lanes 0-7 of a row
+/// pick by nibble, lanes 8-15 all pick lane 15.
+#[test]
+fn permlanex16_takes_literal_and_inline_selects() {
+    let [w0, w1] = permlanex16(false, true, 255, 193);
+    let body = permlanex16_body(false, (0, 0), &[w0, w1, 0x72E5_A1C8]);
+    let Some(got) = stored_on_pinned_waves(&body, false, 32) else {
+        return;
+    };
+    let want: Vec<u32> = (0..32)
+        .map(|l| permlanex16_wants(l, 32, false, true, 0xFFFF_FFFF_72E5_A1C8).unwrap())
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// Beside a lane read of the other half of a console wave of 64, which makes
+/// its two host waves exchange, the permute still reads its own 32 lanes.
+#[test]
+fn permlanex16_beside_an_exchange_between_halves() {
+    let read = [
+        0xD760_000C,
+        0x0001_5100, // v_readlane_b32 s12, v0, 40
+    ];
+    let permute = permlanex16_body(true, PERM_SELECTS[1], &permlanex16(false, false, 10, 11));
+    let body = [&read[..], &permute].concat();
+    let Some(got) = stored_on_pinned_waves(&body, true, 64) else {
+        return;
+    };
+    let want: Vec<u32> = (0..64)
+        .map(|l| permlanex16_wants(l, 64, false, false, both(PERM_SELECTS[1])).unwrap())
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// A host with waves of 64 gets one wave: translated and validated here (this
+/// machine may not run it).
+#[test]
+fn permlanex16_translates_for_a_host_with_waves_of_64() {
+    use super::image_tests::translate_host;
+    let body = permlanex16_body(true, PERM_SELECTS[0], &permlanex16(true, false, 10, 11));
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader =
+        translate_host(&words, (ResourceType::Srv, 8, 0), (true, 64, 0), (true, true)).unwrap();
+    check(&shader);
+    assert_eq!(crate::emit::required_waves(&shader.dxil), Some((64, 64)));
+}
+
+/// A lane past a dispatch's thread count is off on the console: without FI
+/// the permute reads 0 from it.
+#[test]
+fn permlanex16_takes_lanes_past_the_thread_count_as_off() {
+    let body = [
+        &[0x4A02_00FF, 100][..], // v_add_nc_u32 v1, 100, v0
+        // v_permlanex16_b32 v8, v1, -1, -1 bound_ctrl:1
+        &permlanex16(false, true, 193, 193),
+    ]
+    .concat();
+    // Row 1 reads lane 15, which was launched; row 0 reads lane 31, past the
+    // 20 launched. Lanes past the count store nothing.
+    if let Some(got) = stored_when_launched(&body, (false, 32, 0), 20) {
+        let want: Vec<u32> = (0..32)
+            .map(|l| if (16..20).contains(&l) { 115 } else { 0 })
+            .collect();
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn permlanex16_refuses_what_it_cannot_do() {
+    let refused = |words: [u32; 2]| {
+        let all = [&STORE_SETUP[..], &words, &STORE[..]].concat();
+        translate(&all, ResourceType::Srv).err().map(|e| e.to_string())
+    };
+    let [w0, w1] = permlanex16(false, false, 10, 11);
+    assert_eq!(refused([w0, w1]), None);
+    // The destination's OP_SEL bit.
+    assert_eq!(refused([w0 | 1 << 14, w1]), None);
+    // abs, neg, clamp, omod, and the third OP_SEL bit.
+    for bad in [
+        [w0 | 1 << 8, w1],
+        [w0, w1 | 1 << 29],
+        [w0 | 1 << 15, w1],
+        [w0, w1 | 1 << 27],
+        [w0 | 1 << 13, w1],
+    ] {
+        let why = refused(bad);
+        assert!(why.as_deref().is_some_and(|w| w.contains("permlanex16 modifier")), "{why:?}");
+    }
+    // A source in an SGPR, a select in a VGPR.
+    for bad in [
+        [w0, w1 & !0x1FF | 12],
+        [w0, w1 & !(0x1FF << 9) | 0x103 << 9],
+        [w0, w1 & !(0x1FF << 18) | 0x103 << 18],
+    ] {
+        let why = refused(bad);
+        assert!(why.as_deref().is_some_and(|w| w.contains("permlanex16 operand")), "{why:?}");
     }
 }

@@ -182,6 +182,30 @@ pub(crate) fn bound(
     true
 }
 
+/// A list's indirect-work budget ([`SOURCE`]'s `BUDGET`).
+#[cfg(feature = "diagnostics")]
+const BUDGET: u32 = 1 << 27;
+
+/// A list ran having charged `charged` of its budget: a spent one ran its
+/// later records empty, so their work is missing from the frame. Counted,
+/// and logged the first times and then now and again (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_spent(charged: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SPENT: AtomicU64 = AtomicU64::new(0);
+    if charged < BUDGET {
+        return;
+    }
+    let lists = SPENT.fetch_add(1, Relaxed) + 1;
+    if lists <= 8 || lists.is_multiple_of(100) {
+        tracing::warn!(
+            lists,
+            frame = crate::queue::presented() + 1,
+            "a list spent its indirect-work budget: its later indirect records ran empty"
+        );
+    }
+}
+
 /// After the execution: the buffer back to unordered access, where the
 /// title's passes keep using it.
 pub(crate) fn done(list: &HostList, buffer: &ID3D12Resource) {

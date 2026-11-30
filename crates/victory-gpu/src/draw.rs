@@ -151,6 +151,11 @@ impl Drop for State {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        for ((heap, words), &first) in &self.fresh_tables {
+            let _ = first;
+            held::twin(false, &(*heap, words.clone()), words.len() as u32 / 3);
+        }
         let used = self.root_slots.keys().filter(|&&(heap, _, _)| heap != MEMORY_HEAP).count();
         held::add(Use::RootUsed, -(used as i64));
         if title_heaps {
@@ -1640,6 +1645,8 @@ impl State {
                 continue;
             };
             self.hold(heap_key, first, n, Use::Tables);
+            #[cfg(feature = "diagnostics")]
+            held::twin(true, &key, n);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -2127,6 +2134,40 @@ impl State {
         }
     }
 
+    /// With `VICTORY_TRACE_BUFFERS=<hash>,...`, for the programs listed: the
+    /// words (hex) of a buffer of at most 4 KiB that a table of theirs names,
+    /// as title memory holds them when the command is recorded.
+    #[cfg(feature = "diagnostics")]
+    fn buffer_words(&self, hash: &str, u: &UsedResource, compute: bool) -> Option<String> {
+        use std::fmt::Write;
+        static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let hashes = HASHES.get_or_init(|| {
+            let list = std::env::var("VICTORY_TRACE_BUFFERS").unwrap_or_default();
+            list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()
+        });
+        if !hashes.iter().any(|h| h == hash) {
+            return None;
+        }
+        let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(compute).get(usize::from(u.slot)))
+        else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)?;
+        let (at, len) = match view {
+            View::Constant(address, size) => (address, u64::from(size)),
+            ref v => crate::descriptor::host::buffer_range(v)?,
+        };
+        let mut bytes = vec![0u8; usize::try_from(len).ok().filter(|&n| n <= 4096)?];
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            return None;
+        }
+        let mut text = format!(" bytes at {at:#x}:");
+        for c in bytes.as_chunks::<4>().0 {
+            let _ = write!(text, " {:x}", u32::from_le_bytes(*c));
+        }
+        Some(text)
+    }
+
     /// What a draw's shaders read, one line per used resource (diagnostics
     /// builds).
     #[cfg(feature = "diagnostics")]
@@ -2165,10 +2206,14 @@ impl State {
                     }
                     (root, _) => format!("{root:?}"),
                 };
-                out.push(format!(
+                let mut line = format!(
                     "{} {:?} s{}+{}: {what}",
                     stage.shader.hash, u.kind, u.slot, u.table_offset_dwords
-                ));
+                );
+                if let Some(words) = self.buffer_words(&stage.shader.hash, u, compute) {
+                    line.push_str(&words);
+                }
+                out.push(line);
             }
         }
         out
@@ -2655,12 +2700,18 @@ fn describe(view: Option<&View>) -> String {
         None => "no view".into(),
         Some(v @ View::Shader(r, _)) => texture(*r as This).unwrap_or_else(|| {
             let range = crate::descriptor::host::buffer_range(v);
+            if let Some((at, len)) = range {
+                crate::capture::note_buffer(at, len);
+            }
             format!("buffer {range:?}{}", small(range))
         }),
         // A buffer has no host texture: its title range, as for a shader view.
         Some(v @ View::Unordered(r, ..)) => texture(*r as This).map_or_else(
             || {
                 let range = crate::descriptor::host::buffer_range(v);
+                if let Some((at, len)) = range {
+                    crate::capture::note_buffer(at, len);
+                }
                 format!("uav buffer {range:?}{}", small(range))
             },
             |t| format!("uav {t}"),
@@ -3334,6 +3385,67 @@ void main(uint3 id : SV_DispatchThreadID) {
                 let got = unsafe { (data.add((y * 64 + x) * 16) as *const [f32; 4]).read() };
                 assert_eq!(got, want, "round {round} texel {x},{y}");
             }
+        }
+    }
+
+    /// A texture made in a stand-in ([`crate::resource::written_format`])
+    /// reads and writes in the stand-in through views in the title's own
+    /// format: its bytes are the stand-in's, so a view that reinterprets
+    /// them in that format reads other colours. A title texture that really
+    /// is in the stand-in's format still reinterprets its bytes in a view of
+    /// the other one.
+    #[test]
+    fn a_view_in_the_titles_format_of_a_stand_in_takes_the_stand_in() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        if crate::resource::written_format(67) == 67 {
+            eprintln!("the host writes R9G9B9E5: nothing tested");
+            return;
+        }
+        let slots = Slots::new(8);
+        let read = compile_cs(READ);
+        let write = compile_cs(
+            "#define RS \"DescriptorTable(UAV(u0))\"\nRWTexture2D<float4> o : register(u0);\n[RootSignature(RS)]\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { o[id.xy] = float4(1, 0.5, 0.25, 1); }",
+        );
+        let (out, data) = host.shared_buffer(64 * 64 * 16).unwrap();
+        const WRITTEN: [f32; 4] = [1.0, 0.5, 0.25, 1.0];
+        // R11G11B10 (1, 0.5, 0.25) is 0x681c03c0: as R9G9B9E5, exponent 13
+        // over mantissas 448, 1 and 7.
+        const REINTERPRETED: [f32; 4] = [448.0 / 2048.0, 1.0 / 2048.0, 7.0 / 2048.0, 1.0];
+        // The title's format, the formats of the writing and reading views,
+        // whether the read goes through a placed view, the texel expected.
+        let cases: [(u32, u32, u32, bool, [f32; 4]); 4] = [
+            // The host's own writer (the PC upscaler), then the title's view.
+            (67, 26, 67, false, WRITTEN),
+            // The title's unordered view in its own format.
+            (67, 67, 67, false, WRITTEN),
+            // A placed view of that memory in the title's format.
+            (67, 26, 67, true, WRITTEN),
+            // Really R11G11B10: the other format reads its bytes.
+            (26, 26, 67, false, REINTERPRETED),
+        ];
+        for (round, (title, written, format, through_placed, want)) in cases.into_iter().enumerate() {
+            let address = title_memory(1 << 20);
+            let object = resource_at_address(address, &texture_words(64, 64, title, 0x105, 5));
+            let unordered = View::Unordered(object as usize, 0, Some([written, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            let view = if through_placed {
+                placed_view(address, texture_words(64, 64, format, 0x105, 0))
+            } else {
+                View::Shader(object as usize, Some([format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]))
+            };
+            slots.make(0, &unordered);
+            slots.make(1, &view);
+            let list = host.new_list().unwrap();
+            readable(&list, &used(ResourceType::Uav), &unordered, false);
+            run(&list, &slots, &write, 0, None, (8, 8));
+            readable(&list, &used(ResourceType::Srv), &view, false);
+            run(&list, &slots, &read, 1, Some(&out), (8, 8));
+            list.close();
+            host.execute(&[&list]);
+            // SAFETY: inside the mapped output.
+            let got = unsafe { data.add((9 * 64 + 33) * 16).cast::<[f32; 4]>().read() };
+            assert_eq!(got, want, "round {round}");
         }
     }
 

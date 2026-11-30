@@ -13,10 +13,15 @@
 //! everything computed from the dword is tainted. A tainted operand of
 //! anything other lanes or memory see (a store, an export, a cross-lane
 //! operation, an implicit derivative, a mask that is counted), a tainted branch, or a tainted guard
-//! of such an instruction ends the proof. The rest of the state is taken to
-//! be arbitrary, so proofs for several edges hold together.
+//! of such an instruction ends the proof, as does a block with whole-wave
+//! sections, which the walk does not follow. A way is done with where nothing
+//! is tainted; in a longer proof ([`Proofs`]) already where nothing from there
+//! on reads what is. The rest of the state is taken to be arbitrary, so
+//! proofs for several edges hold together.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::lower::{Parts, reads_mask_as_data};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -62,6 +67,117 @@ impl State {
     }
 }
 
+/// What all of a program's proofs share.
+pub(super) struct Proofs {
+    /// Masks read as numbers (low dwords) by the block writing them, where
+    /// every lane that passes votes its bit, whether or not it reads them.
+    pub votes: HashMap<usize, Vec<Value>>,
+    /// Longer proofs: a way ends where nothing tainted is still read, so it
+    /// takes none of a block's [`PATHS`] states and meets none of the
+    /// whole-wave sections behind.
+    long: bool,
+    /// Made by the first longer proof.
+    uses: OnceCell<Uses>,
+}
+
+impl Proofs {
+    pub fn new(votes: HashMap<usize, Vec<Value>>, long: bool) -> Self {
+        Proofs {
+            votes,
+            long,
+            uses: OnceCell::new(),
+        }
+    }
+}
+
+/// Where a program reads each value.
+struct Uses {
+    /// The blocks that read a value: by an instruction, a join along an edge
+    /// out of the block or a vote, or because a guard or the branch there may
+    /// depend on it.
+    by: HashMap<Value, Vec<usize>>,
+    /// Per block asked: the blocks it is or can lead to.
+    reach: RefCell<HashMap<usize, Rc<Vec<bool>>>>,
+}
+
+impl Uses {
+    fn new(
+        x: &Parts,
+        high: &dyn Fn(Value) -> Option<Value>,
+        votes: &HashMap<usize, Vec<Value>>,
+    ) -> Self {
+        let mut by: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut at = |v: Value, b: usize| {
+            let blocks = by.entry(v).or_default();
+            if blocks.last() != Some(&b) {
+                blocks.push(b);
+            }
+        };
+        for (b, block) in x.p.blocks.iter().enumerate() {
+            let mut values = Vec::new();
+            let mut conditions = Vec::new();
+            for (i, inst) in block.insts.iter().enumerate() {
+                let sop = matches!(inst.fields, Fields::Sop { .. });
+                let read = inst.reads.iter().filter(|r| reads_value(sop, r.0));
+                values.extend(read.map(|r| r.1));
+                conditions.extend(x.st.guards[b][i]);
+            }
+            if let LaneExit::Branch { when, .. } = x.st.exits[b] {
+                conditions.push(when);
+            }
+            for next in block.exit.successors() {
+                let to = &x.p.blocks[next];
+                for phi in &to.phis {
+                    let ways = to.preds.iter().zip(&phi.args);
+                    values.extend(ways.filter(|w| *w.0 == b).map(|w| *w.1));
+                }
+            }
+            values.extend(votes.get(&b).into_iter().flatten());
+            for v in values {
+                at(v, b);
+                // A mask read as a number reads its lane's bit.
+                let mask = x.st.highs.get(&v).unwrap_or(&v);
+                conditions.extend(x.st.masks.get(mask));
+            }
+            conditions.sort_unstable();
+            conditions.dedup();
+            for condition in conditions {
+                for atom in x.st.bools.support(condition) {
+                    match atom {
+                        Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) => at(v, b),
+                        Atom::Opaque(v) => {
+                            at(v, b);
+                            if let Some(v) = high(v) {
+                                at(v, b);
+                            }
+                        }
+                        Atom::Quad(_) | Atom::Constant(_) => {}
+                    }
+                }
+            }
+        }
+        Uses {
+            by,
+            reach: RefCell::default(),
+        }
+    }
+
+    fn reach(&self, x: &Parts, b: usize) -> Rc<Vec<bool>> {
+        let mut known = self.reach.borrow_mut();
+        let reach = known.entry(b).or_insert_with(|| {
+            let mut seen = vec![false; x.p.blocks.len()];
+            let mut stack = vec![b];
+            while let Some(b) = stack.pop() {
+                if !std::mem::replace(&mut seen[b], true) {
+                    stack.extend(x.p.blocks[b].exit.successors());
+                }
+            }
+            Rc::new(seen)
+        });
+        reach.clone()
+    }
+}
+
 /// States of a block followed apart.
 const PATHS: usize = 8;
 
@@ -71,10 +187,11 @@ struct Walk<'a, 'b> {
     high: &'b dyn Fn(Value) -> Option<Value>,
     /// Blocks with whole-wave sections.
     sections: &'b dyn Fn(usize) -> bool,
-    /// Masks read as numbers (low dwords) by the block writing them, where
-    /// every lane that passes votes its bit, whether or not it reads them.
+    /// [`Proofs::votes`].
     votes: &'b HashMap<usize, Vec<Value>>,
     defs: HashMap<Value, (usize, usize)>,
+    /// With [`Proofs::long`].
+    uses: Option<&'b Uses>,
 }
 
 /// Whether no effect of a lane entering block `to` over predecessor `n`
@@ -86,8 +203,12 @@ pub(super) fn unread(
     missing: &dyn Fn(Value) -> bool,
     high: &dyn Fn(Value) -> Option<Value>,
     sections: &dyn Fn(usize) -> bool,
-    votes: &HashMap<usize, Vec<Value>>,
+    proofs: &Proofs,
 ) -> bool {
+    let votes = &proofs.votes;
+    let uses = proofs
+        .long
+        .then(|| proofs.uses.get_or_init(|| Uses::new(x, high, votes)));
     let mut defs = HashMap::new();
     for (b, block) in x.p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -102,6 +223,7 @@ pub(super) fn unread(
         sections,
         votes,
         defs,
+        uses,
     }
     .run(to, n, missing)
     .is_some()
@@ -157,6 +279,12 @@ impl Walk<'_, '_> {
             for t in next {
                 for (n, _) in blocks[t].preds.iter().enumerate().filter(|p| *p.1 == b) {
                     let s = self.enter(&s, t, n, &|_| false);
+                    // Before it takes one of the block's states: merged
+                    // with a way that still reads, it would take from what
+                    // that one knows.
+                    if self.uses.is_some_and(|uses| !self.still_read(uses, &s, t)) {
+                        continue;
+                    }
                     let states = &mut at_entry[t];
                     if states.contains(&s) {
                         continue;
@@ -174,6 +302,33 @@ impl Walk<'_, '_> {
             }
         }
         Some(())
+    }
+
+    /// Whether reading `v` reads a tainted value; reading a mask as a
+    /// number reads its lane's bit too.
+    fn taints(&self, s: &State, v: Value) -> bool {
+        let mask = match self.x.st.highs.get(&v) {
+            Some(lo) => lo,
+            None => &v,
+        };
+        s.tainted.contains(&v)
+            || self.x.st.masks.contains_key(mask) && self.bit_of(s, *mask) == Some(Bit::Tainted)
+            || !self.x.st.masks.contains_key(mask) && s.bits.get(&v) == Some(&Bit::Tainted)
+    }
+
+    /// Whether block `b`, or one that can follow it, reads a value `s` has
+    /// tainted, or decides by one ([`Uses`]).
+    fn still_read(&self, uses: &Uses, s: &State, b: usize) -> bool {
+        let bits = s.bits.iter().filter(|(_, b)| **b == Bit::Tainted);
+        let mut tainted = s.tainted.iter().chain(bits.map(|(v, _)| v)).peekable();
+        if tainted.peek().is_none() {
+            return false;
+        }
+        let reach = uses.reach(self.x, b);
+        tainted.any(|v| {
+            let at = uses.by.get(v);
+            at.is_some_and(|at| at.iter().any(|&x| reach[x]))
+        })
     }
 
     /// What the branches on the way to predecessor `n` of `to` decided: up
@@ -332,20 +487,10 @@ impl Walk<'_, '_> {
         let inst = &self.x.p.blocks[b].insts[i];
         let name = inst.name();
         let sop = matches!(inst.fields, Fields::Sop { .. });
-        // Reading a mask as a number reads its lane's bit too.
-        let taints = |v: Value| {
-            let mask = match self.x.st.highs.get(&v) {
-                Some(lo) => lo,
-                None => &v,
-            };
-            s.tainted.contains(&v)
-                || self.x.st.masks.contains_key(mask) && self.bit_of(s, *mask) == Some(Bit::Tainted)
-                || !self.x.st.masks.contains_key(mask) && s.bits.get(&v) == Some(&Bit::Tainted)
-        };
-        // EXEC of a vector instruction is its guard.
-        let reads =
-            |r: &(Reg, Value)| sop || !matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
-        let mut tainted = inst.reads.iter().filter(|r| reads(r)).any(|r| taints(r.1));
+        let mut tainted = inst
+            .reads
+            .iter()
+            .any(|r| reads_value(sop, r.0) && self.taints(s, r.1));
         let guard = match self.x.st.guards[b][i] {
             None => Some(Bit::Known(true)),
             Some(g) => self.boolean(s, g),
@@ -367,7 +512,9 @@ impl Walk<'_, '_> {
         ) && inst
             .reads
             .iter()
-            .any(|r| matches!(r.0, Reg::S(c) if c != EXEC && c != EXEC + 1) && taints(r.1));
+            .any(|r| {
+                matches!(r.0, Reg::S(c) if c != EXEC && c != EXEC + 1) && self.taints(s, r.1)
+            });
         // The host takes the level from the quad's coordinates.
         let derivative = matches!(inst.fields, Fields::Image { .. })
             && ["image_sample", "image_gather4", "image_get_lod"]
@@ -409,7 +556,8 @@ impl Walk<'_, '_> {
                         .read(Reg::V(*reg))
                         .is_some_and(|v| s.tainted.contains(&v)),
                     Some(Operand::Scalar { code, .. }) if *code != NULL => {
-                        inst.read(Reg::S(*code)).is_some_and(taints)
+                        inst.read(Reg::S(*code))
+                            .is_some_and(|v| self.taints(s, v))
                     }
                     _ => false,
                 };
@@ -515,6 +663,12 @@ impl Walk<'_, '_> {
         }
         Some(())
     }
+}
+
+/// Whether an instruction (a scalar one: `sop`) reads the value it takes
+/// from `reg` as one: EXEC of a vector instruction is its guard.
+fn reads_value(sop: bool, reg: Reg) -> bool {
+    sop || !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
 }
 
 /// A vector instruction without modifiers.

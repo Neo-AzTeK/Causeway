@@ -88,6 +88,10 @@ pub enum Source {
         block: usize,
         args: Vec<Option<Source>>,
     },
+    /// Of a [`Source::Phi`]: an edge no lane ever takes. What the registers
+    /// hold there is read by nothing: compiled code may set a descriptor up
+    /// inside a branch that every lane using it takes.
+    Never,
 }
 
 impl Source {
@@ -553,9 +557,13 @@ impl<'a> Tracer<'a> {
                         .iter()
                         .filter_map(|a| o[a.0 as usize])
                         .filter(|&t| t != own);
-                    let new = args
-                        .next()
-                        .map(|first| if args.all(|t| t == first) { first } else { own });
+                    let new = args.next().map(|first| {
+                        if args.all(|t| t == first) {
+                            first
+                        } else {
+                            self.live_constant(b, phi, &o).unwrap_or(own)
+                        }
+                    });
                     if new.is_some() && new != o[phi.value.0 as usize] {
                         o[phi.value.0 as usize] = new;
                         changed = true;
@@ -596,6 +604,24 @@ impl<'a> Tracer<'a> {
             offset: 0,
             what: "copies that do not settle",
         })
+    }
+
+    /// The constant the join `phi` of block `b` holds on every edge a lane
+    /// takes, where it has others: what those hold is read by no lane. Only
+    /// a constant, which needs no value that an edge's blocks make.
+    fn live_constant(&self, b: usize, phi: &crate::ir::Phi, o: &[Option<Term>]) -> Option<Term> {
+        let own = Term::Value(phi.value);
+        let known = |a: &Value| o[a.0 as usize].filter(|&t| t != own);
+        let constants = phi.args.iter().filter_map(known);
+        for c in constants.filter(|t| matches!(t, Term::Const(_))) {
+            let rest_dead = phi.args.iter().zip(&self.p.blocks[b].preds).all(|(a, &q)| {
+                known(a).is_none_or(|t| t == c) || self.never_taken(q, b)
+            });
+            if rest_dead {
+                return Some(c);
+            }
+        }
+        None
     }
 
     fn inst(&self, (b, i): Site) -> &'a Inst {
@@ -1171,7 +1197,7 @@ impl<'a> Tracer<'a> {
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
-        let args = (0..self.p.blocks[block].preds.len())
+        let mut args: Vec<_> = (0..self.p.blocks[block].preds.len())
             .map(|j| {
                 let edge: Vec<Term> = words
                     .iter()
@@ -1182,9 +1208,59 @@ impl<'a> Tracer<'a> {
                     .collect();
                 self.classify(&edge, joins, known)
             })
-            .collect::<Result<_, _>>();
+            .collect();
         joins.pop();
-        Ok(Some(Source::Phi { block, args: args? }))
+        // What lowering takes as it stands: table loads and joins of them,
+        // or two immediate samplers.
+        let taken = args
+            .iter()
+            .all(|a| matches!(a, Ok(Source::Loaded { .. } | Source::Phi { .. })))
+            || matches!(args[..], [Ok(Source::Constant(_)), Ok(Source::Constant(_))]);
+        if !taken {
+            return self.drop_dead_edges(block, &mut args).map(Some);
+        }
+        Ok(Some(Source::Phi {
+            block,
+            args: args.into_iter().collect::<Result<_, _>>()?,
+        }))
+    }
+
+    /// The source of a join at `block` whose edges give `args`, without
+    /// those no lane takes ([`Source::Never`]).
+    fn drop_dead_edges(
+        &self,
+        block: usize,
+        args: &mut [Result<Source, &'static str>],
+    ) -> Result<Source, &'static str> {
+        for (arg, &q) in args.iter_mut().zip(&self.p.blocks[block].preds) {
+            if self.never_taken(q, block) {
+                *arg = Ok(Source::Never);
+            }
+        }
+        Ok(Source::Phi {
+            block,
+            args: args.iter().cloned().collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Whether the lanes' paths show that none goes from block `q` to `to`.
+    /// Not where lanes follow their wave ([`Structured::wave_flow`]): what
+    /// is known of a lane there says nothing of the edges it takes.
+    fn never_taken(&self, q: usize, to: usize) -> bool {
+        let Some(lanes) = self.lanes.filter(|l| !l.wave_flow) else {
+            return false;
+        };
+        let mut known = vec![(lanes.reach[q], true)];
+        if let LaneExit::Branch {
+            when,
+            taken,
+            not_taken,
+        } = lanes.exits[q]
+            && taken != not_taken
+        {
+            known.push((when, taken == to));
+        }
+        !meet(lanes, &known)
     }
 
     /// Words that `s_cselect` (or `s_cmov`) picks by one SCC value, traced
@@ -2452,6 +2528,49 @@ pub(crate) mod tests {
         assert_eq!(value(1, 0), Term::Const(0x00FF_F000));
         assert_eq!(value(2, 0), Term::Const(0x1850_0000));
         assert_eq!(value(2, 1), Term::Const(0));
+    }
+
+    /// A sampler's words made from constants only inside a branch that no
+    /// lane skips, over a loaded buffer descriptor: the constants, whatever
+    /// the registers held before.
+    #[test]
+    fn a_constant_sampler_made_inside_a_branch_no_reader_skips_is_the_constant() {
+        let code: Vec<u8> = [
+            0xBE82_0309, // s_mov_b32 s2, s9
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xBE9A_037E, // s_mov_b32 s26, exec_lo
+            0xF40C_0201,
+            0xFA00_0040, // s_load_dwordx8 s[8:15], s[2:3], 0x40
+            0xF408_0001,
+            0xFA00_0000, // s_load_dwordx4 s[0:3], s[2:3], null
+            0xBE86_3C1A, // s_and_saveexec_b32 s6, s26
+            0xBF88_0004, // s_cbranch_execz JOIN
+            0xB000_0092, // s_movk_i32 s0, 0x0092
+            0xBE81_03FF,
+            0x00C0_0000, // s_mov_b32 s1, 0x00c00000
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0xBEFE_0306, // JOIN: s_mov_b32 exec_lo, s6
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF080_0F08,
+            0x0002_0000, // image_sample v[0:3], v[0:1], s[8:15], s[0:3]
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let st = lanes(&p);
+        let r = track(&p, &[param(Table, 9, 1)], HwStage::Cs, st.as_ref());
+        let sampler = r.map(|r| {
+            r.descriptors
+                .into_iter()
+                .find(|d| d.role == Role::Sampler)
+                .map(|d| d.source)
+        });
+        assert_eq!(
+            sampler,
+            Ok(Some(Source::Constant(vec![0x92, 0x00C0_0000, 0, 0])))
+        );
     }
 
     #[test]
