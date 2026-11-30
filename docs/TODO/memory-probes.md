@@ -7,8 +7,8 @@ Not a ranked problem: the measurements `memory-model-choice` waits on.
 --nocapture`). On the RX 6800S under vkd3d-proton: a 2^40 reserved buffer is
 made (slowly), unmapped tiles read zeros, and a mapping call's cost is almost
 all per call, not per tile: a reserved buffer must batch its mappings. The
-figures stay on the developer's machine. H0.3 needs a title run that reaches
-the world (blocked: `series-s-picture`, and the laptop's memory).
+figures stay on the developer's machine. H0.3 has a first answer from a
+world run on the laptop (16 GB disk swap, the vkd3d-proton skips).
 
 ## Next
 
@@ -22,9 +22,15 @@ the world (blocked: `series-s-picture`, and the laptop's memory).
       native Windows on any adapter, since vkd3d-proton's per-call cost may
       be its own. Record the numbers as
       counts and times on the developer's machine only (rule #1).
-- [ ] H0.3: a run with `VICTORY_LAZY_BACK=probe` (copy-back line: pages left
+- [~] H0.3: a run with `VICTORY_LAZY_BACK=probe` (copy-back line: pages left
       owing, pages filled): how often the CPU touches what shaders wrote.
-      Judge from the copy-back line of a stable scene run, not from logs.
+      First answer (run s-h03-1, Series S world on the laptop, figures on
+      the developer's machine): the CPU fills about three quarters of the
+      pages owed, every world line; the pages owed per frame are few. So
+      lazy copy-back saves little, and in place (no copy) or one home per
+      page must still serve CPU reads of shader writes. Not a stable scene
+      (about 0.1 fps through swap, four passes skipped): confirm on the
+      32 GB machine.
 
 ## Done when
 
