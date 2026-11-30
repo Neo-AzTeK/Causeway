@@ -18,18 +18,22 @@ the world with it yet (see the blocker below).
 - [x] Composite every plane, bottom first, scaled to the largest, each above
       blended by its alpha (`queue::present`, `Host::present`); one plane is
       still copied as it is. (8b35877, unverified on the title)
-- [ ] **Blocker:** every Series S run ends in the menus when one large
-      compute program's host pipeline is made, under a second after it
-      translates: unbounded recursion on the pipeline worker. A 2 or 32 MiB
-      stack overflows (`victory-pipelines-N`), 512 MiB grows until the run
-      is OOM-killed (runs s-stack-1, s-stack-2); e06dd84, reverted.
-      The overflow is in our code: always the same address of `victory.exe`
-      (Wine's `virtual_setup_exception stack overflow` line, mapped through
-      the run's `/proc/<pid>/maps`; runs s-crash-1..4), not vkd3d-proton or
-      the driver. With a large stack it also eats heap per level (5 GB, OOM).
-      Next: symbolize that address with the diag build's PDB (the owner's
-      step: `target/` is not read by agents), then bound or refuse that
-      recursion, with a test.
+- [~] **Blocker found:** making the host pipelines of a few compute
+      programs (four so far) recurses without end inside vkd3d-proton's
+      `d3d12core` on our pipeline worker: every Series S run ended in the
+      menus with an overflow, or an OOM kill with a large stack. Found with
+      the crash handler's overflow line (`crash::report_overflow`, run
+      s-crash-9, mapped through `/proc/<pid>/maps`). Workaround for runs:
+      `VICTORY_SKIP_PIPELINES=<hashes>` now keeps them from being made at
+      all (hashes on the developer's machine); run s-skip-2 had no overflow
+      and was loading the world (700 draws a frame) when the laptop's memory
+      ran out.
+- [ ] What those programs' DXIL shares that vkd3d-proton cannot compile
+      (dump with `VICTORY_EMIT_DUMP`, compare with programs that make);
+      emit them otherwise, or refuse them cleanly under vkd3d-proton. Check
+      whether native Windows drivers make them.
+- [ ] A run that reaches the world needs more free memory than the
+      laptop has with the editor open (see below).
 - [ ] Run: `cargo xtask smoke` to the menus, then to the world. Confirm the
       window is the screen size and the interface plane is on top. Count the
       frames presented as black. Figures stay on the developer's machine.
