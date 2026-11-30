@@ -243,6 +243,28 @@ impl Shadow {
         self.peek_up_to(address, len, 256)
     }
 
+    /// Up to 4 KiB of the copy at `address`, summed up to compare frames:
+    /// its words that are not zero, a hash of them all, and the first 16 in
+    /// hex (diagnostics, `VICTORY_PROBE_READS`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn peek_summary(&self, address: u64, len: u64) -> String {
+        let Some(bytes) = self.peek_up_to(address, len, 4096) else {
+            return "before the copy".into();
+        };
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let nonzero = words.iter().filter(|&&w| w != 0).count();
+        let hash = words
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ u64::from(w)).wrapping_mul(0x100_0000_01b3));
+        let first: Vec<String> = words.iter().take(16).map(|w| format!("{w:x}")).collect();
+        format!("{} words, {nonzero} not zero, hash {hash:016x}, first [{}]", words.len(), first.join(" "))
+    }
+
     /// As [`Shadow::peek_bytes`], up to `most` bytes.
     #[cfg(feature = "diagnostics")]
     fn peek_up_to(&self, address: u64, len: u64, most: u64) -> Option<Vec<u8>> {

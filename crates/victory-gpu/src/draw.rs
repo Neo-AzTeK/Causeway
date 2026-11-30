@@ -1728,18 +1728,48 @@ impl State {
                     View::Constant(address, size) => Some((address, u64::from(size))),
                     ref v => crate::descriptor::host::buffer_range(v),
                 };
-                let Some((at, len)) = range.filter(|r| r.1 <= 64) else {
+                // Programs `VICTORY_PROBE_READS` lists: every table buffer,
+                // summed up (`Shadow::peek_summary`).
+                let listed = probed_reads(&stage.shader.hash);
+                let most = if listed { 4096 } else { 64 };
+                let Some((at, len)) = range.filter(|r| r.1 <= most || listed) else {
                     continue;
                 };
-                let Some(shadow) = crate::shadow::find(at, len) else { continue };
+                let Some(shadow) = crate::shadow::find(at, len.min(most)) else { continue };
                 let who = format!("{} {:?} s{}+{} {at:#x}+{len}", stage.shader.hash, u.kind, u.slot, u.table_offset_dwords);
                 let (s, w) = (shadow.clone(), who.clone());
+                if listed {
+                    list.defer_host(move || tracing::info!(target: "victory_gpu::trace", "read {w} at submission: {}", s.peek_summary(at, len)));
+                    list.defer_after(move || tracing::info!(target: "victory_gpu::trace", "read {who} after the list: {}", shadow.peek_summary(at, len)));
+                    continue;
+                }
                 list.defer_host(move || tracing::info!(target: "victory_gpu::trace", "small {w} at submission: {}", s.peek(at, len)));
                 list.defer_after(move || tracing::info!(target: "victory_gpu::trace", "small {who} after the list: {}", shadow.peek(at, len)));
             }
         }
     }
 
+}
+
+/// Whether `VICTORY_PROBE_READS` (comma-separated shader hashes) lists
+/// `hash` (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn probed_reads(hash: &str) -> bool {
+    static LISTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| {
+            std::env::var("VICTORY_PROBE_READS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .iter()
+        .any(|h| h == hash)
+}
+
+impl State {
     /// With `VICTORY_PROBE_WINDOW=<hash>:<user data index>[:big]`, in a listed
     /// frame: for a dispatch of that program, each table buffer over 64 bytes
     /// as title memory and as its host copy at the submission, at the byte
