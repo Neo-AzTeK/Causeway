@@ -624,7 +624,8 @@ impl Shadow {
 
     /// After the submission ran: what its shaders wrote in the range stays
     /// in the copy and does not go into title memory (they computed it
-    /// from memory with no copy, `crate::memory`).
+    /// from memory with no copy, `crate::memory`). Later copy-backs leave it
+    /// in the copy until the title writes the page.
     pub(crate) fn keep_writes(&self, address: usize, len: usize) {
         self.copy_back_or_not(address, len, false);
     }
@@ -698,10 +699,20 @@ impl Shadow {
                     #[cfg(feature = "diagnostics")]
                     crate::trail::gpu_wrote_empty_bounds(start + at, host, old, (self.start, self.len));
                     // Title memory with the GPU's bytes put in; the copy
-                    // takes the title's bytes in turn.
+                    // takes the title's bytes in turn, where the title may
+                    // have written. Elsewhere title memory holds nothing
+                    // newer, but may lack what earlier submissions left only
+                    // in the copy ([`Shadow::keep_writes`]): taking its bytes
+                    // there undid those writes, in part where a later one
+                    // stored some of the same values again. Asked after the
+                    // read, so what was read holds no write it misses.
+                    // shortcut: a refresh after a title write takes the
+                    // whole page and still undoes them (nothing tells which
+                    // bytes the title stored again with the same values).
+                    let unwritten = self.tracked.as_ref().is_some_and(|t| !t.changed((start + at) / PAGE));
                     #[cfg(feature = "diagnostics")]
                     let t2 = std::time::Instant::now();
-                    let changed = merge_gpu(title, host, old);
+                    let changed = if unwritten { put_gpu(title, host, old) } else { merge_gpu(title, host, old) };
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::BackMergeUs, t2.elapsed().as_micros() as u64);
                     if changed {
@@ -2364,6 +2375,32 @@ fn merge_gpu(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     changed
 }
 
+/// [`merge_gpu`] where the title has not written since the copy took its
+/// bytes: puts the bytes the GPU changed into `title` and leaves `host`.
+/// Whether `title` changed.
+fn put_gpu(title: &mut [u8], host: &[u8], old: &[u8]) -> bool {
+    let mut changed = false;
+    let words = title.len() / 8 * 8;
+    let (tw, tr) = title.split_at_mut(words);
+    let (tw, hw, ow) = (tw.as_chunks_mut::<8>().0, host[..words].as_chunks::<8>().0, old[..words].as_chunks::<8>().0);
+    let put = |t: &mut [u8], h: &[u8], o: &[u8]| {
+        let mut changed = false;
+        for ((t, h), o) in t.iter_mut().zip(h).zip(o) {
+            if h != o && t != h {
+                *t = *h;
+                changed = true;
+            }
+        }
+        changed
+    };
+    for ((t, h), o) in tw.iter_mut().zip(hw).zip(ow) {
+        if h != o {
+            changed |= put(t, h, o);
+        }
+    }
+    changed | put(tr, &host[words..], &old[words..])
+}
+
 fn merge_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     let mut changed = false;
     for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old.iter()) {
@@ -2667,6 +2704,81 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    /// What stays in the copy ([`Shadow::keep_writes`]) is still there after
+    /// a later submission's copy-back of the same range: the bytes that
+    /// submission leaves as they are (or writes again with the same value)
+    /// are not the title's, which never got them.
+    #[test]
+    fn kept_writes_outlive_a_later_copy_back() {
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        let Some(copy) = find(p as u64, PAGE as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        copy.update(p, PAGE);
+        copy.writing(p, PAGE, false);
+        copy.write_host(p as u64, &[3, 3, 3, 3, 1, 1, 1, 1, 5, 5, 5, 5]);
+        copy.keep_writes(p, PAGE);
+        // The same bytes but for those in the middle.
+        copy.writing(p, PAGE, false);
+        copy.write_host(p as u64, &[3, 3, 3, 3, 2, 2, 2, 2, 5, 5, 5, 5]);
+        copy.copy_back(p, PAGE);
+        assert_eq!(
+            copy.read_host(p as u64, 3),
+            [0x0303_0303, 0x0202_0202, 0x0505_0505],
+            "the copy holds what the shaders wrote"
+        );
+        unregister(p, p as u64);
+    }
+
+    /// The same where the later submission writes only beside them.
+    #[test]
+    fn kept_writes_outlive_a_copy_back_beside_them() {
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        let Some(copy) = find(p as u64, PAGE as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        copy.update(p, PAGE);
+        copy.writing(p, PAGE, false);
+        copy.write_host(p as u64, &[5, 5, 5, 5, 7, 7, 7, 7]);
+        copy.keep_writes(p, PAGE);
+        copy.writing(p, PAGE, false);
+        copy.write_host((p + 0x8000) as u64, &[9]);
+        copy.copy_back(p, PAGE);
+        copy.update(p, PAGE);
+        assert_eq!(copy.read_host(p as u64, 2), [0x0505_0505, 0x0707_0707], "what was kept");
+        // SAFETY: bytes of our pool.
+        let title = |at: usize| unsafe { ((p + at) as *const u8).read_volatile() };
+        assert_eq!((title(0), title(4)), (0, 0), "still not in title memory");
+        assert_eq!(title(0x8000), 9, "what was not kept went back");
+        unregister(p, p as u64);
+    }
+
+    /// Where the title wrote the page during the submission, the copy still
+    /// takes its bytes in the copy-back.
+    #[test]
+    fn a_copy_back_takes_what_the_title_wrote_meanwhile() {
+        let p = crate::watch::tests::pool(1);
+        register(p, p as u64, PAGE as u64);
+        let Some(copy) = find(p as u64, PAGE as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        copy.update(p, PAGE);
+        copy.writing(p, PAGE, false);
+        copy.write_host(p as u64, &[5]);
+        // SAFETY: a dword of our pool.
+        unsafe { ((p + 0x8000) as *mut u32).write_volatile(0x1234) };
+        copy.copy_back(p, PAGE);
+        assert_eq!(copy.read_host((p + 0x8000) as u64, 1), [0x1234], "the title's write");
+        // SAFETY: a byte of our pool.
+        assert_eq!(unsafe { (p as *const u8).read_volatile() }, 5, "the shaders' write");
+        unregister(p, p as u64);
+    }
+
     /// A range brought back once per copy-back: only what is new comes
     /// back, and the record merges.
     #[test]
@@ -2796,6 +2908,19 @@ pub(crate) mod tests {
             let (mut t2, mut h2, o2) = (t, h, o);
             assert_eq!(merge_gpu(&mut t1, &mut h1, &o1), merge_gpu_bytes(&mut t2, &mut h2, &o2));
             assert_eq!((t1, h1, o1), (t2, h2, o2));
+        }
+    }
+
+    /// [`put_gpu`] puts the same bytes into title memory as [`merge_gpu`],
+    /// for lengths that are not multiples of 8 too.
+    #[test]
+    fn put_matches_merge() {
+        for n in [0, 1, 7, 8, 9, 100, 4099] {
+            let (t, mut h, o) = sample(n, n as u32 + 1);
+            let (mut t1, mut t2) = (t.clone(), t);
+            let changed = put_gpu(&mut t1, &h, &o);
+            assert_eq!(changed, merge_gpu(&mut t2, &mut h, &o));
+            assert_eq!(t1, t2);
         }
     }
 
