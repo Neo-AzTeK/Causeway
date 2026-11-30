@@ -37,8 +37,15 @@ under it in the world is not seen yet (see the blockers below).
       with the skips, 8 GB zram and apps closed, run s-skip-6 entered the
       world (870 draws a frame, no overflow) and the machine's OOM killer
       took it at 5.6 GB resident + 5.7 GB swap, still growing. Run it on a
-      machine with 32 GB, or cut what we hold (`VICTORY_MEMORY_CENSUS=1`
-      on a run says which copies).
+      machine with 32 GB, or cut what we hold. A census in the menus
+      (s-census-1, `VICTORY_MEMORY_CENSUS=1`): the title's write-watched
+      pools are the largest part; host texture copies, buffer copies and
+      the process heaps (growing steadily, `host.rs` the top caller) are
+      ours. No single cut makes the world fit 15 GB.
+- [ ] s-census-1 ended with the title writing to address 0 in its own
+      code (first a first-chance, then unhandled): new. Is it the census
+      mode (probed calls one at a time) or a pass the skips leave out?
+      Rerun without the census to tell.
 - [x] Run to the menus and the loading screen (s-skip-6): the window fits
       the screen and the interface plane shows (the menus were black before
       8b35877). The world's frames were not saved before the OOM kill.
