@@ -9,8 +9,9 @@
 //! again. A container that does not translate is kept too, with the reason,
 //! so it is not tried again on every run.
 //!
-//! `victory translate --cache` fills the same cache ahead of a run, through
-//! [`host_shader`].
+//! `victory translate --cache` fills the same cache ahead of a run, for the
+//! device the title runs on ([`Device::host`]) with `--pipelines`, else
+//! without a device at hand.
 //!
 //! The entry is our own encoding of [`HostShader`]; this file's text is part
 //! of the key, so changing the encoding invalidates every entry.
@@ -107,23 +108,47 @@ pub struct Lacks {
     pub barycentrics: bool,
 }
 
-/// [`host_shader_for`] a device that lacks nothing.
-pub fn host_shader(container: &[u8], min_lod_clamp: bool, mesh_as_compute: bool, wave64_native: bool) -> (Result<HostShader, String>, bool) {
-    host_shader_for(container, (min_lod_clamp, mesh_as_compute, wave64_native), Lacks::default(), false)
+/// What of the device translations are made for: each has entries of its
+/// own in the cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Device {
+    /// Sampling with a least-level clamp is native.
+    pub min_lod_clamp: bool,
+    /// Mesh programs are made as compute (hosts without mesh shaders).
+    pub mesh_as_compute: bool,
+    /// A console wave of 64 is asked for as such (hosts without waves of
+    /// 32).
+    pub wave64_native: bool,
+    /// What the device cannot run.
+    pub lacks: Lacks,
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one, and whether it came from there. `mesh_as_compute`: mesh
-/// programs are made as compute (hosts without mesh shaders).
-/// `wave64_native`: a console wave of 64 is asked for as such (hosts without
-/// waves of 32). `lacks`: what the device cannot run. `thread_totals`: made
-/// for dispatches counted in threads (`victory_shader::emit::Options`).
-pub fn host_shader_for(
-    container: &[u8],
-    (min_lod_clamp, mesh_as_compute, wave64_native): (bool, bool, bool),
-    lacks: Lacks,
-    thread_totals: bool,
-) -> (Result<HostShader, String>, bool) {
+impl Device {
+    /// A device with these `caps`.
+    fn of(caps: &crate::caps::Caps) -> Device {
+        Device {
+            min_lod_clamp: crate::caps::min_lod_clamp(caps),
+            mesh_as_compute: !crate::caps::mesh_shaders(caps),
+            wave64_native: crate::caps::wave64_native(caps),
+            lacks: Lacks {
+                doubles: !crate::caps::doubles(caps),
+                barycentrics: !crate::caps::barycentrics(caps),
+            },
+        }
+    }
+
+    /// The device the title runs on, created on first use.
+    pub fn host() -> Option<Device> {
+        crate::host::host().map(|h| Device::of(&h.caps))
+    }
+}
+
+/// The translation of a console shader container for `device`, from the
+/// cache when there is one, and whether it came from there.
+/// `thread_totals`: made for dispatches counted in threads
+/// (`victory_shader::emit::Options`).
+pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Result<HostShader, String>, bool) {
+    let Device { min_lod_clamp, mesh_as_compute, wave64_native, lacks } = device;
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`). Heap slots shaders pick by index
     // are marked read where [`read_marks`] says: the texture queue makes those first
@@ -483,6 +508,26 @@ mod tests {
     /// Translation options: least-level clamp, mesh as compute, waves of 64.
     fn opts(min_lod_clamp: bool, mesh_as_compute: bool, wave64_native: bool) -> victory_shader::emit::Options {
         victory_shader::emit::Options { min_lod_clamp, mesh_as_compute, wave64_native, ..Default::default() }
+    }
+
+    /// Each capability that changes translations is the device's own, also
+    /// where the title and the warm-up ask for it ([`Device::host`]).
+    #[test]
+    fn a_device_is_what_its_caps_say() {
+        use crate::caps::reference;
+        let pascal = Device::of(&reference::nvidia_pascal());
+        let lacks = Lacks { doubles: false, barycentrics: true };
+        assert_eq!(pascal, Device { min_lod_clamp: true, mesh_as_compute: true, wave64_native: false, lacks });
+        let turing = Device::of(&reference::nvidia_turing());
+        assert_eq!(turing, Device { min_lod_clamp: true, ..Device::default() });
+        // Nothing known of the device: nothing it may lack is used.
+        let unknown = Device::of(&crate::caps::Caps::unknown());
+        let lacks = Lacks { doubles: true, barycentrics: true };
+        assert_eq!(unknown, Device { mesh_as_compute: true, lacks, ..Device::default() });
+        match crate::host::host() {
+            Some(host) => assert_eq!(Device::host(), Some(Device::of(&host.caps))),
+            None => assert_eq!(Device::host(), None),
+        }
     }
 
     /// The form made for dispatches counted in threads is its own entry: it

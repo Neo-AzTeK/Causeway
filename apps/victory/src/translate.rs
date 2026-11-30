@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MIN_LOD_CLAMP: bool = true;
 
 use anyhow::Result;
+use victory_gpu::shader_cache::Device;
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -383,11 +384,26 @@ pub fn run(
     Ok(())
 }
 
+/// The device the warm-up translates for, and whether mesh programs are
+/// also made as compute (the cache keys the two apart). With `pipelines`,
+/// the one the title runs on (`host`), so that a run finds every
+/// translation. Else no device is made (another program may be using the
+/// GPU, and xtask's machine lock relies on it): one as the census assumes,
+/// whose mesh programs run either way; a run on a device that differs in
+/// anything translates again.
+fn warm_device(pipelines: bool, host: impl FnOnce() -> Option<Device>) -> (Device, bool) {
+    let assumed = Device { min_lod_clamp: MIN_LOD_CLAMP, ..Device::default() };
+    match pipelines.then(host).flatten() {
+        Some(device) => (device, false),
+        None => (assumed, true),
+    }
+}
+
 /// The warm-up (`--cache`): every distinct container found goes through
-/// the shader cache `run` reads (`<cache>/shaders`), by the
-/// same code, so a run finds it translated or refused. With `pipelines`,
-/// then the shader pack's pipelines go into the pipeline library
-/// (`prebuild`).
+/// the shader cache `run` reads (`<cache>/shaders`), by the same code, for
+/// the device [`warm_device`] says: with `pipelines` the title's, so a run
+/// finds each translated or refused, and then the shader pack's pipelines
+/// go into the pipeline library (`prebuild`).
 pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let shaders = victory_core::Config::load()?.cache_subdir("shaders")?;
@@ -400,6 +416,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     if pipelines && std::env::var_os("VICTORY_PREBUILD_KEYS").is_some() {
         return crate::prebuild::run(&paths, threads);
     }
+    let (device, both) = warm_device(pipelines, Device::host);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     // Containers already cached, translated now, refused now.
@@ -435,14 +452,15 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 }
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
-                                    victory_gpu::shader_cache::host_shader(container, MIN_LOD_CLAMP, false, false);
+                                    victory_gpu::shader_cache::host_shader(container, device, false);
                                 // A mesh program also as hosts without mesh
-                                // shaders make it (the cache keys the two
-                                // apart): which one runs is the host's.
-                                let mesh = done.as_ref().is_ok_and(|s| s.stage == HwStage::Ms);
+                                // shaders make it: which one runs is the
+                                // host's.
+                                let mesh = both && done.as_ref().is_ok_and(|s| s.stage == HwStage::Ms);
                                 let (done, cached) = if mesh {
+                                    let compute = Device { mesh_as_compute: true, ..device };
                                     let (compute, also) =
-                                        victory_gpu::shader_cache::host_shader(container, MIN_LOD_CLAMP, true, false);
+                                        victory_gpu::shader_cache::host_shader(container, compute, false);
                                     (done.and(compute), cached && also)
                                 } else {
                                     (done, cached)
@@ -990,6 +1008,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// The warm-up translates for the title's device only with
+    /// `--pipelines`; without, it makes no device.
+    #[test]
+    fn only_a_warm_up_with_pipelines_asks_for_the_device() {
+        use super::{Device, warm_device};
+        use victory_gpu::shader_cache::Lacks;
+        let lacks = Lacks { doubles: false, barycentrics: true };
+        let own = Device { min_lod_clamp: false, mesh_as_compute: true, wave64_native: true, lacks };
+        assert_eq!(warm_device(true, || Some(own)), (own, false));
+        let assumed = Device { min_lod_clamp: true, ..Device::default() };
+        assert_eq!(warm_device(true, || None), (assumed, true));
+        assert_eq!(warm_device(false, || panic!("made a device")), (assumed, true));
+    }
+
     #[test]
     fn pairs_without_pipelines_are_refused() {
         assert!(super::wanted_pairs("a+b", false).is_err());

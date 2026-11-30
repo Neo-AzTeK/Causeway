@@ -21,7 +21,7 @@
                                          victory-shader ◄─► cache_dir
 ```
 
-Shaders translate at pipeline creation from title-supplied bytes regardless of source (executable, archive, memory). Ahead-of-time conversion (`victory translate --cache`) merely pre-warms the same cache under identical keys; `--pipelines` also pre-populates the host pipeline library from engine creation streams (`victory-game` builds, `victory-gpu` reads identically to title streams) so runs match them by name.
+Shaders translate at pipeline creation from title-supplied bytes regardless of source (executable, archive, memory). Ahead-of-time conversion (`victory translate --cache`) merely pre-warms the same cache. The keys include what translations depend on of the device: with `--pipelines` they are those of the device titles run on; without, no device is made and they match only devices like the one assumed (`warm_device` in `apps/victory/src/translate.rs`). `--pipelines` also pre-populates the host pipeline library from engine creation streams (`victory-game` builds, `victory-gpu` reads identically to title streams) so runs match them by name.
 
 ## Crates
 
