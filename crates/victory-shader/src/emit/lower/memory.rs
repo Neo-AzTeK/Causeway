@@ -9,11 +9,12 @@ use super::Lower;
 /// its piece's views ([`super::super::shader::MEMORY_VIEWS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MemoryAccess {
-    /// A load of memory the program does not write, or one the console does
-    /// not keep current either (scalar loads): the SRV.
+    /// A load of memory the program does not write, one nothing puts after a
+    /// write ([`super::super::ordering`]), or one the console does not keep
+    /// current either (scalar loads): the SRV.
     Read,
-    /// A load that must see what the program wrote, in its own lane or in
-    /// another group: the UAV, as the title's program reads it.
+    /// A load that may have to see what the program wrote, in its own lane
+    /// or in another group: the UAV.
     ReadWritten,
     /// A store or an atomic: the UAV, or the null one where the entry says
     /// that writes are dropped
@@ -60,6 +61,10 @@ impl Lower<'_> {
         active: Option<V>,
     ) -> (V, V) {
         let write = access == MemoryAccess::Write;
+        #[cfg(test)]
+        {
+            self.memory_uav_loads += usize::from(access == MemoryAccess::ReadWritten);
+        }
         let e = self.memory_entry(lo, hi, access);
         let c = self.cur;
         // Writes always mark (written or missed pages), reads only misses.

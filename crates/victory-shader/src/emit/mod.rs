@@ -141,7 +141,8 @@
 //!   two dwords each: the resource-heap index of the first of the
 //!   [`MEMORY_VIEWS`] views of the host memory holding the page (a raw SRV,
 //!   then a raw UAV of it, for writes and for loads of memory the program
-//!   also writes, which an SRV's loads need not see), with
+//!   also writes that may come after a write, which an SRV's loads need not
+//!   see: `ordering`), with
 //!   [`MEMORY_DROPS_WRITES`] set where writes to the page are dropped (the
 //!   shader gives them the null views' UAV; loads are not changed), and the
 //!   low dword of the title address that memory starts at (byte offset =
@@ -268,6 +269,9 @@ mod image_tests;
 mod lane_tests;
 mod lockstep;
 mod lower;
+mod ordering;
+#[cfg(test)]
+mod ordering_tests;
 mod flat;
 pub use flat::{FLAT_COLOUR, flat_pixel_shader};
 mod rect;

@@ -827,3 +827,87 @@ fn copy_loop_timing() {
         );
     }
 }
+
+/// A program with a pointer in root constants (s[0:1]) and a root UAV
+/// (s[6:7]): its loads that go through a UAV.
+fn uav_loads(stage: HwStage, io: StageIo, body: &[&[u32]]) -> usize {
+    let mut w = vec![v_mov_b32(1, ZERO), v_mov_b32(4, ZERO)];
+    w.extend(body.concat());
+    w.push(S_ENDPGM);
+    let param = |root, sgprs, user_data, slot| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage,
+        wave64: false,
+        vgprs: 10,
+        layout: vec![
+            param(RootType::Constants, 4, 0, 0),
+            param(RootType::Descriptor, 2, 6, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 2,
+            user_data: 6,
+            slot: 1,
+        }],
+        io,
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut l = super::synthetic_tests::lowered(&native).expect("lower");
+    assert!(l.memory && l.memory_writes && l.root_uavs.is_empty(), "both are title memory");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut l.dxil).expect("DXIL validation failed");
+    }
+    l.memory_uav_loads
+}
+
+/// Loads through a computed pointer and through a root UAV go through the
+/// host's UAV after a store and not before it.
+#[test]
+fn loads_of_both_kinds_go_through_the_uav_only_after_a_store() {
+    let computed = global(12, 2, 1, 0, 0, 0); // global_load_dword v2, v1, s[0:1]
+    let root = global(12, 3, 1, 0, 6, 0); // global_load_dword v3, v1, s[6:7]
+    let store = global(28, 0, 1, 4, 6, 0x20); // global_store_dword v1, v4, s[6:7]
+    let compute = || StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] });
+    for (what, body, want) in [
+        ("computed, before", [&computed[..], &store], 0),
+        ("computed, after", [&store, &computed], 1),
+        ("root, before", [&root, &store], 0),
+        ("root, after", [&store, &root], 1),
+    ] {
+        // The computed pointer makes the program use title memory.
+        let body = [&[&computed[..]], &body[..]].concat();
+        assert_eq!(uav_loads(HwStage::Cs, compute(), &body), want, "{what}");
+    }
+}
+
+/// An ordered pixel section (POPS) comes after other pixels' writes from its
+/// start: its first load goes through the host's UAV, unlike that of a
+/// program without one.
+#[test]
+fn loads_of_ordered_pixel_sections_go_through_the_uav() {
+    let load = global(12, 2, 1, 0, 0, 0); // global_load_dword v2, v1, s[0:1]
+    let store = global(28, 0, 1, 4, 6, 0x20); // global_store_dword v1, v4, s[6:7]
+    // exp null off, off, off, off done vm
+    let export = [0xF800_1890, 0];
+    for (db_shader_control, want) in [(1 << 16, 1), (0, 0)] {
+        let io = StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control,
+            patches: Vec::new(),
+        };
+        let loads = uav_loads(HwStage::Ps, io, &[&load, &store, &export]);
+        assert_eq!(loads, want, "ordered: {}", db_shader_control != 0);
+    }
+}

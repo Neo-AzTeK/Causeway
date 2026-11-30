@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
+use super::ordering::{after_writes, coherent_load, returning_atomic};
 use super::shader::{MESH_ELEMENT_BYTES, Shader, VIEW_STRIDES, VIEW_TABLE_HEADER, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -72,6 +73,9 @@ pub(crate) struct Lowered {
     /// Whether it declares rasterizer-ordered views.
     #[cfg(test)]
     pub rovs: bool,
+    /// Its loads of title memory through a UAV.
+    #[cfg(test)]
+    pub memory_uav_loads: usize,
 }
 
 /// A heap handle: DXIL block, descriptor load and its first dword, sampler,
@@ -324,8 +328,14 @@ struct Lower<'a> {
     /// SRVs and UAVs are read there too ([`Lower::raw_view`]).
     root_memory: bool,
     /// The program stores to title memory, or may: its loads there at
-    /// addresses it computes are [`MemoryAccess::ReadWritten`].
+    /// addresses it computes are [`MemoryAccess::ReadWritten`] where
+    /// [`Self::may_follow_write`] says so.
     stores_memory: bool,
+    /// Per block, where loads may come after a write
+    /// ([`super::ordering::after_writes`]).
+    after_writes: Vec<usize>,
+    #[cfg(test)]
+    memory_uav_loads: usize,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -613,26 +623,6 @@ fn smem_dwords(name: &str) -> Option<u32> {
     }
 }
 
-/// The glc bit of a buffer, image or global access.
-fn glc(inst: &Inst) -> bool {
-    match &inst.fields {
-        Fields::Buffer { cache, .. }
-        | Fields::Image { cache, .. }
-        | Fields::Flat { cache, .. } => cache.glc,
-        _ => false,
-    }
-}
-
-/// A load that bypasses the caches.
-fn coherent_load(inst: &Inst) -> bool {
-    glc(inst) && inst.name().contains("_load")
-}
-
-/// An atomic that returns the old value.
-fn returning_atomic(inst: &Inst) -> bool {
-    glc(inst) && inst.name().contains("atomic")
-}
-
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, try_virt: bool) -> Self {
         let p = x.p;
@@ -904,6 +894,9 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             stores_memory,
+            after_writes: after_writes(&p.blocks),
+            #[cfg(test)]
+            memory_uav_loads: 0,
             flat: None,
             no_barrier,
             lockstep,
@@ -1044,7 +1037,7 @@ impl<'a> Lower<'a> {
         let bytes = sub.map_or(4 * n, |(width, _)| width / 8);
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
-            let access = if self.stores_memory {
+            let access = if self.stores_memory && self.may_follow_write(inst, (b, i)) {
                 MemoryAccess::ReadWritten
             } else {
                 MemoryAccess::Read
@@ -1065,7 +1058,8 @@ impl<'a> Lower<'a> {
                     bits: 0,
                     words: [0, 0],
                 };
-                let access = if self.used_kind(&src).is_some_and(|u| u.kind == ResourceType::Uav) {
+                let uav = self.used_kind(&src).is_some_and(|u| u.kind == ResourceType::Uav);
+                let access = if uav && self.may_follow_write(inst, (b, i)) {
                     MemoryAccess::ReadWritten
                 } else {
                     MemoryAccess::Read
@@ -1758,12 +1752,23 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
+            #[cfg(test)]
+            memory_uav_loads: self.memory_uav_loads,
             wave64_why: self.wave64_why.map(str::to_owned),
             thread_totals,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// Whether the load `inst` may have to see a write of this dispatch or
+    /// draw ([`super::ordering`]). An ordered section (POPS) comes after
+    /// other pixels' writes from its start.
+    // shortcut: a program with such a section takes all its loads for ones
+    // in it.
+    fn may_follow_write(&self, inst: &Inst, (b, i): Site) -> bool {
+        self.pops || coherent_load(inst) || self.after_writes[b] <= i
     }
 
     /// A wait for stores before instruction `i` of block `b`, in a program
@@ -9902,9 +9907,9 @@ impl<'a> Lower<'a> {
         };
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
-        // A root UAV that is title memory is read through a UAV, as the
-        // title's program reads it: with what the program wrote.
-        let load = if uav {
+        // A root UAV that is title memory is read with what the program
+        // wrote, where that may be before the load.
+        let load = if uav && self.may_follow_write(inst, site) {
             MemoryAccess::ReadWritten
         } else {
             MemoryAccess::Read

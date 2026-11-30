@@ -217,6 +217,42 @@ fn loads_past_the_caches_make_uavs_coherent_and_store_waits_fences() {
     assert!(!plain.contains(FENCE), "{plain}");
 }
 
+/// The raw loads of a DXIL dump that go through a UAV.
+fn uav_loads(dxil: &str) -> usize {
+    // Bit 12 of the first property dword: a UAV, whatever its other bits.
+    let uav = |l: &str| {
+        let props = l.split_once("ResourceProperties { i32 ")?.1;
+        let props: u32 = props.split(',').next()?.parse().ok()?;
+        (props & 0x1000 != 0).then_some(())
+    };
+    let uavs: Vec<&str> = dxil
+        .lines()
+        .filter(|l| l.contains("@dx.op.annotateHandle") && uav(l).is_some())
+        .filter_map(|l| Some(l.split_once(" = ")?.0.trim()))
+        .collect();
+    let loads = dxil.lines().filter(|l| l.contains("call") && l.contains("@dx.op.rawBufferLoad"));
+    loads
+        .filter_map(|l| l.split_once("%dx.types.Handle ")?.1.split(',').next())
+        .filter(|h| uavs.contains(&h.trim()))
+        .count()
+}
+
+/// Only loads that may come after a write go through a UAV: the one after
+/// the store and the atomic, and any that goes past the caches. The early
+/// ones have nothing before them that orders them.
+#[test]
+fn only_loads_that_may_follow_a_write_go_through_the_uav() {
+    let (Some(past), Some(plain)) = (
+        super::tests::dump_dxil(&program(GLC_DLC, 0, None).dxil),
+        super::tests::dump_dxil(&program(0, 0, None).dxil),
+    ) else {
+        eprintln!("no dxc.exe; DXIL check skipped");
+        return;
+    };
+    assert_eq!(uav_loads(&plain), 1, "the late load: {plain}");
+    assert_eq!(uav_loads(&past), 2, "both loads of the other group's data: {past}");
+}
+
 /// Far stores are recorded ([`super::Options::store_probe`]): each second
 /// group's last store goes 3 GiB past the root UAV's address; the others
 /// stay near and are not recorded.
