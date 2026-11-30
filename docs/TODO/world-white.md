@@ -76,6 +76,11 @@ owner.
   nothing visible although their candidate lists are full.
 - Not the occlusion pyramid they gather: it is read before this frame's is
   built, and the one left by the frame before reads as far everywhere.
+- The white lasts until the device is lost, minutes later: every black
+  frame after it starts with the loss (amdgpu: not enough memory for a
+  command submission), never a next shot. Through the white our buffer
+  copies and the GPU's share of system memory grow steadily: the title is
+  loading. On a 32 GB machine (Windows, NVIDIA) the intro went on.
 - Open: whether the new shot's surroundings are not streamed in yet (the
   laptop runs at a fraction of a frame per second, paging through swap),
   or the culling's test fails on its data.
