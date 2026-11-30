@@ -553,6 +553,27 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
 
 #[cfg(test)]
 mod tests {
+    /// Set when a submission starts preparing with no hold in force.
+    pub(super) static PREPARED_UNHELD: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// A submission's preparation, wait and copy-back are held time
+    /// (`pause`): with title memory paged in through swap they last tens
+    /// of seconds, and the title's watchdog, counting its own sleeps,
+    /// otherwise ends the title as hung.
+    #[test]
+    fn a_submission_is_held_time_for_the_title() {
+        use std::sync::atomic::Ordering;
+        let Some(host) = super::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        assert!(!PREPARED_UNHELD.load(Ordering::Relaxed), "a submission prepared with no hold");
+    }
+
     /// Groups put before the runs' own (the probe's video-memory copy)
     /// shift every run by one: group 0 is no run, and the last run's group
     /// comes before the read-back of the marks, which is no run either.
@@ -1672,6 +1693,16 @@ impl Host {
         // One left running completes first, so preparing still finds the
         // GPU idle and every earlier write back in title memory.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Preparing, the wait and copy-back are time the console's title
+        // would not spend: kept out of its long sleeps (`pause`), or a
+        // stall of tens of seconds (title memory paged in through swap)
+        // looks like a hang to the title's watchdog, which ends it. Counted
+        // only once no frame was presented for a while.
+        let _held = crate::pause::hold();
+        #[cfg(test)]
+        if !crate::pause::holding() {
+            tests::PREPARED_UNHELD.store(true, Ordering::Relaxed);
+        }
         self.wait_landed();
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]

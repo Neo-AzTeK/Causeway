@@ -8,6 +8,14 @@ its own code, first-chance then unhandled, and the run ends (runs
 s-census-1, s-world-2, s-world-3, s-world-4, s-pool-w1). Every laptop world
 run is cut short by it.
 
+**Cause (found):** it is the title's hang watchdog (`title-watchdog`), not a
+bug: the faulting code reports a fatal error of its own and then writes to
+address 0 on purpose; the second site is inside that report. Every crashing
+world run had frames of tens of seconds just before, of which only the
+pipeline waits were held time (`pause`); preparing submissions was not.
+Fix: submissions are held time (`Host::submit`); s-held-1 ran in the world
+without it until the window was closed.
+
 **How sure:** seen in most world runs that lived that long; with and without
 the census (also s-white-1, s-white-2, a few world frames in). Not every
 run: s-white-3 ran to its time limit without it (its device was removed
