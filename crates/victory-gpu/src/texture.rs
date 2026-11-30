@@ -230,6 +230,13 @@ type Uploaded = (u64, u64, u64, bool);
 static UPLOADS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploaded>>> =
     std::sync::Mutex::new(None);
 
+/// The GPU way's fills of upload buffers (diagnostics): from tracked
+/// memory (`Changed::Mapped`) and from what a worker read ahead
+/// (`Changed::Built`), microseconds and bytes.
+#[cfg(feature = "diagnostics")]
+static FILLS: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
 /// Texture uploads that took a change since the last [`log_uploads`], per
 /// way (the CPU detiles, the GPU does): microseconds, and bytes of title
 /// memory read (diagnostics).
@@ -399,8 +406,9 @@ pub(crate) fn log_uploads() {
     #[cfg(not(windows))]
     let by: Vec<String> = Vec::new();
     let records = crate::detile::take_records();
+    let fills = FILLS.each_ref().map(|f| (f[0].swap(0, Relaxed) as f64 / 1e3, mb(f[1].swap(0, Relaxed))));
     tracing::info!(
-        "texture uploads by way since the last line: CPU detiled {:.0} ms {:.0} MB, GPU detiled {:.0} ms {:.0} MB (records {:.0} in {:.0} ms: getting buffers {:.0} ms, {:.0} made in {:.0} ms, filling {:.0} ms); tracked uploads' pages by writer since the start (1 title code, 2 kernel, 4 GPU, 0 none seen; VICTORY_PROBE_CLASSES=1): {}",
+        "texture uploads by way since the last line: CPU detiled {:.0} ms {:.0} MB, GPU detiled {:.0} ms {:.0} MB (records {:.0} in {:.0} ms: getting buffers {:.0} ms, {:.0} made in {:.0} ms, filling {:.0} ms: tracked memory {:.0} ms {:.0} MB, read ahead {:.0} ms {:.0} MB); tracked uploads' pages by writer since the start (1 title code, 2 kernel, 4 GPU, 0 none seen; VICTORY_PROBE_CLASSES=1): {}",
         cpu.0,
         cpu.1,
         gpu.0,
@@ -411,6 +419,10 @@ pub(crate) fn log_uploads() {
         records[1],
         records[2],
         records[4],
+        fills[0].0,
+        fills[0].1,
+        fills[1].0,
+        fills[1].1,
         by.join(", ")
     );
     #[cfg(windows)]
@@ -1033,6 +1045,12 @@ impl Staging {
                     dirty,
                     detiles.as_mut().map(|d| d.list()),
                     |to, ranges| {
+                        #[cfg(feature = "diagnostics")]
+                        let filling = std::time::Instant::now();
+                        #[cfg(feature = "diagnostics")]
+                        let bytes: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+                        #[cfg(feature = "diagnostics")]
+                        let kind = usize::from(matches!(changed, Changed::Built(..)));
                         for &(a, b) in ranges {
                             // SAFETY: inside the layout's bytes, which the
                             // buffer holds.
@@ -1065,6 +1083,12 @@ impl Staging {
                                 // Uploaded as it is, above.
                                 Changed::Stored(_) => {}
                             }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            FILLS[kind][0].fetch_add(filling.elapsed().as_micros() as u64, Relaxed);
+                            FILLS[kind][1].fetch_add(bytes as u64, Relaxed);
                         }
                     },
                 )

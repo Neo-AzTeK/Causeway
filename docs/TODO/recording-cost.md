@@ -26,7 +26,15 @@ thread, so it is not wall time.
        recording, most of it in indirect calls; within it the tables'
        views and `serve_textures` share most, either one leading by frame;
        making textures readable is smaller; pipeline lookups and probes
-       are negligible. Page faults by code not read yet.
+       are negligible. Page faults by code not read yet. Until 9ced05e
+       `--quiet` checked nothing on Linux (stubs): earlier runs were never
+       quiet-checked. Quiet pair on one build, s-base-on-2 against
+       s-base-off-2 (`VICTORY_OFF=gpu_upload`): within noise on every speed
+       metric. s-base-on-2, steady medians: preparing 8.2 s (refresh
+       batches 3.3 s, last batch 1.3 s, GPU writes 1.0 s, heap texture
+       uploads 0.9 s); recording tables 2.4 s, indirect 2.4 s, heap
+       textures 0.3 s. Heap texture uploads swing with the scene (4.7 s in
+       the short s-base-on-1).
 3. [ ] Pick the largest part from 2 and change one thing at a time,
        each with before and after numbers (CONTRIBUTING). Candidates:
    - [ ] **Views created per frame**: keep host descriptors across frames
@@ -61,8 +69,12 @@ thread, so it is not wall time.
          not quiet and s-gpuup-1 had captures: counts are evidence, times
          are not). Left: one wait per declared range copied back
          (`host.rs` per-range loop) and per snapshot call (`writing`).
-         Next: batch across those, and a like-for-like pair on one build
-         (`VICTORY_OFF=gpu_upload`).
+         Quiet pair (step 2): on and off within noise; 360 waits, 118 ms
+         per frame left: not worth batching yet.
+   - [ ] Heap texture uploads (GPU way) are nearly all filling the upload
+         buffer from title memory, 10-20 MB/s (e9da9c7 split; buffers come
+         from the pool). Next: the fill by source (tracked memory or read
+         ahead) and lazy-read time, logged since, then fix the slow one.
 
 ## Notes
 
