@@ -47,6 +47,11 @@
 //! shortcut: a page found not committed, or that no copy could be made
 //! of, is not asked about again for a copy; a page given one is, once that
 //! copy is gone.
+//! Where a view's copy holds the whole page too (made by then or later),
+//! the page is that copy's: views do not find the missed pages' one, and
+//! passes of a list see each other's writes only in the same copy.
+//! shortcut: a missed pages' copy keeps its views and its refreshes when
+//! every page of it is another's.
 //! shortcut: a page two copies share without either holding all of it is
 //! the larger one's.
 //! shortcut: a table names copies in at most [`CAPACITY`] 256 MiB regions;
@@ -720,7 +725,8 @@ struct Seen<'a> {
 }
 
 /// The page table for host copies of title memory `copies` (start,
-/// bytes), the entries naming the views of copy k's [`pieces`]
+/// bytes; `missed[k]`: copy k was made for missed pages alone,
+/// [`Shadow::holds_missed_pages`]), the entries naming the views of copy k's [`pieces`]
 /// ([`entries`]) in `pairs[k]`, `null` the null pair: the table's dwords, the level-1 index
 /// of each block, and what each entry names. Pages of `shown` (section
 /// views) no copy holds name their place in the section. At most
@@ -735,7 +741,8 @@ fn table(
     shown: &[Seen],
     regions: &[usize],
 ) -> (Vec<u32>, Vec<usize>, Vec<Option<Holder>>) {
-    let (dwords, blocks, owner, _) = table_and_places(copies, pairs, null, shown, regions);
+    let missed = vec![false; copies.len()];
+    let (dwords, blocks, owner, _) = table_and_places(copies, &missed, pairs, null, shown, regions);
     (dwords, blocks, owner)
 }
 
@@ -744,6 +751,7 @@ fn table(
 #[allow(clippy::type_complexity)]
 fn table_and_places(
     copies: &[(u64, u64)],
+    missed: &[bool],
     pairs: &[Vec<u32>],
     null: u32,
     shown: &[Seen],
@@ -778,8 +786,10 @@ fn table_and_places(
             let entry = level1[l1] as usize * BLOCK + (page & 0xFFF) as usize;
             // Larger copies come first: a copy holding the whole page takes
             // it from them; one holding part of it only takes it if free.
+            // Missed pages' copies take none from another holding it whole.
             let whole = page << 16 >= start && (page + 1) << 16 <= start + len;
-            if whole || owner[entry].is_none() {
+            let yields = missed[k] && owner[entry].is_some_and(|(o, whole)| whole && !missed[o]);
+            if (whole && !yields) || owner[entry].is_none() {
                 owner[entry] = Some((k, whole));
             }
         }
@@ -928,6 +938,7 @@ impl Shared {
             named.push(c);
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
+        let missed: Vec<bool> = named.iter().map(|c| c.holds_missed_pages()).collect();
         let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
         for (id, buffer, size) in &shown.sections {
             if self.sections.contains_key(id) {
@@ -961,7 +972,7 @@ impl Shared {
             })
             .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
-        let (dwords, blocks, owner, places) = table_and_places(&ranges, &slots, self.null, &seen, &regions);
+        let (dwords, blocks, owner, places) = table_and_places(&ranges, &missed, &slots, self.null, &seen, &regions);
         SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
         // keeps to; no submission runs.
@@ -1586,6 +1597,42 @@ pub(crate) mod tests {
         assert_eq!(blocks.len(), 3, "null, low 256 MiB, the high buffer's");
     }
 
+    /// A page that a missed pages' copy and another both hold whole is the
+    /// other's, whichever is larger or comes first; what only the first
+    /// holds whole stays its own, and between two of them the smaller's.
+    #[test]
+    fn missed_pages_copies_yield_whole_pages() {
+        let named = |copies: &[((u64, u64), bool, u32)], at: u64| {
+            let of = |copies: &[((u64, u64), bool, u32)]| {
+                let ranges: Vec<(u64, u64)> = copies.iter().map(|c| c.0).collect();
+                let missed: Vec<bool> = copies.iter().map(|c| c.1).collect();
+                let pairs: Vec<Vec<u32>> = copies.iter().map(|c| vec![c.2]).collect();
+                look_up(&table_and_places(&ranges, &missed, &pairs, 100, &[], &[]).0, at)
+            };
+            let reversed: Vec<_> = copies.iter().rev().copied().collect();
+            assert_eq!(of(copies), of(&reversed), "whichever comes first");
+            of(copies)
+        };
+        let window = ((0x40_0000, 0x40_0000), false, 102);
+        // From a page before the window into it.
+        let before = ((0x3f_0000, 0x4_0000), true, 104);
+        assert_eq!(named(&[window, before], 0x40_0010), (102, 0x10));
+        assert_eq!(named(&[window, before], 0x3f_0010), (104, 0x10));
+        // As large as the window, and larger than a buffer.
+        let large = ((0x41_0000, 0x40_0000), true, 106);
+        assert_eq!(named(&[window, large], 0x41_0004), (102, 0x1_0004));
+        assert_eq!(named(&[window, large], 0x80_0004), (106, 0x3f_0004));
+        let buffer = ((0x42_0000, 0x1_0000), false, 108);
+        assert_eq!(named(&[large, buffer], 0x42_0008), (108, 8));
+        assert_eq!(named(&[large, buffer], 0x43_0008), (106, 0x2_0008));
+        // A buffer holding part of the page does not take it.
+        let part = ((0x3f_8000, 0x10_0000), false, 110);
+        assert_eq!(named(&[part, before], 0x3f_8000), (104, 0x8000));
+        // Two missed pages' copies: the smaller, as for others.
+        let small = ((0x41_0000, 0x1_0000), true, 112);
+        assert_eq!(named(&[large, small], 0x41_0004), (112, 4));
+    }
+
     /// A copy longer than a raw view holds is named in pieces: each page
     /// through the pair of the piece it starts in, at that piece's offset,
     /// so every byte of the copy is within a view (through one view, a
@@ -1849,6 +1896,51 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::shadow::unregister(p, p as u64);
             drop(copy);
         }
+    }
+
+    /// Page tables name the copy that root views of the same memory use,
+    /// also where missed pages there got a copy first: passes of one list
+    /// that reach it either way see each other's writes. Around it, missed
+    /// pages keep their copy.
+    #[test]
+    fn a_window_takes_its_pages_from_a_missed_pages_copy() {
+        let _tables = tables();
+        const WINDOW: u64 = 4 << 20;
+        let (Some(host), Some(_)) = (crate::host::host(), heap()) else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        // Write-watched as the runtime's, below 2^40, owning the three
+        // windows used. Leaked, as the copies outlive the test.
+        let base = {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let flags = MEM_RESERVE | MEM_COMMIT | crate::watch::tests::MEM_WRITE_WATCH;
+            (0..256u64)
+                .map(|k| 0x44_0000_0000 + (k << 28))
+                // SAFETY: a fresh allocation where nothing is mapped, or none.
+                .map(|hint| unsafe { VirtualAlloc(hint as *const _, 3 * WINDOW as usize, flags, PAGE_READWRITE) } as u64)
+                .find(|&p| p != 0)
+                .expect("memory below 2^40")
+        };
+        let at = base.next_multiple_of(WINDOW);
+        // Missed pages from a page before a window's start into it.
+        let first = at + WINDOW - (1 << 16);
+        let missed = crate::shadow::cover(first, 4 << 16).expect("the missed pages' copy");
+        assert_eq!(missed.range(), (first, 4 << 16));
+        let named = |address: u64| {
+            let list = host.new_list().unwrap();
+            bind(&list, OURS).expect("a page table");
+            list.close();
+            host.execute(&[&list]);
+            entry_at(OURS, address)
+        };
+        assert_eq!(Some(named(at + WINDOW)), pair_of(OURS, &missed), "before a root view");
+        // As a root view there finds its copy.
+        let window = crate::shadow::find(at + WINDOW, 1).expect("a window");
+        assert_eq!(window.range(), (at + WINDOW, WINDOW));
+        assert_eq!(Some(named(at + WINDOW)), pair_of(OURS, &window), "after it");
+        assert_eq!(Some(entry_at(OURS, at + WINDOW + (3 << 16))), pair_of(OURS, &window), "past the missed pages");
+        assert_eq!(Some(entry_at(OURS, first)), pair_of(OURS, &missed), "outside the window");
     }
 
     /// Page tables say that writes to an in-place copy are dropped, and both

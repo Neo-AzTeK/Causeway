@@ -31,6 +31,9 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
+    /// Made for missed pages alone ([`cover`]): views of memory there find
+    /// another copy ([`find`]), so page tables prefer any other.
+    missed_pages: bool,
     /// The pages changed since the copy took them (none: the memory is not
     /// the runtime's, copied whole each time).
     tracked: Option<crate::watch::Tracked>,
@@ -362,7 +365,15 @@ impl Shadow {
     /// A copy of `[start, start + len)` in `buffer`, system memory that
     /// `data` maps. Where `twin` allows, the diagnostics probe moves what
     /// shaders use to video memory (`crate::vramcopy`).
-    fn new(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64, block: Option<Block>, twin: bool) -> Arc<Shadow> {
+    /// `missed_pages`: [`Shadow::missed_pages`].
+    fn new(
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        (start, len): (u64, u64),
+        missed_pages: bool,
+        block: Option<Block>,
+        twin: bool,
+    ) -> Arc<Shadow> {
         #[cfg(feature = "diagnostics")]
         // SAFETY: a live buffer.
         let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width)).flatten() {
@@ -382,6 +393,7 @@ impl Shadow {
             gpu,
             start,
             len,
+            missed_pages,
             tracked,
             pending: Mutex::default(),
             before: Mutex::default(),
@@ -412,6 +424,7 @@ impl Shadow {
             gpu,
             start: o.start,
             len: o.len,
+            missed_pages: false,
             tracked: None,
             pending: Mutex::default(),
             before: Mutex::default(),
@@ -441,6 +454,11 @@ impl Shadow {
     /// addresses there.
     pub(crate) fn is_let_go(&self) -> bool {
         self.let_go.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether it was made for missed pages alone ([`cover`]).
+    pub(crate) fn holds_missed_pages(&self) -> bool {
+        self.missed_pages
     }
 
     /// Whether the GPU uses its title memory in place.
@@ -1740,7 +1758,7 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        entry.shadow = Some(Shadow::new(buffer, data, key.0, len, None, true));
+        entry.shadow = Some(Shadow::new(buffer, data, (key.0, len), false, None, true));
         changed();
     }
     entry.shadow.clone()
@@ -1935,7 +1953,9 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
         len,
         "loose memory copied to the host"
     );
-    let shadow = Shadow::new(buffer, data, start, len, None, true);
+    // Whole windows are what [`find`] looks up, whoever made them.
+    let missed_pages = !(start.is_multiple_of(WINDOW) && len.is_multiple_of(WINDOW));
+    let shadow = Shadow::new(buffer, data, (start, len), missed_pages, None, true);
     map.insert((start, len), shadow.clone());
     changed();
     Some(shadow)
@@ -2095,7 +2115,7 @@ fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // A new copy takes every page (or the whole of untracked memory) at
     // its first refresh.
-    let shadow = Shadow::new(buffer, data, address, len, block, false);
+    let shadow = Shadow::new(buffer, data, (address, len), false, block, false);
     map.insert((address, len), Arc::downgrade(&shadow));
     #[cfg(feature = "diagnostics")]
     {
