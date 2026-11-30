@@ -398,12 +398,19 @@ pub(crate) fn log_uploads() {
         .collect();
     #[cfg(not(windows))]
     let by: Vec<String> = Vec::new();
+    let records = crate::detile::take_records();
     tracing::info!(
-        "texture uploads by way since the last line: CPU detiled {:.0} ms {:.0} MB, GPU detiled {:.0} ms {:.0} MB; tracked uploads' pages by writer since the start (1 title code, 2 kernel, 4 GPU, 0 none seen; VICTORY_PROBE_CLASSES=1): {}",
+        "texture uploads by way since the last line: CPU detiled {:.0} ms {:.0} MB, GPU detiled {:.0} ms {:.0} MB (records {:.0} in {:.0} ms: getting buffers {:.0} ms, {:.0} made in {:.0} ms, filling {:.0} ms); tracked uploads' pages by writer since the start (1 title code, 2 kernel, 4 GPU, 0 none seen; VICTORY_PROBE_CLASSES=1): {}",
         cpu.0,
         cpu.1,
         gpu.0,
         gpu.1,
+        records[0],
+        records[5],
+        records[3],
+        records[1],
+        records[2],
+        records[4],
         by.join(", ")
     );
     #[cfg(windows)]
