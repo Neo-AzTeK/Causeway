@@ -66,6 +66,8 @@ fn base(name: &str, vendor_id: u32, wave: (u32, u32), tiers: (u8, u8, u8)) -> Ca
         shader_model: Some(ShaderModel(0x67)),
         binding_tier: Some(tiers.0),
         tiled_tier: Some(tiers.1),
+        // Not recorded for the profiles: unknown, as a device that does not answer.
+        va_bits_per_resource: None,
         mesh_tier: Some(tiers.2),
         typed_atomics64: Some(false),
         heap_atomics64: Some(false),
@@ -209,6 +211,8 @@ pub fn amd_rdna2_vkd3d() -> Caps {
             dedicated: 8_573_157_376,
             shared: 7_969_656_832,
         },
+        // Probed (`caps::address_probe`): one 2^40 reserved buffer is made.
+        va_bits_per_resource: Some(40),
         ..base("amd-rdna2-vkd3d", 0x1002, (32, 64), (3, 4, 1))
     }
 }

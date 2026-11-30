@@ -33,11 +33,13 @@ mod probe;
 pub mod reference;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+mod address_probe;
 
 pub use planner::{
     BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryPlan, WaveNeed, WavePlan, aniso_point_mip,
     atomics64_heap, barycentrics, binding_plan, doubles, format_choice, heap_indexing, memory_plan, mesh_shaders,
-    min_lod_clamp, reserved_textures, wave64_native, wave_plan,
+    min_lod_clamp, reserved_textures, wave64_native, wave_plan, reserved_address_space, TITLE_ADDRESS_BITS,
 };
 
 use std::collections::BTreeMap;
@@ -113,6 +115,10 @@ pub struct Caps {
     pub binding_tier: Option<u8>,
     /// `TiledResourcesTier`: 0 (none) to 4.
     pub tiled_tier: Option<u8>,
+    /// `MaxGPUVirtualAddressBitsPerResource`: the address space one resource
+    /// may span. One reserved buffer over every title address needs
+    /// [`TITLE_ADDRESS_BITS`].
+    pub va_bits_per_resource: Option<u8>,
     /// `MeshShaderTier`: 0 (none) or 1.
     pub mesh_tier: Option<u8>,
     /// `AtomicInt64OnTypedResourceSupported` (OPTIONS9).
@@ -196,7 +202,8 @@ impl Caps {
         }
         format!(
             "{} (vendor {:#06x}, device {:#06x}{}): waves {}, SM {}, binding tier {}, \
-             tiled tier {}, mesh tier {}, UMA {}, budget {}, existing heaps {:?}, workarounds {:?}",
+             tiled tier {}, VA bits per resource {}, mesh tier {}, UMA {}, budget {}, existing heaps {:?}, \
+             workarounds {:?}",
             self.adapter.name,
             self.adapter.vendor_id,
             self.adapter.device_id,
@@ -205,6 +212,7 @@ impl Caps {
             self.shader_model.map_or_else(|| "?".into(), |m| format!("{:#x}", m.0)),
             o(self.binding_tier),
             o(self.tiled_tier),
+            o(self.va_bits_per_resource),
             o(self.mesh_tier),
             o(self.uma),
             o(self.memory.budget),
