@@ -22,8 +22,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
@@ -460,7 +458,10 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), UAV(u0)"
 cbuffer C : register(b0) { uint width; uint height; uint pitch16; uint at16; uint pitch32; uint at32; uint toDepth; uint unused; };
-RWByteAddressBuffer buf : register(u0);
+// Words, not bytes: Wine's HLSL compiler has no Load on a read-write byte
+// address buffer. Byte addresses become words by `>> 2`, as a raw load
+// drops their low bits.
+RWStructuredBuffer<uint> buf : register(u0);
 uint d24(uint u) { return u * 256 + (u * 255 + 32767) / 65535; }
 uint u16(uint d) {
     d &= 0xffffff;
@@ -481,13 +482,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint b = at32 + y * pitch32 + x * 4;
     bool two = x + 1 < width;
     if (toDepth != 0) {
-        uint pair = buf.Load(a);
-        buf.Store(b, d24(pair & 0xffff));
-        if (two) buf.Store(b + 4, d24(pair >> 16));
+        uint pair = buf[a >> 2];
+        buf[b >> 2] = d24(pair & 0xffff);
+        if (two) buf[(b >> 2) + 1] = d24(pair >> 16);
     } else {
-        uint lo = u16(buf.Load(b));
-        uint hi = two ? u16(buf.Load(b + 4)) : 0;
-        buf.Store(a, lo | hi << 16);
+        uint lo = u16(buf[b >> 2]);
+        uint hi = two ? u16(buf[(b >> 2) + 1]) : 0;
+        buf[a >> 2] = lo | hi << 16;
     }
 }
 "#;
@@ -516,37 +517,23 @@ fn converter() -> Option<&'static Converter> {
 
 fn compile() -> windows::core::Result<Converter> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("depth"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
-            tracing::warn!("depth conversion: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
-    unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-            ..Default::default()
-        })?;
-        Ok(Converter { root, pso })
-    }
+    let (root, pso) = crate::rootsig::compute_pipeline(device, SOURCE, s!("depth"), 0, "depth conversion")?;
+    Ok(Converter { root, pso })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The depth conversion builds with whichever compiler the host has
+    /// (under Wine's, the shader's own root signature is not embedded).
+    #[test]
+    fn depth_conversion_builds() {
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        assert!(converter().is_some());
+    }
 
     /// The material-depth frame of the title: written through
     /// unordered views, read as a shader resource in the same list, written
