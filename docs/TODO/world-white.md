@@ -73,7 +73,13 @@ owner.
 - [x] A no-skip run capturing sparse frames well into the world (with
       target dumps): walk back from a white frame again (s-white-5).
 - [ ] What the culling chain reads in a white frame against a good one:
-      its constant buffers and the occlusion pyramid it samples.
+      its candidate lists and constant buffers (`VICTORY_PROBE_READS`, now
+      on indirect calls too).
+- [x] Ruled out: the host's wave size (RADV forced to waves of 32: still
+      white, owner-observed); the occlusion pyramid (in a white frame its
+      tiles hold the far distance: it hides nothing); the culling reading
+      depth metadata we lack (its pyramid pass reads the depth buffer
+      through ordinary views).
 - [ ] s-white-4 (no skips): the device was removed in the world, right
       after a submission running the culling-shaped pass among others; the
       window kept showing the last frame (white, interface text fine), and

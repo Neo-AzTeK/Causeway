@@ -2491,6 +2491,8 @@ impl State {
             self.probe_count(list, [0; 3], Some((arguments, len)));
         }
         #[cfg(feature = "diagnostics")]
+        self.probe_small(list, kind == DISPATCH);
+        #[cfg(feature = "diagnostics")]
         self.probe_writers(list, kind == DISPATCH);
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
