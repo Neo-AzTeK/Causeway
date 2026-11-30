@@ -61,6 +61,9 @@ pub struct Block {
     pub preds: Vec<usize>,
     pub phis: Vec<Phi>,
     pub insts: Vec<Inst>,
+    /// Before which of `insts` (or at their end) the code waits until its
+    /// stores are done (`s_waitcnt_vscnt`, itself dropped).
+    pub store_waits: Vec<usize>,
     pub exit: Exit,
 }
 
@@ -173,6 +176,7 @@ pub fn build_bounded(
             preds: Vec::new(),
             phis: Vec::new(),
             insts: Vec::new(),
+            store_waits: Vec::new(),
             exit: Exit::End,
         })
         .collect();
@@ -208,6 +212,10 @@ pub fn build_bounded(
                 Flow::Stop if name == "s_setpc_b64" => Exit::Indirect,
                 Flow::Stop => Exit::End,
             };
+        }
+        if name == "s_waitcnt_vscnt" {
+            let at = blocks[b].insts.len();
+            blocks[b].store_waits.push(at);
         }
         let m0 = m0_max.get(&machine.offset).copied();
         if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, m0)? {
@@ -1641,6 +1649,7 @@ mod tests {
                         args: vec![n2, n2],
                     },
                 ],
+                store_waits: vec![],
                 insts: vec![inst],
                 exit: Exit::End,
             });

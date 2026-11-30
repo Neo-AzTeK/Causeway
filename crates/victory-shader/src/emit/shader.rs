@@ -139,6 +139,9 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// UAVs are globally coherent: what one thread group writes, others
+    /// read. Set before any handle is made.
+    pub coherent: bool,
     /// The title-memory page table's handle, once read.
     pub memory: Option<V>,
     /// The written-pages bitmap's handle, once title memory is written.
@@ -225,6 +228,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            coherent: false,
             memory: None,
             memory_dirty: None,
             view_addresses: None,
@@ -585,6 +589,9 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        // Bit 12: a UAV; bit 14: globally coherent.
+        let coherent = self.coherent && props0 & 0x1000 != 0;
+        let props0 = if coherent { props0 | 0x4000 } else { props0 };
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -872,6 +879,8 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                let coherent = self.m.bool(self.coherent);
+                let coherent = self.m.md_value(coherent);
                 let mut list = Vec::new();
                 let all: Vec<(u32, u32)> = self
                     .root_uavs
@@ -890,7 +899,7 @@ impl Shader {
                         Some(i32c(&mut self, slot)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,

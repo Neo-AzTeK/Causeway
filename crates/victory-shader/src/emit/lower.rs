@@ -635,6 +635,26 @@ fn smem_dwords(name: &str) -> Option<u32> {
     }
 }
 
+/// The glc bit of a buffer, image or global access.
+fn glc(inst: &Inst) -> bool {
+    match &inst.fields {
+        Fields::Buffer { cache, .. }
+        | Fields::Image { cache, .. }
+        | Fields::Flat { cache, .. } => cache.glc,
+        _ => false,
+    }
+}
+
+/// A load that bypasses the caches.
+fn coherent_load(inst: &Inst) -> bool {
+    glc(inst) && inst.name().contains("_load")
+}
+
+/// An atomic that returns the old value.
+fn returning_atomic(inst: &Inst) -> bool {
+    glc(inst) && inst.name().contains("atomic")
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, try_virt: bool) -> Self {
         let p = x.p;
@@ -652,15 +672,15 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let writes_flat = insts().any(|i| {
+            matches!(i.fields, Fields::Flat { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
+        });
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"));
         // A buffer write goes to title memory if its descriptor is a root
         // view's: taken so for any (descriptors are looked up later).
-        let stores_memory = root_memory && writes_uavs
-            || insts().any(|i| {
-                matches!(i.fields, Fields::Flat { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            });
+        let stores_memory = root_memory && writes_uavs || writes_flat;
         let mut console_lanes = false;
         let mut virt = false;
         let mut wave64_why = None;
@@ -668,6 +688,12 @@ impl<'a> Lower<'a> {
         let mut borrowed = false;
         let mut lockstep = HashSet::new();
         if let StageIo::Cs(cs) = x.native.io {
+            // A load past the caches (glc) reads what other groups stored:
+            // it is how the console compiles a coherent buffer. (On an
+            // atomic, glc asks for the old value.)
+            // shortcut: one such load makes every UAV of the program
+            // coherent; other stages that share stores get none.
+            s.coherent = (writes_uavs || writes_flat) && insts().any(coherent_load);
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             // Code reading other lanes needs the console's wave size and
@@ -1690,6 +1716,7 @@ impl<'a> Lower<'a> {
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
                 self.lockstep_barrier(b, i);
+                self.store_wait(b, i);
                 if let Some(&lanes) = self.x.st.discards.get(&(b, i)) {
                     // A pixel's discard: the lanes stay on as helpers.
                     let at = self.cur;
@@ -1705,6 +1732,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.lockstep_barrier(b, j);
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                     }
                     i = end;
@@ -1713,6 +1741,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.lockstep_barrier(b, i);
+            self.store_wait(b, i);
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -1757,6 +1786,23 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// A wait for stores before instruction `i` of block `b`, in a program
+    /// with coherent UAVs: a fence over them, so that other groups see the
+    /// stores before anything after it (an atomic that tells them so).
+    fn store_wait(&mut self, b: usize, i: usize) {
+        if self.s.coherent && self.x.p.blocks[b].store_waits.contains(&i) {
+            self.uav_fence();
+        }
+    }
+
+    /// Memory order over UAVs, no group sync.
+    fn uav_fence(&mut self) {
+        let mode = self.s.m.i32(2); // UAV fence, no group sync.
+        let void = self.s.t.void;
+        self.s
+            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -4161,6 +4207,13 @@ impl<'a> Lower<'a> {
             }
         }
         self.linear_memory_end(off, inst);
+        // The console waits for the value an atomic returns before what
+        // reads by it: in a program with coherent UAVs, those reads must
+        // not come before it (they see what other groups stored before
+        // counting themselves in).
+        if self.s.coherent && returning_atomic(inst) {
+            self.uav_fence();
+        }
         Ok(())
     }
 

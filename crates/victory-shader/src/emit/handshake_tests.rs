@@ -48,7 +48,9 @@ const fn add(dst: u32, literal: u32, src: u32) -> [u32; 2] {
     [0x4A << 24 | dst << 17 | src << 9 | 0xFF, literal]
 }
 
-fn program() -> HostShader {
+/// The program, its loads of the other group's data with `cache` bits,
+/// `delay` chained atomics between the early load and the store.
+fn program(cache: u32, delay: usize) -> HostShader {
     const LOAD: u32 = 0x0C;
     const STORE: u32 = 0x1C;
     const ATOMIC_ADD: u32 = 0x32;
@@ -71,11 +73,11 @@ fn program() -> HostShader {
         vop2(LSHL, 2, 2, 2), // v2: the other group's data
     ];
     // Read early, so that a cache may hold what was there before.
-    w.extend(buffer(LOAD, 3, 2, GLC_DLC));
+    w.extend(buffer(LOAD, 3, 2, cache));
     w.push(S_WAITCNT_ALL);
     w.push(0x7E12_0280); // v_mov_b32 v9, 0
     w.extend(add(7, WAIT, 1));
-    for _ in 0..DELAY {
+    for _ in 0..delay {
         // Each adds what the one before returned (always 0).
         w.extend(buffer(ATOMIC_ADD, 9, 7, GLC));
         w.push(S_WAITCNT_ALL);
@@ -94,7 +96,7 @@ fn program() -> HostShader {
     w.extend(add(7, EARLY, 1));
     w.extend(buffer(STORE, 3, 7, 0));
     w.push(0x7DAA_0A80); // v_cmpx_ne_u32 0, v5
-    w.extend(buffer(LOAD, 8, 2, GLC_DLC));
+    w.extend(buffer(LOAD, 8, 2, cache));
     w.push(S_WAITCNT_ALL);
     w.extend(add(7, READ, 1));
     w.extend(buffer(STORE, 8, 7, 0));
@@ -180,6 +182,34 @@ fn program() -> HostShader {
     shader
 }
 
+/// A raw UAV's handle annotation: globally coherent or not.
+const COHERENT: &str = "{ i32 20491, i32 0 }";
+const PLAIN: &str = "{ i32 4107, i32 0 }";
+const FENCE: &str = "@dx.op.barrier(i32 80, i32 2)";
+
+/// Loads past the caches (glc) tell that groups read each other's stores,
+/// which only globally coherent UAVs promise: waits for stores and atomics
+/// that return a value are fences there.
+#[test]
+fn loads_past_the_caches_make_uavs_coherent_and_store_waits_fences() {
+    let (Some(coherent), Some(plain)) = (
+        super::tests::dump_dxil(&program(GLC_DLC, 0).dxil),
+        super::tests::dump_dxil(&program(0, 0).dxil),
+    ) else {
+        eprintln!("no dxc.exe; DXIL check skipped");
+        return;
+    };
+    assert!(coherent.contains(COHERENT) && !coherent.contains(PLAIN), "{coherent}");
+    // One after the store's wait, one after the atomic that counts the group.
+    assert_eq!(coherent.matches(FENCE).count(), 2, "{coherent}");
+    let fence = coherent.find(FENCE).expect("a fence");
+    let store = coherent.find("call void @dx.op.rawBufferStore").expect("a store");
+    assert!(store < fence, "the store comes before its wait");
+    // A program that reads through the caches is as it was.
+    assert!(plain.contains(PLAIN) && !plain.contains(COHERENT), "{plain}");
+    assert!(!plain.contains(FENCE), "{plain}");
+}
+
 /// Where the host drops writes to a copy (its UAV of writes is null), loads
 /// through the same root UAV still read it: they take a UAV of their own.
 /// The groups' data ends a page whose copy drops writes; what they write
@@ -187,7 +217,7 @@ fn program() -> HostShader {
 #[test]
 fn loads_read_memory_whose_writes_are_dropped() {
     const PAGE: u32 = 0x1_0000;
-    let shader = program();
+    let shader = program(GLC_DLC, DELAY);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -261,7 +291,7 @@ fn loads_read_memory_whose_writes_are_dropped() {
 
 #[test]
 fn the_second_group_of_a_pair_reads_what_the_first_stored() {
-    let shader = program();
+    let shader = program(GLC_DLC, DELAY);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
