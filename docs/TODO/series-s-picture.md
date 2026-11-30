@@ -42,10 +42,16 @@ under it in the world is not seen yet (see the blockers below).
       pools are the largest part; host texture copies, buffer copies and
       the process heaps (growing steadily, `host.rs` the top caller) are
       ours. No single cut makes the world fit 15 GB.
-- [ ] s-census-1 ended with the title writing to address 0 in its own
-      code (first a first-chance, then unhandled): new. Is it the census
-      mode (probed calls one at a time) or a pass the skips leave out?
-      Rerun without the census to tell.
+- [~] With 16 GB of disk swap the laptop holds the world (s-world-2: 5 GB
+      resident + 10 GB swap, no OOM): world reached, at about 0.1 fps
+      (preparing pages through swap), for about 3.5 min. The world frames
+      saved are black; too few to tell a fade-in from a black scene
+      (`scene-blocker`). It ends with the title fault below.
+- [ ] The title writes to address 0 in its own code a few minutes into the
+      world (s-census-1, and s-world-2 without the census: not the census
+      mode). Likely a pass the skips leave out (its output never written),
+      or an existing gap: compare a run without the skips on a machine
+      that does not hit the vkd3d-proton recursion.
 - [x] Run to the menus and the loading screen (s-skip-6): the window fits
       the screen and the interface plane shows (the menus were black before
       8b35877). The world's frames were not saved before the OOM kill.
