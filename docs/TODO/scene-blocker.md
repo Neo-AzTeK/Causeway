@@ -32,9 +32,11 @@ items are not explained.
       ambient term on dark walls is inferred, not shown.
 - [ ] Blue-white blocks on a tile grid came with the placed-view alias (a view
       that only reads reads the writer's image): gone with it reverted, so it is
-      reverted on main. A light pass then reads a pyramid it did not see before;
-      whether the blocks are its right result or a wrong tile list or pyramid is
-      not known. Restore the alias once that is settled.
+      reverted on main. They are already in the lighting pass that reads
+      per-tile light lists, come and go from frame to frame in the interior
+      shot, and the wrong input is not known. Next: dump the light lists and
+      lights of a frame with blocks and compare its tiles with their
+      neighbours'. Restore the alias once that is settled.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
