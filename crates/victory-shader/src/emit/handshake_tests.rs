@@ -291,7 +291,18 @@ fn loads_read_memory_whose_writes_are_dropped() {
 
 #[test]
 fn the_second_group_of_a_pair_reads_what_the_first_stored() {
-    let shader = program(GLC_DLC, DELAY);
+    handshake("loads past the caches", GLC_DLC);
+}
+
+/// As above where the code only waits for its store before the atomic (its
+/// loads go through the caches): one of the title's tree builders does.
+#[test]
+fn the_second_group_reads_the_store_without_loads_past_the_caches() {
+    handshake("plain loads", 0);
+}
+
+fn handshake(what: &str, cache: u32) {
+    let shader = program(cache, DELAY);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -358,11 +369,11 @@ fn the_second_group_of_a_pair_reads_what_the_first_stored() {
                 }
             }
         }
-        eprintln!("{label}: {stale} stale of {seconds} ({early} read the old value early)");
-        assert!(early > 0, "{label}: no read came before its store: the test shows nothing");
+        eprintln!("{label}, {what}: {stale} stale of {seconds} ({early} read the old value early)");
+        assert!(early > 0, "{label}, {what}: no read came before its store: the test shows nothing");
         assert_eq!(
             stale, 0,
-            "{label}: of {seconds} second groups, these read a stale value"
+            "{label}, {what}: of {seconds} second groups, these read a stale value"
         );
         ran += 1;
     }
