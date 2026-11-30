@@ -497,8 +497,8 @@ pub struct Options {
 pub const STORE_PROBE_FAR: u32 = 1 << 24;
 /// Bytes of one record of [`Options::store_probe`], eight dwords: the
 /// instruction's place in the program, the offset, the address it is added
-/// to (low dword, high dword), the group's x, the thread's x in it, two
-/// zeros. The first holds only the number of records asked for.
+/// to (low dword, high dword), the group's x, the host thread's flat
+/// index in it, two zeros. The first holds only the number of records asked for.
 pub const STORE_PROBE_RECORD: u32 = 32;
 /// Bytes of the area [`Options::store_probe`] writes to.
 pub const STORE_PROBE_BYTES: u32 = 512 * STORE_PROBE_RECORD;

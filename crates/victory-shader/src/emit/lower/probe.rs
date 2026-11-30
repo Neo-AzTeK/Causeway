@@ -12,13 +12,16 @@ impl Lower<'_> {
     /// `(lo, hi)`, where that is far ([`Options::store_probe`]).
     pub(super) fn probe_store(&mut self, site: Site, (lo, hi): (V, V), off: V, at: u32, active: Option<V>) -> Result<(), Why> {
         let place = self.x.p.blocks[site.0].insts[site.1].machine.offset as u32;
-        let (group, thread) = match self.s.threads {
-            Some(_) => (self.compute_id("groupId.i32", 94, 0), self.thread_id(0)),
-            None => return Ok(()),
+        if self.s.threads.is_none() {
+            return Ok(());
+        }
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            return Err("a group id");
         };
-        let (Val::I32(group), Val::I32(thread)) = (group, thread) else {
-            return Err("a thread or group id");
-        };
+        // The host's thread: `Lower::thread_id` only works at the start.
+        let i32t = self.s.t.i32;
+        let name = "flattenedThreadIdInGroup.i32";
+        let thread = self.s.op(self.cur, name, Attr::ReadNone, i32t, 96, &[]);
         let far = self.s.m.i32(STORE_PROBE_FAR - 1);
         let far = self.s.m.cmp(self.cur, pred::IUGT, off, far);
         let far = match active {
