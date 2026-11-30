@@ -1,11 +1,11 @@
 # vkd3d-compute-recursion
 
 rank: 26  
-status: cause found; fix is a vkd3d-proton update (unverified in a run)
+status: fixed on the laptop by a vkd3d-proton update; open for other machines
 
 **Effect:** making the host pipelines of a few large compute programs
 (four so far) recursed without end inside vkd3d-proton's `d3d12core` on our
-pipeline worker; every Series S run ended in the menus. Runs go on only
+pipeline worker; every Series S run ended in the menus. Runs went on only
 with `VICTORY_SKIP_PIPELINES=<hashes>` (hashes on the developer's machine),
 which keeps a listed pipeline from ever being made, and whose passes are
 then missing. One of them likely makes the world white (`world-white`): it
@@ -32,13 +32,18 @@ too. Our emitter reads lanes with `waveReadLaneAt`/`quadReadLaneAt`
 (`emit/lower.rs`, `read_lane`, `quad_pick`); not emitting those would mean
 moving every lane read through LDS: not worth it for a bug fixed upstream.
 
+## Fixed on the laptop
+
+The prefix now has vkd3d-proton master `74605aa` (official CI artifact; the
+old DLLs kept outside the repository). With no skip list, a world run
+(s-noskip-1) and a run to the loading screen (s-noskip-2): no overflow; in
+the first all four pipelines made, and in a world frame the main scene depth holds the world's geometry
+(`world-white`). `docs/debugging.md` names the minimum vkd3d-proton.
+
 ## Next
 
-- [ ] Install a vkd3d-proton built from master at or after 2026-11-25 in
-      the laptop's prefix (the official CI artifact of `74605aa` was
-      downloaded outside the repository; the old DLLs to be kept aside),
-      then a world run without `VICTORY_SKIP_PIPELINES`: no overflow, and
-      `world-white`'s main depth filled.
-- [ ] `docs/debugging.md`: name that minimum vkd3d-proton once the run
-      confirms it.
+- [ ] Other Linux machines and Proton: until a vkd3d-proton release after
+      v3.1, runs there overflow; whether to refuse those programs cleanly
+      when the host is an older vkd3d-proton (the passes would still be
+      missing), or only document it. Owner's call.
 - [ ] Check native Windows drivers make them (other machine).

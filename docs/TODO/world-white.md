@@ -8,8 +8,9 @@ Wine's compiler (`rootsig.rs`), the world draws (indirect drops near zero)
 but world frames present near-white (runs s-world-4, s-white-3).
 
 **How sure:** the earliest wrong step is measured on one run (s-white-3,
-every target of two white frames dumped); the cause below is inferred, not
-yet shown by a run with the program made. Rank is a placeholder for the
+every target of two white frames dumped); with the program made, a world
+frame's depth fills and it is not white (s-noskip-1), but later world frames
+are not seen yet. Rank is a placeholder for the
 owner.
 
 ## What the dumps show (s-white-3)
@@ -34,11 +35,18 @@ owner.
   nothing draws (`VICTORY_SURVIVE_REMOVAL`). That black is not this
   problem's; earlier runs' black world frames may share this cause.
 
+## With the pass made (vkd3d-proton fixed, no skip list)
+
+- s-noskip-1, a world frame: the main depth holds buildings, road and wires
+  (about half the screen covered, against almost nothing before), and the
+  presented frame is a dark fade-in with a subtitle, not white. The link
+  from the culling-shaped pass to the empty depth is shown.
+- Not yet seen: later world frames (both runs ended on `title-null-write`
+  within a few world frames, with many pipelines still being made).
+
 ## Next
 
-- [ ] `vkd3d-compute-recursion` (cause found: a dxil-spirv bug fixed
-      upstream): with a fixed vkd3d-proton, the culling-shaped program builds;
-      a world run without `VICTORY_SKIP_PIPELINES`: the main depth should
-      fill and the frame stop being white. That proves or refutes the link.
+- [ ] A world run that outlives `title-null-write`: world frames neither
+      white nor black once pipelines are made; then close this problem.
 - [ ] Which draws write the main depth on Windows (other machine), and
-      whether they are indirect with arguments that program writes.
+      whether they are indirect with arguments that pass writes.

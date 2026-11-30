@@ -18,5 +18,6 @@ owner.
 
 - [ ] The faulting site's caller chain (crash report frames) and the
       pointer it wrote through: where the title read that null.
-- [ ] Whether a program `vkd3d-compute-recursion` skips writes what the
-      title reads there (its output never written); else an existing gap.
+- [x] Not the skipped programs: with none skipped (vkd3d-proton fixed,
+      s-noskip-1, s-noskip-2) it still happens, once at the loading screen.
+      Now the blocker for every laptop world run.
