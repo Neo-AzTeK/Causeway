@@ -73,8 +73,16 @@ thread, so it is not wall time.
          per frame left: not worth batching yet.
    - [ ] Heap texture uploads (GPU way) are nearly all filling the upload
          buffer from title memory, 10-20 MB/s (e9da9c7 split; buffers come
-         from the pool). Next: the fill by source (tracked memory or read
-         ahead) and lazy-read time, logged since, then fix the slow one.
+         from the pool). s-fill-1 (quiet, f7fad19, world 35 lines, ended
+         by itself ~8 min in): the fill is all tracked memory
+         (`Changed::Mapped`), read ahead 0 MB; 4-17 MB/s. Steady medians:
+         heap texture uploads 3.6 s (0.9 s in s-base-on-2: scene), lazy
+         reads up to 12.6 s per frame line, all callers. No hard faults or
+         working-set faults: not swap. The lazy decode is cached
+         (`lazy::Load::decoded`). Next: s-fill-2 (065f661) splits the fill
+         by copy path (one copy, through `read_lazy`, in pieces) and
+         `read_lazy`'s pages (from loads, filled first, memory alone) on a
+         "tracked memory fills by copy" line.
 
 ## Notes
 

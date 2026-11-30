@@ -240,10 +240,10 @@ static FILLS: [[std::sync::atomic::AtomicU64; 2]; 2] =
 /// The fills from tracked memory by the way their copies went
 /// (`host::take_copy_path`: one copy, through lazy reads, in pieces):
 /// microseconds, bytes and ranges of each; then `watch::take_lazy_split`'s
-/// pages summed over them (diagnostics).
+/// pages summed over them; `host::take_holes` (diagnostics).
 #[cfg(feature = "diagnostics")]
-static FILL_PATHS: [std::sync::atomic::AtomicU64; 15] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+static FILL_PATHS: [std::sync::atomic::AtomicU64; 17] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 17];
 
 /// Texture uploads that took a change since the last [`log_uploads`], per
 /// way (the CPU detiles, the GPU does): microseconds, and bytes of title
@@ -439,7 +439,7 @@ pub(crate) fn log_uploads() {
         "tracked memory fills by copy since the last line: one copy {:.0} ms {:.1} MB {} ranges, \
          through lazy reads {:.0} ms {:.1} MB {} ranges, in pieces {:.0} ms {:.1} MB {} ranges; \
          lazy-read pages: from their loads {} in {:.0} ms, filled first {} in {:.0} ms, \
-         memory alone {} in {:.0} ms",
+         memory alone {} in {:.0} ms; zeroed as not committed {:.1} MB, {} failed pieces asked",
         ms(p[0]),
         mb(p[1]),
         p[2],
@@ -455,6 +455,8 @@ pub(crate) fn log_uploads() {
         ms(p[11]),
         p[14],
         ms(p[13]),
+        mb(p[15]),
+        p[16],
     );
     #[cfg(windows)]
     if let Some(line) = origins_line() {
@@ -737,6 +739,7 @@ thread_local! {
 #[cfg(feature = "diagnostics")]
 fn fill_path_start() -> std::time::Instant {
     crate::host::take_copy_path();
+    crate::host::take_holes();
     crate::watch::take_lazy_split();
     std::time::Instant::now()
 }
@@ -753,6 +756,9 @@ fn fill_path_end(copying: std::time::Instant, len: usize) {
     f[path * 3 + 2].fetch_add(1, Relaxed);
     for (k, v) in crate::watch::take_lazy_split().into_iter().enumerate() {
         f[9 + k].fetch_add(v, Relaxed);
+    }
+    for (k, v) in crate::host::take_holes().into_iter().enumerate() {
+        f[15 + k].fetch_add(v, Relaxed);
     }
 }
 
