@@ -56,10 +56,24 @@ owner.
   the culling-shaped pass skipped; why it is white with the pass made is
   open.
 
+## With every pass made (s-white-5, no skips)
+
+- A captured white world frame has the same signature as before: main
+  depth empty, scene colour targets black, tone-mapped output saturated.
+- The depth pass is a run of indirect mesh dispatches whose arguments one
+  pass resets each frame and a short chain of indirect compute passes
+  fills (culling). In the white frame the chain runs with work, yet every
+  mesh call of the depth pass gets zero groups; in a frame whose depth
+  filled (s-noskip-1) some of them had work. The culling decides nothing
+  is visible: its inputs (camera constants, an occlusion pyramid) or our
+  translation of its atomics are the suspects.
+
 ## Next
 
-- [ ] A no-skip run capturing sparse frames well into the world (with
-      target dumps): walk back from a white frame again.
+- [x] A no-skip run capturing sparse frames well into the world (with
+      target dumps): walk back from a white frame again (s-white-5).
+- [ ] What the culling chain reads in a white frame against a good one:
+      its constant buffers and the occlusion pyramid it samples.
 - [ ] s-white-4 (no skips): the device was removed in the world, right
       after a submission running the culling-shaped pass among others; the
       window kept showing the last frame (white, interface text fine), and
