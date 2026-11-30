@@ -2236,6 +2236,98 @@ fn a_heap_address_a_reader_may_not_have_completed_stays_refused() {
     );
 }
 
+/// On one way `s[8:11]` holds a buffer's descriptor, which loads v8, on the
+/// other s8 is the number 77. Every lane then copies s8 to v9, which reaches
+/// v8 only where a constant in s30 says the lane came with the number. A
+/// whole-wave section follows. With `after`, v8 takes s8 once more behind it,
+/// whichever way was taken.
+fn a_number_where_a_descriptor_was(after: bool) -> Vec<u32> {
+    let loaded = [
+        &load_descriptor(0x40)[..],
+        &[
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xBE9E_0380, // s_mov_b32 s30, 0
+        ],
+    ]
+    .concat();
+    let number = [
+        0xBE88_03FF,
+        0x0000_004D, // s_mov_b32 s8, 77
+        0xBE9E_0381, // s_mov_b32 s30, 1
+    ];
+    // s_cmp_eq_u32 s20, 0: the loaded way where it holds.
+    let mut body = if_else(0xBF06_8014, &loaded, &number);
+    body.extend([
+        0x7E12_0208, // v_mov_b32 v9, s8
+        0xBF06_811E, // s_cmp_eq_u32 s30, 1
+        0xBF84_0001, // s_cbranch_scc0 SKIP
+        0x7E10_0309, // v_mov_b32 v8, v9
+        0xBE96_3DC1, // SKIP: s_or_saveexec_b32 s22, -1
+        0x7E14_0280, // v_mov_b32 v10, 0
+        0xBEFE_0316, // s_mov_b32 exec_lo, s22
+    ]);
+    if after {
+        body.push(0x4A10_1008); // v_add_nc_u32 v8, s8, v8
+    }
+    let selector = [
+        0xF408_0302,
+        0xFA00_00C0, // s_load_dwordx4 s[12:15], s[4:5], 0xc0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_0506,
+        0xFA00_0000, // s_buffer_load_dword s20, s[12:15], null
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    [&STORE_SETUP[..], &selector, &body, &STORE[..]].concat()
+}
+
+#[test]
+fn a_descriptor_word_no_lane_reads_past_a_whole_wave_section_is_no_data() {
+    let words = a_number_where_a_descriptor_was(false);
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    for choice in [0u32, 1] {
+        let selector = [choice, 0, 0, 0];
+        let buffer = || View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        };
+        let views = [
+            buffer(),
+            View::RawUav(32),
+            buffer(),
+            buffer(),
+            buffer(),
+            buffer(),
+            View::Cbv(&selector),
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+            let want: Vec<u32> = (0..32)
+                .map(|l| if choice == 0 { 700 + l } else { 77 })
+                .collect();
+            assert_eq!(out[0][..32], want, "{label}, choice {choice}");
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_word_read_behind_a_whole_wave_section_stays_refused() {
+    let words = a_number_where_a_descriptor_was(true);
+    let why = translate_with(&words, ResourceType::Srv, 4, 0, false)
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        why.as_deref()
+            .is_some_and(|w| w.contains("a descriptor's address or format read as data")),
+        "{why:?}"
+    );
+}
+
 /// `v_permlanex16_b32 v8, v1, src1, src2` with the FI and BOUND_CTRL bits
 /// (the first two OP_SEL bits).
 fn permlanex16(fi: bool, bound_ctrl: bool, src1: u32, src2: u32) -> [u32; 2] {

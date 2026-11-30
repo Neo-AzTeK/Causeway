@@ -942,7 +942,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
     let st = crate::structure::structure(&p)?;
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = crate::io::raise(&p, &native)?;
-    let lowered = super::lower::lower(&super::lower::Parts {
+    let parts = super::lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -959,7 +959,8 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         store_probe: None,
         view_marks: false,
         view_reads: false,
-    })?;
+    };
+    let lowered = super::lower::lower_with(&parts, false)?;
     Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,

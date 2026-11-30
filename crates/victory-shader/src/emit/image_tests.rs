@@ -174,7 +174,7 @@ fn translate_form(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lower_as = |st: &structure::Structured| {
-        lower::lower(&lower::Parts {
+        let parts = lower::Parts {
             native: &native,
             p: &p,
             st,
@@ -191,7 +191,9 @@ fn translate_form(
             wave64_native,
             thread_totals,
             store_probe: None,
-        })
+        };
+        // As `emit_with` ends: with the longer proofs, where nothing else did.
+        lower::lower_with(&parts, false).or_else(|_| lower::lower_with(&parts, true))
     };
     let mut lowered = if form == Form::Together {
         lower_as(&super::together(&native, &p).expect("one wave per group")?)?

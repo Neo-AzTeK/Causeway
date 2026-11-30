@@ -118,7 +118,13 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(any(test, feature = "testbed"))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_with(parts, false)
+}
+
+/// [`lower`], with the longer proofs about joins or without (`emit::unread`).
+pub(crate) fn lower_with(parts: &Parts, long_proofs: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     // A program of waves of 64 that waves of 32 can stand in for goes to the
     // host that way; if that fails, it asks for waves of 64 as before. A host
@@ -126,7 +132,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let mut virt = !parts.wave64_native;
     let mut failed = None;
     loop {
-        let l = Lower::new(parts, &bad, virt);
+        let mut l = Lower::new(parts, &bad, virt);
+        l.long_proofs = long_proofs;
         let tried = l.virt;
         let refused = l.refused.clone();
         match l.run() {
@@ -268,6 +275,8 @@ struct Lower<'a> {
     descriptor_joins: Vec<DescriptorJoin>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
+    /// [`lower_with`].
+    long_proofs: bool,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -869,6 +878,7 @@ impl<'a> Lower<'a> {
             descriptor_joins: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            long_proofs: false,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -10793,7 +10803,7 @@ impl<'a> Lower<'a> {
         &self,
         b: usize,
         n: usize,
-        votes: &HashMap<usize, Vec<Value>>,
+        proofs: &super::unread::Proofs,
         done: &mut HashMap<(usize, usize), bool>,
     ) -> bool {
         *done.entry((b, n)).or_insert_with(|| {
@@ -10804,7 +10814,7 @@ impl<'a> Lower<'a> {
                 &|v| !matches!(self.vals.get(&v), Some(Val::I32(_) | Val::Bit(_))),
                 &|v| self.pair_high(v).ok().flatten(),
                 &|b| self.sections.contains_key(&b),
-                votes,
+                proofs,
             )
         })
     }
@@ -11201,6 +11211,7 @@ impl<'a> Lower<'a> {
                 votes.entry(b).or_default().push(*lo);
             }
         }
+        let proofs = super::unread::Proofs::new(votes, self.long_proofs);
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -11223,7 +11234,7 @@ impl<'a> Lower<'a> {
                             self.s.m.i32(0)
                         }
                     }
-                    (Some(Val::Missing(_)), _) if read && self.unread(b, n, &votes, &mut unread) => {
+                    (Some(Val::Missing(_)), _) if read && self.unread(b, n, &proofs, &mut unread) => {
                         // No lane from this edge uses it.
                         if bit {
                             self.s.m.bool(false)
