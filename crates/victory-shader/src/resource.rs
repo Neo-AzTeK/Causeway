@@ -557,9 +557,13 @@ impl<'a> Tracer<'a> {
                         .iter()
                         .filter_map(|a| o[a.0 as usize])
                         .filter(|&t| t != own);
-                    let new = args
-                        .next()
-                        .map(|first| if args.all(|t| t == first) { first } else { own });
+                    let new = args.next().map(|first| {
+                        if args.all(|t| t == first) {
+                            first
+                        } else {
+                            self.live_constant(b, phi, &o).unwrap_or(own)
+                        }
+                    });
                     if new.is_some() && new != o[phi.value.0 as usize] {
                         o[phi.value.0 as usize] = new;
                         changed = true;
@@ -600,6 +604,24 @@ impl<'a> Tracer<'a> {
             offset: 0,
             what: "copies that do not settle",
         })
+    }
+
+    /// The constant the join `phi` of block `b` holds on every edge a lane
+    /// takes, where it has others: what those hold is read by no lane. Only
+    /// a constant, which needs no value that an edge's blocks make.
+    fn live_constant(&self, b: usize, phi: &crate::ir::Phi, o: &[Option<Term>]) -> Option<Term> {
+        let own = Term::Value(phi.value);
+        let known = |a: &Value| o[a.0 as usize].filter(|&t| t != own);
+        let constants = phi.args.iter().filter_map(known);
+        for c in constants.filter(|t| matches!(t, Term::Const(_))) {
+            let rest_dead = phi.args.iter().zip(&self.p.blocks[b].preds).all(|(a, &q)| {
+                known(a).is_none_or(|t| t == c) || self.never_taken(q, b)
+            });
+            if rest_dead {
+                return Some(c);
+            }
+        }
+        None
     }
 
     fn inst(&self, (b, i): Site) -> &'a Inst {
@@ -1204,8 +1226,7 @@ impl<'a> Tracer<'a> {
     }
 
     /// The source of a join at `block` whose edges give `args`, without
-    /// those no lane takes ([`Source::Never`]): a constant where every
-    /// other edge gives the same one, which needs no value of the edge's.
+    /// those no lane takes ([`Source::Never`]).
     fn drop_dead_edges(
         &self,
         block: usize,
@@ -1216,14 +1237,10 @@ impl<'a> Tracer<'a> {
                 *arg = Ok(Source::Never);
             }
         }
-        let args: Vec<Source> = args.iter().cloned().collect::<Result<_, _>>()?;
-        let mut live = args.iter().filter(|a| **a != Source::Never);
-        if let Some(first @ Source::Constant(_)) = live.next()
-            && live.all(|a| a == first)
-        {
-            return Ok(first.clone());
-        }
-        Ok(Source::Phi { block, args })
+        Ok(Source::Phi {
+            block,
+            args: args.iter().cloned().collect::<Result<_, _>>()?,
+        })
     }
 
     /// Whether the lanes' paths show that none goes from block `q` to `to`.

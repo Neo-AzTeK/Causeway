@@ -2156,6 +2156,86 @@ fn a_descriptor_a_loop_comes_round_with_stays_refused_in_its_head() {
     );
 }
 
+/// [`loaded_where_the_lanes_are`] with only the high half of the table's
+/// address set inside the branch: `s[24:25]` is read after it. The other edge
+/// holds what `s25` held before.
+fn high_half_set_where_the_lanes_are(lanes: Option<u32>) -> Vec<u32> {
+    let inner = match lanes {
+        // v_cmp_gt_u32 vcc, n, v0; s_and_saveexec_b32 s22, vcc_lo
+        Some(n) => vec![0x7D88_0000 | (0x80 + n), 0xBE96_3C6A],
+        None => vec![0xBE96_3C1A], // s_and_saveexec_b32 s22, s26
+    };
+    let set = [0xBE99_0380]; // s_mov_b32 s25, 0
+    let read = [
+        0xBEFE_0316, // JOIN: s_mov_b32 exec_lo, s22
+        0xF408_020C,
+        0xFA00_0040, // s_load_dwordx4 s[8:11], s[24:25], 0x40
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8002_0810, // buffer_load_dword v8, v16, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ];
+    let skipped = inner.len() + 1 + set.len() + read.len();
+    let body = [
+        &[
+            0xBE9A_037E,                  // s_mov_b32 s26, exec_lo
+            0xBEFE_097E,                  // s_wqm_b32 exec_lo, exec_lo
+            0xBE98_0304,                  // s_mov_b32 s24, s4
+            0xBE99_0381,                  // s_mov_b32 s25, 1
+            0x7E10_0280,                  // v_mov_b32 v8, 0
+            0x7D88_0090,                  // v_cmp_gt_u32 vcc, 16, v0
+            0xBE86_3C6A,                  // s_and_saveexec_b32 s6, vcc_lo
+            0xBF88_0000 | skipped as u32, // s_cbranch_execz END
+        ][..],
+        &inner,
+        &[0xBF88_0000 | set.len() as u32], // s_cbranch_execz JOIN
+        &set,
+        &read,
+        &[0xBEFE_0306], // END: s_mov_b32 exec_lo, s6
+    ]
+    .concat();
+    [&STORE_SETUP[..], &body, &STORE[..]].concat()
+}
+
+#[test]
+fn a_heap_address_completed_inside_a_branch_no_reader_skips_is_tracked() {
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    let words = high_half_set_where_the_lanes_are(None);
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let dummy = [[0.0f32; 4]];
+    let views = [
+        View::Texture(1, 1, &dummy),
+        View::RawUav(32),
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+    ];
+    // shortcut: not on WARP, which reads this bound buffer as zeros in some
+    // runs, with or without branches before the load.
+    for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+        let want: Vec<u32> = (0..32).map(|l| if l < 16 { 700 + l } else { 0 }).collect();
+        assert_eq!(out[0][..32], want, "{label}");
+    }
+}
+
+#[test]
+fn a_heap_address_a_reader_may_not_have_completed_stays_refused() {
+    let words = high_half_set_where_the_lanes_are(Some(8));
+    let native = super::image_tests::program(&words, (ResourceType::Srv, 4, 0), (false, 32, 0));
+    let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let lanes = crate::structure::structure(&p).unwrap();
+    let why = crate::resource::track(&p, &native.layout, native.stage, Some(&lanes))
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        why.as_deref()
+            .is_some_and(|w| w.contains("an address into a descriptor heap")),
+        "{why:?}"
+    );
+}
+
 /// `v_permlanex16_b32 v8, v1, src1, src2` with the FI and BOUND_CTRL bits
 /// (the first two OP_SEL bits).
 fn permlanex16(fi: bool, bound_ctrl: bool, src1: u32, src2: u32) -> [u32; 2] {
