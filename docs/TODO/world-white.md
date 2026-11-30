@@ -68,6 +68,18 @@ owner.
   is visible: its inputs (camera constants, an occlusion pyramid) or our
   translation of its atomics are the suspects.
 
+## The camera cut (s-dxc-1, s-budget-1)
+
+- The world's first shot draws geometry; the white starts at the first
+  frame of the next shot: the culling's view data (planes, projection)
+  changes wholly there, and from then on its two final passes find
+  nothing visible although their candidate lists are full.
+- Not the occlusion pyramid they gather: it is read before this frame's is
+  built, and the one left by the frame before reads as far everywhere.
+- Open: whether the new shot's surroundings are not streamed in yet (the
+  laptop runs at a fraction of a frame per second, paging through swap),
+  or the culling's test fails on its data.
+
 ## Next
 
 - [x] A no-skip run capturing sparse frames well into the world (with
