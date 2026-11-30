@@ -9,7 +9,7 @@
 //! loads through a root UAV (title memory in such a program).
 
 use super::host::{Dispatch, Host, Root, View};
-use super::{HostShader, lower, validator};
+use super::{HostShader, MEMORY_DROPS_WRITES, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -247,7 +247,7 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
     memory[(0x200 + 0x24) / 4] = 0x3333_3333;
     let value = 0xCAFE_F00D;
     // Heap index 1 (the memory's view) has the title address.
-    let mut view_addresses = vec![0u32; 2 * 7];
+    let mut view_addresses = vec![0u32; 2 * 5];
     view_addresses[2..4].copy_from_slice(&[TITLE as u32, (TITLE >> 32) as u32]);
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -264,7 +264,10 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
         let cases = [(1.0f32, -1.0f32), (f32::MAX, f32::MIN)]
             .into_iter()
             .flat_map(|held| [-2.0f32, 0.5, nan, negative_nan].map(|operand| (held, operand)));
-        for ((low, high), operand) in cases {
+        // Where the host drops writes, loads (through either view) and
+        // marks are the same, and the memory stays as it was.
+        let cases = cases.flat_map(|case| [(case, 0), (case, MEMORY_DROPS_WRITES)]);
+        for (((low, high), operand), drops) in cases {
             let mut memory = memory.clone();
             memory[0x80 / 4] = low.to_bits();
             memory[0x84 / 4] = high.to_bits();
@@ -284,7 +287,7 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
                     &Dispatch {
                         roots: vec![
                             (0, Root::Constants(ud)),
-                            (1, Root::View { srv: true, data: page_table(1, 4) }),
+                            (1, Root::View { srv: true, data: page_table(1 | drops, 3) }),
                             (2, Root::Uav(2 * 4096 / 32)),
                             (3, Root::View { srv: true, data: view_addresses.clone() }),
                         ],
@@ -292,9 +295,7 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
                             View::RawUav(6),
                             View::Memory(&memory),
                             View::More,
-                            View::More,
                             View::NullMemory,
-                            View::More,
                             View::More,
                         ],
                         samplers: &[],
@@ -307,23 +308,27 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
                 [0x1111_1111, 0x2222_2222, 0x2222_2222, 0, 0, 0x3333_3333],
                 "{label}: reads"
             );
-            assert_eq!(out[1][0x40 / 4], value, "{label}: the store");
-            assert_eq!(out[1][(0x200 + 0x20) / 4], value, "{label}: the root UAV store");
-            // `f32::min`/`max` return the other operand for a NaN.
-            let floats = [out[1][0x20], out[1][0x21]];
-            let want = [operand.min(low).to_bits(), operand.max(high).to_bits()];
-            assert_eq!(
-                floats, want,
-                "{label}: float min and max of {low} and {high} with {operand:?} ({:#x})",
-                operand.to_bits()
-            );
+            if drops != 0 {
+                assert_eq!(out[1], memory, "{label}: writes are dropped");
+            } else {
+                assert_eq!(out[1][0x40 / 4], value, "{label}: the store");
+                assert_eq!(out[1][(0x200 + 0x20) / 4], value, "{label}: the root UAV store");
+                // `f32::min`/`max` return the other operand for a NaN.
+                let floats = [out[1][0x20], out[1][0x21]];
+                let want = [operand.min(low).to_bits(), operand.max(high).to_bits()];
+                assert_eq!(
+                    floats, want,
+                    "{label}: float min and max of {low} and {high} with {operand:?} ({:#x})",
+                    operand.to_bits()
+                );
+            }
             // The far region by its level-1 index, the page written, the
             // page missed after it; nothing else.
             let entry = 4096 + (TITLE as u32 >> 16 & 0xFFF) as usize;
             let marked: Vec<usize> = (0..out[2].len() * 32)
                 .filter(|&b| out[2][b / 32] >> (b % 32) & 1 != 0)
                 .collect();
-            assert_eq!(marked, [(far >> 28) as usize, entry, entry + 1], "{label}: pages");
+            assert_eq!(marked, [(far >> 28) as usize, entry, entry + 1], "{label}: pages ({drops:#x})");
         }
         ran += 1;
     }
@@ -766,7 +771,7 @@ fn copy_loop_timing() {
     let (hi, lo) = ((TITLE >> 32) as u32, TITLE as u32);
     table[(hi << 4 | lo >> 28) as usize] = 1;
     for _ in 0..2 * 4096 {
-        table.extend([3, 0]);
+        table.extend([2, 0]);
     }
     for p in 0..pages {
         let entry = 4096 + 2 * (4096 + page0 + p);
@@ -796,7 +801,7 @@ fn copy_loop_timing() {
         ("system memory, write-combined", View::SystemMemory { data: &memory, combine: true }),
     ];
     for (place, view) in places {
-        let views = [view, View::More, View::More, View::NullMemory, View::More, View::More];
+        let views = [view, View::More, View::NullMemory, View::More];
         let (out, ms) = host
             .dispatch_timed(
                 &root,

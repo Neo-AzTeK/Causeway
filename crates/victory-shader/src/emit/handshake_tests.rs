@@ -259,7 +259,7 @@ fn far_stores_are_recorded() {
                             1,
                             Root::View {
                                 srv: true,
-                                data: super::memory_tests::page_table(0, 3),
+                                data: super::memory_tests::page_table(0, 2),
                             },
                         ),
                         (2, Root::Uav((MARKS + super::STORE_PROBE_BYTES) / 4)),
@@ -267,9 +267,7 @@ fn far_stores_are_recorded() {
                     views: &[
                         View::Memory(&memory),
                         View::More,
-                        View::More,
                         View::NullMemory,
-                        View::More,
                         View::More,
                     ],
                     samplers: &[],
@@ -307,10 +305,11 @@ fn far_stores_are_recorded() {
     }
 }
 
-/// Where the host drops writes to a copy (its UAV of writes is null), loads
-/// through the same root UAV still read it: they take a UAV of their own.
-/// The groups' data ends a page whose copy drops writes; what they write
-/// about it goes to the next page, in a copy that takes writes.
+/// Where the host drops writes to a copy ([`super::MEMORY_DROPS_WRITES`]),
+/// loads through the same root UAV still read it: only writes take the null
+/// UAV. The groups' data ends a page whose copy drops writes; what they
+/// write about it goes to the next page, in a copy that takes writes. Both
+/// pages are marked as written, and nothing is missed.
 #[test]
 fn loads_read_memory_whose_writes_are_dropped() {
     const PAGE: u32 = 0x1_0000;
@@ -321,9 +320,9 @@ fn loads_read_memory_whose_writes_are_dropped() {
     let data: Vec<u32> = (0..PAGE / 4).map(|k| 0x5000_0000 + k).collect();
     let results = vec![0u32; ((SIZE - COUNTS) / 4) as usize];
     let address = TITLE + u64::from(PAGE - COUNTS);
-    let mut table = super::memory_tests::page_table(0, 6);
+    let mut table = super::memory_tests::page_table(super::MEMORY_DROPS_WRITES, 4);
     let next = 4096 + 2 * (4096 + (TITLE as u32 >> 16 & 0xFFF) as usize + 1);
-    table[next..next + 2].copy_from_slice(&[3, TITLE as u32 + PAGE]);
+    table[next..next + 2].copy_from_slice(&[2, TITLE as u32 + PAGE]);
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -356,14 +355,11 @@ fn loads_read_memory_whose_writes_are_dropped() {
                         (2, Root::Uav(2 * 4096 / 32)),
                     ],
                     views: &[
-                        View::ReadOnlyMemory(&data),
-                        View::More,
+                        View::Memory(&data),
                         View::More,
                         View::Memory(&results),
                         View::More,
-                        View::More,
                         View::NullMemory,
-                        View::More,
                         View::More,
                     ],
                     samplers: &[],
@@ -372,6 +368,10 @@ fn loads_read_memory_whose_writes_are_dropped() {
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(out[0], data, "{label}: writes are dropped");
+        let entry = 4096 + (TITLE as u32 >> 16 & 0xFFF) as usize;
+        let marks = &out[2];
+        let marked: Vec<usize> = (0..marks.len() * 32).filter(|&b| marks[b / 32] >> (b % 32) & 1 != 0).collect();
+        assert_eq!(marked, [entry, entry + 1], "{label}: pages");
         let at = |offset: u32, group: u32| out[1][((offset - COUNTS) / 4 + group) as usize];
         let first = (PAGE - COUNTS) / 4;
         for group in 0..GROUPS {
@@ -432,7 +432,7 @@ fn handshake(what: &str, cache: u32) {
                                 1,
                                 Root::View {
                                     srv: true,
-                                    data: super::memory_tests::page_table(0, 3),
+                                    data: super::memory_tests::page_table(0, 2),
                                 },
                             ),
                             (2, Root::Uav(2 * 4096 / 32)),
@@ -440,9 +440,7 @@ fn handshake(what: &str, cache: u32) {
                         views: &[
                             View::Memory(&memory),
                             View::More,
-                            View::More,
                             View::NullMemory,
-                            View::More,
                             View::More,
                         ],
                         samplers: &[],

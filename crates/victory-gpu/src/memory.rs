@@ -1,10 +1,9 @@
 //! Title memory at raw GPU addresses (the contract is `victory_shader::emit`'s "Title memory").
 //! Translated shaders that read or write memory at addresses they compute
 //! look each address up in a page table: per 64 KiB page below 2^40, the
-//! heap index of the raw views (an SRV, a UAV for writes, a UAV for loads
-//! of memory the shader also writes) of the host copy holding
-//! the page (`crate::shadow`) and the low dword of that copy's title
-//! address. The copies are the ones draws and dispatches use through views,
+//! heap index of the raw views (an SRV and a UAV) of the host copy holding
+//! the page (`crate::shadow`), with a bit set where writes are dropped, and
+//! the low dword of that copy's title address. The copies are the ones draws and dispatches use through views,
 //! so what one shader writes through a view another reads at its address,
 //! within a submission too.
 //!
@@ -22,7 +21,7 @@
 //! Cost per submission with such a list: one change check of every host
 //! copy (the refresh), copies of the pages the title wrote, a compare of
 //! each 64 KiB page shaders wrote, and the table's rewrite when copies came
-//! or went (three views per new copy); per list a bitmap of 256 KiB in video
+//! or went (two views per new copy); per list a bitmap of 256 KiB in video
 //! memory and its readback buffer, copied and zeroed by the GPU.
 //!
 //! Where writes to title memory in place are let through
@@ -57,6 +56,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+use victory_shader::emit::MEMORY_DROPS_WRITES;
 
 use crate::descriptor::host::{HostHeap, RAW_VIEW_LIMIT};
 use crate::host::HostList;
@@ -698,8 +699,16 @@ fn piece_of(start: u64, len: u64, page: u64) -> usize {
     (((page << 16).saturating_sub(start) / PIECE_STEP) as usize).min(n - 1)
 }
 
+/// What page-table entries name the views at heap indices `slots` as: with
+/// shaders' writes there dropped, unless the page takes `writes`.
+fn entries(slots: &[u32], writes: bool) -> Vec<u32> {
+    let drops = if writes { 0 } else { MEMORY_DROPS_WRITES };
+    slots.iter().map(|&slot| slot | drops).collect()
+}
+
 /// A title view of a section for [`table`]: title start, bytes, offset in
-/// the section, the section's bytes, the views of its [`pieces`].
+/// the section, the section's bytes, the entries naming the views of its
+/// [`pieces`] ([`entries`]).
 struct Seen<'a> {
     start: u64,
     len: u64,
@@ -711,8 +720,8 @@ struct Seen<'a> {
 }
 
 /// The page table for host copies of title memory `copies` (start,
-/// bytes), the views of copy k's [`pieces`] at heap indices
-/// `pairs[k]`, `null` the null pair: the table's dwords, the level-1 index
+/// bytes), the entries naming the views of copy k's [`pieces`]
+/// ([`entries`]) in `pairs[k]`, `null` the null pair: the table's dwords, the level-1 index
 /// of each block, and what each entry names. Pages of `shown` (section
 /// views) no copy holds name their place in the section. At most
 /// [`CAPACITY`] blocks besides the null one. `regions`: level-1 indices
@@ -853,7 +862,7 @@ impl Shared {
         let (table, data) = crate::host::host()?.upload_buffer(bytes)?;
         crate::host::name(&table, || "title memory page table".into());
         let null = heap.memory_views()?;
-        heap.memory_views_at(null, None, 0, 0, false);
+        heap.memory_views_at(null, None, 0, 0);
         // SAFETY: a live buffer.
         let gpu = unsafe { table.GetGPUVirtualAddress() };
         Some(Shared {
@@ -880,7 +889,7 @@ impl Shared {
             let keep = live.contains(copy);
             if !keep {
                 for &slot in slots.iter() {
-                    heap.memory_views_at(slot, None, 0, 0, false);
+                    heap.memory_views_at(slot, None, 0, 0);
                     heap.free_memory_views(slot);
                 }
             }
@@ -896,16 +905,12 @@ impl Shared {
                     let mut own = Vec::with_capacity(parts.len());
                     for &(first, bytes) in &parts {
                         let Some(slot) = heap.memory_views() else { break };
-                        // In place, the GPU would write title memory itself,
-                        // where a list's writes cannot be withheld: they are
-                        // dropped, and the list's withheld ([`Missed`]).
-                        let writes = writes_in_place() || !c.is_in_place();
-                        heap.memory_views_at(slot, Some(&c.buffer), first, bytes, writes);
+                        heap.memory_views_at(slot, Some(&c.buffer), first, bytes);
                         own.push(slot);
                     }
                     if own.len() < parts.len() {
                         for &slot in &own {
-                            heap.memory_views_at(slot, None, 0, 0, false);
+                            heap.memory_views_at(slot, None, 0, 0);
                             heap.free_memory_views(slot);
                         }
                         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -916,8 +921,11 @@ impl Shared {
                     own
                 }
             };
+            // In place, the GPU would write title memory itself, where a
+            // list's writes cannot be withheld: they are dropped, and the
+            // list's withheld ([`Missed`]).
+            slots.push(entries(&slot, writes_in_place() || !c.is_in_place()));
             named.push(c);
-            slots.push(slot);
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
         let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
@@ -929,25 +937,27 @@ impl Shared {
             let mut own = Vec::with_capacity(parts.len());
             for &(first, bytes) in &parts {
                 let Some(slot) = heap.memory_views() else { break };
-                // As in-place copies: the GPU would write title memory itself.
-                heap.memory_views_at(slot, Some(buffer), first, bytes, writes_in_place());
+                heap.memory_views_at(slot, Some(buffer), first, bytes);
                 own.push(slot);
             }
             if own.len() == parts.len() {
                 self.sections.insert(*id, own);
             } else {
                 for &slot in &own {
-                    heap.memory_views_at(slot, None, 0, 0, false);
+                    heap.memory_views_at(slot, None, 0, 0);
                     heap.free_memory_views(slot);
                 }
             }
         }
+        // As in-place copies: the GPU would write title memory itself.
+        let sections: HashMap<usize, Vec<u32>> =
+            self.sections.iter().map(|(&id, own)| (id, entries(own, writes_in_place()))).collect();
         let seen: Vec<Seen> = shown
             .views
             .iter()
             .filter_map(|&(start, len, k, offset)| {
                 let (id, _, size) = &shown.sections[k];
-                Some(Seen { start, len, offset, size: *size, pairs: self.sections.get(id)?, section: *id })
+                Some(Seen { start, len, offset, size: *size, pairs: sections.get(id)?, section: *id })
             })
             .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
@@ -1466,8 +1476,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A page shaders wrote through an in-place copy is dropped (its UAV is
-    /// null) and withholds the list's writes; a read of it is no miss.
+    /// A page shaders wrote through an in-place copy is dropped (its entry
+    /// says so) and withholds the list's writes; a read of it is no miss.
     #[test]
     fn writes_in_place_are_dropped_and_withhold() {
         let _tables = tables();
@@ -1652,8 +1662,9 @@ pub(crate) mod tests {
     /// table and the heap's views, as translated shaders do, into `dst`
     /// from byte `at`.
     const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=unbounded)), SRV(t0, space=2), UAV(u0), RootConstants(num32BitConstants=3, b0)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=unbounded)), SRV(t0, space=2), UAV(u0), RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded))"
 ByteAddressBuffer views[] : register(t0);
+RWByteAddressBuffer written[] : register(u0, space1);
 ByteAddressBuffer table : register(t0, space2);
 RWByteAddressBuffer dst : register(u0);
 cbuffer c : register(b0) { uint lo; uint hi; uint at; }
@@ -1666,7 +1677,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint block = inside ? table.Load(l1 * 4) : 0;
     uint entry = block << 12 | (a >> 16 & 0xFFF);
     uint2 e = table.Load2((4096 + 2 * entry) * 4);
-    dst.Store(at + id.x * 4, views[NonUniformResourceIndex(e.x)].Load(a - e.y));
+    uint view = e.x & 0x7fffffff;
+    uint read;
+    if (id.x < 2)
+        read = views[NonUniformResourceIndex(view)].Load(a - e.y);
+    else
+        read = written[NonUniformResourceIndex(view + 1)].Load(a - e.y);
+    dst.Store(at + id.x * 4, read);
 }
 "#;
 
@@ -1715,6 +1732,16 @@ void main(uint3 id : SV_DispatchThreadID) {
             let pso = host.device.CreateComputePipelineState(&desc).unwrap();
             (root, pso)
         }
+    }
+
+    /// What view heap `key`'s table, as last written, names the page of
+    /// `address` as.
+    fn entry_at(key: usize, address: u64) -> u32 {
+        let shared = shared();
+        let table = &shared.iter().find(|(k, _)| *k == key).expect("a table").1;
+        let dwords = LEVEL1 + table.layout.blocks.len() * BLOCK * 2;
+        // SAFETY: the table's mapping, which no submission of ours reads.
+        look_up(unsafe { std::slice::from_raw_parts(table.data as *const u32, dwords) }, address).0
     }
 
     /// A copy's (first) views, in view heap `key`'s table.
@@ -1775,6 +1802,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                     list.list.SetComputeRootShaderResourceView(1, maps[k].table);
                     list.list.SetComputeRootUnorderedAccessView(2, out_gpu);
                     list.list.SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
+                    list.list.SetComputeRootDescriptorTable(4, views.gpu(0));
                     list.list.SetPipelineState(&pso);
                     list.list.Dispatch(1, 1, 1);
                 }
@@ -1801,6 +1829,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         host.execute(&[&lists[0], &lists[1]]);
         assert_eq!(read(), [0x100, 0x101, 0x102, 0x103, 0x200, 0x201, 0x202, 0x203]);
         let pairs = (pair_of(OURS, &a).unwrap(), pair_of(OURS, &b).unwrap());
+        assert_eq!(entry_at(OURS, memory[0] as u64), pairs.0, "a host copy takes writes");
         // Pairs take slots past the (at least 2^16) dynamic ones where the heap has room.
         let past = crate::memory::heap().map_or(0, |h| h.count() + (1 << 16));
         assert!(pairs.0 >= past && pairs.1 >= past, "past the dynamic slots ({past}): {pairs:?}");
@@ -1820,6 +1849,78 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::shadow::unregister(p, p as u64);
             drop(copy);
         }
+    }
+
+    /// Page tables say that writes to an in-place copy are dropped, and both
+    /// its views read title memory: loads of memory a program also writes
+    /// go through the second.
+    #[test]
+    fn an_in_place_copy_is_read_through_both_views() {
+        let _tables = tables();
+        use crate::caps::ExistingHeaps;
+        use crate::inplace::FORM;
+        use crate::watch::PAGE;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFileEx, PAGE_READWRITE};
+        let (Some(host), Some(views)) = (crate::host::host(), heap()) else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        if host.caps.existing_heaps == ExistingHeaps::None {
+            eprintln!("skipped: the device opens no existing memory");
+            return;
+        }
+        let len = 32 * PAGE;
+        // SAFETY: a pagefile section of ours, mapped where nothing is (below
+        // 2^40, as the runtime maps the title's); the view keeps it.
+        let base = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = (0..256u64)
+                .map(|k| 0x42_0000_0000 + (k << 28))
+                .map(|hint| MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, len, hint as *const _).Value as usize)
+                .find(|&at| at != 0);
+            CloseHandle(section);
+            base.expect("room below 2^40")
+        };
+        for d in 0..4 {
+            // SAFETY: our view.
+            unsafe { ((base + 32) as *mut u32).add(d).write_volatile(0x600 + d as u32) };
+        }
+        FORM.set(Some(ExistingHeaps::Part));
+        let copy = crate::shadow::cover(base as u64, 1 << 16).expect("a copy");
+        FORM.set(None);
+        assert!(copy.is_in_place());
+        let (root, pso) = pipeline();
+        let (out, at) = host.shared_buffer(256).unwrap();
+        let list = host.new_list().unwrap();
+        let map = bind(&list, OURS).expect("a page table");
+        let constants = [(base + 32) as u32, (base >> 32) as u32, 0];
+        // SAFETY: an open list, live objects of ours.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetComputeRootDescriptorTable(0, views.gpu(0));
+            list.list.SetComputeRootShaderResourceView(1, map.table);
+            list.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            list.list.SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRootDescriptorTable(4, views.gpu(0));
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: the mapped output, the GPU done with it.
+        let got = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), 4).to_vec() };
+        assert_eq!(got, [0x600, 0x601, 0x602, 0x603]);
+        let slot = pair_of(OURS, &copy).expect("the copy's views");
+        if !writes_in_place() {
+            assert_eq!(entry_at(OURS, base as u64), slot | MEMORY_DROPS_WRITES);
+        }
+        crate::shadow::let_go(base as u64, len as u64);
+        drop(copy);
+        // The table may name the copy until the next submission: the view
+        // stays mapped.
     }
 
     /// Title memory the runtime maps from a section, page by page at
@@ -1897,6 +1998,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 list.list.SetComputeRootShaderResourceView(1, maps[k].table);
                 list.list.SetComputeRootUnorderedAccessView(2, out_gpu);
                 list.list.SetComputeRoot32BitConstants(3, 3, constants.as_ptr().cast(), 0);
+                list.list.SetComputeRootDescriptorTable(4, views.gpu(0));
                 list.list.SetPipelineState(&pso);
                 list.list.Dispatch(1, 1, 1);
             }
@@ -1906,6 +2008,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         // SAFETY: the mapped output, the GPU done with it.
         let got = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), 8).to_vec() };
         assert_eq!(got, [0x500, 0x501, 0x502, 0x503, 0x510, 0x511, 0x512, 0x513]);
+        if !writes_in_place() {
+            assert_ne!(entry_at(OURS, base as u64) & MEMORY_DROPS_WRITES, 0, "writes to section pages are dropped");
+        }
         let own = crate::inplace::own_view_of(id) as u64;
         assert!(own >= 1 << 40, "our view of the section ({own:#x}) is out of the title's reach");
         crate::inplace::forget(base as u64, 2 * PAGE as u64);

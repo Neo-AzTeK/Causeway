@@ -29,11 +29,16 @@ pub const VIEW_TABLE_HEADER: u32 = 4;
 /// this space (see `emit` "Title memory").
 pub const MEMORY_SPACE: u32 = 2;
 /// Consecutive heap slots of the views of one piece of title memory (the
-/// page table names the first): a raw SRV, the raw UAV of stores and
-/// atomics (null where the host drops writes), and a raw UAV for loads of
-/// memory the program also writes. A load through the SRV may be answered
-/// from before the program's own writes, or moved across them.
-pub const MEMORY_VIEWS: u32 = 3;
+/// page table names the first): a raw SRV and a raw UAV. Loads of memory
+/// the program also writes take the UAV: a load through the SRV may be
+/// answered from before the program's own writes, or moved across them.
+/// Heap slots are scarce (a title's heap may leave few past its own), and
+/// every copy of title memory holds these for as long as it lives.
+pub const MEMORY_VIEWS: u32 = 2;
+/// Set in a page-table entry's heap index where the host drops writes to
+/// the page: stores and atomics take the null views' UAV, loads the page's
+/// views as ever. Heap indices stay far below it.
+pub const MEMORY_DROPS_WRITES: u32 = 1 << 31;
 /// Sampler heap indices are clamped below this: the host's sampler heaps
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices"). View heap indices are clamped to the host's own limit, read

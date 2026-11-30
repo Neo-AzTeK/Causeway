@@ -140,11 +140,14 @@
 //!   0 for none), then blocks of 4096 entries for bits 16-27 (64 KiB pages),
 //!   two dwords each: the resource-heap index of the first of the
 //!   [`MEMORY_VIEWS`] views of the host memory holding the page (a raw SRV,
-//!   the raw UAV of writes, a raw UAV for loads of memory the program also
-//!   writes, which an SRV's loads need not see), and the low
-//!   dword of the title address that memory starts at (byte offset =
-//!   address low dword - it). Block 0 names null views (its entry 0 is
-//!   how the shader tells a miss); addresses at or above 2^40 use it. The
+//!   then a raw UAV of it, for writes and for loads of memory the program
+//!   also writes, which an SRV's loads need not see), with
+//!   [`MEMORY_DROPS_WRITES`] set where writes to the page are dropped (the
+//!   shader gives them the null views' UAV; loads are not changed), and the
+//!   low dword of the title address that memory starts at (byte offset =
+//!   address low dword - it). Block 0 names null views, without that bit
+//!   (its entry 0 is how the shader tells a miss, and where it finds the
+//!   null UAV); addresses at or above 2^40 use it. The
 //!   root UAV `u0` in [`MEMORY_SPACE`] ([`HostShader::memory_writes`]) takes
 //!   bit `block × 4096 + page` for each page a shader writes (pages of an
 //!   access's first and last byte: what the host copies back) and for each
@@ -301,7 +304,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use container::{group_threads, required_waves};
 pub use shader::{
-    HEAP_SAMPLERS, MEMORY_SPACE, MEMORY_VIEWS, MESH_ELEMENT_BYTES, MESH_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_MARK_NONE,
+    HEAP_SAMPLERS, MEMORY_DROPS_WRITES, MEMORY_SPACE, MEMORY_VIEWS, MESH_ELEMENT_BYTES, MESH_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_MARK_NONE,
     VIEW_MARKS, VIEW_READ_BITS, VIEW_STRIDES, VIEW_TABLE_HEADER, VIEW_WRITE_BITS, VIEW_WRITES,
 };
 

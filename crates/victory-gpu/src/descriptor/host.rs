@@ -938,21 +938,13 @@ impl HostHeap {
         }
     }
 
-    /// Makes the [`MEMORY_VIEWS`] slots from `index` the raw views of
-    /// `bytes` of `buffer` from byte `first` (both multiples of 4), which
-    /// they hold: the SRV, the UAV of writes (null without `writes`, so
-    /// that they are dropped) and the UAV of loads, which reads the buffer
-    /// either way; null views for no buffer. A buffer view holds at most
+    /// Makes the [`MEMORY_VIEWS`] slots from `index` the raw views (an SRV,
+    /// then a UAV) of `bytes` of `buffer` from byte `first` (both multiples
+    /// of 4), which they hold; null views for no buffer. Where writes are
+    /// dropped is the page table's to say. A buffer view holds at most
     /// [`RAW_VIEW_LIMIT`] bytes: a longer range is cut there (callers view
     /// a longer buffer in pieces).
-    pub(crate) fn memory_views_at(
-        &self,
-        index: u32,
-        buffer: Option<&ID3D12Resource>,
-        first: u64,
-        bytes: u64,
-        writes: bool,
-    ) {
+    pub(crate) fn memory_views_at(&self, index: u32, buffer: Option<&ID3D12Resource>, first: u64, bytes: u64) {
         let Some(host) = host() else { return };
         let elements = (bytes.min(RAW_VIEW_LIMIT) / 4) as u32;
         let first = first / 4;
@@ -985,14 +977,8 @@ impl HostHeap {
         unsafe {
             host.device
                 .CreateShaderResourceView(buffer, Some(&srv), self.cpu(index));
-            host.device.CreateUnorderedAccessView(
-                buffer.filter(|_| writes),
-                None,
-                Some(&uav),
-                self.cpu(index + 1),
-            );
             host.device
-                .CreateUnorderedAccessView(buffer, None, Some(&uav), self.cpu(index + 2));
+                .CreateUnorderedAccessView(buffer, None, Some(&uav), self.cpu(index + 1));
         }
         for slot in index..index + MEMORY_VIEWS {
             self.keep(slot, buffer.map(|b| (b.clone(), None)));
@@ -3386,7 +3372,7 @@ mod tests {
         };
         let top = heap.count + heap.dynamic;
         assert_eq!(heap.memory_views(), Some(top - MEMORY_VIEWS));
-        assert_eq!(heap.memory_views(), Some(top - 2 * MEMORY_VIEWS));
+        assert_eq!(heap.memory_views(), Some(top - 4), "two slots each: a heap this full leaves lists few");
         assert_eq!(heap.dynamic(4), Some(heap.count), "lists' from the bottom");
         heap.free_memory_views(top - MEMORY_VIEWS);
         for slot in top - MEMORY_VIEWS..top {
