@@ -3,19 +3,37 @@
 rank: 1  
 status: open
 
-**Effect:** which loss keeps the 3D scene from showing is unknown; the answer
-ranks the rest.
+**Effect:** the interior shot is still wrong: most lit surfaces come out far too
+dark, and rooms differ between runs of one binary. Fixed losses are no longer the
+blocker.
 
-**How sure:** unknown.
+**How sure:** partly. The fixes below are measured on the window shot; the open
+items are not explained.
+
+## Fixed
+
+- False colours and staircase tiles in the composite: fixed (merged).
+- Bottom-edge triangles: fixed. They came from our rectangle completion, which
+  took the fourth corner from the wrong vertex. One title run so far, not yet
+  cleared of regressions.
+- Frosted glass and yard people now show in the shot.
 
 ## Next
 
-- [ ] Find the pass that should put lit people and ground into the scene's
-      colour before tonemap: most surfaces have no base colour (empty texture
-      slots), and lit surfaces come out far too dark.
-- [ ] Find which old saved host pipelines darken an interior shot: in like runs
-      it was lit with a fresh library, dark with the old (few runs, one GPU;
-      lit may be wrong too). Compare pictures with fresh libraries.
+- [ ] Rooms differ between runs of one binary (parts missing, walls dark or lit).
+      Lead, not proven: lit walls go with full-resolution room textures being
+      present. Test by forcing full-resolution textures on one run.
+- [ ] Walls can arrive during the shot instead of at its start. Find what loads
+      them and when.
+- [ ] Surfaces far too dark, even where lit; most surfaces have no base colour
+      (empty texture slots). A missing ambient term on dark walls is inferred, not
+      shown.
+- [ ] Blue-white blocks on a tile grid appear in some captures. New; cause unknown.
+- [ ] The lit-surface mask is a multiplier, 1 = lit (inferred from one reader; the
+      other readers are not read). Confirm before relying on it.
+- [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
+      comparisons prove nothing.
+- [ ] Dynamic descriptor slots run near their limit (see descriptor-slots).
 - [ ] Reach one fixed test scene that every run can repeat.
 
 ## Method
