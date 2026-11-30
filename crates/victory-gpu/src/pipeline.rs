@@ -132,6 +132,15 @@ impl Shader {
     }
 
     fn translate(&self, thread_totals: bool) -> Option<Translated> {
+        // probe: names the shader a thread overflowing its stack was on.
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(
+            stage = self.stage,
+            hash = %self.hash,
+            thread_totals,
+            thread = std::thread::current().name().unwrap_or("?"),
+            "PROBE translating"
+        );
         let (started, cpu) = (std::time::Instant::now(), thread_cpu());
         let (done, cached) = translate(&self.container, thread_totals);
         let ms = started.elapsed().as_millis() as u64;
