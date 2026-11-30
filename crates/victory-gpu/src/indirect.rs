@@ -23,7 +23,8 @@ use crate::host::{HostList, host, transition};
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
-cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unused; };
+// `unbounded`: no list budget (`VICTORY_OFF=budget`, diagnostics).
+cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unbounded; };
 // Words, not bytes: Wine's HLSL compiler has no Load on a read-write byte
 // address buffer; the host binds both 4-byte aligned (`bound`).
 RWStructuredBuffer<uint> args : register(u0);
@@ -74,7 +75,7 @@ groupshared uint costs[64];
 void main(uint lane : SV_GroupIndex) {
     uint left = 0;
     if (lane == 0) {
-        left = BUDGET - min(budget[0], BUDGET);
+        left = unbounded != 0 ? BUDGET : BUDGET - min(budget[0], BUDGET);
     }
     for (uint tile = 0; tile < records / 64 + min(records % 64, 1u); tile++) {
         uint record = tile * 64 + lane;
@@ -103,7 +104,7 @@ void main(uint lane : SV_GroupIndex) {
             args[at] = 0;
         }
     }
-    if (lane == 0) {
+    if (lane == 0 && unbounded == 0) {
         budget[0] = BUDGET - left;
     }
 }
@@ -156,7 +157,7 @@ pub(crate) fn bound(
         return false;
     }
     let l = &list.list;
-    let constants = [kind, stride, records, 0];
+    let constants = [kind, stride, records, u32::from(!crate::switch::kept("budget"))];
     // SAFETY: an open list; our root signature, pipeline and a live buffer
     // the caller's list holds.
     unsafe {

@@ -3416,6 +3416,15 @@ impl HostList {
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 (at as *mut u32).write_volatile(0)
             })));
+            // In a listed frame: what the list's indirect work spent of it.
+            #[cfg(feature = "diagnostics")]
+            if crate::capture::listed(crate::queue::presented() + 1) {
+                deferred.after.push(Box::new(move || {
+                    // SAFETY: the list's own mapped word, read once it ran.
+                    let spent = unsafe { (at as *const u32).read_volatile() };
+                    tracing::info!(target: "victory_gpu::trace", spent, of = 1u32 << 27, "indirect budget after the list");
+                }));
+            }
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
