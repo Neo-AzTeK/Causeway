@@ -2885,6 +2885,59 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    /// Snapshot and copy-back of 16 MiB that shaders wrote 1% of, in a copy
+    /// in system memory and in a GPU upload heap, and a CPU read of the
+    /// upload mapping for comparison:
+    /// `cargo test -p victory-gpu --release --lib -- --ignored --nocapture copy_back_speed`
+    #[test]
+    #[ignore]
+    fn copy_back_speed() {
+        const PAGES: usize = 256;
+        let len = PAGES * PAGE;
+        for upload in [false, true] {
+            let p = crate::watch::tests::pool(PAGES);
+            register(p, p as u64, len as u64);
+            crate::upload::tests::HERE.set(upload);
+            let copy = find(p as u64, len as u64);
+            crate::upload::tests::HERE.set(false);
+            let Some(copy) = copy.filter(|c| c.in_upload_heap() == upload) else {
+                eprintln!("skipped: no host GPU, or no GPU upload heaps");
+                unregister(p, p as u64);
+                continue;
+            };
+            copy.update(p, len);
+            let mut ms = [0f64; 3];
+            const ROUNDS: usize = 5;
+            for round in 0..ROUNDS {
+                let t = std::time::Instant::now();
+                copy.writing(p, len, false);
+                ms[0] += t.elapsed().as_secs_f64() * 1e3;
+                for k in (0..len).step_by(100) {
+                    copy.write_host((p + k) as u64, &[round as u8 + 1]);
+                }
+                let t = std::time::Instant::now();
+                assert!(copy.copy_back(p, len) > 0);
+                ms[1] += t.elapsed().as_secs_f64() * 1e3;
+            }
+            let t = std::time::Instant::now();
+            let mut out = vec![0u8; len];
+            // SAFETY: the copy's mapping, `len` bytes; the GPU is idle.
+            unsafe { std::ptr::copy_nonoverlapping(std::hint::black_box(copy.data), out.as_mut_ptr(), len) };
+            std::hint::black_box(&out);
+            ms[2] = t.elapsed().as_secs_f64() * 1e3;
+            let r = ROUNDS as f64;
+            println!(
+                "{}: snapshot {:.1} ms, copy-back {:.1} ms per 16 MiB; CPU read of the mapping {:.1} ms",
+                if upload { "GPU upload copy" } else { "system-memory copy" },
+                ms[0] / r,
+                ms[1] / r,
+                ms[2]
+            );
+            drop(copy);
+            unregister(p, p as u64);
+        }
+    }
+
     /// A title write that went unseen (while a copy-back has the page open)
     /// stays in title memory, and the copy takes it.
     #[test]
