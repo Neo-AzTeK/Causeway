@@ -1319,6 +1319,9 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         #[cfg(feature = "diagnostics")]
         let real = miss_probe::withholds(real);
         let withheld = if real { writes.len() as u64 } else { 0 };
+        for &(k, at) in writes.iter().filter(|_| withheld > 0) {
+            copies[k].keep_page(at as usize);
+        }
         let mut written = 0;
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
             let n = copies[k].copy_back_page(at as usize);

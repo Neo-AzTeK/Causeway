@@ -1336,6 +1336,12 @@ impl Tracked {
             .bytes
             .remove(&page)
     }
+
+    /// What `f` makes of [`Tracked::saved`]'s bytes, which stay saved.
+    pub(crate) fn with_saved<T>(&self, page: usize, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
+        saved.bytes.get(&page).map(|bytes| f(bytes))
+    }
 }
 
 /// The end of the allocation holding `at`, and whether it is private
