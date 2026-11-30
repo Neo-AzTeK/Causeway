@@ -75,7 +75,9 @@ owner.
 - [ ] What the culling chain reads in a white frame against a good one:
       its candidate lists and constant buffers (`VICTORY_PROBE_READS`, now
       on indirect calls too).
-- [x] Ruled out: Wine's HLSL compiler for our own passes (Microsoft's
+- [x] Ruled out: our indirect clamp's list budget (`VICTORY_OFF=budget`,
+      s-budget-1: the same white, the culling's records still empty);
+      Wine's HLSL compiler for our own passes (Microsoft's
       `d3dcompiler_47` beside the binary, s-dxc-1: the same white);
       the host's wave size (RADV forced to waves of 32: still
       white, owner-observed); the occlusion pyramid (in a white frame its
