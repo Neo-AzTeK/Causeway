@@ -3385,6 +3385,14 @@ impl HostList {
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 (at as *mut u32).write_volatile(0)
             })));
+            // `defer_after` takes the lock again.
+            #[cfg(feature = "diagnostics")]
+            {
+                drop(deferred);
+                // SAFETY: the same word, read once the list has run; the
+                // list keeps the buffer.
+                self.defer_after(move || crate::indirect::note_spent(unsafe { (at as *const u32).read_volatile() }));
+            }
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })

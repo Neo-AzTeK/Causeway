@@ -346,6 +346,9 @@ pub(crate) fn dump_targets(frame: u64) {
         );
     }
     let Some(host) = crate::host::host() else { return };
+    if raw_budget() != 0 && listed(frame) {
+        dump_volumes(host, frame);
+    }
     for (i, (resource, copy, by)) in targets.iter().enumerate() {
         let texture = copy.texture();
         // SAFETY: a live resource.
@@ -573,17 +576,20 @@ fn dump_one(
         // A 24-bit depth plane copies out as 32-bit words (`R32_TYPELESS`):
         // decode it as depth, not as floats (all denormals, shown black).
         let format = if matches!(d.Format.0, 44..=47) { d.Format.0 } else { f.Format.0 };
+        let mut name = format!(
+            "{prefix}-{i:02}-{resource:?}-{}x{}-f{}",
+            d.Width, d.Height, d.Format.0
+        );
+        // The pipeline's hashes (its name is "[stage hash, ...]").
+        let by: String = by.chars().filter(char::is_ascii_alphanumeric).collect();
+        if !by.is_empty() {
+            name.push_str("-by-");
+            name.push_str(&by);
+        }
+        if raw_budget() != 0 {
+            save_raw(&name, resource as usize, &buffer, &footprint);
+        }
         if let Some(rgba) = to_rgba(format as u32, f.Width as usize, f.Height as usize, pitch, rows) {
-            let mut name = format!(
-                "{prefix}-{i:02}-{resource:?}-{}x{}-f{}",
-                d.Width, d.Height, d.Format.0
-            );
-            // The pipeline's hashes (its name is "[stage hash, ...]").
-            let by: String = by.chars().filter(char::is_ascii_alphanumeric).collect();
-            if !by.is_empty() {
-                name.push_str("-by-");
-                name.push_str(&by);
-            }
             // Whether anything but zeros is there (a dump is normalized).
             if rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]) {
                 name.push_str("-black");
@@ -594,6 +600,96 @@ fn dump_one(
         }
         buffer.Unmap(0, None);
     }
+}
+
+/// `VICTORY_DUMP_RAW=<MB>`: beside the dumps' pictures, their bytes as the
+/// host holds them, up to that much in all (0 or unset: none).
+fn raw_budget() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let set = std::env::var("VICTORY_DUMP_RAW").unwrap_or_default();
+        set.trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Saves a dumped texture's readback `buffer` whole, as
+/// `<name>-p<row pitch>-z<depth slices>.bin`: every depth slice of its first
+/// subresource, rows `pitch` bytes apart. Bytes the same resource had when
+/// last saved are not saved again, nor any past the budget.
+fn save_raw(
+    name: &str,
+    resource: usize,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static SAVED: std::sync::Mutex<Option<(std::collections::HashMap<usize, u64>, u64)>> =
+        std::sync::Mutex::new(None);
+    let Some(folder) = folder() else { return };
+    // SAFETY: a live buffer.
+    let len = unsafe { buffer.GetDesc() }.Width as usize;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished; the mapping spans the whole buffer.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = hasher.finish();
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        let (last, total) = saved.get_or_insert_with(Default::default);
+        if last.insert(resource, hash) == Some(hash) {
+            tracing::info!(name, "raw dump: the same bytes as last saved");
+        } else if total.saturating_add(len as u64) > raw_budget() {
+            last.remove(&resource);
+            tracing::warn!(
+                name,
+                bytes = len,
+                "raw dump left out: past VICTORY_DUMP_RAW"
+            );
+        } else {
+            let f = footprint.Footprint;
+            let path = folder.join(format!("{name}-p{}-z{}.bin", f.RowPitch, f.Depth));
+            match std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&path, bytes)) {
+                Ok(()) => *total += len as u64,
+                Err(e) => tracing::warn!(error = %e, path = %path.display(), "raw dump not saved"),
+            }
+        }
+        buffer.Unmap(0, None);
+    }
+}
+
+/// With raw dumps on: every 3D title texture resident now, as
+/// `frame-<n>-volume-...`. Passes read volumes (colour lookup tables, say)
+/// that no listed frame writes, so no other dump holds them.
+fn dump_volumes(host: &crate::host::Host, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut left_out, prefix) = (0usize, format!("frame-{frame}-volume"));
+    for (i, copy) in crate::resource::titled().iter().enumerate() {
+        if !copy.resident() {
+            left_out += 1;
+            continue;
+        }
+        let texture = copy.texture();
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            continue;
+        }
+        // No title object: named by the host copy, one per texture memory.
+        let named = std::sync::Arc::as_ptr(copy).cast::<crate::object::Object>();
+        dump_one(host, texture, copy.state.load(Relaxed), &prefix, (i, named, ""), &d);
+    }
+    tracing::info!(
+        frame,
+        left_out,
+        "volumes dumped (textures not resident left out, of any kind)"
+    );
 }
 
 fn half(h: u16) -> f32 {
@@ -615,6 +711,13 @@ fn small_float(bits: u32, man: u32) -> f32 {
         31 => f32::INFINITY,
         e => (1.0 + m / (1 << man) as f32) * 2f32.powi(e as i32 - 15),
     }
+}
+
+/// An R9G9B9E5 texel: three 9-bit mantissas (no leading one) under one
+/// 5-bit exponent, biased by 15, in the top bits.
+fn shared_exponent(v: u32) -> [f32; 3] {
+    let scale = 2f32.powi((v >> 27) as i32 - 15 - 9);
+    [0, 9, 18].map(|at| ((v >> at) & 0x1ff) as f32 * scale)
 }
 
 /// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else
@@ -656,6 +759,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             let v = u32_at(b, 0);
             [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)]
         })),
+        67 => (4, Box::new(move |b| shared_exponent(u32_at(b, 0)))),
         9..=10 => (8, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), half(u16_at(b, 2))])),
         11..=14 => (8, Box::new(move |b| [0, 1, 2].map(|i| f32::from(u16_at(b, i))))),
         33..=34 => (4, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), 0.0])),
@@ -842,6 +946,15 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// R9G9B9E5 (1, 0.5, 0.25): mantissas 256, 128 and 64 under exponent 16,
+    /// since 256 * 2^(16 - 24) is 1.
+    #[test]
+    fn shared_exponent_dumps_decode() {
+        let v = 256u32 | 128 << 9 | 64 << 18 | 16 << 27;
+        assert_eq!(super::shared_exponent(v), [1.0, 0.5, 0.25]);
+        assert_eq!(super::to_rgba(67, 1, 1, 4, &v.to_le_bytes()), Some(vec![255, 127, 63, 255]));
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
