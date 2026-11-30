@@ -3155,13 +3155,8 @@ static TEXTURES_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>
 /// (elements of the same size, block-compressed ones counted in blocks),
 /// that has another host texture: what the GPU wrote there lives in that
 /// one, to be copied over (`texture::alias_copy`).
-/// Where neither description names a layout, the one resolved here follows
-/// from the uses, so a view that only reads comes out apart from the writer
-/// ([`picked_alike`]).
 /// shortcut: same start only; overlapping ranges, other mips or slices of
-/// one memory, and views of buffers are not matched. A texture the title
-/// loads over a released target's memory is told apart only by its other
-/// flags, or by the target being gone.
+/// one memory, and views of buffers are not matched.
 #[cfg(windows)]
 pub(crate) fn alias_source(placed: This) -> Option<This> {
     const WRITTEN: u32 = 0x7; // render target, depth, unordered access
@@ -3169,6 +3164,7 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
     let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
+        let swizzle = texture_layout(d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
         let rows = u64::from(d.height).div_ceil(block);
         Some((
             d.dimension,
@@ -3176,78 +3172,20 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
             rows,
             d.depth_or_array_size,
             d.sample_count,
+            swizzle,
         ))
     };
-    let swizzle =
-        |d: &ResourceDesc| texture_layout(d).map_or(d.layout, |t| t.planes[0].layout.desc.swizzle.0);
     let want = bytes(&b.desc)?;
-    let candidates: Vec<This> = map
-        .get(&(b.data() as u64))?
+    map.get(&(b.data() as u64))?
         .iter()
         .map(|&r| r as This)
         .filter(|&r| r != placed)
-        .filter(|&r| {
+        .find(|&r| {
             let a = resource(r);
             a.desc.flags & WRITTEN != 0
                 && bytes(&a.desc) == Some(want)
                 && matches!((&a.host, &b.host), (Some(x), Some(y)) if !std::sync::Arc::ptr_eq(x, y))
         })
-        .collect();
-    // A writer in the same layout first.
-    candidates
-        .iter()
-        .copied()
-        .find(|&r| swizzle(&resource(r).desc) == swizzle(&b.desc))
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|&r| picked_alike(&resource(r).desc, &b.desc))
-        })
-}
-
-/// Whether a written texture's description and that of a view that only
-/// reads its memory differ in uses alone: neither names a layout, and their
-/// flags other than those uses agree. The title reads there what it wrote,
-/// so the console lays both out alike.
-fn picked_alike(written: &ResourceDesc, read: &ResourceDesc) -> bool {
-    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
-    written.layout == 0
-        && read.layout == 0
-        && read.flags & WRITTEN == 0
-        && written.flags & !WRITTEN == read.flags
-        && written.flags & DEPTH == 0
-}
-
-/// For a texture made for a placed view that no [`alias_source`] matches:
-/// the title textures the GPU writes at the same memory that have another
-/// host texture, with both descriptions. A view of such memory reads what
-/// the writes never reached (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn unshared_writers(placed: This) -> Vec<String> {
-    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
-    let b = resource(placed);
-    let describe = |d: &ResourceDesc| {
-        let swizzle = texture_layout(d).map(|t| t.planes[0].layout.desc.swizzle.0);
-        format!(
-            "{}x{}x{} f{} flags {:#x} layout {:#x} swizzle {swizzle:?}",
-            d.width, d.height, d.depth_or_array_size, d.format, d.flags, d.layout
-        )
-    };
-    let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = map.get(&(b.data() as u64)) else {
-        return Vec::new();
-    };
-    at.iter()
-        .map(|&r| r as This)
-        .filter(|&r| r != placed)
-        .filter_map(|r| {
-            let a = resource(r);
-            let other = matches!((&a.host, &b.host), (Some(x), Some(y)) if !std::sync::Arc::ptr_eq(x, y));
-            (a.desc.flags & WRITTEN != 0 && other)
-                .then(|| format!("written as {}; read as {}", describe(&a.desc), describe(&b.desc)))
-        })
-        .collect()
 }
 
 #[cfg(windows)]
