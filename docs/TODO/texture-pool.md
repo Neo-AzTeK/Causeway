@@ -15,14 +15,13 @@ and handed on. A heap slot keeps its view: reading an unmapped tile returns
 zeros (tiled resources tier 2) and nothing hangs, so held textures give their
 memory back too. A texture read again gets tiles and its bytes the next frame.
 
-**Status:** code is in this worktree, **uncommitted**: `tiles::pool` (heaps
-of a fixed size, `on`, `counts`), `Tiles::give_back` / `pooled`,
-`resource::reclaim` (least lately read, not held by a heap slot, not written
-by the host, idle for `vram::IDLE_MS`), `Reserved` on `Live`, the
-`reclaimed()` count, and one pool line in the meter (`host.rs`). Not compiled
-for the Windows target, not unit-tested, not run. Open shortcut: with
-`VICTORY_ASYNC=1` a reclaimed tile may still be read by a running submission
-(`resource.rs`, `reclaim`).
+**Status:** committed behind `VICTORY_TEXTURE_POOL` (off by default):
+`tiles::pool`, `Tiles::give_back` / `pooled`, `resource::reclaim`. Builds for
+`x86_64-pc-windows-msvc`; the `tiles` unit tests pass under Wine. Not run on
+the title yet. Open shortcut: with `VICTORY_ASYNC=1` a reclaimed tile may
+still be read by a running submission (`resource.rs`, `reclaim`). A grow
+whose tiles are spread over the pool's heaps after a reclaim falls back to a
+heap of its own (`take` wants one heap).
 
 ## Next
 
@@ -32,11 +31,7 @@ for the Windows target, not unit-tested, not run. Open shortcut: with
       tiles handed out per level and given back when a texture is released.
       (written, uncommitted; the pool's size from `vram` is to check.)
 - [~] Reclaim: least lately read textures' tiles unmapped (`last_used`, read
-      marks), the texture marked to be filled again when read. (written,
-      uncommitted; "marked to be filled again" = the `grow` path, to verify.)
-- [ ] Commit only after it builds for `x86_64-pc-windows-msvc` (today the
-      `blake3` build script fails there on the Linux box: needs the Windows
-      machine or an MSVC C toolchain).
+      marks), the texture marked to be filled again when read. (filled again by `grow`, whole from title memory; to see on a run.)
 - [ ] Tests: fake caps for adapters without tier 2 (unchanged path); the real
       device: unmapped reads are zero, a reclaimed texture reads its bytes
       again once filled.

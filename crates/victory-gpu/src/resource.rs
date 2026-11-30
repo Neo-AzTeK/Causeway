@@ -852,7 +852,7 @@ pub(crate) struct HostTexture {
     )>,
     /// A reserved texture's tiles (`crate::tiles`), set as it is made; none
     /// for a committed one.
-    tiles: std::sync::OnceLock<crate::tiles::Tiles>,
+    tiles: std::sync::OnceLock<std::sync::Arc<crate::tiles::Tiles>>,
     /// What residency makes resident and evicts: the resource, or a
     /// reserved one's tile heaps; shared with its [`LIVE`] entry.
     pages: Pages,
@@ -862,7 +862,7 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// A host copy or resolve wrote it: its contents are the host's, not
     /// title memory's (`crate::texture`).
-    pub(crate) host_written: std::sync::atomic::AtomicBool,
+    pub(crate) host_written: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
     /// A depth texture's writable twin (`crate::twin`), made with its first
@@ -871,8 +871,8 @@ pub(crate) struct HostTexture {
     /// Bytes it takes on the host GPU (a reserved one's grow with its tiles,
     /// under the [`RAISED`] lock); shared with its [`LIVE`] entry.
     bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// A list used it (counted once).
-    used: std::sync::atomic::AtomicBool,
+    /// A list used it (counted once); shared with its [`LIVE`] entry.
+    used: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Its [`residency`] level, raised (under its lock) and lowered from
     /// [`NORMAL`] to [`LOWERED`] by [`lower_idle`]; shared with its [`LIVE`]
     /// entry.
@@ -1403,6 +1403,17 @@ struct Live {
     bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     residency: std::sync::Arc<std::sync::atomic::AtomicU8>,
     last_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// A reserved one's: what giving its tiles back to the pool takes
+    /// ([`reclaim`]).
+    reserved: Option<Reserved>,
+}
+
+#[cfg(windows)]
+struct Reserved {
+    texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    tiles: std::sync::Arc<crate::tiles::Tiles>,
+    host_written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    used: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -1545,6 +1556,75 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
             evicted.1 as f64 / 1e6
         );
     }
+}
+
+/// Frees at least `bytes` of the tile pool (`crate::tiles::pool`), if it
+/// can: reserved textures all of whose tiles are the pool's, read least
+/// lately, give them back, unmapped on `queue` before anything it runs
+/// next. Not those a heap slot holds ([`heap_holds`]: heap reads stamp
+/// nothing, so their levels would stay zeros), the host wrote (their
+/// contents are not in title memory), reached in the last
+/// `crate::vram::IDLE_MS`, or `except`. The next list reaching one grows
+/// it again, filled whole from title memory ([`HostTexture::grow`]).
+/// Bytes freed.
+// shortcut: with VICTORY_ASYNC=1 a submission still running may read a
+// texture given back (seconds idle make that unlikely, not impossible); it
+// then reads zeros, or tiles another texture took.
+#[cfg(windows)]
+fn reclaim(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue, bytes: u64, except: usize) -> u64 {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let now = now_ms();
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut picked: Vec<(&Live, &Reserved, u64)> = live
+        .iter()
+        .filter(|l| l.key != except && !held.slots.contains_key(&l.key))
+        .filter_map(|l| Some((l, l.reserved.as_ref()?, l.last_used.load(Relaxed))))
+        .filter(|(_, r, last)| {
+            now.saturating_sub(*last) >= crate::vram::IDLE_MS && !r.host_written.load(Relaxed) && r.tiles.pooled()
+        })
+        .collect();
+    picked.sort_unstable_by_key(|&(_, _, last)| last);
+    let (mut freed, mut given) = (0, 0);
+    for (l, r, _) in picked {
+        if freed >= bytes {
+            break;
+        }
+        let b = r.tiles.give_back(queue, &r.texture);
+        if b == 0 {
+            continue;
+        }
+        // The counts its grows added, taken back.
+        l.bytes.fetch_sub(b, Relaxed);
+        TEXTURE_BYTES.fetch_sub(b, Relaxed);
+        if r.used.load(Relaxed) {
+            USED.fetch_sub(b, Relaxed);
+        }
+        let level = l.residency.load(Acquire);
+        if level != NOT_RESIDENT {
+            RESIDENT.fetch_sub(b, Relaxed);
+        }
+        account(level, NOT_RESIDENT, b);
+        freed += b;
+        given += 1;
+    }
+    RECLAIMED.fetch_add(given, Relaxed);
+    RECLAIMED_BYTES.fetch_add(freed, Relaxed);
+    freed
+}
+
+/// Reserved textures that gave their tiles back to the pool, and bytes.
+#[cfg(windows)]
+static RECLAIMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static RECLAIMED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Textures that gave their tiles back to the pool since the start, and
+/// MB.
+#[cfg(windows)]
+pub(crate) fn reclaimed() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (RECLAIMED.load(Relaxed), RECLAIMED_BYTES.load(Relaxed) >> 20)
 }
 
 /// Evicts those of `textures` (at the lowest priority) no heap slot holds
@@ -1744,11 +1824,11 @@ impl HostTexture {
             pages: Pages::default(),
             plan,
             state: state.into(),
-            host_written: false.into(),
+            host_written: std::sync::Arc::new(false.into()),
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
             bytes: std::sync::Arc::new(bytes.into()),
-            used: false.into(),
+            used: std::sync::Arc::new(false.into()),
             residency: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(NOT_RESIDENT)),
             last_used: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_ms())),
             #[cfg(feature = "diagnostics")]
@@ -1793,6 +1873,12 @@ impl HostTexture {
             bytes: self.bytes.clone(),
             residency: self.residency.clone(),
             last_used: self.last_used.clone(),
+            reserved: self.tiles.get().map(|tiles| Reserved {
+                texture: texture.clone(),
+                tiles: tiles.clone(),
+                host_written: self.host_written.clone(),
+                used: self.used.clone(),
+            }),
         });
     }
 
@@ -1816,10 +1902,13 @@ impl HostTexture {
             // packed ones, in heaps made not resident (as the texture would be).
             let heaps = tiles.map(|tiles| {
                 let host = crate::host::host().expect("a host texture is made only with a host");
-                let grown = tiles.grow(&host.device, &host.queue, &texture, now_ms(), true, true);
+                let key = windows::core::Interface::as_raw(&texture) as usize;
+                let grown = tiles.grow(&host.device, &host.queue, &texture, now_ms(), true, true, |b| {
+                    reclaim(&host.queue, b, key);
+                });
                 crate::tiles::note_made(self.size(), grown.as_ref().map_or(0, |g| g.bytes));
-                let _ = self.tiles.set(tiles);
-                grown.map_or((Vec::new(), 0), |g| (vec![g.heap], g.bytes))
+                let _ = self.tiles.set(std::sync::Arc::new(tiles));
+                grown.map_or((Vec::new(), 0), |g| (g.heap.into_iter().collect(), g.bytes))
             });
             MAKING_US.fetch_add(
                 started.elapsed().as_micros() as u64,
@@ -1951,6 +2040,7 @@ impl HostTexture {
         let grown = {
             let _raised = RAISED.lock().unwrap_or_else(|e| e.into_inner());
             let level = self.residency.load(Acquire);
+            let key = texture.as_raw() as usize;
             let Some(g) = tiles.grow(
                 &host.device,
                 &host.queue,
@@ -1958,10 +2048,15 @@ impl HostTexture {
                 now_ms(),
                 false,
                 level == NOT_RESIDENT,
+                |b| {
+                    reclaim(&host.queue, b, key);
+                },
             ) else {
                 return;
             };
-            self.pages.push(g.heap.cast().expect("a heap is pageable"));
+            if let Some(heap) = &g.heap {
+                self.pages.push(heap.cast().expect("a heap is pageable"));
+            }
             self.bytes.fetch_add(g.bytes, Relaxed);
             TEXTURE_BYTES.fetch_add(g.bytes, Relaxed);
             if self.used.load(Relaxed) {
@@ -2051,7 +2146,8 @@ pub(crate) fn making_ms() -> f64 {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        if *self.used.get_mut() {
+        // Shared with its `LIVE` entry, so read, not taken by `get_mut`.
+        if self.used.load(std::sync::atomic::Ordering::Relaxed) {
             USED.fetch_sub(self.size(), std::sync::atomic::Ordering::Relaxed);
         }
         // Never reached: nothing was made.
