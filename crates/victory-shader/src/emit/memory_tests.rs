@@ -182,6 +182,7 @@ fn program() -> HostShader {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         view_marks: false,
         view_reads: false,
     })
@@ -429,6 +430,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         view_marks: false,
         view_reads: false,
     })
@@ -582,6 +584,7 @@ fn writes_through_views_mark_their_pages() {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         view_marks: true,
         view_reads: false,
     })
@@ -732,6 +735,7 @@ fn copy_loop_timing() {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         view_marks: false,
         view_reads: false,
     })

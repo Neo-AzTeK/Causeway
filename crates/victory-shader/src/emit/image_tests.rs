@@ -181,6 +181,7 @@ fn translate_form(
             mesh_compute: false,
             wave64_native,
             thread_totals,
+            store_probe: None,
         })
     };
     let mut lowered = if form == Form::Together {

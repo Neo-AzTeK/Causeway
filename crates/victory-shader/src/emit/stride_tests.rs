@@ -193,6 +193,7 @@ fn build_marking(
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         native: &native,
         p: &p,
         st: &st,

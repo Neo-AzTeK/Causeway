@@ -87,6 +87,42 @@ pub(crate) struct Map {
     split: Arc<Mutex<Vec<(String, crate::host::MarkBits)>>>,
 }
 
+/// Where the records of [`store_probe`] start: past the bits of a bitmap.
+const PROBE_AT: usize = ((CAPACITY + 1) * BLOCK / 8).next_multiple_of(256);
+
+/// Bytes of a bitmap of written and missed pages; with stores probed
+/// ([`store_probe`]), of every one, as root views have no bounds.
+fn mark_bytes() -> u64 {
+    let records = if store_probe_programs().is_empty() {
+        0
+    } else {
+        victory_shader::emit::STORE_PROBE_BYTES
+    };
+    PROBE_AT as u64 + u64::from(records)
+}
+
+/// The programs of `VICTORY_PROBE_STORES` (diagnostics), which needs
+/// `VICTORY_PROBE_MISSES=1`: their records are read from their own bitmaps.
+fn store_probe_programs() -> &'static [String] {
+    static PROGRAMS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PROGRAMS.get_or_init(|| {
+        let named = std::env::var("VICTORY_PROBE_STORES").ok().filter(|_| cfg!(feature = "diagnostics"));
+        let named = named.filter(|_| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"));
+        named.map_or_else(Vec::new, |s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).collect())
+    })
+}
+
+/// For a container `VICTORY_PROBE_STORES` names: where its translation
+/// records its far stores (`victory_shader::emit::Options::store_probe`).
+pub(crate) fn store_probe(container: &[u8]) -> Option<u32> {
+    let programs = store_probe_programs();
+    if programs.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    programs.iter().any(|p| p == &hash[..16]).then_some(PROBE_AT as u32)
+}
+
 #[cfg(feature = "diagnostics")]
 impl Map {
     /// The bitmap address a dispatch of `program` binds: its own with
@@ -101,8 +137,7 @@ impl Map {
             // SAFETY: a live buffer.
             return unsafe { bits.gpu.GetGPUVirtualAddress() };
         }
-        let bytes = (((CAPACITY + 1) * BLOCK) / 8).next_multiple_of(256) as u64;
-        let Some(bits) = crate::host::host().and_then(|h| h.mark_bits(bytes)) else {
+        let Some(bits) = crate::host::host().and_then(|h| h.mark_bits(mark_bytes())) else {
             return self.dirty;
         };
         list.read_marks(&bits);
@@ -158,6 +193,7 @@ pub(crate) mod miss_probe {
         for (program, bits) in split.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             // SAFETY: mapped as the list's bitmap, as long.
             let own = unsafe { std::slice::from_raw_parts_mut(bits.data as *mut u32, marks.len()) };
+            far_stores(program, bits);
             if own.iter().all(|&w| w == 0) {
                 continue;
             }
@@ -169,6 +205,48 @@ pub(crate) mod miss_probe {
             let mut pages = m.committed;
             pages.extend(m.uncommitted);
             note(program, &pages, m.regions.len());
+        }
+    }
+
+    /// Logs the far stores `program` recorded in this run and clears them
+    /// ([`super::store_probe`]): per run, at most [`FAR_LINES`] lines, one
+    /// per different store (its place and the address it is added to).
+    fn far_stores(program: &str, bits: &crate::host::MarkBits) {
+        use victory_shader::emit::{STORE_PROBE_BYTES, STORE_PROBE_RECORD};
+        /// Lines per program's run.
+        const FAR_LINES: usize = 24;
+        if bits.bytes < super::PROBE_AT as u64 + u64::from(STORE_PROBE_BYTES) {
+            return;
+        }
+        let words = STORE_PROBE_BYTES as usize / 4;
+        // SAFETY: the bitmap's mapped readback holds the records too (its
+        // length was checked), and the run is over.
+        let all = unsafe { std::slice::from_raw_parts_mut((bits.data + super::PROBE_AT) as *mut u32, words) };
+        let asked = std::mem::take(&mut all[0]) as usize;
+        if asked == 0 {
+            return;
+        }
+        let record = STORE_PROBE_RECORD as usize / 4;
+        let kept = asked.min(words / record - 1);
+        let mut seen: BTreeMap<(u32, u64), (usize, [u32; 8])> = BTreeMap::new();
+        for r in all[record..].chunks_exact(record).take(kept) {
+            let r: [u32; 8] = std::array::from_fn(|k| r[k]);
+            let base = u64::from(r[3]) << 32 | u64::from(r[2]);
+            seen.entry((r[0], base)).or_insert((0, r)).0 += 1;
+        }
+        for (&(place, base), &(times, r)) in seen.iter().take(FAR_LINES) {
+            tracing::info!(
+                program,
+                asked,
+                place = format_args!("{place:#x}"),
+                base = format_args!("{base:#x}"),
+                offset = format_args!("{:#x}", r[1]),
+                address = format_args!("{:#x}", base + u64::from(r[1])),
+                times,
+                group = r[4],
+                thread = r[5],
+                "far store (probe)"
+            );
         }
     }
 
@@ -1149,7 +1227,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     let bits = (CAPACITY + 1) * BLOCK;
     // In video memory, its marks read back after each submission of the
     // list (before the work below), which the list keeps.
-    let bitmap = crate::host::host()?.mark_bits((bits / 8).next_multiple_of(256) as u64)?;
+    let bitmap = crate::host::host()?.mark_bits(mark_bytes())?;
     crate::host::name(&bitmap.gpu, || "title memory written pages".into());
     let words = bits / 32;
     // SAFETY: a live buffer.

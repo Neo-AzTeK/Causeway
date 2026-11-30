@@ -485,7 +485,23 @@ pub struct Options {
     /// A compute program is made for dispatches counted in threads (module
     /// notes, "Dispatches counted in threads"); other stages are unchanged.
     pub thread_totals: bool,
+    /// Diagnostics: stores and atomics through root views that are title
+    /// memory, at least [`STORE_PROBE_FAR`] bytes past their view's address,
+    /// are recorded in the bitmap of written pages ([`MEMORY_SPACE`] `u0`),
+    /// from this byte on ([`STORE_PROBE_BYTES`]; the host makes every such
+    /// bitmap that long, as a root view has no bounds).
+    pub store_probe: Option<u32>,
 }
+
+/// How far past its view's address [`Options::store_probe`] records a store.
+pub const STORE_PROBE_FAR: u32 = 1 << 24;
+/// Bytes of one record of [`Options::store_probe`], eight dwords: the
+/// instruction's place in the program, the offset, the address it is added
+/// to (low dword, high dword), the group's x, the thread's x in it, two
+/// zeros. The first holds only the number of records asked for.
+pub const STORE_PROBE_RECORD: u32 = 32;
+/// Bytes of the area [`Options::store_probe`] writes to.
+pub const STORE_PROBE_BYTES: u32 = 512 * STORE_PROBE_RECORD;
 
 /// Whether the host shader `dxil` computes in double precision, which a host
 /// without `Caps::doubles` cannot run.
@@ -712,6 +728,7 @@ fn emit_once(
                 mesh_compute,
                 wave64_native: options.wave64_native,
                 thread_totals: options.thread_totals,
+                store_probe: options.store_probe,
             })
         };
         match with(st, res) {

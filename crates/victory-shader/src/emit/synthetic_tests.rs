@@ -165,6 +165,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         native,
         p: &p,
         st,

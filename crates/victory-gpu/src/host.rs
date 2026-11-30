@@ -4688,7 +4688,7 @@ pub(crate) struct MarkBits {
     /// The readback buffer's mapping: the marks of the last submission
     /// that copied them; the host clears what it reads.
     pub(crate) data: usize,
-    bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 /// Host resources that view heap slots stopped viewing while a submission

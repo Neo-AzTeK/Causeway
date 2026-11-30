@@ -49,8 +49,9 @@ const fn add(dst: u32, literal: u32, src: u32) -> [u32; 2] {
 }
 
 /// The program, its loads of the other group's data with `cache` bits,
-/// `delay` chained atomics between the early load and the store.
-fn program(cache: u32, delay: usize) -> HostShader {
+/// `delay` chained atomics between the early load and the store; `probe`:
+/// where far stores are recorded, and how much further the last store goes.
+fn program(cache: u32, delay: usize, probe: Option<(u32, u32)>) -> HostShader {
     const LOAD: u32 = 0x0C;
     const STORE: u32 = 0x1C;
     const ATOMIC_ADD: u32 = 0x32;
@@ -98,7 +99,7 @@ fn program(cache: u32, delay: usize) -> HostShader {
     w.push(0x7DAA_0A80); // v_cmpx_ne_u32 0, v5
     w.extend(buffer(LOAD, 8, 2, cache));
     w.push(S_WAITCNT_ALL);
-    w.extend(add(7, READ, 1));
+    w.extend(add(7, READ + probe.map_or(0, |p| p.1), 1));
     w.extend(buffer(STORE, 8, 7, 0));
     w.push(0xBF81_0000); // s_endpgm
     let param = |root, sgprs, user_data, slot| RootParam {
@@ -151,6 +152,7 @@ fn program(cache: u32, delay: usize) -> HostShader {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: probe.map(|p| p.0),
         view_marks: false,
         view_reads: false,
     })
@@ -193,8 +195,8 @@ const FENCE: &str = "@dx.op.barrier(i32 80, i32 2)";
 #[test]
 fn loads_past_the_caches_make_uavs_coherent_and_store_waits_fences() {
     let (Some(coherent), Some(plain)) = (
-        super::tests::dump_dxil(&program(GLC_DLC, 0).dxil),
-        super::tests::dump_dxil(&program(0, 0).dxil),
+        super::tests::dump_dxil(&program(GLC_DLC, 0, None).dxil),
+        super::tests::dump_dxil(&program(0, 0, None).dxil),
     ) else {
         eprintln!("no dxc.exe; DXIL check skipped");
         return;
@@ -210,6 +212,90 @@ fn loads_past_the_caches_make_uavs_coherent_and_store_waits_fences() {
     assert!(!plain.contains(FENCE), "{plain}");
 }
 
+/// Far stores are recorded ([`super::Options::store_probe`]): each second
+/// group's last store goes 3 GiB past the root UAV's address; the others
+/// stay near and are not recorded.
+#[test]
+fn far_stores_are_recorded() {
+    const MARKS: u32 = 2 * 4096 / 8;
+    const FAR: u32 = 0xC000_0000;
+    let shader = program(0, 0, Some((MARKS, FAR)));
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let memory = vec![0u32; (SIZE / 4) as usize];
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                RootType::Constants if u.dword < 2 => (TITLE >> (32 * u.dword)) as u32,
+                RootType::Descriptor => (TITLE >> (32 * u.dword)) as u32,
+                _ => 0,
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (
+                            1,
+                            Root::View {
+                                srv: true,
+                                data: super::memory_tests::page_table(0, 3),
+                            },
+                        ),
+                        (2, Root::Uav((MARKS + super::STORE_PROBE_BYTES) / 4)),
+                    ],
+                    views: &[
+                        View::Memory(&memory),
+                        View::More,
+                        View::More,
+                        View::NullMemory,
+                        View::More,
+                        View::More,
+                    ],
+                    samplers: &[],
+                    groups: [GROUPS, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let seconds = (0..GROUPS).filter(|g| out[0][(ORDER / 4 + g) as usize] == 1);
+        let seconds: Vec<u32> = seconds.collect();
+        assert_eq!(seconds.len() as u32, GROUPS / 2, "{label}");
+        let records = &out[1][(MARKS / 4) as usize..];
+        assert_eq!(records[0], GROUPS / 2, "{label}: far stores");
+        let size = (super::STORE_PROBE_RECORD / 4) as usize;
+        let kept = (super::STORE_PROBE_BYTES / super::STORE_PROBE_RECORD - 1) as usize;
+        let all = records[size..].chunks_exact(size).take(kept.min(seconds.len()));
+        let mut groups = Vec::new();
+        for r in all {
+            let place = r[0];
+            assert!(place > 0, "{label}: the store's place");
+            assert_eq!(place, records[size], "{label}: one store is far");
+            let group = r[4];
+            assert_eq!(r[1], READ + FAR + 4 * group, "{label}: the offset");
+            assert_eq!([r[2], r[3]], [TITLE as u32, (TITLE >> 32) as u32], "{label}: the address");
+            assert_eq!(r[5], 0, "{label}: the thread");
+            groups.push(group);
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        assert_eq!(groups.len(), kept.min(seconds.len()), "{label}: one record a group");
+        assert!(groups.iter().all(|g| seconds.contains(g)), "{label}: second groups only");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
 /// Where the host drops writes to a copy (its UAV of writes is null), loads
 /// through the same root UAV still read it: they take a UAV of their own.
 /// The groups' data ends a page whose copy drops writes; what they write
@@ -217,7 +303,7 @@ fn loads_past_the_caches_make_uavs_coherent_and_store_waits_fences() {
 #[test]
 fn loads_read_memory_whose_writes_are_dropped() {
     const PAGE: u32 = 0x1_0000;
-    let shader = program(GLC_DLC, DELAY);
+    let shader = program(GLC_DLC, DELAY, None);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -302,7 +388,7 @@ fn the_second_group_reads_the_store_without_loads_past_the_caches() {
 }
 
 fn handshake(what: &str, cache: u32) {
-    let shader = program(cache, DELAY);
+    let shader = program(cache, DELAY, None);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

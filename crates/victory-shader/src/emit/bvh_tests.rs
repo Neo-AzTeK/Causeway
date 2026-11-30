@@ -596,6 +596,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         view_marks: false,
         view_reads: false,
     })

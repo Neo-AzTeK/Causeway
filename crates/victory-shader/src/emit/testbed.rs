@@ -76,6 +76,7 @@ fn build(body: &[u32]) -> Result<HostShader, String> {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         native: &native,
         p: &p,
         st: &st,

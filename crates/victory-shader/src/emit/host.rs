@@ -956,6 +956,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         view_marks: false,
         view_reads: false,
     })?;

@@ -63,6 +63,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
+        store_probe: None,
         native: &native,
         p: &p,
         st: &st,

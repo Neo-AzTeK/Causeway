@@ -135,6 +135,7 @@ pub fn host_shader_for(
         mesh_as_compute,
         wave64_native,
         thread_totals,
+        store_probe: crate::memory::store_probe(container),
     };
     let translate = |c: &[u8]| {
         let shader = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string())?;
@@ -197,7 +198,10 @@ fn cached(
     let device = device_key(options.min_lod_clamp, options.mesh_as_compute, options.wave64_native)
         | u8::from(lacks.doubles) << 3
         | u8::from(lacks.barycentrics) << 4
-        | u8::from(options.thread_totals) << 5;
+        | u8::from(options.thread_totals) << 5
+        // shortcut: not where the records go (`memory::mark_bytes`): a
+        // diagnostics build that moves it needs a fresh cache.
+        | u8::from(options.store_probe.is_some()) << 6;
     let input = [&build[..], &[device], container].concat();
     let converter = Translate {
         translate,

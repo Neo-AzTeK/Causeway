@@ -22,6 +22,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 mod bvh;
 pub(super) mod linear;
+mod probe;
 mod uniform;
 
 type Why = &'static str;
@@ -101,6 +102,8 @@ pub(crate) struct Parts<'a> {
     /// A compute program for dispatches counted in threads (`emit`,
     /// "Dispatches counted in threads").
     pub thread_totals: bool,
+    /// Where far stores are recorded ([`super::Options::store_probe`]).
+    pub store_probe: Option<u32>,
 }
 
 enum Stop {
@@ -2267,6 +2270,11 @@ impl<'a> Lower<'a> {
             };
             return Ok((h, off));
         };
+        if access == MemoryAccess::Write
+            && let Some(at) = self.x.store_probe
+        {
+            self.probe_store(site, (lo, hi), off, at, active)?;
+        }
         // The hardware adds the 32-bit offset to the 48-bit base.
         let (lo, hi) = self.add64(lo, hi, off, false);
         let mask = self.s.m.i32(0xFFFF);
@@ -11361,6 +11369,7 @@ mod tests {
             mesh_compute: false,
             wave64_native: false,
             thread_totals: false,
+            store_probe: None,
             native: &native,
             p: &p,
             st: &st,
@@ -11417,6 +11426,7 @@ mod tests {
             mesh_compute: false,
             wave64_native: false,
             thread_totals: false,
+            store_probe: None,
             native: &native,
             p: &p,
             st: &st,
@@ -11637,6 +11647,7 @@ mod tests {
             mesh_compute: false,
             wave64_native: false,
             thread_totals: false,
+            store_probe: None,
             native: &native,
             p: &p,
             st: &st,
