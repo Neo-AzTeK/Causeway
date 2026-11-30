@@ -1023,12 +1023,12 @@ mod tests {
     #[test]
     fn buffer_spans_parse_and_name_files() {
         assert_eq!(
-            super::parse_spans("0xAF7F20000:115200, 95dd9cf10:0x2058,bad,12:0,:5"),
-            vec![(0xaf7f20000, 115200), (0x95dd9cf10, 0x2058)]
+            super::parse_spans("0xABC0000:4096, 12340:0x200,bad,12:0,:5"),
+            vec![(0xabc0000, 4096), (0x12340, 0x200)]
         );
         assert!(super::parse_spans("").is_empty());
-        assert_eq!(super::parse_spans("*:8280"), vec![(0, 8280)]);
-        assert_eq!(super::buffer_dump_name("frame-9-s0012", 0xaf7f20000, 16), "frame-9-s0012-buf-af7f20000-16.bin");
+        assert_eq!(super::parse_spans("*:96"), vec![(0, 96)]);
+        assert_eq!(super::buffer_dump_name("frame-9-s0012", 0xabc0000, 16), "frame-9-s0012-buf-abc0000-16.bin");
     }
 
     /// R9G9B9E5 (1, 0.5, 0.25): mantissas 256, 128 and 64 under exponent 16,

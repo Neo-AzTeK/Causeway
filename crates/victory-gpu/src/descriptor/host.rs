@@ -1983,11 +1983,13 @@ pub(crate) mod held {
         GIVEN_BACK[1].fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Live lists' tables by (size, content), and how many lists hold each.
+    #[cfg(feature = "diagnostics")]
+    type TwinCounts = std::collections::HashMap<(usize, Box<[u32]>), u32>;
     /// Tables lists hold, by content: how many slots other live lists
     /// already hold the same content in (what sharing would save), now.
     #[cfg(feature = "diagnostics")]
-    static TWINS: std::sync::Mutex<Option<std::collections::HashMap<(usize, Box<[u32]>), u32>>> =
-        std::sync::Mutex::new(None);
+    static TWINS: std::sync::Mutex<Option<TwinCounts>> = std::sync::Mutex::new(None);
     #[cfg(feature = "diagnostics")]
     static TWIN_SLOTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
