@@ -23,11 +23,13 @@ the world with it yet (see the blocker below).
       translates: unbounded recursion on the pipeline worker. A 2 or 32 MiB
       stack overflows (`victory-pipelines-N`), 512 MiB grows until the run
       is OOM-killed (runs s-stack-1, s-stack-2); e06dd84, reverted.
-      Next: name the recursing frame (ours in `pipeline/host.rs` `build`,
-      or vkd3d-proton's DXIL to SPIR-V): a `winedbg` `bt all` the moment the
-      program translates, with the 512 MiB stack for time (a run that gets
-      there: see the memory note below). Then refuse that pipeline cleanly
-      instead of recursing, with a test.
+      The overflow is in our code: always the same address of `victory.exe`
+      (Wine's `virtual_setup_exception stack overflow` line, mapped through
+      the run's `/proc/<pid>/maps`; runs s-crash-1..4), not vkd3d-proton or
+      the driver. With a large stack it also eats heap per level (5 GB, OOM).
+      Next: symbolize that address with the diag build's PDB (the owner's
+      step: `target/` is not read by agents), then bound or refuse that
+      recursion, with a test.
 - [ ] Run: `cargo xtask smoke` to the menus, then to the world. Confirm the
       window is the screen size and the interface plane is on top. Count the
       frames presented as black. Figures stay on the developer's machine.
