@@ -155,6 +155,8 @@ pub(crate) fn counts() -> (u64, u64, u64, u64, u64, u64) {
 
 /// Bytes of a tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+/// Tiles of a heap of the [`pool`]: 64 MiB.
+const CHUNK: u32 = 1024;
 
 /// Whether host textures may be reserved: the host's caps
 /// (`caps::planner::reserved_textures`), unless `VICTORY_RESERVED_TEXTURES=0`
@@ -194,13 +196,21 @@ pub(crate) struct Tiles {
 struct State {
     /// Per standard level: backed.
     mapped: Vec<bool>,
+    /// The packed levels backed.
+    packed: bool,
     /// [`MAPS`] and the time ([`crate::resource`]'s clock, ms) last looked.
     seen: (u64, u64),
+    /// Tiles taken from the [`pool`], by heap of the pool.
+    pooled: Vec<(usize, Vec<u32>)>,
+    /// Some tiles are in heaps of its own (the pool off, or short): it is
+    /// not given back to the pool.
+    own: bool,
 }
 
-/// What [`Tiles::grow`] backed: a heap of `bytes`.
+/// What [`Tiles::grow`] backed: `bytes`, in a heap of its own (`None`:
+/// tiles of the [`pool`], resident with it).
 pub(crate) struct Grown {
-    pub(crate) heap: ID3D12Heap,
+    pub(crate) heap: Option<ID3D12Heap>,
     pub(crate) bytes: u64,
 }
 
@@ -260,7 +270,13 @@ impl Tiles {
             packed_first,
             packed_tiles,
             done: false.into(),
-            state: std::sync::Mutex::new(State { mapped: vec![false; packed_first as usize], seen: (u64::MAX, 0) }),
+            state: std::sync::Mutex::new(State {
+                mapped: vec![false; packed_first as usize],
+                packed: false,
+                seen: (u64::MAX, 0),
+                pooled: Vec::new(),
+                own: false,
+            }),
         })
     }
 
@@ -288,10 +304,13 @@ impl Tiles {
     }
 
     /// Backs the levels the title holds now and that are not backed yet,
-    /// the packed ones too the first time, with a heap of their own mapped
-    /// on `queue` (before anything it runs next): resident unless
-    /// `not_resident`. `None` if nothing new, or nothing looked at: at most
-    /// once per remap ([`remapped`]) or [`LOOK_AGAIN_MS`], unless `first`.
+    /// the packed ones too while they are not, mapped on `queue` (before
+    /// anything it runs next): with tiles of the [`pool`] when it is on
+    /// (`reclaim` asked to free the bytes short once), else with a heap of
+    /// their own, resident unless `not_resident`. `None` if nothing new, or
+    /// nothing looked at: at most once per remap ([`remapped`]) or
+    /// [`LOOK_AGAIN_MS`], unless `first`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn grow(
         &self,
         device: &ID3D12Device,
@@ -300,9 +319,10 @@ impl Tiles {
         now_ms: u64,
         first: bool,
         not_resident: bool,
+        reclaim: impl FnOnce(u64),
     ) -> Option<Grown> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.mapped.iter().all(|&m| m) && !first {
+        if backed(&state, self.packed_tiles) && !first {
             return None;
         }
         let maps = MAPS.load(Relaxed);
@@ -317,7 +337,7 @@ impl Tiles {
         LOOKS[1].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
         let new: Vec<u32> =
             (0..self.packed_first).filter(|&m| !state.mapped[m as usize] && held[m as usize]).collect();
-        let packed = first && self.packed_tiles > 0;
+        let packed = !state.packed && self.packed_tiles > 0;
         if new.is_empty() && !packed {
             return None;
         }
@@ -347,10 +367,28 @@ impl Tiles {
             return None;
         }
         let bytes = u64::from(tiles) * TILE;
-        let heap = make_heap(device, bytes, not_resident)?;
+        // From the pool, freeing what is short once; else a heap of its own.
+        let mut from_pool = pool::take(device, tiles);
+        if from_pool.is_none() && pool::on() {
+            reclaim(bytes);
+            from_pool = pool::take(device, tiles);
+        }
+        let (heap, starts, counts, own) = match from_pool {
+            Some((index, heap, taken)) => {
+                let (starts, counts) = runs(&taken).into_iter().unzip();
+                state.pooled.push((index, taken));
+                (heap, starts, counts, None)
+            }
+            None => {
+                let heap = make_heap(device, bytes, not_resident)?;
+                state.own = true;
+                (heap.clone(), starts, counts, Some(heap))
+            }
+        };
         let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; counts.len()];
         // SAFETY: as many regions as sizes, as many ranges as flags, starts
-        // and counts; the heap holds every tile they name.
+        // and counts; the heap holds every tile they name, the regions' as
+        // many as the ranges'.
         unsafe {
             queue.UpdateTileMappings(
                 resource,
@@ -368,10 +406,227 @@ impl Tiles {
         for &m in &new {
             state.mapped[m as usize] = true;
         }
-        if state.mapped.iter().all(|&m| m) {
+        state.packed |= packed;
+        if backed(&state, self.packed_tiles) {
             self.done.store(true, Relaxed);
         }
-        Some(Grown { heap, bytes })
+        Some(Grown { heap: own, bytes })
+    }
+
+    /// Gives every tile back to the [`pool`], unmapped on `queue` (before
+    /// anything it runs next): reading the texture then returns zeros, and
+    /// the levels are backed again, and filled, the next time it is grown.
+    /// The bytes given back; 0 if its tiles are not all the pool's, or
+    /// another thread holds its levels now.
+    pub(crate) fn give_back(&self, queue: &ID3D12CommandQueue, resource: &ID3D12Resource) -> u64 {
+        let Ok(mut state) = self.state.try_lock() else {
+            return 0;
+        };
+        if state.own || state.pooled.is_empty() {
+            return 0;
+        }
+        let flags = [D3D12_TILE_RANGE_FLAG_NULL];
+        // SAFETY: one region, the whole resource (no coordinates or sizes),
+        // one range of every tile in it, mapped to none.
+        unsafe {
+            queue.UpdateTileMappings(
+                resource,
+                1,
+                None,
+                None,
+                None,
+                1,
+                Some(flags.as_ptr()),
+                None,
+                None,
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        let mut tiles = 0u64;
+        for (index, taken) in state.pooled.drain(..) {
+            tiles += taken.len() as u64;
+            pool::give(index, &taken);
+        }
+        state.mapped.iter_mut().for_each(|m| *m = false);
+        state.packed = false;
+        // Looked at again at the next grow.
+        state.seen = (u64::MAX, 0);
+        self.done.store(false, Relaxed);
+        tiles * TILE
+    }
+
+    /// Whether its tiles are the pool's alone, some taken.
+    pub(crate) fn pooled(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.own && !state.pooled.is_empty()
+    }
+}
+
+impl Drop for Tiles {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (index, taken) in state.pooled.drain(..) {
+            pool::give(index, &taken);
+        }
+    }
+}
+
+/// Whether every level is backed: the standard ones, and the packed ones if
+/// there are any (`packed_tiles`; without them `packed` is never set).
+fn backed(state: &State, packed_tiles: u32) -> bool {
+    state.mapped.iter().all(|&m| m) && (state.packed || packed_tiles == 0)
+}
+
+/// Runs of consecutive tiles in `tiles` (in order): starts and counts.
+fn runs(tiles: &[u32]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &t in tiles {
+        match out.last_mut() {
+            Some((start, count)) if *start + *count == t => *count += 1,
+            _ => out.push((t, 1)),
+        }
+    }
+    out
+}
+
+/// One pool of heaps, of a size set once, that reserved host textures take
+/// their tiles from (`VICTORY_TEXTURE_POOL`: `1` half the video memory
+/// budget, a number of MB, off by default). Its heaps are resident; when
+/// they are full, the textures read least lately give their tiles back
+/// (`crate::resource`'s reclaim): a heap view of one reads zeros instead of
+/// hanging the GPU, as an evicted texture does, so textures heap slots hold
+/// give their memory back too.
+pub(crate) mod pool {
+    use super::{CHUNK, TILE};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// Free tiles of the pool's heaps, by heap; heaps made at most.
+    #[derive(Default)]
+    pub(super) struct Free {
+        pub(super) heaps: Vec<Vec<u32>>,
+        pub(super) most: usize,
+    }
+
+    impl Free {
+        /// `n` tiles of one heap, the lowest free: of a heap with room, or
+        /// of a new one while under [`Free::most`]. The heap, whether it is
+        /// new, and the tiles.
+        pub(super) fn take(&mut self, n: u32) -> Option<(usize, bool, Vec<u32>)> {
+            if n == 0 || n > CHUNK {
+                return None;
+            }
+            if let Some(h) = self.heaps.iter().position(|f| f.len() >= n as usize) {
+                return Some((h, false, self.heaps[h].drain(..n as usize).collect()));
+            }
+            if self.heaps.len() < self.most {
+                self.heaps.push((n..CHUNK).collect());
+                return Some((self.heaps.len() - 1, true, (0..n).collect()));
+            }
+            None
+        }
+
+        /// Takes back the newest heap, which could not be made.
+        pub(super) fn unmade(&mut self) {
+            self.heaps.pop();
+            self.most = self.heaps.len();
+        }
+
+        pub(super) fn give(&mut self, heap: usize, tiles: &[u32]) {
+            if let Some(f) = self.heaps.get_mut(heap) {
+                f.extend_from_slice(tiles);
+                f.sort_unstable();
+            }
+        }
+
+        /// Free tiles, and tiles of heaps made.
+        pub(super) fn counts(&self) -> (u64, u64) {
+            let free = self.heaps.iter().map(|f| f.len() as u64).sum();
+            (free, self.heaps.len() as u64 * u64::from(CHUNK))
+        }
+    }
+
+    struct Pool {
+        free: Free,
+        heaps: Vec<ID3D12Heap>,
+    }
+
+    // SAFETY: D3D12 heaps are free-threaded; the rest is plain data.
+    unsafe impl Send for Pool {}
+
+    static POOL: std::sync::Mutex<Option<Pool>> = std::sync::Mutex::new(None);
+
+    /// The pool's size in bytes for `setting` (`VICTORY_TEXTURE_POOL`) and
+    /// a video memory budget of `budget` bytes: whole heaps, at least one;
+    /// `None` if off.
+    pub(super) fn size(setting: Option<&str>, budget: u64) -> Option<u64> {
+        let bytes = match setting? {
+            "1" => budget / 2,
+            mb => mb.parse::<u64>().ok().filter(|&m| m > 1)? << 20,
+        };
+        let heap = u64::from(CHUNK) * TILE;
+        Some((bytes / heap).max(1) * heap)
+    }
+
+    /// Heaps the pool may make; 0 if it is off.
+    fn heaps_wanted() -> usize {
+        static WANTED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *WANTED.get_or_init(|| {
+            let Some(host) = crate::host::host() else {
+                return 0;
+            };
+            let budget = crate::caps::memory_plan(&host.caps).budget;
+            let setting = std::env::var("VICTORY_TEXTURE_POOL").ok();
+            let Some(bytes) = size(setting.as_deref(), budget) else {
+                return 0;
+            };
+            let heaps = (bytes / (u64::from(CHUNK) * TILE)) as usize;
+            tracing::info!(mb = bytes >> 20, heaps, budget_mb = budget >> 20, "texture pool: reserved textures take their tiles from it");
+            heaps
+        })
+    }
+
+    /// Whether the pool is on.
+    pub(crate) fn on() -> bool {
+        heaps_wanted() > 0
+    }
+
+    /// `n` tiles of one heap of the pool: the heap's index, the heap and
+    /// the tiles; `None` if the pool is off or has no room.
+    pub(super) fn take(device: &ID3D12Device, n: u32) -> Option<(usize, ID3D12Heap, Vec<u32>)> {
+        let most = heaps_wanted();
+        if most == 0 {
+            return None;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = pool.get_or_insert_with(|| Pool { free: Free { most, ..Free::default() }, heaps: Vec::new() });
+        let (index, new, tiles) = pool.free.take(n)?;
+        if new {
+            match super::make_heap(device, u64::from(CHUNK) * TILE, false) {
+                Some(heap) => pool.heaps.push(heap),
+                None => {
+                    pool.free.unmade();
+                    return None;
+                }
+            }
+        }
+        Some((index, pool.heaps[index].clone(), tiles))
+    }
+
+    pub(super) fn give(index: usize, tiles: &[u32]) {
+        if let Some(pool) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            pool.free.give(index, tiles);
+        }
+    }
+
+    /// Free and made bytes.
+    pub(crate) fn counts() -> (u64, u64) {
+        POOL.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or((0, 0), |p| {
+                let (free, made) = p.free.counts();
+                (free * TILE, made * TILE)
+            })
     }
 }
 
@@ -404,6 +659,64 @@ fn make_heap(device: &ID3D12Device, bytes: u64, not_resident: bool) -> Option<ID
 
 #[cfg(test)]
 mod tests {
+    /// A texture without packed levels is backed once its standard levels
+    /// are: `grow` returns before looking at its levels again.
+    #[test]
+    fn backed_needs_packed_levels_only_where_there_are_some() {
+        let state = |mapped: Vec<bool>, packed| super::State {
+            mapped,
+            packed,
+            seen: (u64::MAX, 0),
+            pooled: Vec::new(),
+            own: false,
+        };
+        assert!(super::backed(&state(vec![true, true], false), 0), "no packed levels");
+        assert!(!super::backed(&state(vec![true, true], false), 3), "packed levels not backed");
+        assert!(super::backed(&state(vec![true, true], true), 3));
+        assert!(!super::backed(&state(vec![true, false], true), 3));
+    }
+
+    #[test]
+    fn tiles_in_order_make_runs() {
+        assert_eq!(super::runs(&[]), vec![]);
+        assert_eq!(super::runs(&[4, 5, 6, 9, 10, 2]), vec![(4, 3), (9, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn the_pool_hands_out_tiles_of_one_heap_and_takes_them_back() {
+        use super::pool::Free;
+        let mut free = Free { most: 2, ..Free::default() };
+        assert_eq!(free.take(0), None);
+        assert_eq!(free.take(super::CHUNK + 1), None, "more than a heap");
+        let (h, new, a) = free.take(1000).unwrap();
+        assert_eq!((h, new, a.len(), a[0]), (0, true, 1000, 0));
+        // The first heap has 24 left: a second heap is made.
+        let (h, new, b) = free.take(100).unwrap();
+        assert_eq!((h, new, b[0]), (1, true, 0));
+        let (h, new, c) = free.take(24).unwrap();
+        assert_eq!((h, new, c[0]), (0, false, 1000));
+        // Full: no third heap.
+        assert_eq!(free.take(1000), None);
+        free.give(0, &a[10..20]);
+        let (h, _, d) = free.take(10).unwrap();
+        assert_eq!((h, d[0], d[9]), (0, 10, 19), "the lowest free first");
+        assert_eq!(free.counts(), (super::CHUNK as u64 - 100, 2 * super::CHUNK as u64));
+        free.unmade();
+        assert_eq!(free.most, 1);
+    }
+
+    #[test]
+    fn the_pool_size_is_whole_heaps_of_the_setting() {
+        use super::pool::size;
+        let heap = 64 << 20;
+        let gb = 1u64 << 30;
+        assert_eq!(size(None, 8 * gb), None);
+        assert_eq!(size(Some("0"), 8 * gb), None);
+        assert_eq!(size(Some("yes"), 8 * gb), None);
+        assert_eq!(size(Some("1"), 8 * gb), Some(4 * gb));
+        assert_eq!(size(Some("100"), 8 * gb), Some(heap), "rounded down to whole heaps");
+        assert_eq!(size(Some("2"), 8 * gb), Some(heap), "at least one");
+    }
     use super::*;
     use victory_formats::texture::{Desc, Dimension, Swizzle};
 

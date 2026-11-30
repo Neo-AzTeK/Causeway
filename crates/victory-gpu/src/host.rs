@@ -4194,6 +4194,15 @@ impl Meter {
             tracing::info!(
                 "reserved host textures since the start: {reserved} ({whole} MB committed whole, {backed} MB backed when made, {grown} MB more as the title mapped levels; {looks} looks at their levels in {looks_ms} ms)"
             );
+            if crate::tiles::pool::on() {
+                let (free, made) = crate::tiles::pool::counts();
+                let (given, given_mb) = crate::resource::reclaimed();
+                tracing::info!(
+                    "texture pool: {} MB made, {} MB free; {given} textures gave their tiles back ({given_mb} MB) since the start",
+                    made >> 20,
+                    free >> 20
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::texture::log_uploads();
             tracing::info!(
