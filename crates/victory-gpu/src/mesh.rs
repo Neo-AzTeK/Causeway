@@ -155,22 +155,25 @@ cbuffer Call : register(b0) {
     uint index_bytes; uint capacity; uint primitives; uint scratch_lo;
     uint scratch_hi; uint bases_lo; uint bases_hi; uint draws_at;
 };
-RWByteAddressBuffer args : register(u0);
-RWByteAddressBuffer count : register(u1);
+// Read as words: Wine's HLSL compiler has no Load or InterlockedAdd method
+// on a read-write byte address buffer (stores it has).
+RWStructuredBuffer<uint> args : register(u0);
+RWStructuredBuffer<uint> count : register(u1);
 RWByteAddressBuffer commands : register(u2);
 // Groups that ran empty, past the scratch, in all calls so far.
-RWByteAddressBuffer lost : register(u3);
+RWStructuredBuffer<uint> lost : register(u3);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
     uint n = records;
     if (counted != 0) {
-        n = min(count.Load(0), records);
+        n = min(count[0], records);
     }
     uint used = 0;
     uint past = 0;
     for (uint r = 0; r < records; r++) {
-        uint3 g = args.Load3(r * stride);
+        uint at3 = r * (stride / 4);
+        uint3 g = uint3(args[at3], args[at3 + 1], args[at3 + 2]);
         uint x = (r < n && g.y != 0 && g.z != 0) ? g.x : 0;
         if (x > capacity - used) {
             past += x;
@@ -193,7 +196,7 @@ void main() {
     }
     if (past != 0) {
         uint before;
-        lost.InterlockedAdd(0, past, before);
+        InterlockedAdd(lost[0], past, before);
     }
 }
 "#;
@@ -227,53 +230,10 @@ fn converter() -> Option<&'static Converter> {
 
 #[cfg(windows)]
 fn make_converter() -> windows::core::Result<Converter> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::core::s;
     let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            CONVERT.as_ptr().cast(),
-            CONVERT.len(),
-            s!("mesh records"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
-            };
-            tracing::warn!("mesh record converter: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
-    unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        Ok(Converter { root, pso })
-    }
+    let (root, pso) = crate::rootsig::compute_pipeline(device, CONVERT, s!("mesh records"), 0, "mesh record converter")?;
+    Ok(Converter { root, pso })
 }
 
 /// Records, in `list`, the conversion of `records` clamped mesh dispatch
@@ -974,16 +934,18 @@ pub(crate) mod gpu_tests {
         let (rt, heap, list) = target(host);
         // SAFETY: a live buffer.
         let gpu = unsafe { args.GetGPUVirtualAddress() };
-        assert!(run_indirect(
-            &list,
-            scratch,
-            &p.layout,
-            (&signatures.0, &signatures.1),
-            (gpu, Some(gpu + 48)),
-            (12, 4),
-            binder(&list, &p, &heap),
-        )
-        .is_ok());
+        assert_eq!(
+            run_indirect(
+                &list,
+                scratch,
+                &p.layout,
+                (&signatures.0, &signatures.1),
+                (gpu, Some(gpu + 48)),
+                (12, 4),
+                binder(&list, &p, &heap),
+            ),
+            Ok(())
+        );
         let (lit, commands) = finish(host, list, &rt, (&scratch.commands, 0, u64::from(DRAWS_AT + 4 * DRAW_RECORD)));
         assert!(lit.iter().all(|&l| l), "{} of 256 texels drawn", lit.iter().filter(|&&l| l).count());
         // SAFETY: a live buffer.
