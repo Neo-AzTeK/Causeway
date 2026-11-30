@@ -138,8 +138,10 @@
 //!   the root SRV `t0` in [`MEMORY_SPACE`] ([`HostShader::memory`]), dwords:
 //!   4096 level-1 entries for address bits 28-39 (a level-2 block number,
 //!   0 for none), then blocks of 4096 entries for bits 16-27 (64 KiB pages),
-//!   two dwords each: the resource-heap index of a raw SRV of the host
-//!   memory holding the page, whose raw UAV is the next index, and the low
+//!   two dwords each: the resource-heap index of the first of the
+//!   [`MEMORY_VIEWS`] views of the host memory holding the page (a raw SRV,
+//!   the raw UAV of writes, a raw UAV for loads of memory the program also
+//!   writes, which an SRV's loads need not see), and the low
 //!   dword of the title address that memory starts at (byte offset =
 //!   address low dword - it). Block 0 names null views (its entry 0 is
 //!   how the shader tells a miss); addresses at or above 2^40 use it. The
@@ -256,6 +258,8 @@ mod flow_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
+mod handshake_tests;
+#[cfg(all(test, windows))]
 mod image_tests;
 #[cfg(all(test, windows))]
 mod lane_tests;
@@ -297,7 +301,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use container::{group_threads, required_waves};
 pub use shader::{
-    HEAP_SAMPLERS, MEMORY_SPACE, MESH_ELEMENT_BYTES, MESH_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_MARK_NONE,
+    HEAP_SAMPLERS, MEMORY_SPACE, MEMORY_VIEWS, MESH_ELEMENT_BYTES, MESH_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_MARK_NONE,
     VIEW_MARKS, VIEW_READ_BITS, VIEW_STRIDES, VIEW_TABLE_HEADER, VIEW_WRITE_BITS, VIEW_WRITES,
 };
 

@@ -318,6 +318,9 @@ struct Lower<'a> {
     /// instruction, root parameters through the user-data pointer): its root
     /// SRVs and UAVs are read there too ([`Lower::raw_view`]).
     root_memory: bool,
+    /// The program stores to title memory, or may: its loads there at
+    /// addresses it computes are [`MemoryAccess::ReadWritten`].
+    stores_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -471,6 +474,20 @@ fn loop_share(limit: u32, depth: usize) -> u32 {
 /// mask is written: structurisation's `active` masks hold only lanes that
 /// reach that block, so the ballot misses none.
 /// A page table lookup ([`Lower::memory`]).
+/// How an access reaches title memory ([`Lower::memory`]): through which of
+/// its piece's views ([`super::shader::MEMORY_VIEWS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryAccess {
+    /// A load of memory the program does not write, or one the console does
+    /// not keep current either (scalar loads): the SRV.
+    Read,
+    /// A load that must see what the program wrote, in its own lane or in
+    /// another group: a UAV, as the title's program reads it.
+    ReadWritten,
+    /// A store or an atomic: a UAV, null where the host drops writes.
+    Write,
+}
+
 struct MemoryEntry {
     handle: V,
     offset: V,
@@ -637,6 +654,13 @@ impl<'a> Lower<'a> {
         });
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"));
+        // A buffer write goes to title memory if its descriptor is a root
+        // view's: taken so for any (descriptors are looked up later).
+        let stores_memory = root_memory && writes_uavs
+            || insts().any(|i| {
+                matches!(i.fields, Fields::Flat { .. })
+                    && (i.name().contains("store") || i.name().contains("atomic"))
+            });
         let mut console_lanes = false;
         let mut virt = false;
         let mut wave64_why = None;
@@ -875,6 +899,7 @@ impl<'a> Lower<'a> {
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
+            stores_memory,
             flat: None,
             no_barrier,
             lockstep,
@@ -1015,7 +1040,12 @@ impl<'a> Lower<'a> {
         let bytes = sub.map_or(4 * n, |(width, _)| width / 8);
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
-            let (h, off) = self.memory(lo, hi, bytes, false, guard);
+            let access = if self.stores_memory {
+                MemoryAccess::ReadWritten
+            } else {
+                MemoryAccess::Read
+            };
+            let (h, off) = self.memory(lo, hi, bytes, access, guard);
             (Some(h), off)
         } else {
             let mut off = self.s.m.i32(a.offset);
@@ -1031,7 +1061,12 @@ impl<'a> Lower<'a> {
                     bits: 0,
                     words: [0, 0],
                 };
-                let (h, off) = self.raw_view((b, i), &src, off, bytes, (11, 0), false, guard)?;
+                let access = if self.used_kind(&src).is_some_and(|u| u.kind == ResourceType::Uav) {
+                    MemoryAccess::ReadWritten
+                } else {
+                    MemoryAccess::Read
+                };
+                let (h, off) = self.raw_view((b, i), &src, off, bytes, (11, 0), access, guard)?;
                 (Some(h), off)
             }
         };
@@ -1202,7 +1237,7 @@ impl<'a> Lower<'a> {
         // the lanes that write.
         let at = self.begin_guarded(guard);
         let (h, off) = match (memory, root) {
-            (Some((lo, hi)), _) => self.memory(lo, hi, 4 * u32::from(n), true, None),
+            (Some((lo, hi)), _) => self.memory(lo, hi, 4 * u32::from(n), MemoryAccess::Write, None),
             (_, Some(r)) => r,
             _ => unreachable!(),
         };
@@ -2164,7 +2199,7 @@ impl<'a> Lower<'a> {
     /// A raw view `src` at byte offset `off` (`props` as [`Self::handle`]
     /// takes them): its handle and the offset in it. A root view of a
     /// program that uses title memory is title memory at the root address
-    /// plus the offset ([`Self::memory`]: `bytes` accessed, `write`, the
+    /// plus the offset ([`Self::memory`]: `bytes` accessed, `access`, the
     /// `active` lanes), so the access is bounds-checked (host root views
     /// have no bounds) and sees the copies the program's other accesses see.
     #[allow(clippy::too_many_arguments)]
@@ -2175,7 +2210,7 @@ impl<'a> Lower<'a> {
         off: V,
         bytes: u32,
         props: (u32, u32),
-        write: bool,
+        access: MemoryAccess,
         active: Option<V>,
     ) -> Result<(V, V), Why> {
         let Some((lo, hi)) = self.root_address(src) else {
@@ -2190,7 +2225,7 @@ impl<'a> Lower<'a> {
         let (lo, hi) = self.add64(lo, hi, off, false);
         let mask = self.s.m.i32(0xFFFF);
         let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
-        Ok(self.memory(lo, hi, bytes, write, active))
+        Ok(self.memory(lo, hi, bytes, access, active))
     }
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
@@ -4779,7 +4814,7 @@ impl<'a> Lower<'a> {
             && matches!(src, Source::Built { address, .. }
                 if self.x.native.layout.get(address.param).is_some_and(|p| p.root == RootType::Descriptor));
         if srv || root_uav {
-            let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
+            let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), MemoryAccess::Read, None)?;
             let c = self.cur;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
@@ -5131,7 +5166,7 @@ impl<'a> Lower<'a> {
         for (x, negative) in extra {
             (lo, hi) = self.add64(lo, hi, x, negative);
         }
-        let (h, off) = self.memory(lo, hi, 4 * count, false, None);
+        let (h, off) = self.memory(lo, hi, 4 * count, MemoryAccess::Read, None);
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
@@ -5251,10 +5286,10 @@ impl<'a> Lower<'a> {
     /// here: scalar and global loads, stores and atomics, the BVH node
     /// fetch, and in a program that uses title memory its root SRVs and UAVs
     /// ([`Self::raw_view`]). `(hi:lo)` is the 64-bit address of the access's
-    /// first byte (`hi` holds bits 32-47), `bytes` its size, `write` whether
-    /// it stores or does atomics, `active` the lanes that access (`None`:
-    /// all; the others look up but mark nothing). Returns a raw buffer handle
-    /// (read-write with `write`) and the address's byte offset in it; the
+    /// first byte (`hi` holds bits 32-47), `bytes` its size, `access` its
+    /// kind, `active` the lanes that access (`None`: all; the others look up
+    /// but mark nothing). Returns a raw buffer handle (read-only for
+    /// [`MemoryAccess::Read`]) and the address's byte offset in it; the
     /// access's dwords follow at `+ 4k`. Memory no host copy holds is the
     /// null view: reads give 0, writes are dropped. Contract (`emit` "Title
     /// memory"): a page table in the root SRV `t0` of
@@ -5268,10 +5303,11 @@ impl<'a> Lower<'a> {
         lo: V,
         hi: V,
         bytes: u32,
-        write: bool,
+        access: MemoryAccess,
         active: Option<V>,
     ) -> (V, V) {
-        let e = self.memory_entry(lo, hi, write);
+        let write = access == MemoryAccess::Write;
+        let e = self.memory_entry(lo, hi, access);
         let c = self.cur;
         // Writes always mark (written or missed pages), reads only misses.
         let marks = match (write, active) {
@@ -5323,7 +5359,7 @@ impl<'a> Lower<'a> {
     }
 
     /// [`Self::memory`]'s lookup in the page table.
-    fn memory_entry(&mut self, lo: V, hi: V, write: bool) -> MemoryEntry {
+    fn memory_entry(&mut self, lo: V, hi: V, access: MemoryAccess) -> MemoryEntry {
         let c = self.cur;
         let map = self.s.memory_handle();
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
@@ -5355,12 +5391,17 @@ impl<'a> Lower<'a> {
         // Block 0's first entry names the null pair: no copy holds the page.
         let null = self.raw_dword(map, first);
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        let (view, props) = if write {
-            let one = k(self, 1);
-            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000, 0))
+        // The piece's view for this access ([`super::shader::MEMORY_VIEWS`]).
+        let (nth, props) = match access {
+            MemoryAccess::Read => (0, (11, 0)),
+            MemoryAccess::Write => (1, (11 | 0x1000, 0)),
+            MemoryAccess::ReadWritten => (2, (11 | 0x1000, 0)),
+        };
+        let view = if nth == 0 {
+            view
         } else {
-            (view, (11, 0))
+            let nth = k(self, nth);
+            self.s.m.bin(c, Bin::Add, view, nth)
         };
         let handle = self.s.heap_handle(c, view, false, true, props);
         // Pages written here are marked in the page table's bitmap.
@@ -9920,7 +9961,7 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
-                let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), false, guard)?;
+                let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), MemoryAccess::Read, guard)?;
                 for k in 0..count {
                     let four = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -9959,6 +10000,13 @@ impl<'a> Lower<'a> {
         };
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
+        // A root UAV that is title memory is read through a UAV, as the
+        // title's program reads it: with what the program wrote.
+        let load = if uav {
+            MemoryAccess::ReadWritten
+        } else {
+            MemoryAccess::Read
+        };
         let iu = self.s.m.undef(self.s.t.i32);
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
@@ -9969,7 +10017,7 @@ impl<'a> Lower<'a> {
                     (self.handle(site, src, false, (11 | u, 0))?, [at, iu, iu], at)
                 }
                 None => {
-                    let (h, off) = self.raw_view(site, src, off, 4, (11 | u, 0), true, guard)?;
+                    let (h, off) = self.raw_view(site, src, off, 4, (11 | u, 0), MemoryAccess::Write, guard)?;
                     (h, [off, iu, iu], off)
                 }
             };
@@ -10029,7 +10077,7 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.bin(c, Bin::Shl, field, sh);
             let all = self.s.m.i32(u32::MAX);
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
-            let (h, at) = self.raw_view(site, src, at, 4, (11 | 0x1000, 0), true, guard)?;
+            let (h, at) = self.raw_view(site, src, at, 4, (11 | 0x1000, 0), MemoryAccess::Write, guard)?;
             let begin = self.begin_guarded(guard);
             if super::plain_substores() {
                 // The probe: load, merge, store (see `plain_substores`).
@@ -10114,7 +10162,7 @@ impl<'a> Lower<'a> {
                     None => {
                         let n = 4 * count;
                         let (h, off) =
-                            self.raw_view(site, src, off, n, (11 | u, 0), true, guard)?;
+                            self.raw_view(site, src, off, n, (11 | u, 0), MemoryAccess::Write, guard)?;
                         args.extend([h, off, iu]);
                         (byte, bytes) = (off, n);
                     }
@@ -10138,7 +10186,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let (h, off) = self.raw_view(site, src, off, 4 * count, (11 | u, 0), false, guard)?;
+            let (h, off) = self.raw_view(site, src, off, 4 * count, (11 | u, 0), load, guard)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -10159,7 +10207,7 @@ impl<'a> Lower<'a> {
             }
             let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
             let at = self.s.m.bin(c, Bin::And, off, not3);
-            let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), false, guard)?;
+            let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), load, guard)?;
             let c = self.cur;
             let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
             let r = self.s.op(
@@ -10214,7 +10262,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let bytes = 4 * count;
-                    self.raw_view(site, src, off, bytes, (11 | u, 0), false, guard)?
+                    self.raw_view(site, src, off, bytes, (11 | u, 0), load, guard)?
                 }
             };
             self.s.op(

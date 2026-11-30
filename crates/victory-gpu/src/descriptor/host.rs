@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use victory_shader::emit::MEMORY_VIEWS;
+
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
@@ -687,11 +689,11 @@ impl HostHeap {
         Some(self.count + first as u32)
     }
 
-    /// Two consecutive slots (view heaps only) kept until
-    /// [`HostHeap::free_pair`]: past the dynamic slots where the heap has
-    /// room (a host copy's views, `crate::memory`, for as long as it
-    /// lives), else dynamic ones.
-    pub(crate) fn pair(&self) -> Option<u32> {
+    /// [`MEMORY_VIEWS`] consecutive slots (view heaps only) kept until
+    /// [`HostHeap::free_memory_views`]: past the dynamic slots where the
+    /// heap has room (a host copy's views, `crate::memory`, for as long as
+    /// it lives), else dynamic ones.
+    pub(crate) fn memory_views(&self) -> Option<u32> {
         if self.sampler {
             return None;
         }
@@ -700,27 +702,27 @@ impl HostHeap {
             if let Some(index) = pairs.1.pop() {
                 return Some(index);
             }
-            if pairs.0 + 2 <= self.pairs_end {
-                pairs.0 += 2;
-                return Some(pairs.0 - 2);
+            if pairs.0 + MEMORY_VIEWS <= self.pairs_end {
+                pairs.0 += MEMORY_VIEWS;
+                return Some(pairs.0 - MEMORY_VIEWS);
             }
         }
-        let index = self.take_or_warn(2, true)?;
+        let index = self.take_or_warn(MEMORY_VIEWS, true)?;
         if self.count > 0 {
-            held::add(held::Use::Pairs, 2);
+            held::add(held::Use::Pairs, MEMORY_VIEWS as i64);
         }
         Some(index)
     }
 
-    /// Gives back a pair [`HostHeap::pair`] returned.
-    pub(crate) fn free_pair(&self, index: u32) {
+    /// Gives back the slots [`HostHeap::memory_views`] returned.
+    pub(crate) fn free_memory_views(&self, index: u32) {
         if index >= self.count + self.dynamic {
             self.pairs.lock().unwrap_or_else(|e| e.into_inner()).1.push(index);
         } else {
             if self.count > 0 {
-                held::add(held::Use::Pairs, -2);
+                held::add(held::Use::Pairs, -(MEMORY_VIEWS as i64));
             }
-            self.release(index, 2);
+            self.release(index, MEMORY_VIEWS);
         }
     }
 
@@ -936,13 +938,21 @@ impl HostHeap {
         }
     }
 
-    /// Makes slots `index` and `index + 1` (dynamic ones) a raw shader
-    /// resource view and a raw unordered access view of `bytes` of
-    /// `buffer` from byte `first` (both multiples of 4), which they hold;
-    /// null views for no buffer. A buffer view holds at most
+    /// Makes the [`MEMORY_VIEWS`] slots from `index` the raw views of
+    /// `bytes` of `buffer` from byte `first` (both multiples of 4), which
+    /// they hold: the SRV, the UAV of writes (null without `writes`, so
+    /// that they are dropped) and the UAV of loads, which reads the buffer
+    /// either way; null views for no buffer. A buffer view holds at most
     /// [`RAW_VIEW_LIMIT`] bytes: a longer range is cut there (callers view
     /// a longer buffer in pieces).
-    pub(crate) fn raw_pair_at(&self, index: u32, buffer: Option<&ID3D12Resource>, first: u64, bytes: u64) {
+    pub(crate) fn memory_views_at(
+        &self,
+        index: u32,
+        buffer: Option<&ID3D12Resource>,
+        first: u64,
+        bytes: u64,
+        writes: bool,
+    ) {
         let Some(host) = host() else { return };
         let elements = (bytes.min(RAW_VIEW_LIMIT) / 4) as u32;
         let first = first / 4;
@@ -975,32 +985,22 @@ impl HostHeap {
         unsafe {
             host.device
                 .CreateShaderResourceView(buffer, Some(&srv), self.cpu(index));
+            host.device.CreateUnorderedAccessView(
+                buffer.filter(|_| writes),
+                None,
+                Some(&uav),
+                self.cpu(index + 1),
+            );
             host.device
-                .CreateUnorderedAccessView(buffer, None, Some(&uav), self.cpu(index + 1));
+                .CreateUnorderedAccessView(buffer, None, Some(&uav), self.cpu(index + 2));
         }
-        self.keep(index, buffer.map(|b| (b.clone(), None)));
-        self.keep(index + 1, buffer.map(|b| (b.clone(), None)));
-        self.write_stride(index, 4);
-        self.write_stride(index + 1, 4);
-        // Writes through these are title memory's, marked in its page table.
-        self.set_mark(index, None);
-        self.set_mark(index + 1, None);
-    }
-
-    /// Slot `index` of a pair made by [`Self::raw_pair_at`] becomes a null
-    /// raw UAV (writes through it are dropped).
-    pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        let Some(host) = host() else { return };
-        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV { NumElements: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
-            },
-        };
-        // SAFETY: a slot of our heap; a null view.
-        unsafe { host.device.CreateUnorderedAccessView(None, None, Some(&uav), self.cpu(index)) };
-        self.keep(index, None);
+        for slot in index..index + MEMORY_VIEWS {
+            self.keep(slot, buffer.map(|b| (b.clone(), None)));
+            self.write_stride(slot, 4);
+            // Writes through these are title memory's, marked in its page
+            // table.
+            self.set_mark(slot, None);
+        }
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3385,12 +3385,15 @@ mod tests {
             return; // no host GPU
         };
         let top = heap.count + heap.dynamic;
-        assert_eq!(heap.pair(), Some(top - 2));
-        assert_eq!(heap.pair(), Some(top - 4));
+        assert_eq!(heap.memory_views(), Some(top - MEMORY_VIEWS));
+        assert_eq!(heap.memory_views(), Some(top - 2 * MEMORY_VIEWS));
         assert_eq!(heap.dynamic(4), Some(heap.count), "lists' from the bottom");
-        heap.free_pair(top - 2);
-        assert!(!heap.next.lock().unwrap().1[(top - 2 - heap.count) as usize], "given back");
-        assert_eq!(heap.pair(), Some(top - 6), "the search goes on down from where it ended");
+        heap.free_memory_views(top - MEMORY_VIEWS);
+        for slot in top - MEMORY_VIEWS..top {
+            assert!(!heap.next.lock().unwrap().1[(slot - heap.count) as usize], "{slot} given back");
+        }
+        let next = heap.memory_views();
+        assert_eq!(next, Some(top - 3 * MEMORY_VIEWS), "the search goes on down from where it ended");
     }
 
     #[test]

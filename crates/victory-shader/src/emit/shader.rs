@@ -28,6 +28,12 @@ pub const VIEW_TABLE_HEADER: u32 = 4;
 /// Where the title-memory page table is bound: `t0` (a raw root SRV) in
 /// this space (see `emit` "Title memory").
 pub const MEMORY_SPACE: u32 = 2;
+/// Consecutive heap slots of the views of one piece of title memory (the
+/// page table names the first): a raw SRV, the raw UAV of stores and
+/// atomics (null where the host drops writes), and a raw UAV for loads of
+/// memory the program also writes. A load through the SRV may be answered
+/// from before the program's own writes, or moved across them.
+pub const MEMORY_VIEWS: u32 = 3;
 /// Sampler heap indices are clamped below this: the host's sampler heaps
 /// are at least this large, the slots past their own null (`emit`, "Heap
 /// indices"). View heap indices are clamped to the host's own limit, read

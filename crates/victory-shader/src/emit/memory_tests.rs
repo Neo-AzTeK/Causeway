@@ -21,7 +21,7 @@ const S_WAITCNT_ALL: u32 = 0xBF8C_0000;
 const ZERO: u16 = 128;
 const SIXTY_FOUR: u16 = 192;
 /// The title address of the memory the program reads: above 4 GiB.
-const TITLE: u64 = 0x12_3450_0000;
+pub(super) const TITLE: u64 = 0x12_3450_0000;
 
 const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
     0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
@@ -213,8 +213,8 @@ fn program() -> HostShader {
 }
 
 /// The page table for one copy of title memory at [`TITLE`] whose views
-/// are at heap index `view` (null pair at `null`).
-fn page_table(view: u32, null: u32) -> Vec<u32> {
+/// are at heap index `view` (null views at `null`).
+pub(super) fn page_table(view: u32, null: u32) -> Vec<u32> {
     let mut t = vec![0u32; 4096];
     let (hi, lo) = ((TITLE >> 32) as u32, TITLE as u32);
     t[(hi << 4 | lo >> 28) as usize] = 1;
@@ -246,7 +246,7 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
     memory[(0x200 + 0x24) / 4] = 0x3333_3333;
     let value = 0xCAFE_F00D;
     // Heap index 1 (the memory's view) has the title address.
-    let mut view_addresses = vec![0u32; 2 * 5];
+    let mut view_addresses = vec![0u32; 2 * 7];
     view_addresses[2..4].copy_from_slice(&[TITLE as u32, (TITLE >> 32) as u32]);
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -283,16 +283,18 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
                     &Dispatch {
                         roots: vec![
                             (0, Root::Constants(ud)),
-                            (1, Root::View { srv: true, data: page_table(1, 3) }),
+                            (1, Root::View { srv: true, data: page_table(1, 4) }),
                             (2, Root::Uav(2 * 4096 / 32)),
                             (3, Root::View { srv: true, data: view_addresses.clone() }),
                         ],
                         views: &[
                             View::RawUav(6),
                             View::Memory(&memory),
-                            View::Pair,
-                            View::NullPair,
-                            View::Pair,
+                            View::More,
+                            View::More,
+                            View::NullMemory,
+                            View::More,
+                            View::More,
                         ],
                         samplers: &[],
                         groups: [1, 1, 1],
@@ -760,7 +762,7 @@ fn copy_loop_timing() {
     let (hi, lo) = ((TITLE >> 32) as u32, TITLE as u32);
     table[(hi << 4 | lo >> 28) as usize] = 1;
     for _ in 0..2 * 4096 {
-        table.extend([2, 0]);
+        table.extend([3, 0]);
     }
     for p in 0..pages {
         let entry = 4096 + 2 * (4096 + page0 + p);
@@ -790,7 +792,7 @@ fn copy_loop_timing() {
         ("system memory, write-combined", View::SystemMemory { data: &memory, combine: true }),
     ];
     for (place, view) in places {
-        let views = [view, View::Pair, View::NullPair, View::Pair];
+        let views = [view, View::More, View::More, View::NullMemory, View::More, View::More];
         let (out, ms) = host
             .dispatch_timed(
                 &root,

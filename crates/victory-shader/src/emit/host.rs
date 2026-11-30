@@ -1525,17 +1525,20 @@ pub enum View<'a> {
     /// A buffer SRV over these dwords.
     Buffer { data: &'a [u32], stride: Stride },
     /// Title memory: a buffer holding these dwords viewed raw, as an SRV at
-    /// its index and a UAV at the next (whose entry is [`View::Pair`]),
-    /// read back like the UAVs.
+    /// its index and UAVs at the next two (whose entries are
+    /// [`View::More`]), read back like the UAVs.
     Memory(&'a [u32]),
     /// As [`View::Memory`], the buffer in system memory (a custom heap, L0):
     /// write-back, cached by the CPU as the host's copies of title memory
     /// are, or with `combine` write-combined.
     SystemMemory { data: &'a [u32], combine: bool },
-    /// Null raw SRV and UAV at this index and the next ([`View::Pair`]).
-    NullPair,
-    /// The second slot of a [`View::Memory`] or [`View::NullPair`].
-    Pair,
+    /// As [`View::Memory`], its UAV of writes null (writes are dropped).
+    ReadOnlyMemory(&'a [u32]),
+    /// Null raw views of title memory at this index and the next two
+    /// ([`View::More`]).
+    NullMemory,
+    /// The second or third slot of title memory's views.
+    More,
     /// Last in the list: the host's null raw buffer UAV in its slot and the
     /// SRV in one more, which ends the heap (the slot the view-stride
     /// table's header names).
@@ -1999,9 +2002,9 @@ impl Host {
                         dev.CreateShaderResourceView(&b, Some(&desc), at);
                         keep.push(b);
                     }
-                    View::Memory(_) | View::SystemMemory { .. } | View::NullPair => {
+                    View::Memory(_) | View::ReadOnlyMemory(_) | View::SystemMemory { .. } | View::NullMemory => {
                         let n = match *v {
-                            View::Memory(data) | View::SystemMemory { data, .. } => data.len() as u32,
+                            View::Memory(data) | View::ReadOnlyMemory(data) | View::SystemMemory { data, .. } => data.len() as u32,
                             _ => 0,
                         };
                         let b = if let View::SystemMemory { data, combine } = *v {
@@ -2031,7 +2034,7 @@ impl Host {
                             std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u32>(), data.len());
                             b.Unmap(0, None);
                             Some(b)
-                        } else if let View::Memory(data) = *v {
+                        } else if let View::Memory(data) | View::ReadOnlyMemory(data) = *v {
                             let bytes = u64::from(n) * 4;
                             let b = make(
                                 D3D12_HEAP_TYPE_DEFAULT,
@@ -2073,10 +2076,16 @@ impl Host {
                                 },
                             },
                         };
-                        let mut next = at;
-                        next.ptr += view_size;
+                        let (mut writes, mut loads) = (at, at);
+                        writes.ptr += view_size;
+                        loads.ptr += 2 * view_size;
                         dev.CreateShaderResourceView(b.as_ref(), Some(&srv), at);
-                        dev.CreateUnorderedAccessView(b.as_ref(), None, Some(&uav), next);
+                        let written = match *v {
+                            View::ReadOnlyMemory(_) => None,
+                            _ => b.as_ref(),
+                        };
+                        dev.CreateUnorderedAccessView(written, None, Some(&uav), writes);
+                        dev.CreateUnorderedAccessView(b.as_ref(), None, Some(&uav), loads);
                         if let Some(b) = b {
                             let rb = make(
                                 D3D12_HEAP_TYPE_READBACK,
@@ -2086,7 +2095,7 @@ impl Host {
                             uavs.push((b, None, n, rb));
                         }
                     }
-                    View::Pair => {}
+                    View::More => {}
                     View::NullBuffers => {
                         let (mut srv_at, uav_at) = (at, at);
                         srv_at.ptr += view_size;

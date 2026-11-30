@@ -1,15 +1,16 @@
 //! Title memory at raw GPU addresses (the contract is `victory_shader::emit`'s "Title memory").
 //! Translated shaders that read or write memory at addresses they compute
 //! look each address up in a page table: per 64 KiB page below 2^40, the
-//! heap index of a pair of raw views (SRV, UAV) of the host copy holding
+//! heap index of the raw views (an SRV, a UAV for writes, a UAV for loads
+//! of memory the shader also writes) of the host copy holding
 //! the page (`crate::shadow`) and the low dword of that copy's title
 //! address. The copies are the ones draws and dispatches use through views,
 //! so what one shader writes through a view another reads at its address,
 //! within a submission too.
 //!
 //! Each view heap has one page table, which every list using title memory
-//! with that heap bound reads, and each host copy has a pair of views in
-//! slots of the heap kept for it while it lives ([`HostHeap::pair`], past
+//! with that heap bound reads, and each host copy has those views in
+//! slots of the heap kept for it while it lives ([`HostHeap::memory_views`], past
 //! the per-draw dynamic slots). At each submission with such a list the
 //! table is rewritten if copies came or went since, and every copy it names
 //! is brought up to date (page by page, as every refresh; once per
@@ -21,7 +22,7 @@
 //! Cost per submission with such a list: one change check of every host
 //! copy (the refresh), copies of the pages the title wrote, a compare of
 //! each 64 KiB page shaders wrote, and the table's rewrite when copies came
-//! or went (two views per new copy); per list a bitmap of 256 KiB in video
+//! or went (three views per new copy); per list a bitmap of 256 KiB in video
 //! memory and its readback buffer, copied and zeroed by the GPU.
 //!
 //! Where writes to title memory in place are let through
@@ -446,7 +447,7 @@ struct Layout {
 }
 
 /// A view heap's page table, shared by every list using title memory with
-/// the heap bound, and the view pairs of the copies it names.
+/// the heap bound, and the views of the copies it names.
 struct Shared {
     /// The host heap it was made for (a heap made later at a released one's
     /// address is another).
@@ -454,12 +455,12 @@ struct Shared {
     table: ID3D12Resource,
     data: usize,
     gpu: u64,
-    /// The pair of null views entries without a copy name.
+    /// The null views entries without a copy name.
     null: u32,
-    /// Each copy's view pairs (their first slots, one per [`pieces`]), by
+    /// Each copy's views (their first slots, one per [`pieces`]), by
     /// copy.
     pairs: HashMap<usize, Vec<u32>>,
-    /// Each section's view pairs ([`pieces`] of its buffer), by the
+    /// Each section's views ([`pieces`] of its buffer), by the
     /// runtime's identity for it: kept, as the sections are.
     sections: HashMap<usize, Vec<u32>>,
     /// The copies' generation it names ([`crate::shadow::generation`]).
@@ -591,7 +592,7 @@ pub(crate) fn heap() -> Option<&'static crate::descriptor::host::HostHeap> {
         .as_ref()
 }
 
-/// A copy's bytes each view pair over it starts after the one before: a
+/// A copy's bytes the views of each piece of it start after the one before: a
 /// raw view holds at most [`RAW_VIEW_LIMIT`] bytes, so a longer copy is
 /// viewed in pieces this far apart, each as long as a view may be, and a
 /// page belongs to the piece it starts in: an access in it has at least
@@ -612,7 +613,7 @@ fn piece_of(start: u64, len: u64, page: u64) -> usize {
 }
 
 /// A title view of a section for [`table`]: title start, bytes, offset in
-/// the section, the section's bytes, the view pairs of its [`pieces`].
+/// the section, the section's bytes, the views of its [`pieces`].
 struct Seen<'a> {
     start: u64,
     len: u64,
@@ -624,7 +625,7 @@ struct Seen<'a> {
 }
 
 /// The page table for host copies of title memory `copies` (start,
-/// bytes), the view pairs of copy k's [`pieces`] at heap indices
+/// bytes), the views of copy k's [`pieces`] at heap indices
 /// `pairs[k]`, `null` the null pair: the table's dwords, the level-1 index
 /// of each block, and what each entry names. Pages of `shown` (section
 /// views) no copy holds name their place in the section. At most
@@ -765,8 +766,8 @@ impl Shared {
         let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
         let (table, data) = crate::host::host()?.upload_buffer(bytes)?;
         crate::host::name(&table, || "title memory page table".into());
-        let null = heap.pair()?;
-        heap.raw_pair_at(null, None, 0, 0);
+        let null = heap.memory_views()?;
+        heap.memory_views_at(null, None, 0, 0, false);
         // SAFETY: a live buffer.
         let gpu = unsafe { table.GetGPUVirtualAddress() };
         Some(Shared {
@@ -793,8 +794,8 @@ impl Shared {
             let keep = live.contains(copy);
             if !keep {
                 for &slot in slots.iter() {
-                    heap.raw_pair_at(slot, None, 0, 0);
-                    heap.free_pair(slot);
+                    heap.memory_views_at(slot, None, 0, 0, false);
+                    heap.free_memory_views(slot);
                 }
             }
             keep
@@ -808,20 +809,18 @@ impl Shared {
                     let parts = pieces(c.range().1.next_multiple_of(4));
                     let mut own = Vec::with_capacity(parts.len());
                     for &(first, bytes) in &parts {
-                        let Some(slot) = heap.pair() else { break };
-                        heap.raw_pair_at(slot, Some(&c.buffer), first, bytes);
+                        let Some(slot) = heap.memory_views() else { break };
                         // In place, the GPU would write title memory itself,
                         // where a list's writes cannot be withheld: they are
                         // dropped, and the list's withheld ([`Missed`]).
-                        if !writes_in_place() && c.is_in_place() {
-                            heap.null_raw_uav_at(slot + 1);
-                        }
+                        let writes = writes_in_place() || !c.is_in_place();
+                        heap.memory_views_at(slot, Some(&c.buffer), first, bytes, writes);
                         own.push(slot);
                     }
                     if own.len() < parts.len() {
                         for &slot in &own {
-                            heap.raw_pair_at(slot, None, 0, 0);
-                            heap.free_pair(slot);
+                            heap.memory_views_at(slot, None, 0, 0, false);
+                            heap.free_memory_views(slot);
                         }
                         static ONCE: std::sync::Once = std::sync::Once::new();
                         ONCE.call_once(|| tracing::warn!("no descriptor slots for a title memory copy's views: it reads as missing"));
@@ -843,20 +842,17 @@ impl Shared {
             let parts = pieces(*size);
             let mut own = Vec::with_capacity(parts.len());
             for &(first, bytes) in &parts {
-                let Some(slot) = heap.pair() else { break };
-                heap.raw_pair_at(slot, Some(buffer), first, bytes);
+                let Some(slot) = heap.memory_views() else { break };
                 // As in-place copies: the GPU would write title memory itself.
-                if !writes_in_place() {
-                    heap.null_raw_uav_at(slot + 1);
-                }
+                heap.memory_views_at(slot, Some(buffer), first, bytes, writes_in_place());
                 own.push(slot);
             }
             if own.len() == parts.len() {
                 self.sections.insert(*id, own);
             } else {
                 for &slot in &own {
-                    heap.raw_pair_at(slot, None, 0, 0);
-                    heap.free_pair(slot);
+                    heap.memory_views_at(slot, None, 0, 0, false);
+                    heap.free_memory_views(slot);
                 }
             }
         }
@@ -1603,7 +1599,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    /// A copy's (first) view pair, in view heap `key`'s table.
+    /// A copy's (first) views, in view heap `key`'s table.
     fn pair_of(key: usize, copy: &Arc<Shadow>) -> Option<u32> {
         shared()
             .iter()
