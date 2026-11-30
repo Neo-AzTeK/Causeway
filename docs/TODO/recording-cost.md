@@ -1,7 +1,7 @@
 # recording-cost
 
 rank: 29  
-status: open (step 2)
+status: open (step 3: tables and `serve_textures` first)
 
 **Effect:** on the Linux laptop a world frame takes tens of seconds. Most
 of it is CPU work of ours: recording draws on the title's threads, then
@@ -19,9 +19,14 @@ thread, so it is not wall time.
        the tables and their views (`State::tables`), making textures
        readable (`readable`), heap textures (`serve_textures`), the rest.
        Logged per frame beside the `recording per frame` line.
-2. [ ] **A clean timing run**: no capture, `VICTORY_D3D12_DRED=0`,
+2. [~] **A clean timing run**: no capture, `VICTORY_D3D12_DRED=0`,
        `VICTORY_WS_FAULTS=1` (page faults by code: how much is swap). Kept
-       as the baseline for `cargo xtask compare`.
+       as the baseline for `cargo xtask compare`. s-rec-1 (stopped by the
+       owner a few minutes into the world): `bind` is nearly all of
+       recording, most of it in indirect calls; within it the tables'
+       views and `serve_textures` share most, either one leading by frame;
+       making textures readable is smaller; pipeline lookups and probes
+       are negligible. Page faults by code not read yet.
 3. [ ] Pick the largest part from 2 and change one thing at a time,
        each with before and after numbers (CONTRIBUTING). Candidates:
    - [ ] **Views created per frame**: keep host descriptors across frames

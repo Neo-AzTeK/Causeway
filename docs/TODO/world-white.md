@@ -50,7 +50,16 @@ owner.
 - Not yet seen: later world frames (both runs ended on `title-null-write`
   within a few world frames, with many pipelines still being made).
 
+- Not fixed: in s-rec-1 (no skips, no capture) the owner saw the world
+  white again, later than the frames checked so far, which were only the
+  world's first ones (a fade-in). The empty depth in s-white-3 was with
+  the culling-shaped pass skipped; why it is white with the pass made is
+  open.
+
 ## Next
+
+- [ ] A no-skip run capturing sparse frames well into the world (with
+      target dumps): walk back from a white frame again.
 
 - [ ] A world run that outlives `title-null-write`: world frames neither
       white nor black once pipelines are made; then close this problem.
