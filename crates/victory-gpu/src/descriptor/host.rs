@@ -2433,7 +2433,16 @@ fn make_marked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<Kept>, O
 /// format of its family takes the texture's format unless it is castable.
 /// shortcut: such a view (sRGB of UNORM, say, on a texture the host made
 /// without castable formats) reads without its conversion.
-fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+/// A view in the title's own format (`title`, as the host has formats) of a
+/// texture made in that format's stand-in takes the stand-in, castable to
+/// the title's format or not: the bytes there are the stand-in's.
+fn fits(
+    texture: &ID3D12Resource,
+    castable: &[u32],
+    title: u32,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -2463,7 +2472,7 @@ fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
-    let cast = view != 0 && castable.contains(&view);
+    let cast = view != 0 && castable.contains(&view) && !reads_stand_in(own, title, view);
     // Every unordered view, not only a cast one: a typed unordered view in a
     // format the host cannot store to (B5G5R5A1_UNORM on NVIDIA) is an
     // invalid call, and the host removes the device for it (#1754).
@@ -2491,6 +2500,18 @@ fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI
         *format = d.Format;
     }
     true
+}
+
+/// A title texture's own format as the host has formats (0 for none).
+fn host_title_format(resource: crate::object::This) -> u32 {
+    crate::resource::title_format(resource).map_or(0, crate::resource::pc_format)
+}
+
+/// Whether a view in `view` of a host texture of `own`, made for a title
+/// texture of format `title`, asks for the title's format where the host
+/// texture holds its stand-in ([`crate::resource::written_format`]).
+fn reads_stand_in(own: u32, title: u32, view: u32) -> bool {
+    view == title && view != own && crate::resource::written_format(view) == own
 }
 
 /// The format a texture view of `own` (`typeless`: a family's first format)
@@ -2579,7 +2600,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 if desc.is_none() && !default_view(resource) {
                     return None;
                 }
-                if !fits(texture, copy.castable(), desc.as_mut().map(|d| &mut d.Format), false) {
+                let title = host_title_format(resource);
+                if !fits(texture, copy.castable(), title, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -2620,7 +2642,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             if desc.is_none() && !default_view(resource) {
                 return None;
             }
-            if !fits(texture, copy.castable(), desc.as_mut().map(|d| &mut d.Format), true) {
+            let title = host_title_format(resource);
+            if !fits(texture, copy.castable(), title, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.

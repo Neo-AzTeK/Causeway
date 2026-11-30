@@ -3280,6 +3280,67 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    /// A texture made in a stand-in ([`crate::resource::written_format`])
+    /// reads and writes in the stand-in through views in the title's own
+    /// format: its bytes are the stand-in's, so a view that reinterprets
+    /// them in that format reads other colours. A title texture that really
+    /// is in the stand-in's format still reinterprets its bytes in a view of
+    /// the other one.
+    #[test]
+    fn a_view_in_the_titles_format_of_a_stand_in_takes_the_stand_in() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        if crate::resource::written_format(67) == 67 {
+            eprintln!("the host writes R9G9B9E5: nothing tested");
+            return;
+        }
+        let slots = Slots::new(8);
+        let read = compile_cs(READ);
+        let write = compile_cs(
+            "#define RS \"DescriptorTable(UAV(u0))\"\nRWTexture2D<float4> o : register(u0);\n[RootSignature(RS)]\n[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { o[id.xy] = float4(1, 0.5, 0.25, 1); }",
+        );
+        let (out, data) = host.shared_buffer(64 * 64 * 16).unwrap();
+        const WRITTEN: [f32; 4] = [1.0, 0.5, 0.25, 1.0];
+        // R11G11B10 (1, 0.5, 0.25) is 0x681c03c0: as R9G9B9E5, exponent 13
+        // over mantissas 448, 1 and 7.
+        const REINTERPRETED: [f32; 4] = [448.0 / 2048.0, 1.0 / 2048.0, 7.0 / 2048.0, 1.0];
+        // The title's format, the formats of the writing and reading views,
+        // whether the read goes through a placed view, the texel expected.
+        let cases: [(u32, u32, u32, bool, [f32; 4]); 4] = [
+            // The host's own writer (the PC upscaler), then the title's view.
+            (67, 26, 67, false, WRITTEN),
+            // The title's unordered view in its own format.
+            (67, 67, 67, false, WRITTEN),
+            // A placed view of that memory in the title's format.
+            (67, 26, 67, true, WRITTEN),
+            // Really R11G11B10: the other format reads its bytes.
+            (26, 26, 67, false, REINTERPRETED),
+        ];
+        for (round, (title, written, format, through_placed, want)) in cases.into_iter().enumerate() {
+            let address = title_memory(1 << 20);
+            let object = resource_at_address(address, &texture_words(64, 64, title, 0x105, 5));
+            let unordered = View::Unordered(object as usize, 0, Some([written, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            let view = if through_placed {
+                placed_view(address, texture_words(64, 64, format, 0x105, 0))
+            } else {
+                View::Shader(object as usize, Some([format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]))
+            };
+            slots.make(0, &unordered);
+            slots.make(1, &view);
+            let list = host.new_list().unwrap();
+            readable(&list, &used(ResourceType::Uav), &unordered, false);
+            run(&list, &slots, &write, 0, None, (8, 8));
+            readable(&list, &used(ResourceType::Srv), &view, false);
+            run(&list, &slots, &read, 1, Some(&out), (8, 8));
+            list.close();
+            host.execute(&[&list]);
+            // SAFETY: inside the mapped output.
+            let got = unsafe { data.add((9 * 64 + 33) * 16).cast::<[f32; 4]>().read() };
+            assert_eq!(got, want, "round {round}");
+        }
+    }
+
     /// A depth texture with stencil (the console's 16-bit depth, the
     /// host's 24-bit) written through unordered views of its planes, then
     /// read as depth and stencil: the 16-bit depth arrives in 24 bits as
