@@ -516,3 +516,28 @@ fn doubles_and_barycentrics_need_the_device_to_say_so() {
         assert_eq!(barycentrics(&c), want, "{said:?}");
     }
 }
+
+/// One reserved buffer over the title's addresses needs a resource to span
+/// 40 bits and unmapped tiles to read zeros; anything less, or a device that
+/// does not say, is refused by name.
+#[test]
+fn reserved_address_space_needs_forty_bits_and_tier_two() {
+    for bits in [None, Some(31), Some(38), Some(39), Some(40), Some(44), Some(48)] {
+        for &tier in TIERS {
+            let caps = Caps { va_bits_per_resource: bits, tiled_tier: tier, ..Caps::unknown() };
+            let got = reserved_address_space(&caps);
+            let case = format!("bits {bits:?} tier {tier:?}: {got:?}");
+            match got {
+                Ok(()) => assert!(bits.is_some_and(|b| b >= 40) && tier.is_some_and(|t| t >= 2), "{case}"),
+                Err(r) if bits.is_none_or(|b| b < 40) => assert_eq!(r.feature, "address bits per resource", "{case}"),
+                Err(r) => {
+                    assert!(tier.is_none_or(|t| t < 2), "{case}");
+                    assert_eq!(r.feature, "tiled resources tier", "{case}");
+                }
+            }
+        }
+    }
+    // A probed profile is taken; one not probed yet is refused, never assumed.
+    assert_eq!(reserved_address_space(&reference::amd_rdna2_vkd3d()), Ok(()));
+    assert!(reserved_address_space(&reference::nvidia_pascal()).is_err());
+}

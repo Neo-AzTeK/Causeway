@@ -52,6 +52,7 @@ impl Caps {
         let o11 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS11>(device, D3D12_FEATURE_D3D12_OPTIONS11);
         let o19 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>(device, D3D12_FEATURE_D3D12_OPTIONS19);
         let arch = query::<D3D12_FEATURE_DATA_ARCHITECTURE1>(device, D3D12_FEATURE_ARCHITECTURE1);
+        let va = query::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>(device, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT);
         let (adapter, memory) = adapter_info(device);
         let mut caps = Caps {
             generation: Caps::next_generation(),
@@ -62,6 +63,7 @@ impl Caps {
             shader_model: shader_model(device),
             binding_tier: options.map(|o| o.ResourceBindingTier.0 as u8),
             tiled_tier: options.map(|o| o.TiledResourcesTier.0 as u8),
+            va_bits_per_resource: va.map(|v| v.MaxGPUVirtualAddressBitsPerResource.min(64) as u8),
             // MESH_SHADER_TIER_1 is 10 in D3D12.
             mesh_tier: o7.map(|o| u8::from(o.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)),
             typed_atomics64: o9.map(|o| o.AtomicInt64OnTypedResourceSupported.as_bool()),

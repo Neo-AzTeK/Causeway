@@ -113,6 +113,27 @@ pub fn reserved_textures(caps: &Caps) -> bool {
     caps.tiled_tier.is_some_and(|t| t >= 2)
 }
 
+/// Address bits of the title's GPU addresses (all below 2^40).
+pub const TITLE_ADDRESS_BITS: u8 = 40;
+
+/// Whether one reserved buffer can be the title's whole GPU address space
+/// (`memory-model-choice`, "Reserved buffer"): a resource may span
+/// [`TITLE_ADDRESS_BITS`], and tiles left unmapped read zeros (tier 2, as
+/// [`reserved_textures`]). A device that does not say how many bits is
+/// refused.
+pub fn reserved_address_space(caps: &Caps) -> Result<(), Refusal> {
+    let bits = caps.va_bits_per_resource.unwrap_or(0);
+    if bits < TITLE_ADDRESS_BITS {
+        let have = caps.va_bits_per_resource.map_or_else(|| "unknown".into(), |b| b.to_string());
+        return Err(Refusal::new("address bits per resource", TITLE_ADDRESS_BITS.to_string(), have));
+    }
+    if !reserved_textures(caps) {
+        let have = caps.tiled_tier.map_or_else(|| "unknown".into(), |t| t.to_string());
+        return Err(Refusal::new("tiled resources tier", "2", have));
+    }
+    Ok(())
+}
+
 /// Whether the host runs mesh shaders as translated ones need them (mesh
 /// shader tier 1 and shader model 6.6).
 pub fn mesh_shaders(caps: &Caps) -> bool {
