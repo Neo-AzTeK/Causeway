@@ -208,9 +208,10 @@ impl Shadow {
     /// The copy's bytes at title address `address`, as the GPU left them
     /// (what a dump of a buffer shaders wrote shows; title memory holds
     /// only what was copied back). False if the range is not inside the
-    /// copy or the copy is in video memory.
+    /// copy or the copy is in video memory. Only buffer dumps read it, and
+    /// only diagnostics builds make them.
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn read_copy(&self, address: u64, out: &mut [u8]) -> bool {
-        #[cfg(feature = "diagnostics")]
         if self.home.is_some() {
             return false;
         }
@@ -2481,6 +2482,7 @@ pub(crate) mod tests {
     /// that title memory does not hold yet; a range outside the copy is
     /// refused.
     #[test]
+    #[cfg(feature = "diagnostics")]
     fn read_copy_returns_the_hosts_bytes_inside_the_copy() {
         let _placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
         let p = crate::watch::tests::pool(3);

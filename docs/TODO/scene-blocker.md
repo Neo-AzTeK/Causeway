@@ -20,6 +20,12 @@ items are not explained.
 
 ## Next
 
+- [x] The sun's shadow mask was never written on hosts without unordered
+      access to its format, so every light it gates gave nothing; it takes a
+      stand-in now, and the girl, shirt and yard get the sun.
+- [ ] Walls and bunk stay dark: they face away from the sun, so the missing
+      part is bounce/indirect light. One of its low-resolution targets stays
+      empty in dark runs; find what should fill it.
 - [ ] Surfaces far too dark in most runs (also no warm sun light and no bounce
       on them, and no lifted shadows), lit in a few, with one binary; this is
       not the room's arrival (it stays dark after). Repeat a lit run's settings
