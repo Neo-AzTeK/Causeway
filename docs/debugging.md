@@ -82,7 +82,7 @@ Crashes and host GPU failures append to `crashes.log` in the title's data folder
 ## Smoke runs
 
 ```powershell
-cargo xtask smoke --exe <title exe> --out <folder outside the repository>
+cargo xtask smoke --exe <title exe> --out runs\<name>   # runs/ is git-ignored
 ```
 
 Runs a title unattended (`--seconds`, default `300`; `--console`, default `series-s`, where the title picks its 1080p settings: compare only runs of the same console), drives menus via `VICTORY_KEYS` (`--keys` overrides; ineffective with XInput connected), and judges graphics areas in `report.txt` and `report.json` (`--log <file>` judges an existing log). Exits non-zero on failed areas; missing log data is `"unknown"`.
