@@ -152,6 +152,14 @@ pub fn aniso_point_mip(caps: &Caps) -> bool {
     caps.aniso_point_mip == Some(true)
 }
 
+/// Whether host copies of title memory go in video memory the CPU maps
+/// (`crate::upload`): the device offers GPU upload heaps and has video
+/// memory of its own. On a UMA part that heap is system memory anyway, and
+/// the copies keep the write-back pages the CPU reads fast.
+pub fn gpu_upload_copies(caps: &Caps) -> bool {
+    caps.gpu_upload_heap == Some(true) && caps.uma == Some(false)
+}
+
 /// Whether translated shaders can reach their descriptors. All of them index
 /// the descriptor heaps directly (SM 6.6 `ResourceDescriptorHeap`, root
 /// signatures flagged heap-directly-indexed), which D3D12 guarantees only

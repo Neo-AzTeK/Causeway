@@ -48,6 +48,9 @@ pub(crate) struct Shadow {
     /// 64 KiB title page it touches (tracked memory only): writes through
     /// views of it are marked there ([`Shadow::mark_entry`]).
     marks: Option<u32>,
+    /// `data` maps video memory (a GPU upload heap, `crate::upload`): the
+    /// CPU writes it, and reads it only through [`Shadow::host_read`].
+    upload: bool,
     /// The block of a view-copy heap its buffer is placed on ([`BLOCKS`]),
     /// given back when the copy dies (copies of single views, [`exact`]).
     block: Option<Block>,
@@ -169,6 +172,32 @@ struct MarkedBack {
     probe: bool,
 }
 
+/// A copy's bytes to read or change ([`Shadow::host_bytes`]): its mapping,
+/// or what was read back of a copy in video memory.
+enum HostBytes<'a> {
+    Mapped(&'a mut [u8]),
+    Read(Vec<u8>),
+}
+
+impl std::ops::Deref for HostBytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            HostBytes::Mapped(m) => m,
+            HostBytes::Read(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for HostBytes<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            HostBytes::Mapped(m) => m,
+            HostBytes::Read(v) => v,
+        }
+    }
+}
+
 /// What shaders wrote into a host copy, as title memory is to hold it until
 /// it takes it: the bytes a page left owing reads (`crate::lazy`).
 struct Owed(Arc<Shadow>);
@@ -181,6 +210,8 @@ impl crate::lazy::Source for Owed {
         false
     }
     fn read(&self, at: usize, out: &mut [u8]) -> bool {
+        // Copies in video memory are never left owed (`Shadow::marked_back`).
+        debug_assert!(!self.0.upload);
         // SAFETY: inside the mapping (`Load::bytes` checks the size); the
         // GPU may be writing it again, as it may title memory on the console.
         unsafe { std::ptr::copy_nonoverlapping(self.0.data.add(at), out.as_mut_ptr(), out.len()) };
@@ -205,13 +236,59 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
+    /// `out.len()` bytes of the copy from `at` (an offset in its buffer,
+    /// the range inside the mapping): read through a GPU copy where the
+    /// copy is in video memory ([`crate::upload::read`]; the GPU must be
+    /// done writing them), from the mapping otherwise. False where the read
+    /// back failed (`out` unchanged).
+    fn host_read(&self, at: usize, out: &mut [u8]) -> bool {
+        if self.upload {
+            return crate::upload::read(&self.buffer, at as u64, out);
+        }
+        // SAFETY: inside the mapping (the caller's range).
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
+        true
+    }
+
+    /// The copy's bytes `[at, at + n)` (offsets in its buffer, inside the
+    /// mapping) to change: borrowed from the mapping, or read back where
+    /// the copy is in video memory (then [`Shadow::host_put`] writes the
+    /// changes). `None` where the read back failed.
+    fn host_bytes(&self, at: usize, n: usize) -> Option<HostBytes<'_>> {
+        if self.upload {
+            let mut v = vec![0u8; n];
+            return self.host_read(at, &mut v).then_some(HostBytes::Read(v));
+        }
+        // SAFETY: inside the mapping (the caller's range); only the
+        // submitting thread writes it (and the pool threads of its
+        // copy-back, each its own pages).
+        Some(HostBytes::Mapped(unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) }))
+    }
+
+    /// Writes `bytes` changed in a [`HostBytes::Read`] back into the copy at
+    /// `at` (a write-combined mapping takes writes fast); nothing for a
+    /// mapped one, changed in place.
+    fn host_put(&self, at: usize, bytes: &HostBytes<'_>) {
+        if let HostBytes::Read(v) = bytes {
+            // SAFETY: inside the mapping (read from there).
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.data.add(at), v.len()) };
+        }
+    }
+
+    /// Whether the copy is in video memory the CPU maps (`crate::upload`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn in_upload_heap(&self) -> bool {
+        self.upload
+    }
+
     /// `n` dwords of the copy at title address `address` (tests).
     #[cfg(test)]
     pub(crate) fn read_host(&self, address: u64, n: usize) -> Vec<u32> {
         let at = (address - self.start) as usize;
         assert!(at + 4 * n <= self.len as usize);
-        // SAFETY: inside the mapping (checked); the GPU is done with it.
-        unsafe { std::slice::from_raw_parts(self.data.add(at).cast::<u32>(), n).to_vec() }
+        let mut out = vec![0u8; 4 * n];
+        assert!(self.host_read(at, &mut out));
+        out.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect()
     }
 
     /// Writes `bytes` into the copy at title address `address`, as shaders
@@ -230,9 +307,10 @@ impl Shadow {
     pub(crate) fn peek(&self, address: u64, len: u64) -> String {
         let at = address.saturating_sub(self.start) as usize;
         let n = (len.min(64) as usize).min((self.len as usize).saturating_sub(at)) / 4;
-        // SAFETY: inside the mapping (checked); a racing GPU write only makes
-        // the logged value stale.
-        let v = unsafe { std::slice::from_raw_parts(self.data.add(at).cast::<f32>(), n) };
+        // A racing GPU write only makes the logged value stale.
+        let mut bytes = vec![0u8; 4 * n];
+        self.host_read(at, &mut bytes);
+        let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&w| f32::from_le_bytes(w)).collect();
         format!("copy {:#x}+{:#x} {v:?}", self.start, self.len)
     }
 
@@ -272,9 +350,9 @@ impl Shadow {
         let mut out = vec![0u8; len.min(most) as usize];
         let n = out.len().min((self.len as usize).saturating_sub(at));
         if n > 0 {
-            // SAFETY: `at + n` is inside the mapping (`n > 0` bounds `at`); a
-            // racing GPU write only makes the logged value stale.
-            unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), n) };
+            // `at + n` is inside the mapping (`n > 0` bounds `at`); a racing
+            // GPU write only makes the logged value stale.
+            self.host_read(at, &mut out[..n]);
         }
         Some(out)
     }
@@ -341,8 +419,10 @@ impl Shadow {
             return 0;
         }
         let n = to - from;
-        // SAFETY: inside the mapping; only the submitting thread writes it.
-        let host = unsafe { std::slice::from_raw_parts(self.data.add(from - start), n) };
+        let Some(host) = self.host_bytes(from - start, n) else {
+            return 0;
+        };
+        let host: &[u8] = &host;
         let mut title = vec![0u8; n];
         if !crate::host::read_into(from as *const u8, &mut title) || title == host {
             return 0;
@@ -384,9 +464,10 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
-    /// A copy of `[start, start + len)` in `buffer`, system memory that
-    /// `data` maps. Where `twin` allows, the diagnostics probe moves what
-    /// shaders use to video memory (`crate::vramcopy`).
+    /// A copy of `[start, start + len)` in `buffer`, memory that `data`
+    /// maps: system memory, or video memory with `upload` (`crate::upload`).
+    /// Where `twin` allows, the diagnostics probe moves a copy in system
+    /// memory that shaders use to video memory (`crate::vramcopy`).
     /// `missed_pages`: [`Shadow::missed_pages`].
     fn new(
         buffer: ID3D12Resource,
@@ -394,8 +475,9 @@ impl Shadow {
         (start, len): (u64, u64),
         missed_pages: bool,
         block: Option<Block>,
-        twin: bool,
+        (twin, upload): (bool, bool),
     ) -> Arc<Shadow> {
+        let twin = twin && !upload;
         #[cfg(feature = "diagnostics")]
         // SAFETY: a live buffer.
         let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width)).flatten() {
@@ -420,6 +502,7 @@ impl Shadow {
             pending: Mutex::default(),
             before: Mutex::default(),
             marks,
+            upload,
             block,
             in_place: None,
             pins: false,
@@ -451,6 +534,7 @@ impl Shadow {
             pending: Mutex::default(),
             before: Mutex::default(),
             marks: None,
+            upload: false,
             block: None,
             in_place: Some(o.heap),
             pins: o.pins,
@@ -573,8 +657,12 @@ impl Shadow {
         if from >= to {
             return;
         }
-        // SAFETY: inside the mapping.
-        let host = |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
+        // The copy's bytes `[a, b)` appended to `v`.
+        let host = |v: &mut Vec<u8>, a: usize, b: usize| {
+            let at = v.len();
+            v.resize(at + (b - a), 0);
+            self.host_read(a, &mut v[at..]);
+        };
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let segments = &mut before.0;
         // The segments the range overlaps or touches.
@@ -598,12 +686,12 @@ impl Shadow {
         let mut grown = pooled(end - start);
         let mut at = start;
         for (taken, bytes) in segments.drain(first..last) {
-            grown.extend_from_slice(host(at, taken));
+            host(&mut grown, at, taken);
             grown.extend_from_slice(&bytes);
             at = taken + bytes.len();
             give_back(bytes);
         }
-        grown.extend_from_slice(host(at, end));
+        host(&mut grown, at, end);
         segments.insert(first, (start, grown));
     }
 
@@ -703,14 +791,28 @@ impl Shadow {
             const PIECE: usize = 64 << 10;
             let mut title = vec![0u8; PIECE];
             let mut synced = Vec::new();
+            let piece = |at: usize| (PIECE - (start + at) % PIECE).min(to - at);
+            // A copy in video memory: the pieces compared below are read
+            // back first, in runs of adjacent pieces (a GPU copy and wait
+            // per run, not per piece).
+            let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+            if self.upload {
+                let mut at = from;
+                while at < to {
+                    let n = piece(at);
+                    if !(n == PIECE && compared.contains(&(start + at))) {
+                        match runs.last_mut() {
+                            Some((r, v)) if *r + v.len() == at => v.resize(v.len() + n, 0),
+                            _ => runs.push((at, vec![0; n])),
+                        }
+                    }
+                    at += n;
+                }
+                runs.retain_mut(|(r, v)| self.host_read(*r, v));
+            }
             let mut at = from;
             while at < to {
-                let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the mapping; only the submitting thread
-                // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
-                let title = &mut title[..n];
+                let n = piece(at);
                 // A whole piece is compared once per submission, whichever
                 // declared ranges overlap it: then what the GPU wrote there
                 // went back.
@@ -718,6 +820,20 @@ impl Shadow {
                     at += n;
                     continue;
                 }
+                let host: &mut [u8] = if self.upload {
+                    // A run that failed to read back is not compared.
+                    let Some((r, v)) = runs.iter_mut().find(|(r, v)| *r <= at && at + n <= *r + v.len()) else {
+                        at += n;
+                        continue;
+                    };
+                    &mut v[at - *r..at - *r + n]
+                } else {
+                    // SAFETY: inside the mapping; only the submitting
+                    // thread writes it.
+                    unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) }
+                };
+                let old = &before[at - from..at - from + n];
+                let title = &mut title[..n];
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::CompareBytes, n as u64);
                 #[cfg(feature = "diagnostics")]
@@ -744,6 +860,10 @@ impl Shadow {
                     let changed = merge_gpu(title, host, old);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::BackMergeUs, t2.elapsed().as_micros() as u64);
+                    if self.upload {
+                        // SAFETY: inside the mapping (read back from there).
+                        unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), self.data.add(at), n) };
+                    }
                     if changed {
                         #[cfg(feature = "diagnostics")]
                         let t3 = std::time::Instant::now();
@@ -848,16 +968,16 @@ impl Shadow {
             crate::copystat::add(crate::copystat::C::MarkedKept, 1);
             return None;
         }
-        let mode = if alone { lazy_back() } else { LazyBack::Off };
+        // A copy in video memory is never left owing: a fault on title
+        // memory would read it back through the GPU.
+        let mode = if alone && !self.upload { lazy_back() } else { LazyBack::Off };
         // Nothing written now: whatever touches the page takes the copy's
         // bytes then. Not over the title's writes since (those merge now).
         if mode == LazyBack::On && saved.is_none() && self.owe(t, from, to) {
             return None;
         }
         let n = to - from;
-        // SAFETY: inside the mapping; only the submitting thread writes it
-        // (and the pool threads of its copy-back, each its own pages).
-        let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
+        let mut host = self.host_bytes(from - start, n)?;
         let mut title = vec![0u8; n];
         #[cfg(feature = "diagnostics")]
         let reading = crate::watch::Timed::new(crate::copystat::C::BackReadUs);
@@ -870,7 +990,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         {
             let before = saved.as_ref().map_or(&title[..], |b| &b[from - page..to - page]);
-            crate::trail::gpu_wrote_empty_bounds(from, host, before, (self.start, self.len));
+            crate::trail::gpu_wrote_empty_bounds(from, &host, before, (self.start, self.len));
             if saved.is_some() {
                 crate::copystat::add(crate::copystat::C::MarkedMerged, 1);
             }
@@ -902,6 +1022,14 @@ impl Shadow {
                 changed
             }
         };
+        if saved.is_some() {
+            // The copy took the title's bytes.
+            self.host_put(from - start, &host);
+        } else if written && let HostBytes::Read(v) = host {
+            // Title memory is to hold the copy's bytes, read back here
+            // ([`Shadow::put_back`] does not read the mapping).
+            merged = Some(v);
+        }
         #[cfg(feature = "diagnostics")]
         drop(comparing);
         if !written {
@@ -916,8 +1044,12 @@ impl Shadow {
         let (from, n) = (back.from, back.to - back.from);
         let now: &[u8] = match &back.merged {
             Some(m) => m,
-            // SAFETY: inside the mapping; written by nothing meanwhile.
-            None => unsafe { std::slice::from_raw_parts(self.data.add(from - self.start as usize), n) },
+            None => {
+                // A copy in video memory always has `merged` (`marked_back`).
+                debug_assert!(!self.upload);
+                // SAFETY: inside the mapping; written by nothing meanwhile.
+                unsafe { std::slice::from_raw_parts(self.data.add(from - self.start as usize), n) }
+            }
         };
         let title = &back.title;
         if crate::safecopy::on() {
@@ -1151,9 +1283,7 @@ impl Shadow {
         for (at, bytes) in before.0.iter_mut() {
             let (s, e) = ((*at).max(a), (*at + bytes.len()).min(b));
             if s < e {
-                // SAFETY: inside the mapping.
-                let host = unsafe { std::slice::from_raw_parts(self.data.add(s), e - s) };
-                bytes[s - *at..e - *at].copy_from_slice(host);
+                self.host_read(s, &mut bytes[s - *at..e - *at]);
             }
         }
     }
@@ -1210,13 +1340,17 @@ impl Shadow {
         });
         // What the copy held, to count what the refresh changed.
         #[cfg(feature = "diagnostics")]
-        // SAFETY: inside the mapping; system memory the GPU is done with.
-        let was = crate::copystat::changed_probe().then(|| unsafe { std::slice::from_raw_parts(at, to - from) }.to_vec());
+        let held = || {
+            let mut v = vec![0u8; to - from];
+            self.host_read(from - start, &mut v);
+            v
+        };
+        #[cfg(feature = "diagnostics")]
+        let was = crate::copystat::changed_probe().then(held);
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         #[cfg(feature = "diagnostics")]
         if let Some(was) = was {
-            // SAFETY: as above.
-            crate::copystat::count_changed(from, &was, unsafe { std::slice::from_raw_parts(at, to - from) });
+            crate::copystat::count_changed(from, &was, &held());
         }
         #[cfg(feature = "diagnostics")]
         if let Some(faults) = faults {
@@ -1764,8 +1898,9 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
             return Some(shadow);
         }
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(1 << 16))?;
+        // Shaders write some buffers (unordered access), so not an upload
+        // heap; a GPU upload heap where the device has one (`crate::upload`).
+        let (buffer, data, upload) = host_copy(len.next_multiple_of(1 << 16))?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         if len >= 16 << 20 {
             tracing::info!(
@@ -1780,10 +1915,20 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        entry.shadow = Some(Shadow::new(buffer, data, (key.0, len), false, None, true));
+        entry.shadow = Some(Shadow::new(buffer, data, (key.0, len), false, None, (true, upload)));
         changed();
     }
     entry.shadow.clone()
+}
+
+/// A mapped buffer of `size` bytes for a copy of a title buffer or window:
+/// in a GPU upload heap where [`crate::upload::buffer`] gives one (`true`
+/// with it), else in system memory.
+fn host_copy(size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
+    if let Some((buffer, data)) = crate::upload::buffer(size) {
+        return Some((buffer, data, true));
+    }
+    host()?.shared_buffer(size).map(|(b, d)| (b, d, false))
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (Grand
@@ -1968,7 +2113,7 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = in_place(address, end - address) {
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data, upload) = host_copy(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     tracing::debug!(
         start = format_args!("{start:#x}"),
@@ -1977,7 +2122,7 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     );
     // Whole windows are what [`find`] looks up, whoever made them.
     let missed_pages = !(start.is_multiple_of(WINDOW) && len.is_multiple_of(WINDOW));
-    let shadow = Shadow::new(buffer, data, (start, len), missed_pages, None, true);
+    let shadow = Shadow::new(buffer, data, (start, len), missed_pages, None, (true, upload));
     map.insert((start, len), shadow.clone());
     changed();
     Some(shadow)
@@ -2137,7 +2282,7 @@ fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // A new copy takes every page (or the whole of untracked memory) at
     // its first refresh.
-    let shadow = Shadow::new(buffer, data, (address, len), false, block, false);
+    let shadow = Shadow::new(buffer, data, (address, len), false, block, (false, false));
     map.insert((address, len), Arc::downgrade(&shadow));
     #[cfg(feature = "diagnostics")]
     {
@@ -2678,14 +2823,39 @@ pub(crate) mod tests {
     /// ranges declared it, and nothing else does.
     #[test]
     fn snapshots_cover_the_declared_ranges_and_writes_go_back_once() {
+        snapshots_and_writes_back(false);
+    }
+
+    /// The same for a copy in a GPU upload heap (`crate::upload`), whose
+    /// snapshots and copy-backs read it back through the GPU.
+    #[test]
+    fn a_gpu_upload_copy_snapshots_and_writes_back_through_reads_back() {
+        snapshots_and_writes_back(true);
+    }
+
+    fn snapshots_and_writes_back(upload: bool) {
         let p = crate::watch::tests::pool(4);
         let len = 4 * PAGE;
+        // SAFETY: our pool.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0x5A, len) };
         register(p, p as u64, len as u64);
-        let Some(copy) = find(p as u64, len as u64) else {
+        crate::upload::tests::HERE.set(upload);
+        let copy = find(p as u64, len as u64);
+        crate::upload::tests::HERE.set(false);
+        let Some(copy) = copy else {
             unregister(p, p as u64);
             return; // no host GPU here
         };
+        if copy.in_upload_heap() != upload {
+            let offered = crate::host::host().is_some_and(|h| crate::caps::gpu_upload_copies(&h.caps));
+            assert!(upload && !offered, "a copy in a GPU upload heap exactly where asked and offered");
+            eprintln!("skipped: the host GPU offers no GPU upload heaps");
+            drop(copy);
+            unregister(p, p as u64);
+            return;
+        }
         copy.update(p, len);
+        assert_eq!(copy.read_host((p + 4 * PAGE - 4) as u64, 1), [0x5A5A_5A5A], "the refresh reached the copy");
         let bytes = |s: &Shadow| s.before.lock().unwrap().0.iter().map(|(_, b)| b.len()).sum::<usize>();
         copy.writing(p + 16, 64, false);
         copy.writing(p + 3 * PAGE, 100, false);
@@ -2705,7 +2875,13 @@ pub(crate) mod tests {
         // SAFETY: our pool.
         let title = |at: usize| unsafe { (at as *const u8).read_volatile() };
         assert_eq!([title(p + 20), title(p + 21), title(p + 22), title(p + PAGE + 5)], [1, 2, 3, 9]);
+        assert_eq!([title(p + 19), title(p + 23), title(p + PAGE + 6)], [0x5A; 3], "the title's bytes elsewhere");
         assert_eq!(bytes(&copy), 0, "the snapshot goes with the last range");
+        // A page-table write (no snapshot): what differs from title memory.
+        copy.write_host((p + 3 * PAGE + 9) as u64, &[7, 7]);
+        assert_eq!(copy.copy_back_page(p + 3 * PAGE), PAGE);
+        assert_eq!([title(p + 3 * PAGE + 9), title(p + 3 * PAGE + 10), title(p + 3 * PAGE + 11)], [7, 7, 0x5A]);
+        drop(copy);
         unregister(p, p as u64);
     }
 

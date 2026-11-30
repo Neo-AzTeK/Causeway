@@ -32,6 +32,7 @@ is `crates/victory-gpu/src/caps.rs` (`Caps`, the planners, `reference`).
 | 64-bit image atomics | `typed_atomics64`, `heap_atomics64` | OPTIONS9, OPTIONS11 | `atomics64_heap` |
 | aniso with point mips | `aniso_point_mip` | OPTIONS19 | `aniso_point_mip` |
 | memory | `memory`, `uma` | `GetDesc1`, `QueryVideoMemoryInfo`, ARCHITECTURE1 | `memory_plan` |
+| host copies in video memory the CPU maps | `gpu_upload_heap`, `uma` | OPTIONS16 `GPUUploadHeapSupported` | `gpu_upload_copies` |
 | format use | `formats` (probed list) | `FORMAT_SUPPORT` | `format_choice` |
 
 What descriptor and heap code may read from here is `binding_plan` (class, `max_views`, `max_samplers`); today it does not call

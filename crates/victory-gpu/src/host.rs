@@ -4243,6 +4243,7 @@ impl Meter {
                     free >> 20
                 );
             }
+            crate::upload::log(frames);
             #[cfg(feature = "diagnostics")]
             crate::texture::log_uploads();
             tracing::info!(

@@ -93,6 +93,8 @@ mod tiles;
 pub mod trail;
 #[cfg(windows)]
 mod twin;
+#[cfg(windows)]
+mod upload;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod vram;
 #[cfg(all(windows, feature = "diagnostics"))]
