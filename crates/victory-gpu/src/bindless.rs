@@ -928,6 +928,46 @@ void main(uint3 id : SV_DispatchThreadID) {
         rounds(src, dst, |at| own_view(tex, at), write);
     }
 
+    /// Title textures of one memory share a host texture and its upload
+    /// state, made for whichever asked first. A heap viewing another of
+    /// them reads every change, though the first is in no heap (one the
+    /// title binds only in tables, or released).
+    #[test]
+    fn heap_views_of_a_texture_sharing_its_host_copy_are_current() {
+        let Some(host) = crate::host::host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let (a, _) = crate::watch::tests::twin_views(2);
+        let src = resource_at(a, 1, 256, 1, 0, 1);
+        let first = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);
+        let second = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);
+        let copy = |r| crate::resource::host_copy(r).expect("a host copy");
+        assert!(Arc::ptr_eq(&copy(first), &copy(second)), "one host texture");
+        // The first makes the upload state, outside any heap.
+        let list = host.new_list().unwrap();
+        let texture = crate::resource::host_resource(first).expect("a host texture");
+        assert!(crate::texture::upload_changed(&list, None, first, texture));
+        crate::list::ensure_state(&list, first, 0x40 | 0x80);
+        list.close();
+        host.execute(&[&list]);
+        let (_, tex_desc) = crate::resource::texture_memory(second).unwrap();
+        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+            .layout
+            .size as usize;
+        let write = |base: u32, texel: u8| {
+            // SAFETY: the buffer's and the texture's pages of the view.
+            unsafe {
+                let words = std::slice::from_raw_parts_mut(a as *mut u32, 64);
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = base + i as u32;
+                }
+                std::ptr::write_bytes((a + PAGE_BYTES) as *mut u8, texel, size);
+            }
+        };
+        rounds(src, output(), |at| own_view(second, at), write);
+    }
+
     /// The same with the texture viewed as memory the title placed itself
     /// (`create_placed_srv`), which no table reads: its slot waits in the
     /// heap's texture queue until `serve_textures` makes it, then reads the

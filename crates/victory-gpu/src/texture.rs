@@ -974,6 +974,14 @@ fn copy_region_on(
 }
 
 impl Staging {
+    /// This state is about to be dropped: the textures it told of changes
+    /// are looked at again, which makes the next one.
+    pub(crate) fn relist(&self) {
+        if let Some(t) = &self.tracked {
+            t.relist();
+        }
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all): whether it did.
     pub(crate) fn refresh(&self) -> bool {
@@ -1395,6 +1403,11 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     let copy = crate::resource::host_copy(resource)?;
     let mut held = copy.staging.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = held.as_ref() {
+        // Made for another title texture of the memory: this one hears of
+        // changes too (the first may be in no heap, or released).
+        if let Some(t) = &s.tracked {
+            t.notify_as(resource as usize);
+        }
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;

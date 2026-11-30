@@ -58,7 +58,8 @@ struct Changed(
     Mutex<BTreeSet<usize>>,
     Mutex<Saved>,
     AtomicUsize,
-    AtomicUsize,
+    // The textures to tell of a change ([`Tracked::notify_as`]).
+    Mutex<Vec<usize>>,
 );
 
 /// Pages (page numbers) whose bytes a tracker keeps when they are first
@@ -79,12 +80,14 @@ impl Changed {
     }
 
     /// A page was marked changed: whoever asked to hear of it
-    /// ([`Tracked::notify_as`], the fourth field) is told, which puts the
-    /// texture on the ready list (`crate::texture::mark_ready`).
+    /// ([`Tracked::notify_as`], the fourth field) is told, which puts each
+    /// texture on the ready list (`crate::texture::mark_ready`; the worker
+    /// finds the upload state by the first one's key alone).
     fn announce(&self) {
-        let key = self.3.load(Ordering::Acquire);
-        if key != 0 {
-            crate::texture::mark_ready(key);
+        let keys = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((&first, rest)) = keys.split_first() {
+            crate::texture::mark_ready(first);
+            rest.iter().for_each(|&k| crate::texture::keep_ready(k));
         }
     }
 
@@ -292,7 +295,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
         Mutex::new(pages.clone().collect()),
         Mutex::default(),
         AtomicUsize::new(pages.len()),
-        AtomicUsize::new(0),
+        Mutex::default(),
     ));
     let mut g = guards();
     for page in pages {
@@ -1311,12 +1314,34 @@ impl Tracked {
     }
 
     /// From now on a page marked changed puts `key` (a texture) on the
-    /// ready list; if pages are changed already, it goes there now.
+    /// ready list, with the keys asked for before: textures sharing a host
+    /// copy share its tracker, and heaps may view any of them. If pages are
+    /// changed already, a new key goes there now.
+    // shortcut: a released texture's key stays: listed at each change and
+    // never looked at (no heap views it), an entry of the ready list.
     pub(crate) fn notify_as(&self, key: usize) {
-        self.changed.3.store(key, Ordering::Release);
+        let first = {
+            let mut keys = self.changed.3.lock().unwrap_or_else(|e| e.into_inner());
+            if keys.contains(&key) {
+                return;
+            }
+            keys.push(key);
+            keys.len() == 1
+        };
         if self.changed.2.load(Ordering::Acquire) != 0 {
-            self.changed.announce();
+            if first {
+                crate::texture::mark_ready(key);
+            } else {
+                crate::texture::keep_ready(key);
+            }
         }
+    }
+
+    /// Every key goes on the ready list: the tracker is about to go, and
+    /// with it what would have told them of a change.
+    pub(crate) fn relist(&self) {
+        let keys = self.changed.3.lock().unwrap_or_else(|e| e.into_inner());
+        keys.iter().for_each(|&k| crate::texture::keep_ready(k));
     }
 
     /// Whether [`Tracked::take`] of `[from, to)` would return anything.

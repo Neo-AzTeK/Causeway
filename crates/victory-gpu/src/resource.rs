@@ -2080,6 +2080,13 @@ impl HostTexture {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        // Its watch goes with it, and a reach that grew the texture may not
+        // be the upload's (a view made, a list's; or the title's mapping
+        // not yet announced to the watch): list the textures here, or their
+        // heaps keep reading the levels just backed empty.
+        if let Some(s) = &staging {
+            s.relist();
+        }
         drop(staging);
     }
 
@@ -4285,7 +4292,10 @@ pub(crate) mod tests {
     /// reserved where the host may (`crate::tiles`), backing the rest; once
     /// the title maps that level too, its next reach backs it, and both
     /// heaps are made resident and uploaded to without removing the device.
-    /// Below tiled tier 2 it is committed whole.
+    /// Below tiled tier 2 it is committed whole. A reach other than the
+    /// upload's that backs a level leaves the texture on the ready list,
+    /// for a heap's next look to upload it: its watch went with its upload
+    /// state.
     #[test]
     fn textures_back_only_the_levels_the_title_maps() {
         let _tables = crate::memory::tests::tables();
@@ -4293,7 +4303,8 @@ pub(crate) mod tests {
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            println!("skipped: no host GPU");
+            return;
         };
         const WINDOW: usize = 4 << 20;
         // 1024x1024 RGBA8, 11 levels, the 64 KiB standard swizzle.
@@ -4303,13 +4314,14 @@ pub(crate) mod tests {
         let spans = crate::tiles::spans(&layout);
         let size = layout.size as usize;
         // Memory of its own around it (`crate::shadow` guards 4 MiB
-        // windows), leaked: copies outlive the test. All but level 0 mapped.
+        // windows), leaked: copies outlive the test. All but level 0 mapped,
+        // write-watched as the title's pools, so its upload is tracked.
         // SAFETY: a fresh reservation.
         let reserved = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
                 3 * WINDOW + size,
-                MEM_RESERVE,
+                MEM_RESERVE | crate::watch::tests::MEM_WRITE_WATCH,
                 PAGE_READWRITE,
             )
         } as usize;
@@ -4361,14 +4373,25 @@ pub(crate) mod tests {
         );
         assert_eq!(copy.pages.objects().len(), 1);
         assert!(tiles.due(u64::MAX), "level 0 still to back");
+        // Uploaded as it is.
+        let list = host.new_list().unwrap();
+        crate::texture::upload_changed(&list, None, image, texture);
+        list.close();
+        host.execute(&[&list]);
+        assert!(copy.staging.lock().unwrap().is_some());
         // The title maps level 0: the next reach backs it.
         commit(level0.0, level0.1);
         // SAFETY: committed above.
         unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, size) };
         crate::tiles::remapped(base + level0.0, level0.1 - level0.0);
         let before = copy.size();
+        crate::texture::MARKED.take();
         assert!(host_resource(image).is_some());
         assert!(copy.size() > before, "level 0 backed");
+        assert!(
+            crate::texture::MARKED.take().contains(&(image as usize)),
+            "listed for its next upload"
+        );
         assert_eq!(copy.pages.objects().len(), 2);
         assert!(!tiles.due(u64::MAX), "every level backed");
         // Made resident and uploaded to.
