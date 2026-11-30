@@ -32,8 +32,12 @@ the world with it yet (see the blocker below).
       (dump with `VICTORY_EMIT_DUMP`, compare with programs that make);
       emit them otherwise, or refuse them cleanly under vkd3d-proton. Check
       whether native Windows drivers make them.
-- [ ] A run that reaches the world needs more free memory than the
-      laptop has with the editor open (see below).
+- [ ] A run that reaches the world does not fit the laptop (15 GB RAM):
+      with the skips, 8 GB zram and apps closed, run s-skip-6 entered the
+      world (870 draws a frame, no overflow) and the machine's OOM killer
+      took it at 5.6 GB resident + 5.7 GB swap, still growing. Run it on a
+      machine with 32 GB, or cut what we hold (`VICTORY_MEMORY_CENSUS=1`
+      on a run says which copies).
 - [ ] Run: `cargo xtask smoke` to the menus, then to the world. Confirm the
       window is the screen size and the interface plane is on top. Count the
       frames presented as black. Figures stay on the developer's machine.
@@ -51,7 +55,7 @@ the world with it yet (see the blocker below).
 
 - Recipe in `docs/debugging.md` (Smoke runs): `cargo xwin` diag build,
   `--exe-victory`, `WINEPREFIX=$PWD/wineprefix`.
-- 14 GB RAM: launch in a capped scope (`systemd-run --user --scope -p
+- 15 GB RAM: launch in a capped scope (`systemd-run --user --scope -p
   MemoryMax=9G -p MemorySwapMax=3G -- ...`), or the OOM killer takes the
   editor. With the editor open the title gets ~5-6 GB before the
   machine-wide OOM killer takes it (s-stack-3: 5.4 GB + 1.9 GB swap, below
