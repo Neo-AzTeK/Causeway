@@ -8,8 +8,11 @@ its own code, first-chance then unhandled, and the run ends (runs
 s-census-1, s-world-2, s-world-3, s-world-4, s-pool-w1). Every laptop world
 run is cut short by it.
 
-**How sure:** seen in every world run that lived that long; with and without
-the census. Cause unknown. Rank is a placeholder for the owner.
+**How sure:** seen in most world runs that lived that long; with and without
+the census (also s-white-1, s-white-2, a few world frames in). Not every
+run: s-white-3 ran to its time limit without it (its device was removed
+first, so nothing drew after). Cause unknown. Rank is a placeholder for the
+owner.
 
 ## Next
 

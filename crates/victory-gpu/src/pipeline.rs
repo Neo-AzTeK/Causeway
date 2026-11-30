@@ -467,7 +467,19 @@ pub(crate) fn skips_any(shaders: &[Arc<Shader>]) -> bool {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    let skipped = skipped_shader(p).is_some();
+    // With `VICTORY_DUMP_SHADERS`, a skipped pipeline's programs are still
+    // translated, so dumped: making the pipeline is what fails, not this.
+    if skipped && std::env::var_os("VICTORY_DUMP_SHADERS").is_some() {
+        for s in &p.shaders {
+            let _ = s.translated();
+        }
+    }
+    skipped
 }
 
 /// The shaders of `this`, as host pipelines are named (diagnostics).

@@ -5,17 +5,39 @@ status: open
 
 **Effect:** on the Linux laptop (vkd3d-proton), once our passes build with
 Wine's compiler (`rootsig.rs`), the world draws (indirect drops near zero)
-but the last world frame presented is near-white with a faint dot grid,
-the one before black (run s-world-4). Likely the "white screen" seen before.
+but world frames present near-white (runs s-world-4, s-white-3).
 
-**How sure:** one frame, at about 0.1 fps; the run ended on
-`title-null-write`. Rank is a placeholder for the owner.
+**How sure:** the earliest wrong step is measured on one run (s-white-3,
+every target of two white frames dumped); the cause below is inferred, not
+yet shown by a run with the program made. Rank is a placeholder for the
+owner.
+
+## What the dumps show (s-white-3)
+
+- The main scene depth (the 1280x720 depth-stencil target) holds nothing
+  but a thin band at the bottom edge: no draw of the frame writes it (its
+  dump names no writer). The scene's full-size float colour targets are
+  black. So the world's geometry never reaches the scene: only sky, sun
+  glare and full-screen passes do.
+- Exposure works on what is there: the frame's average-luminance target
+  holds ordinary values (tiny-target log lines), the light passes downstream
+  of it are bright, and the tone-mapped full-size targets saturate. White
+  is a sky-only scene tone-mapped, not a broken exposure pass.
+- The skipped programs (`vkd3d-compute-recursion`) are dispatched every world
+  frame. One of them is shaped like GPU culling: many atomic adds and stores
+  into read-write buffers, one with a 16-byte stride (indirect arguments).
+  Never run, its visible lists and draw arguments stay empty, and the
+  scene's indirect draws draw nothing. Likely the earliest wrong step; the
+  three others write images (two) and one buffer.
+- After the white frames the device was removed (after a long stall while
+  memory was paged through swap), and every later frame is black because
+  nothing draws (`VICTORY_SURVIVE_REMOVAL`). That black is not this
+  problem's; earlier runs' black world frames may share this cause.
 
 ## Next
 
-- [ ] A world run with `VICTORY_CAPTURE_FRAMES` dense around the world's
-      entry and `VICTORY_DUMP_TARGETS=1`: walk back from the presented
-      frame to the first target that saturates (`cargo xtask dumps`).
-- [ ] Check whether a program `vkd3d-compute-recursion` skips is the
-      exposure or luminance pass (its outputs never written); if so, that
-      fix is this one's.
+- [ ] `vkd3d-compute-recursion`: make the culling-shaped program build, then
+      a world run with only the three others skipped: the main depth should
+      fill and the frame stop being white. That proves or refutes the link.
+- [ ] Which draws write the main depth on Windows (other machine), and
+      whether they are indirect with arguments that program writes.
