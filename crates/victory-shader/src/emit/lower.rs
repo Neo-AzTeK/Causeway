@@ -234,6 +234,10 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// [`Lower::join`]'s arguments: the phi, its IR block and what each way in
+/// brings (value, DXIL block, IR block).
+type DescriptorJoin = (V, usize, Vec<(V, usize, usize)>);
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -259,6 +263,9 @@ struct Lower<'a> {
     phi_at: HashMap<Value, (usize, usize)>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
+    /// Joins of heap indices, filled with the data joins: a group of
+    /// several waves has no host phi for them.
+    descriptor_joins: Vec<DescriptorJoin>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
@@ -859,6 +866,7 @@ impl<'a> Lower<'a> {
             phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
+            descriptor_joins: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
@@ -5692,7 +5700,7 @@ impl<'a> Lower<'a> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
             src
         {
-            return self.used_kind(args.first()?);
+            return self.used_kind(args.iter().find(|a| **a != Source::Never)?);
         }
         if let Source::LanePhi { args, .. } = src {
             return args.iter().flatten().find_map(|a| self.used_kind(a));
@@ -5847,36 +5855,25 @@ impl<'a> Lower<'a> {
                     }
                     let tail = self.tail[q].ok_or("a descriptor chosen by control flow")?;
                     let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    incoming.push((self.s.m.bool(j == 0), at));
+                    incoming.push((self.s.m.bool(j == 0), at, q));
                 }
                 let phi = self.s.m.phi(join, self.s.t.i1);
-                self.s.m.set_phi(phi, incoming);
+                self.descriptor_joins.push((phi, *block, incoming));
                 self.s.sampler_choices.push((ha, hb, phi));
                 Ok(ha)
             }
             Source::Phi { block, args } => {
-                // Each predecessor computes its heap index at its end; the
-                // join picks one with a phi.
                 let _ = site;
-                let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
-                    if self.block[q].is_none() {
-                        continue;
-                    }
-                    let (Some(tail), Source::Loaded { load, first }) = (self.tail[q], arg) else {
-                        return Err("a descriptor chosen by control flow");
-                    };
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
-                    self.cur = here;
-                    incoming.push((index?, at));
-                }
-                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
-                let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, incoming);
-                let index = self.buffer_guard(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                let index = self.joined_heap_index(*block, args, sampler)?;
+                let index = self.buffer_guard(src, index, sampler, props);
+                // Through joins of joins, lanes that came different ways may
+                // differ in the index (a branch on a lane mask is each lane's
+                // own on the host): marked so, which is right either way.
+                // shortcut: a single join is taken as alike in every lane, as
+                // the console's SGPRs are; one reached through a branch each
+                // host lane takes for itself would need the mark too.
+                let differs = args.iter().any(|a| matches!(a, Source::Phi { .. }));
+                Ok(self.s.heap_handle(self.cur, index, sampler, differs, props))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -5905,6 +5902,8 @@ impl<'a> Lower<'a> {
                 let index = self.buffer_guard(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
+            // Only ever one edge of a join.
+            Source::Never => Err("a descriptor on no lane's way"),
         }
     }
 
@@ -5957,6 +5956,42 @@ impl<'a> Lower<'a> {
                 .is_some_and(|p| p.root == RootType::ResourceHeap),
             _ => false,
         })
+    }
+
+    /// The heap index of a descriptor control flow chose at `block`, one
+    /// source per predecessor: each predecessor has its own at its end (a
+    /// table load's computed there, an earlier join's made at that join),
+    /// and a phi here picks one.
+    fn joined_heap_index(&mut self, block: usize, args: &[Source], sampler: bool) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        let mut incoming = Vec::new();
+        for (&q, arg) in self.x.p.blocks[block].preds.iter().zip(args) {
+            if self.block[q].is_none() {
+                continue;
+            }
+            // Not lowered yet: the edge a loop comes round by.
+            let tail = self.tail[q].ok_or(WHY)?;
+            let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+            let index = match arg {
+                Source::Loaded { load, first } => {
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.heap_index(*load, *first, sampler);
+                    self.cur = here;
+                    index?
+                }
+                // The words this edge carries are an earlier join's, which
+                // therefore comes before every way to the edge.
+                Source::Phi { block, args } => self.joined_heap_index(*block, args, sampler)?,
+                // No lane comes this way: any index does.
+                Source::Never => self.s.m.i32(0),
+                _ => return Err(WHY),
+            };
+            incoming.push((index, at, q));
+        }
+        let join = self.block[block].ok_or(WHY)?;
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        self.descriptor_joins.push((phi, block, incoming));
+        Ok(phi)
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -6012,10 +6047,10 @@ impl<'a> Lower<'a> {
                         }
                         None => self.s.m.i32(0),
                     };
-                    incoming.push((index, at));
+                    incoming.push((index, at, q));
                 }
                 let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, incoming);
+                self.descriptor_joins.push((phi, *block, incoming));
                 Ok(phi)
             }
             _ => Err("a per-lane descriptor from neither a heap load nor a choice of them"),
@@ -11222,6 +11257,9 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb, q));
             }
             self.join(v, b, incoming);
+        }
+        for (phi, b, incoming) in std::mem::take(&mut self.descriptor_joins) {
+            self.join(phi, b, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
