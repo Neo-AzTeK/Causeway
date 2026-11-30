@@ -84,7 +84,8 @@
 //!   loads and per-lane rows), so tables are never copied per draw.
 //! * **Rectangle lists** ([`rectangle_gs`]): a geometry shader made from a
 //!   vertex shader's outputs completes each rectangle with its fourth
-//!   corner `v0 + v2 - v1`, as the console's hardware does.
+//!   corner opposite the right angle ([`right_angle`]), as the console's
+//!   hardware does.
 //! * **Heap indices** are clamped to the host's last
 //!   view heap index (samplers: [`HEAP_SAMPLERS`] − 1), so an index past the
 //!   heap (data still wrong; the console would read whatever memory follows
@@ -275,7 +276,7 @@ mod ordering_tests;
 mod flat;
 pub use flat::{FLAT_COLOUR, flat_pixel_shader};
 mod rect;
-pub use rect::rectangle_gs;
+pub use rect::{rectangle_gs, right_angle};
 mod mesh_vs;
 pub use mesh_vs::{MeshVertexShader, mesh_limits, mesh_vertex_shader};
 #[cfg(all(test, windows))]
