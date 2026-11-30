@@ -41,6 +41,12 @@ owner.
   (about half the screen covered, against almost nothing before), and the
   presented frame is a dark fade-in with a subtitle, not white. The link
   from the culling-shaped pass to the empty depth is shown.
+- s-emit-1 (the prefix's old vkd3d-proton, our emitter's single back
+  edges, no skip list): the four pipelines made; its one world frame has
+  the main depth partly covered and is not white.
+- s-final-1 (vkd3d-proton master, a new build with a cold shader cache):
+  the one world frame is black, nothing drawn yet while pipelines are
+  made; not evidence either way.
 - Not yet seen: later world frames (both runs ended on `title-null-write`
   within a few world frames, with many pipelines still being made).
 
