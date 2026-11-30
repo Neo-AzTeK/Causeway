@@ -54,6 +54,17 @@ under it in the world is not seen yet (see the blockers below).
       `scene-blocker`'s question now. None of the skipped compute programs
       is the last writer of a dumped target (`by-compute` names); they may
       still feed buffers read later.
+- [x] Why the world was black on the laptop: Wine's HLSL compiler built
+      none of our startup passes (no `[RootSignature]`, no `Load` or
+      `InterlockedAdd` on read-write byte buffers, no SM 5.1 resource
+      arrays): no argument clamp (90% of world draws dropped), CPU
+      detiling, no depth conversion, no plane blending. Fixed for both
+      compilers (`rootsig.rs`; branch `shader-compat`, cherry-picked here).
+- [ ] With the fix (s-world-4): world indirect drops 1%, 2460 draws a
+      frame; the last world frame is near-white (a faint dot grid), the one
+      before black. Next: is a skipped compute program the exposure (try
+      without the skips once the vkd3d-proton recursion is avoided), or a
+      target the dumps show saturated (`VICTORY_DUMP_TARGETS=1`).
 - [x] Series S or not: a Series X run with the same skips (x-world-1)
       is black in the world too, after the same loading art. The black world
       is not Series S's: this task's part (planes, window) is done; the
