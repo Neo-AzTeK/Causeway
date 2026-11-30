@@ -20,7 +20,8 @@ items are not explained.
 
 ## Next
 
-- [ ] Surfaces far too dark in most runs, lit in a few, with one binary; this is
+- [ ] Surfaces far too dark in most runs (also no warm sun light and no bounce
+      on them, and no lifted shadows), lit in a few, with one binary; this is
       not the room's arrival (it stays dark after). Repeat a lit run's settings
       to see how often lit happens, then compare lit and dark targets.
 - [ ] The room arrives during the early world frames, a few frames earlier or
@@ -44,6 +45,11 @@ items are not explained.
 - [ ] Dynamic descriptor slots: lists now have more room (see descriptor-slots);
       long runs not checked yet.
 - [ ] Reach one fixed test scene that every run can repeat.
+- [ ] Owner's rule: every difference from the real game is a defect. The
+      differences seen against reference pictures, ranked, are in
+      `reference-differences`: room exposure and the missing sun key light
+      first, then base colour, colour cast, speckle at lit edges, stepped
+      levels, window veil and bloom. Re-measure them on a lit run.
 
 ## Method
 
