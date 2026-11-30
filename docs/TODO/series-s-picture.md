@@ -47,6 +47,14 @@ under it in the world is not seen yet (see the blockers below).
       (preparing pages through swap), for about 3.5 min. The world frames
       saved are black; too few to tell a fade-in from a black scene
       (`scene-blocker`). It ends with the title fault below.
+- [~] Every frame and target saved in the world (s-world-3,
+      `VICTORY_DUMP_TARGETS=1`): the presented frame is black, and so are
+      the scene-sized targets (all zero, a couple all 255): the scene
+      itself is black, not hidden by the interface. That is
+      `scene-blocker`'s question now; first check whether one of the
+      skipped compute programs writes the scene's last targets
+      (`cargo xtask dumps runs/s-world-3 --frame <n>`, the `by-compute`
+      names).
 - [ ] The title writes to address 0 in its own code a few minutes into the
       world (s-census-1, and s-world-2 without the census: not the census
       mode). Likely a pass the skips leave out (its output never written),
