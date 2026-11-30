@@ -60,6 +60,11 @@ owner.
 
 - [ ] A no-skip run capturing sparse frames well into the world (with
       target dumps): walk back from a white frame again.
+- [ ] s-white-4 (no skips): the device was removed in the world, right
+      after a submission running the culling-shaped pass among others; the
+      window kept showing the last frame (white, interface text fine), and
+      every capture after it is black. Next run: DRED on, captures from
+      the world's first frames.
 
 - [ ] A world run that outlives `title-null-write`: world frames neither
       white nor black once pipelines are made; then close this problem.
