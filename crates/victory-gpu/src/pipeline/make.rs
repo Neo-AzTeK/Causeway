@@ -338,10 +338,8 @@ fn queue(p: Arc<Pending>, now: bool) {
     let workers = *WORKERS.get_or_init(|| {
         let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
         (0..n)
-            .filter(|i| {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("victory-pipelines-{i}"))
-                    .spawn(work);
+            .filter(|&i| {
+                let spawned = worker(i).spawn(work);
                 if let Err(e) = &spawned {
                     tracing::warn!(error = %e, "no pipeline worker");
                 }
@@ -360,6 +358,17 @@ fn queue(p: Arc<Pending>, now: bool) {
     let (lock, work) = &QUEUES;
     lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
     work.notify_one();
+}
+
+/// Stack of a pipeline worker. The device compiles a pipeline on the thread
+/// that asks for it, and under vkd3d-proton the DXIL to SPIR-V step of a
+/// large compute program overflowed the 2 MiB Rust gives a thread (the
+/// process ended with it). Reserved, not committed: up to 8 workers.
+const WORKER_STACK: usize = 32 << 20;
+
+/// The builder of pipeline worker `i`.
+fn worker(i: usize) -> std::thread::Builder {
+    std::thread::Builder::new().name(format!("victory-pipelines-{i}")).stack_size(WORKER_STACK)
 }
 
 /// A worker: makes queued pipelines, those draws wait for first, and saves
@@ -433,6 +442,19 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipeline worker has room for a deep compile: 8 MiB of frames, which
+    /// overflow (and end the process) on the 2 MiB default.
+    #[test]
+    fn a_worker_has_room_for_a_deep_compile() {
+        fn deep(depth: u32) -> u64 {
+            let frame = std::hint::black_box([depth as u8; 64 << 10]);
+            if depth == 0 { u64::from(frame[0]) } else { deep(depth - 1) + u64::from(frame[1]) }
+        }
+        let depth = 128; // 128 frames of 64 KiB
+        let sum = worker(99).spawn(move || deep(depth)).unwrap().join().unwrap();
+        assert_eq!(sum, (1..=128).sum::<u64>());
+    }
 
     /// The wait budget is 500 ms unless the variable gives milliseconds.
     #[test]
