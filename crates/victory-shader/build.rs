@@ -2,8 +2,11 @@
 //! `VICTORY_SHADER_BUILD_HASH` (`victory_shader::BUILD_HASH`): the crate's
 //! source, the manifests and the lock file (dependency versions), the
 //! compiler, and the target, features and profile it compiles with. Line
-//! endings do not count.
+//! endings do not count, nor do files only tests compile
+//! (`src/build_inputs.rs`).
 
+#[path = "src/build_inputs.rs"]
+mod build_inputs;
 #[path = "src/line_endings.rs"]
 mod line_endings;
 
@@ -12,7 +15,7 @@ use std::path::{Path, PathBuf};
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let mut files = Vec::new();
-    list(&root, Path::new("src"), &mut files);
+    build_inputs::list(&root, Path::new("src"), &mut files);
     // Sorted as text, the same on every file system.
     files.sort();
     // The lock file covers every dependency of the workspace, more than the
@@ -68,18 +71,6 @@ fn main() {
         "cargo:rustc-env=VICTORY_SHADER_SOURCE_HASH={}",
         h.finalize().to_hex()
     );
-}
-
-/// The files under `dir`, relative to `root`, with `/` between folders.
-fn list(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    for entry in std::fs::read_dir(root.join(dir)).expect("source folder") {
-        let path = dir.join(entry.expect("source entry").file_name());
-        if root.join(&path).is_dir() {
-            list(root, &path, out);
-        } else {
-            out.push(path.to_str().expect("UTF-8 path").replace('\\', "/"));
-        }
-    }
 }
 
 /// Length first, so that no two lists of fields hash alike.
