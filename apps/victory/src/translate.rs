@@ -386,11 +386,13 @@ pub fn run(
 
 /// The device the warm-up translates for, and whether mesh programs are
 /// also made as compute (the cache keys the two apart). With `pipelines`,
-/// the one the title runs on (`host`), so that a run finds every
-/// translation. Else no device is made (another program may be using the
+/// the one the title runs on (`host`), so that a run finds these
+/// translations. Else no device is made (another program may be using the
 /// GPU, and xtask's machine lock relies on it): one as the census assumes,
 /// whose mesh programs run either way; a run on a device that differs in
 /// anything translates again.
+// shortcut: not the forms made for dispatches counted in threads: a run
+// makes each on its first use.
 fn warm_device(pipelines: bool, host: impl FnOnce() -> Option<Device>) -> (Device, bool) {
     let assumed = Device { min_lod_clamp: MIN_LOD_CLAMP, ..Device::default() };
     match pipelines.then(host).flatten() {
@@ -401,9 +403,9 @@ fn warm_device(pipelines: bool, host: impl FnOnce() -> Option<Device>) -> (Devic
 
 /// The warm-up (`--cache`): every distinct container found goes through
 /// the shader cache `run` reads (`<cache>/shaders`), by the same code, for
-/// the device [`warm_device`] says: with `pipelines` the title's, so a run
-/// finds each translated or refused, and then the shader pack's pipelines
-/// go into the pipeline library (`prebuild`).
+/// the device [`warm_device`] says (with `pipelines` the title's). With
+/// `pipelines`, then the shader pack's pipelines go into the pipeline
+/// library (`prebuild`).
 pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let shaders = victory_core::Config::load()?.cache_subdir("shaders")?;
