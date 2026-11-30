@@ -2079,6 +2079,40 @@ impl State {
         }
     }
 
+    /// With `VICTORY_TRACE_BUFFERS=<hash>,...`, for the programs listed: the
+    /// words (hex) of a buffer of at most 4 KiB that a table of theirs names,
+    /// as title memory holds them when the command is recorded.
+    #[cfg(feature = "diagnostics")]
+    fn buffer_words(&self, hash: &str, u: &UsedResource, compute: bool) -> Option<String> {
+        use std::fmt::Write;
+        static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let hashes = HASHES.get_or_init(|| {
+            let list = std::env::var("VICTORY_TRACE_BUFFERS").unwrap_or_default();
+            list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()
+        });
+        if !hashes.iter().any(|h| h == hash) {
+            return None;
+        }
+        let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(compute).get(usize::from(u.slot)))
+        else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)?;
+        let (at, len) = match view {
+            View::Constant(address, size) => (address, u64::from(size)),
+            ref v => crate::descriptor::host::buffer_range(v)?,
+        };
+        let mut bytes = vec![0u8; usize::try_from(len).ok().filter(|&n| n <= 4096)?];
+        if !crate::host::read_into(at as *const u8, &mut bytes) {
+            return None;
+        }
+        let mut text = format!(" bytes at {at:#x}:");
+        for c in bytes.as_chunks::<4>().0 {
+            let _ = write!(text, " {:x}", u32::from_le_bytes(*c));
+        }
+        Some(text)
+    }
+
     /// What a draw's shaders read, one line per used resource (diagnostics
     /// builds).
     #[cfg(feature = "diagnostics")]
@@ -2117,10 +2151,14 @@ impl State {
                     }
                     (root, _) => format!("{root:?}"),
                 };
-                out.push(format!(
+                let mut line = format!(
                     "{} {:?} s{}+{}: {what}",
                     stage.shader.hash, u.kind, u.slot, u.table_offset_dwords
-                ));
+                );
+                if let Some(words) = self.buffer_words(&stage.shader.hash, u, compute) {
+                    line.push_str(&words);
+                }
+                out.push(line);
             }
         }
         out
