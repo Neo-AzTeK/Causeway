@@ -164,22 +164,19 @@ pub(crate) mod miss_probe {
         *ON.get_or_init(|| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"))
     }
 
-    /// Whether a list's page-table writes and declared ranges stay out of
-    /// title memory, where `real` is what its misses say: always with
-    /// `VICTORY_PROBE_WITHHOLD_ALL=1`, else never with
+    /// What [`super::withheld`] answers whatever a list missed: yes with
+    /// `VICTORY_PROBE_WITHHOLD_ALL=1`, else no with
     /// `VICTORY_PROBE_WITHHOLD_NONE=1`.
-    pub(crate) fn withholds(real: bool) -> bool {
+    pub(crate) fn forced() -> Option<bool> {
         static FORCED: OnceLock<Option<bool>> = OnceLock::new();
         let on = |name| std::env::var(name).is_ok_and(|v| v == "1");
-        FORCED
-            .get_or_init(|| {
-                if on("VICTORY_PROBE_WITHHOLD_ALL") {
-                    Some(true)
-                } else {
-                    on("VICTORY_PROBE_WITHHOLD_NONE").then_some(false)
-                }
-            })
-            .unwrap_or(real)
+        *FORCED.get_or_init(|| {
+            if on("VICTORY_PROBE_WITHHOLD_ALL") {
+                Some(true)
+            } else {
+                on("VICTORY_PROBE_WITHHOLD_NONE").then_some(false)
+            }
+        })
     }
 
 
@@ -1011,6 +1008,28 @@ fn writes_in_place() -> bool {
     false
 }
 
+/// Whether what a list wrote (through its page table and in the ranges it
+/// declared) stays out of title memory: `real` is whether it missed memory
+/// the console reads ([`Missed::real`]).
+fn withheld(real: bool) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let forced = miss_probe::forced();
+    #[cfg(not(feature = "diagnostics"))]
+    let forced = None;
+    withheld_by(real, writes_in_place(), forced)
+}
+
+/// [`withheld`]'s rule, where page tables let shaders write in-place copies
+/// (`in_place`) and a probe may answer for it (`forced`). With such writes
+/// let through, they are in title memory already: keeping back the rest
+/// gave the title and later lists a part of what the list wrote, and the
+/// title crashed within a minute of the world (not without).
+// shortcut: writes into in-place copies that lists declare land at once too,
+// whatever page tables let through; such a list is still withheld.
+fn withheld_by(real: bool, in_place: bool, forced: Option<bool>) -> bool {
+    forced.unwrap_or(real && !in_place)
+}
+
 /// Whether page tables name section pages no copy holds
 /// ([`crate::inplace::shown`]): only with writes there let through
 /// ([`writes_in_place`]), and in tests. With them dropped, a read of such a
@@ -1267,9 +1286,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         let missed = Missed::of(marks, &l);
         let real = missed.real();
         *first_look.lock().unwrap_or_else(|e| e.into_inner()) = Some(missed);
-        #[cfg(feature = "diagnostics")]
-        let real = miss_probe::withholds(real);
-        real
+        withheld(real)
     });
     list.defer_after(move || {
         let l = layout(key);
@@ -1315,10 +1332,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         if covering() {
             note_missed(missed.committed.clone(), missed.regions.clone());
         }
-        let real = missed.real();
-        #[cfg(feature = "diagnostics")]
-        let real = miss_probe::withholds(real);
-        let withheld = if real { writes.len() as u64 } else { 0 };
+        let withheld = if withheld(missed.real()) { writes.len() as u64 } else { 0 };
         for &(k, at) in writes.iter().filter(|_| withheld > 0) {
             copies[k].keep_page(at as usize);
         }
@@ -1437,6 +1451,20 @@ pub(crate) mod tests {
             VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
             VirtualFree(committed as *mut _, 0, MEM_RELEASE);
             VirtualFree(ours as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A list that missed memory keeps its writes back only where page
+    /// tables let none into title memory at once; the probes answer first.
+    #[test]
+    fn lists_keep_writes_back_only_whole() {
+        use super::withheld_by;
+        assert!(withheld_by(true, false, None), "it missed memory");
+        assert!(!withheld_by(false, false, None), "it missed none");
+        assert!(!withheld_by(true, true, None), "some of its writes have landed");
+        for (real, in_place) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(withheld_by(real, in_place, Some(true)));
+            assert!(!withheld_by(real, in_place, Some(false)));
         }
     }
 
