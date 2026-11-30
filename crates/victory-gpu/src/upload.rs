@@ -159,13 +159,22 @@ fn reader(device: &ID3D12Device) -> windows::core::Result<Reader> {
 }
 
 /// `out.len()` bytes of `buffer` (a GPU upload buffer) from `offset`, as
-/// the GPU sees them now, through a GPU copy into a readback buffer that is
-/// waited for: the CPU never reads the upload mapping. The GPU must be done
-/// writing the range (copy-backs run after their submission). False where
-/// it could not (no host, the copy failed): `out` is then unchanged.
+/// the GPU sees them now: [`read_many`] of one part.
 pub(crate) fn read(buffer: &ID3D12Resource, offset: u64, out: &mut [u8]) -> bool {
+    read_many(&mut [(buffer, offset, out)])
+}
+
+/// For each part, `out.len()` bytes of its buffer (a GPU upload buffer) from
+/// its offset, as the GPU sees them now, through GPU copies into a readback
+/// buffer that is waited for: the CPU never reads the upload mapping. Parts
+/// share one list and one wait per [`STAGING`] bytes, not one per part. The
+/// GPU must be done writing the ranges (copy-backs run after their
+/// submission). False where it could not (no host, a copy failed): the
+/// parts not yet filled are then unchanged.
+pub(crate) fn read_many(parts: &mut [(&ID3D12Resource, u64, &mut [u8])]) -> bool {
     use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    if out.is_empty() {
+    let total: usize = parts.iter().map(|(_, _, out)| out.len()).sum();
+    if total == 0 {
         return true;
     }
     let Some(host) = crate::host::host() else {
@@ -185,20 +194,46 @@ pub(crate) fn read(buffer: &ID3D12Resource, offset: u64, out: &mut [u8]) -> bool
     let Some(r) = guard.as_mut() else {
         return false;
     };
-    let mut done = 0usize;
-    while done < out.len() {
-        let n = (out.len() - done).min(STAGING as usize);
+    // Pieces (part, offset in its `out`, length) for one fill of the
+    // staging buffer, laid out one after another in it.
+    let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+    let (mut part, mut done) = (0usize, 0usize);
+    while part < parts.len() {
+        pieces.clear();
+        let mut used = 0usize;
+        while part < parts.len() && used < STAGING as usize {
+            let len = parts[part].2.len();
+            let n = (len - done).min(STAGING as usize - used);
+            if n > 0 {
+                pieces.push((part, done, n));
+                used += n;
+                done += n;
+            }
+            if done == len {
+                part += 1;
+                done = 0;
+            }
+        }
+        if pieces.is_empty() {
+            break;
+        }
         r.value += 1;
-        // SAFETY: the last copy was waited for; `buffer` is a buffer in the
-        // common state between submissions (buffers decay to it), the range
-        // inside it (the caller's copy); the staging buffer stays in the
-        // copy-destination state readback buffers keep.
+        // SAFETY: the last copy was waited for; each part's buffer is a
+        // buffer in the common state between submissions (buffers decay to
+        // it), its range inside it (the caller's copy); the staging buffer
+        // stays in the copy-destination state readback buffers keep, each
+        // piece at its own place in it.
         let copied = unsafe {
             r.allocator
                 .Reset()
                 .and_then(|()| r.list.Reset(&r.allocator, None))
                 .and_then(|()| {
-                    r.list.CopyBufferRegion(&r.staging, 0, buffer, offset + done as u64, n as u64);
+                    let mut at = 0u64;
+                    for &(i, from, n) in &pieces {
+                        let (buffer, offset, _) = &parts[i];
+                        r.list.CopyBufferRegion(&r.staging, at, *buffer, offset + from as u64, n as u64);
+                        at += n as u64;
+                    }
                     r.list.Close()
                 })
                 .and_then(|()| windows::core::Interface::cast::<ID3D12CommandList>(&r.list))
@@ -210,15 +245,19 @@ pub(crate) fn read(buffer: &ID3D12Resource, offset: u64, out: &mut [u8]) -> bool
                 .map(|()| WaitForSingleObject(r.event, INFINITE))
         };
         if let Err(e) = copied {
-            tracing::warn!(error = %e, n, "a GPU upload copy not read back");
+            tracing::warn!(error = %e, used, "GPU upload copies not read back");
             return false;
         }
-        // SAFETY: the copy into the first `n` bytes of the mapping is done.
-        unsafe { std::ptr::copy_nonoverlapping(r.mapped, out[done..].as_mut_ptr(), n) };
-        done += n;
+        let mut at = 0usize;
+        for &(i, from, n) in &pieces {
+            // SAFETY: the copies into the first `used` bytes of the mapping
+            // are done; this piece is at `at`.
+            unsafe { std::ptr::copy_nonoverlapping(r.mapped.add(at), parts[i].2[from..].as_mut_ptr(), n) };
+            at += n;
+        }
         WAITS.fetch_add(1, Relaxed);
     }
-    READ.fetch_add(out.len() as u64, Relaxed);
+    READ.fetch_add(total as u64, Relaxed);
     READ_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     true
 }
@@ -247,10 +286,51 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
     thread_local! {
         /// Copies made on this thread go in GPU upload heaps where the
         /// device offers them (tests only: other tests' threads keep
         /// theirs in system memory).
         pub(crate) static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Parts of GPU upload buffers come back whole and in place, several
+    /// per list, one of them across two fills of the readback buffer.
+    #[test]
+    fn several_parts_come_back_in_place_across_readback_fills() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        if !crate::caps::gpu_upload_copies(&host.caps) {
+            return; // no GPU upload heaps here
+        }
+        let len = 24usize << 20;
+        HERE.set(true);
+        let made = (super::buffer(len as u64), super::buffer(4096));
+        HERE.set(false);
+        let (Some((big, data)), Some((small, small_data))) = made else {
+            return; // the budget kept them in system memory
+        };
+        let byte = |i: usize| (i.wrapping_mul(31) ^ (i >> 13)) as u8;
+        // SAFETY: the buffers' mappings, `len` and 4096 bytes.
+        unsafe {
+            (0..len).for_each(|i| data.add(i).write(byte(i)));
+            (0..4096).for_each(|i| small_data.add(i).write(!byte(i)));
+        }
+        let waits = super::WAITS.load(std::sync::atomic::Ordering::Relaxed);
+        // 1 MiB, then 20 MiB from 3 MiB on (crosses 16 MiB of staging),
+        // then 4000 bytes of the other buffer and an empty part.
+        let (mut a, mut b, mut c, mut d) = (vec![0u8; 1 << 20], vec![0u8; 20 << 20], vec![0u8; 4000], vec![]);
+        let mut parts: Vec<(&ID3D12Resource, u64, &mut [u8])> =
+            vec![(&big, 5 << 20, &mut a), (&big, 3 << 20, &mut b), (&small, 96, &mut c), (&big, 0, &mut d)];
+        assert!(super::read_many(&mut parts));
+        drop(parts);
+        assert!(a.iter().enumerate().all(|(i, v)| *v == byte((5 << 20) + i)), "first part");
+        assert!(b.iter().enumerate().all(|(i, v)| *v == byte((3 << 20) + i)), "the part across fills");
+        assert!(c.iter().enumerate().all(|(i, v)| *v == !byte(96 + i)), "the other buffer's part");
+        let used = super::WAITS.load(std::sync::atomic::Ordering::Relaxed) - waits;
+        // Other tests may read meanwhile: at least the 2 fills of ours.
+        assert!(used >= 2, "{used} waits");
     }
 }
