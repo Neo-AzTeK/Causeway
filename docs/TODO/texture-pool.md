@@ -35,6 +35,17 @@ heap of its own (`take` wants one heap).
 - [ ] Tests: fake caps for adapters without tier 2 (unchanged path); the real
       device: unmapped reads are zero, a reclaimed texture reads its bytes
       again once filled.
+- [~] First title runs (pool-1, pool-2, Series S, menus only: the
+      `series-s-picture` crash ends them): the pool is made (half the
+      budget), no device removal, but it serves almost nothing. In the menus
+      only 7-8 of ~3900 host textures pass `resource::reserves` (2D, no
+      target or UAV use, two levels or more, 1 MiB or more); the rest are
+      committed whole whatever the pool does. Reserving textures the title
+      holds whole when the pool is on moved 7 to 8: not kept. Judge it in
+      the world, where the large mipmapped surfaces are.
+- [ ] Under vkd3d-proton a tile mapping call costs a fixed amount far above
+      its per-tile cost (`memory-probes`): grow and give back once per
+      texture each, so count calls per frame on a world run.
 - [ ] Run: video memory under budget, null reads toward the 5% goal of
       `placed-texture-slots`, no device removal. Compare the pool line with
       the reserved-texture line of the same run.
