@@ -52,10 +52,17 @@ thread, so it is not wall time.
          title's memory to swap on a 15 GB machine. Buffer copies now go
          in GPU upload heaps where offered (`crate::upload`,
          `VICTORY_OFF=gpu_upload` to compare). Their CPU reads go through
-         GPU readbacks, one wait per marked page today: the copy-back grew
-         (s-gpuup-1 against s-budget-1, not a like-for-like pair: other
-         switches). Next: read marked pages back in one list
-         (`shadow::bring_back_due`), and a like-for-like pair on one build.
+         GPU readbacks: the copy-back grew (s-gpuup-1 against s-budget-1,
+         not a like-for-like pair: other switches). `upload::read_many`
+         now reads marked pages, compared runs and snapshot gaps several
+         ranges per list (1acab44). s-batch-1 against s-gpuup-1, world
+         frames with reads: waits per frame 1796 mean, 11377 max, down to
+         408 and 898; read-back time 459 ms to 133 ms mean (s-batch-1 was
+         not quiet and s-gpuup-1 had captures: counts are evidence, times
+         are not). Left: one wait per declared range copied back
+         (`host.rs` per-range loop) and per snapshot call (`writing`).
+         Next: batch across those, and a like-for-like pair on one build
+         (`VICTORY_OFF=gpu_upload`).
 
 ## Notes
 
