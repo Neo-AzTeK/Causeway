@@ -54,6 +54,10 @@ under it in the world is not seen yet (see the blockers below).
       `scene-blocker`'s question now. None of the skipped compute programs
       is the last writer of a dumped target (`by-compute` names); they may
       still feed buffers read later.
+- [x] Series S or not: a Series X run with the same skips (x-world-1)
+      is black in the world too, after the same loading art. The black world
+      is not Series S's: this task's part (planes, window) is done; the
+      scene is `scene-blocker`'s (rank 1), on this laptop at least.
 - [ ] The title writes to address 0 in its own code a few minutes into the
       world (s-census-1, and s-world-2 without the census: not the census
       mode). Likely a pass the skips leave out (its output never written),
