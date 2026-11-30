@@ -20,20 +20,27 @@ items are not explained.
 
 ## Next
 
-- [ ] Rooms differ between runs of one binary (parts missing, walls dark or lit).
-      Lead, not proven: lit walls go with full-resolution room textures being
-      present. Test by forcing full-resolution textures on one run.
-- [ ] Walls can arrive during the shot instead of at its start. Find what loads
-      them and when.
-- [ ] Surfaces far too dark, even where lit; most surfaces have no base colour
-      (empty texture slots). A missing ambient term on dark walls is inferred, not
-      shown.
-- [ ] Blue-white blocks on a tile grid appear in some captures. New; cause unknown.
-- [ ] The lit-surface mask is a multiplier, 1 = lit (inferred from one reader; the
-      other readers are not read). Confirm before relying on it.
+- [ ] Surfaces far too dark in most runs, lit in a few, with one binary; this is
+      not the room's arrival (it stays dark after). Repeat a lit run's settings
+      to see how often lit happens, then compare lit and dark targets.
+- [ ] The room arrives during the early world frames, a few frames earlier or
+      later per run, so a capture taken then shows walls missing or blurry. Our
+      texture queue is ruled out (waiting for it changed nothing). Capture later,
+      once draws per frame have settled, and compare draw counts, not brightness.
+      Open: whether our load speed moves the arrival.
+- [ ] Most surfaces have no base colour (empty texture slots). A missing
+      ambient term on dark walls is inferred, not shown.
+- [ ] Blue-white blocks on a tile grid came with the placed-view alias (a view
+      that only reads reads the writer's image): gone with it reverted, so it is
+      reverted on main. A light pass then reads a pyramid it did not see before;
+      whether the blocks are its right result or a wrong tile list or pyramid is
+      not known. Restore the alias once that is settled.
+- [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
+      it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
       comparisons prove nothing.
-- [ ] Dynamic descriptor slots run near their limit (see descriptor-slots).
+- [ ] Dynamic descriptor slots: lists now have more room (see descriptor-slots);
+      long runs not checked yet.
 - [ ] Reach one fixed test scene that every run can repeat.
 
 ## Method

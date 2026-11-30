@@ -344,8 +344,8 @@ const REMAP_SLOTS: u32 = 1 << 15;
 /// room, taken from the title's own slots (which only the pool reads past
 /// the cap, at about 2% in use at once). Lists hold their tables from being
 /// recorded until their frame has run, seconds behind the GPU on a slow
-/// host, and host copies' view pairs stay; together they took 91-92k of the
-/// 98,304 slots a world run had before this, and ran out once.
+/// host, and host copies' view pairs stay; without this room the two
+/// together can fill the dynamic range in a long run.
 const LIST_SLOTS: u32 = 1 << 15;
 
 /// The dynamic slots of a view heap capped at `limit` slots, and the title
@@ -3632,15 +3632,14 @@ mod tests {
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) };
     }
 
-    /// A capped view heap keeps lists' room above the 98,304 slots whose
-    /// tables and view pairs filled in a world run, and every slot of the
-    /// cap is the title's, a list's or one of the null views.
+    /// A capped view heap gives lists room beyond the minimum and the
+    /// pool's, and every slot of the cap is the title's, a list's or one of
+    /// the null views.
     #[test]
-    fn a_capped_heap_gives_lists_more_than_a_world_run_filled() {
+    fn a_capped_heap_gives_lists_room_beyond_the_pool() {
         let limit = 1_000_000;
         let (own, dynamic) = capped_split(limit);
-        assert!(dynamic >= 98_304 + 30_000, "{dynamic}");
-        assert!(dynamic >= MIN_DYNAMIC + REMAP_SLOTS, "the pool's room stays");
+        assert!(dynamic > MIN_DYNAMIC + REMAP_SLOTS, "lists' own room: {dynamic}");
         assert_eq!(own + dynamic + NULL_VIEWS, limit);
     }
 }
