@@ -1021,9 +1021,10 @@ fn withheld(real: bool) -> bool {
 
 /// [`withheld`]'s rule, where page tables let shaders write in-place copies
 /// (`in_place`) and a probe may answer for it (`forced`). With such writes
-/// let through, they are in title memory already: keeping back the rest
-/// gave the title and later lists a part of what the list wrote, and the
-/// title crashed within a minute of the world (not without).
+/// let through, they are in title memory already, and keeping back the rest
+/// leaves there a part of what the list wrote. Runs compared with and
+/// without keeping back point to that as what crashed the title (which
+/// part did was not traced).
 // shortcut: writes into in-place copies that lists declare land at once too,
 // whatever page tables let through; such a list is still withheld.
 fn withheld_by(real: bool, in_place: bool, forced: Option<bool>) -> bool {
