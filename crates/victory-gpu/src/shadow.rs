@@ -205,6 +205,25 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
+    /// The copy's bytes at title address `address`, as the GPU left them
+    /// (what a dump of a buffer shaders wrote shows; title memory holds
+    /// only what was copied back). False if the range is not inside the
+    /// copy or the copy is in video memory.
+    pub(crate) fn read_copy(&self, address: u64, out: &mut [u8]) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if self.home.is_some() {
+            return false;
+        }
+        if address < self.start || address - self.start + out.len() as u64 > self.len {
+            return false;
+        }
+        let at = (address - self.start) as usize;
+        // SAFETY: inside the mapping (checked); the GPU is done with the
+        // submission this is called after.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
+        true
+    }
+
     /// `n` dwords of the copy at title address `address` (tests).
     #[cfg(test)]
     pub(crate) fn read_host(&self, address: u64, n: usize) -> Vec<u32> {
@@ -2455,6 +2474,31 @@ pub(crate) mod tests {
             assert!(again.block.is_none(), "not asked again, blocks free or not");
             NOT_PLACED.store(false, Relaxed);
         }
+        unregister(p, p as u64);
+    }
+
+    /// A dump of a buffer shaders wrote reads the host copy, bytes included
+    /// that title memory does not hold yet; a range outside the copy is
+    /// refused.
+    #[test]
+    fn read_copy_returns_the_hosts_bytes_inside_the_copy() {
+        let _placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::watch::tests::pool(3);
+        register(p, p as u64, 3 * PAGE as u64);
+        if host().is_none() {
+            unregister(p, p as u64);
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let (copy, _) = for_view(p as u64 + 4, 4000, 16).unwrap();
+        let start = p + 4;
+        assert!(copy.update(start, 4000) > 0);
+        let mut out = [0u8; 16];
+        assert!(copy.read_copy(start as u64, &mut out));
+        let host: Vec<u8> = copy.read_host(start as u64, 4).iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(out.to_vec(), host);
+        assert!(!copy.read_copy(start as u64 - 8, &mut out), "before the copy");
+        assert!(!copy.read_copy(start as u64 + 4000, &mut out), "past the copy");
         unregister(p, p as u64);
     }
 

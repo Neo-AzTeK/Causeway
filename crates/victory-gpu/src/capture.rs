@@ -476,8 +476,8 @@ fn buffer_dump_name(when: &str, at: u64, len: usize) -> String {
 }
 
 /// `VICTORY_DUMP_BUFFERS=<hex address>:<bytes>,...` with `VICTORY_CAPTURE`:
-/// those bytes of title memory (up to 64 MiB each; `VICTORY_PEEK` stops at
-/// 256), saved whole after each submission of a listed frame as
+/// those bytes of the buffer's host copy as the GPU left them, else of title
+/// memory (up to 64 MiB each; `VICTORY_PEEK` stops at 256), saved whole after each submission of a listed frame as
 /// `frame-<n>-s<sub>-buf-<address>-<bytes>.bin`, to see what a buffer held
 /// between the passes that write and read it. A span that cannot be read
 /// is logged and left out.
@@ -487,7 +487,11 @@ fn dump_buffers(when: &str) {
     spans.extend(WILD_FOUND.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
     for (at, len) in spans {
         let mut bytes = vec![0u8; len.min(64 << 20)];
-        if !crate::host::read_into(at as *const u8, &mut bytes) {
+        // The host copy shaders wrote first: title memory holds only what
+        // was copied back.
+        let copied = crate::shadow::find(at, bytes.len() as u64)
+            .is_some_and(|shadow| shadow.read_copy(at, &mut bytes));
+        if !copied && !crate::host::read_into(at as *const u8, &mut bytes) {
             tracing::warn!("buffer dump {when} {at:#x}: not readable");
             continue;
         }
