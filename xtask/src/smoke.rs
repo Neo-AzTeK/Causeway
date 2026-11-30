@@ -966,18 +966,21 @@ impl Drop for Group {
     }
 }
 
-// shortcut: elsewhere only the process itself is watched and ended; titles
-// run on Windows only.
+// shortcut: elsewhere only the process itself is ended (Wine's helpers go
+// with its wineserver); the title's processes, for the load looks, are what
+// it started and every wineserver (one run at a time holds the machine's
+// lock, and the wineserver does the title's system calls).
 #[cfg(not(windows))]
-pub(crate) struct Group;
+pub(crate) struct Group(std::sync::OnceLock<u32>);
 
 #[cfg(not(windows))]
 impl Group {
     pub(crate) fn new() -> Result<Group> {
-        Ok(Group)
+        Ok(Group(std::sync::OnceLock::new()))
     }
 
-    pub(crate) fn add(&self, _: &Child) -> Result<()> {
+    pub(crate) fn add(&self, child: &Child) -> Result<()> {
+        let _ = self.0.set(child.id());
         Ok(())
     }
 
@@ -986,11 +989,42 @@ impl Group {
     }
 
     fn ids(&self) -> Result<Vec<u32>> {
-        Ok(Vec::new())
+        let Some(&root) = self.0.get() else {
+            return Ok(Vec::new());
+        };
+        let all = machine::processes()?;
+        let mut ids = BTreeSet::from([root]);
+        loop {
+            let before = ids.len();
+            for p in &all {
+                if ids.contains(&p.parent) {
+                    ids.insert(p.id);
+                }
+            }
+            if ids.len() == before {
+                break;
+            }
+        }
+        ids.extend(all.iter().filter(|p| p.name == "wineserver.exe").map(|p| p.id));
+        Ok(ids.into_iter().collect())
     }
 
+    /// User and system time of the title's processes and of their children
+    /// that ended (`/proc/<id>/stat`), in 100 ns.
+    // shortcut: a process that ended before its parent waited for it is lost.
     fn cpu_time(&self) -> Option<u64> {
-        None
+        let ids = self.ids().ok()?;
+        let ticks: u64 = ids
+            .iter()
+            .filter_map(|id| std::fs::read_to_string(format!("/proc/{id}/stat")).ok())
+            .filter_map(|stat| {
+                let (_, rest) = stat.rsplit_once(')')?;
+                // After `comm`: state is the 1st word, utime the 12th.
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                words.get(11..15)?.iter().map(|w| w.parse::<u64>().ok()).sum::<Option<u64>>()
+            })
+            .sum();
+        (!ids.is_empty()).then_some(ticks * load::TICK)
     }
 
     pub(crate) fn kill(&self, child: &mut Child) -> Result<()> {

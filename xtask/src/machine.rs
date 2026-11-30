@@ -25,6 +25,13 @@ const BUILDERS: &[&str] = &[
     "lld-link.exe",
     "rust-lld.exe",
     "cl.exe",
+    "clang-cl.exe",
+    // Native Linux tools, named as `processes` names them.
+    "cc.exe",
+    "gcc.exe",
+    "clang.exe",
+    "ld.exe",
+    "ld.lld.exe",
 ];
 
 /// A title, the testbed, or any cargo test: several crates test on the real
@@ -199,15 +206,75 @@ fn command_line(id: u32) -> Option<String> {
     Some(String::from_utf16_lossy(text))
 }
 
-// shortcut: titles run on Windows only.
+/// Every process on the machine, from `/proc`. Named by the last part of the
+/// program in its command line (Wine's processes show their Windows path
+/// there; `comm` cuts names at 15 bytes), with `.exe` added where it has none,
+/// so that the names above match Wine's processes and native ones alike.
 #[cfg(not(windows))]
 pub fn processes() -> anyhow::Result<Vec<Process>> {
-    Ok(Vec::new())
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(id) = entry?.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        // Gone between the listing and the read: left out.
+        let Some((parent, comm)) = std::fs::read_to_string(format!("/proc/{id}/stat"))
+            .ok()
+            .as_deref()
+            .and_then(parent_and_comm)
+        else {
+            continue;
+        };
+        let command = std::fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
+        let command = String::from_utf8_lossy(&command);
+        // The program is the first argument, whole: Windows paths hold spaces.
+        let mut words = command.split('\0').filter(|w| !w.is_empty());
+        let program = words.next().unwrap_or("");
+        let name = linux_name(program, &comm);
+        // As Windows shows a command line: the program quoted, then the rest.
+        let command = format!("\"{program}\" {}", words.collect::<Vec<_>>().join(" "));
+        let offline = name.eq_ignore_ascii_case("victory.exe") && offline_scan(&command);
+        all.push(Process { id, parent, name, offline });
+    }
+    Ok(all)
+}
+
+/// `pid (comm) state ppid ...`: the parent and `comm` (which may hold
+/// parentheses and spaces itself).
+#[cfg(not(windows))]
+pub fn parent_and_comm(stat: &str) -> Option<(u32, String)> {
+    let (head, rest) = stat.rsplit_once(')')?;
+    let comm = head.split_once('(')?.1.to_owned();
+    let parent = rest.split_whitespace().nth(1)?.parse().ok()?;
+    Some((parent, comm))
+}
+
+#[cfg(not(windows))]
+fn linux_name(program: &str, comm: &str) -> String {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or("");
+    let name = if base.is_empty() { comm } else { base };
+    if name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_owned()
+    } else {
+        format!("{name}.exe")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_processes_are_named_as_windows_names_them() {
+        assert_eq!(linux_name("/usr/bin/rustc", "rustc"), "rustc.exe");
+        assert_eq!(linux_name("C:\\Program Files\\x\\victory.exe", "victory.exe"), "victory.exe");
+        assert_eq!(linux_name("", "kworker/0:1"), "kworker/0:1.exe");
+        assert_eq!(
+            parent_and_comm("42 (a (b) c) S 7 42 42 0"),
+            Some((7, "a (b) c".to_owned()))
+        );
+    }
 
     fn list(entries: &[(u32, u32, &str)]) -> Vec<Process> {
         entries
