@@ -243,6 +243,49 @@ pub(crate) fn recorded(took: std::time::Duration, waiting: std::time::Duration, 
     r[2].fetch_add(waiting.as_nanos() as u64, Relaxed);
 }
 
+/// Parts of recording a draw or dispatch (`draw.rs`), summed over the
+/// title's threads; [`Rec::Tables`] and [`Rec::HeapTextures`] are within
+/// [`Rec::Bind`], [`Rec::Readable`] mostly within [`Rec::Tables`].
+#[derive(Clone, Copy)]
+pub(crate) enum Rec {
+    /// Finding the host pipeline (`pipeline::host_pipeline`).
+    Pipeline,
+    /// `State::bind`: heaps, root signature, pipeline, tables, user data.
+    Bind,
+    /// `State::tables`: the views of the tables a shader reads.
+    Tables,
+    /// `readable`: textures a view reads made readable.
+    Readable,
+    /// `serve_textures` for shaders reading the heap by index.
+    HeapTextures,
+    /// Diagnostics probes and notes of captured frames.
+    Probes,
+    /// `State::execute_indirect`, whole.
+    Indirect,
+}
+
+const RECS: usize = 7;
+
+/// Per [`Rec`]: count, nanoseconds.
+static REC: [[AtomicU64; 2]; RECS] = [const { [const { AtomicU64::new(0) }; 2] }; RECS];
+
+/// Counts the time until it is dropped as part `.0` of recording.
+pub(crate) struct RecTimer(Rec, std::time::Instant);
+
+/// Times part `part` of recording a draw or dispatch until the result is
+/// dropped.
+pub(crate) fn rec(part: Rec) -> RecTimer {
+    RecTimer(part, std::time::Instant::now())
+}
+
+impl Drop for RecTimer {
+    fn drop(&mut self) {
+        let r = &REC[self.0 as usize];
+        r[0].fetch_add(1, Relaxed);
+        r[1].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
 /// Heap slots made (again) by view kind (`View::kind`): count, microseconds.
 static MADE: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
 
@@ -626,6 +669,24 @@ pub(crate) fn log(frames: f64) {
         draws[0],
         draws[1] / 1e6,
         draws[2] / 1e6
+    );
+    let [pipe, bind, tables, readable, heap, probes, indirect] =
+        REC.each_ref().map(|r| r.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
+    tracing::info!(
+        "  recording parts per frame (all title threads): pipeline lookup {:.0} in {:.1} ms, bind {:.0} in {:.1} ms \
+         (tables {:.1} ms, heap textures {:.1} ms), making textures readable {:.0} in {:.1} ms, \
+         probes and notes {:.1} ms; indirect calls {:.0} in {:.1} ms",
+        pipe[0],
+        pipe[1] / 1e6,
+        bind[0],
+        bind[1] / 1e6,
+        tables[1] / 1e6,
+        heap[1] / 1e6,
+        readable[0],
+        readable[1] / 1e6,
+        probes[1] / 1e6,
+        indirect[0],
+        indirect[1] / 1e6
     );
     let [mk, viewed, keep, for_view, exact_n, exact] = [0, 1, 2, 3, 4, 5].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(

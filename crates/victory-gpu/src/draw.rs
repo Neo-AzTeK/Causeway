@@ -602,7 +602,12 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        #[cfg(feature = "diagnostics")]
+        let looking = crate::copystat::rec(crate::copystat::Rec::Pipeline);
+        let found = crate::pipeline::host_pipeline(self.pipeline as This);
+        #[cfg(feature = "diagnostics")]
+        drop(looking);
+        let Some(p) = found else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -686,6 +691,8 @@ impl State {
     /// False if the draw or dispatch must not run: a table it reads could
     /// not be made.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _part = crate::copystat::rec(crate::copystat::Rec::Bind);
         let l = &list.list;
         // A depth copy of ours (`crate::twin`) since the last one ran a
         // compute pipeline.
@@ -760,6 +767,8 @@ impl State {
             {
                 // Textures shaders pick by index that no table made yet:
                 // made now, so that the submission uploads them.
+                #[cfg(feature = "diagnostics")]
+                let _part = crate::copystat::rec(crate::copystat::Rec::HeapTextures);
                 host.serve_textures(crate::frame::current());
                 list.defer_heap(&host.viewed);
             }
@@ -1125,7 +1134,12 @@ impl State {
             dropped(list, self.pipeline, "dispatch", &self.written_text());
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        #[cfg(feature = "diagnostics")]
+        let looking = crate::copystat::rec(crate::copystat::Rec::Pipeline);
+        let found = crate::pipeline::host_pipeline(self.pipeline as This);
+        #[cfg(feature = "diagnostics")]
+        drop(looking);
+        let Some(p) = found else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -1198,19 +1212,21 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
-        #[cfg(feature = "diagnostics")]
-        self.probe_small(list, true);
-        #[cfg(feature = "diagnostics")]
-        self.probe_window(list);
-        #[cfg(feature = "diagnostics")]
-        self.probe_count(list, [x, y, z], None);
-        #[cfg(feature = "diagnostics")]
-        self.probe_writers(list, true);
+        {
+            let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+            list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+            self.probe_small(list, true);
+            self.probe_window(list);
+            self.probe_count(list, [x, y, z], None);
+            self.probe_writers(list, true);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
-        self.probe_written(list);
+        {
+            let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+            self.probe_written(list);
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1514,6 +1530,8 @@ impl State {
     /// Within a list, the same table holding the same descriptors is made
     /// once.
     fn tables(&mut self, list: &HostList, used: &[UsedResource], compute: bool) -> Vec<(u8, u32)> {
+        #[cfg(feature = "diagnostics")]
+        let _part = crate::copystat::rec(crate::copystat::Rec::Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Vec<u8> = Vec::new();
         // Tables reaching past a host heap smaller than the title's (a
@@ -2156,11 +2174,12 @@ impl State {
                 (vertices, first)
             };
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
-            self.probe_small(list, false);
-            #[cfg(feature = "diagnostics")]
-            self.probe_writers(list, false);
+            {
+                let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+                list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+                self.probe_small(list, false);
+                self.probe_writers(list, false);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2258,9 +2277,11 @@ impl State {
         let ran = !rects && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
-            self.probe_writers(list, false);
+            {
+                let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+                list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+                self.probe_writers(list, false);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2290,6 +2311,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _part = crate::copystat::rec(crate::copystat::Rec::Indirect);
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -2511,6 +2534,8 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
 /// writes through the view mark their pages (every translated shader's do);
 /// the host's own (clears) do not.
 fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
+    #[cfg(feature = "diagnostics")]
+    let _part = crate::copystat::rec(crate::copystat::Rec::Readable);
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);

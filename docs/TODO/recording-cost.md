@@ -1,0 +1,53 @@
+# recording-cost
+
+rank: 29  
+status: open (step 2)
+
+**Effect:** on the Linux laptop a world frame takes tens of seconds. Most
+of it is CPU work of ours: recording draws on the title's threads, then
+preparing each submission one at a time; the GPU's own part is small.
+Rank is a placeholder for the owner.
+
+**How sure:** only instrumented runs so far, whose frames were all captured
+with target dumps, probes and DRED notes; those inflate both parts. The
+recording timer (`list::with_state_as`) sums the calls of every title
+thread, so it is not wall time.
+
+## Plan (in order; measure before changing)
+
+1. [x] **Split the recording timer** (diagnostics): of a draw or dispatch,
+       the tables and their views (`State::tables`), making textures
+       readable (`readable`), heap textures (`serve_textures`), the rest.
+       Logged per frame beside the `recording per frame` line.
+2. [ ] **A clean timing run**: no capture, `VICTORY_D3D12_DRED=0`,
+       `VICTORY_WS_FAULTS=1` (page faults by code: how much is swap). Kept
+       as the baseline for `cargo xtask compare`.
+3. [ ] Pick the largest part from 2 and change one thing at a time,
+       each with before and after numbers (CONTRIBUTING). Candidates:
+   - [ ] **Views created per frame**: keep host descriptors across frames
+         by the title's descriptor words and copy them
+         (`CopyDescriptorsSimple`) instead of creating them; fresh tables
+         cached across lists, not only within one.
+   - [ ] **Lock contention in `watch.rs`**: the guard lock is held long
+         while title threads wait on it; shorter critical sections or one
+         lock per address range.
+   - [ ] **`serve_textures` on every heap-indexing draw**: once per heap
+         per submission may do.
+4. [ ] Outside recording, after it:
+   - [ ] Submissions: each one prepared, waited and copied back alone;
+         measure `VICTORY_MERGE=1` and `VICTORY_ASYNC=1` against the
+         baseline.
+   - [ ] Refresh volume: most refreshed copies are unchanged
+         (`VICTORY_COUNT_CHANGED=1`; `memory-misses`).
+   - [ ] Texture uploads: detiling on the GPU waits per batch; fewer
+         waited submissions.
+   - [ ] A refused shader translates again every run (`cached=false`):
+         cache refusals.
+   - [ ] Memory footprint: our buffer copies and host textures push the
+         title's memory to swap on a 15 GB machine.
+
+## Notes
+
+- Runs: the world needs the `world-white` branch (watchdog hold, single
+  back edges) and vkd3d-proton master in the prefix; output outside the
+  repository (`~/victory-data/runs`).
