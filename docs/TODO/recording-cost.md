@@ -48,8 +48,14 @@ thread, so it is not wall time.
          waited submissions.
    - [ ] A refused shader translates again every run (`cached=false`):
          cache refusals.
-   - [ ] Memory footprint: our buffer copies and host textures push the
-         title's memory to swap on a 15 GB machine.
+   - [~] Memory footprint: our buffer copies and host textures push the
+         title's memory to swap on a 15 GB machine. Buffer copies now go
+         in GPU upload heaps where offered (`crate::upload`,
+         `VICTORY_OFF=gpu_upload` to compare). Their CPU reads go through
+         GPU readbacks, one wait per marked page today: the copy-back grew
+         (s-gpuup-1 against s-budget-1, not a like-for-like pair: other
+         switches). Next: read marked pages back in one list
+         (`shadow::bring_back_due`), and a like-for-like pair on one build.
 
 ## Notes
 

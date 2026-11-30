@@ -85,6 +85,19 @@ owner.
   laptop runs at a fraction of a frame per second, paging through swap),
   or the culling's test fails on its data.
 
+## Copies in video memory (s-gpuup-1)
+
+- Buffer copies in GPU upload heaps (`crate::upload`): the GPU's share of
+  system memory stayed well under the kernel's limit through the white,
+  and the device was not lost (no amdgpu error in the kernel log). The
+  device loss after the white was memory, as thought.
+- The white is unchanged: the world's first shot drew, the next frames
+  captured were white. Later, from a frame that bound many pipelines for
+  the first time, a captured frame was black, and the last frames drew
+  far fewer draws, then none, before the title's watchdog ended the run
+  (`title-null-write`, same site as before). Whether that black is a cut,
+  a fade or a new failure is not known: no target dumps were taken.
+
 ## Next
 
 - [x] A no-skip run capturing sparse frames well into the world (with
@@ -107,6 +120,9 @@ owner.
       every capture after it is black. Next run: DRED on, captures from
       the world's first frames.
 
+- [ ] With copies in video memory, a run with target dumps of the frames
+      after the white (from the frame that binds many new pipelines on):
+      is the black frame a cut or a failure?
 - [ ] A world run that outlives `title-null-write`: world frames neither
       white nor black once pipelines are made; then close this problem.
 - [ ] Which draws write the main depth on Windows (other machine), and

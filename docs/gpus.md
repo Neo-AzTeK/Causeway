@@ -9,7 +9,7 @@ is `crates/victory-gpu/src/caps.rs` (`Caps`, the planners, `reference`).
 1. `Caps::probe(&device, &formats)` asks the device once, when it is made.
    Every query may fail; a failed field is `None` and means "not supported".
 2. A planner is a pure function `&Caps -> decision` (`wave_plan`,
-   `binding_plan`, `heap_indexing`, `memory_plan`, `min_lod_clamp`,
+   `binding_plan`, `heap_indexing`, `memory_plan`, `gpu_upload_copies`, `min_lod_clamp`,
    `mesh_shaders`, `wave64_native`, `atomics64_heap`, `aniso_point_mip`,
    `format_choice`). It never sees vendor
    or driver.
