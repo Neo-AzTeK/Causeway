@@ -4536,6 +4536,19 @@ pub(crate) mod tests {
         );
     }
 
+    /// The table itself, not a copy of it: a host that renders to B5G5R5A1
+    /// but has no unordered access to it must get a stand-in for it, since
+    /// compute passes write that format and later draws read it (without
+    /// one the writes are dropped and every read is zero), and a host with
+    /// both uses must get none.
+    #[test]
+    fn the_stand_in_table_covers_a_format_without_unordered_access() {
+        const RENDER_ONLY: u32 = 1;
+        let lacks_writes = |f: u32| if f == 86 { RENDER_ONLY } else { 5 };
+        assert!(stand_ins_needed(&STAND_INS, lacks_writes).contains(&(86, 28)));
+        assert!(stand_ins_needed(&STAND_INS, |_| 5).is_empty());
+    }
+
     #[test]
     fn a_written_texture_in_a_format_the_host_cannot_write_takes_its_stand_in() {
         use windows::Win32::Graphics::Direct3D12::*;
