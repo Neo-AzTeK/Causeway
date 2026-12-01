@@ -310,10 +310,12 @@ pub(crate) fn note_reads(slots: Vec<u32>) {
 }
 
 /// Read marks since the last queue line: slots read, of them waiting in
-/// the queue (null when read), not traced to a title slot, and made for
-/// being read.
+/// the queue (null when read), not traced to a title slot, made for
+/// being read, then of the rest (not waiting): slots whose title record
+/// is no view (read null), slots holding a texture's view, and slots made
+/// as other views.
 #[cfg(feature = "diagnostics")]
-static READS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static READS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 /// Slots given back since the last queue line ([`HostHeap::give_back_unread`]).
 #[cfg(feature = "diagnostics")]
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1477,8 +1479,8 @@ impl HostHeap {
             tracing::info!(frame, waiting, served, given_back, room = crate::vram::room(), "texture queue");
             let r: Vec<u64> = READS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
             tracing::info!(
-                "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read",
-                r[0], r[1], r[2], r[3]
+                "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read; not waiting: {} no record (null), {} texture views, {} other views",
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6]
             );
             read_kinds::log();
             self.log_held(frame);
@@ -1629,7 +1631,7 @@ impl HostHeap {
             Default::default()
         };
         #[cfg(feature = "diagnostics")]
-        let (mut null, mut unknown) = (0u64, 0u64);
+        let (mut null, mut unknown, mut norecord, mut texture, mut other) = (0u64, 0u64, 0u64, 0u64, 0u64);
         for &slot in &slots {
             let index = if slot < self.count { Some(slot) } else { pooled.get(&slot).copied() };
             let Some(index) = index.filter(|&i| i < self.title_count) else {
@@ -1647,6 +1649,17 @@ impl HostHeap {
                 {
                     null += 1;
                 }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    if made.keys[index as usize] == 0 {
+                        norecord += 1;
+                    } else if made.textures_made.contains_key(&index) {
+                        texture += 1;
+                    } else {
+                        other += 1;
+                    }
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -1655,6 +1668,9 @@ impl HostHeap {
             READS[0].fetch_add(slots.len() as u64, Relaxed);
             READS[1].fetch_add(null, Relaxed);
             READS[2].fetch_add(unknown, Relaxed);
+            READS[4].fetch_add(norecord, Relaxed);
+            READS[5].fetch_add(texture, Relaxed);
+            READS[6].fetch_add(other, Relaxed);
         }
     }
 
