@@ -1273,8 +1273,18 @@ mod host {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             (Instant::now(), parse_script(&list))
         });
+        // The keys down are logged when they change, so a run that sits on a
+        // screen shows whether the presses were made and when.
+        static LAST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
         let (start, keys) = &*SCRIPT;
-        scripted_at(keys, start.elapsed())
+        let elapsed = start.elapsed();
+        let down = scripted_at(keys, elapsed);
+        let mut last = lock(&LAST);
+        if *last != down {
+            tracing::info!(seconds = elapsed.as_secs_f32(), keys = ?down, "scripted keys down");
+            last.clone_from(&down);
+        }
+        down
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
