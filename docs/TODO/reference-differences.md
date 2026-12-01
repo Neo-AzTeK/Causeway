@@ -26,6 +26,11 @@ flicker and motion blur are not judged.
        the wall, no paint on the window frame and bunk, no papers on the bunk,
        hair without strands or highlights, no cloth weave on the shirt
        (`placed-texture-slots`, the base-colour item of `scene-blocker`).
+       Checked at world+125: the base-colour target already holds all of
+       these (courses and mortar, painted frame and bunk, papers, stitching;
+       the hair is a flat brown with dithered edges: its strands may come from
+       lighting, not checked), and the slots shaders read are made. What is missing is
+       the lit result: follow items 1, 2 and 5.
 4. [ ] Colour cast: shadows are neutral to green-grey where the reference is
        warm rose; the sky is pinker and blotchier than the reference's smooth
        lavender-to-yellow; the yard is grey-brown where the reference's lawn is
