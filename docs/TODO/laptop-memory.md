@@ -14,6 +14,10 @@ translation bug.
 title waits on streaming at the cut is not. Rank is a placeholder for the
 owner.
 
+**Against:** the owner sees `world-white` on Windows with an RTX 2060
+Super too (2026-12-01), so the white is not this laptop's memory; what
+stays here is the slow frames and the later device loss.
+
 ## What points here
 
 - `world-white`: the world's first shot (loaded before the world) draws;

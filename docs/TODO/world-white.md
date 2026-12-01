@@ -7,6 +7,10 @@ status: open
 Wine's compiler (`rootsig.rs`), the world draws (indirect drops near zero)
 but world frames present near-white (runs s-world-4, s-white-3).
 
+**Not this laptop only:** the owner sees the same white on Windows with an
+RTX 2060 Super (native D3D12, 2026-12-01): not vkd3d-proton, RADV, wave64
+hosts or this laptop's memory (`laptop-memory`).
+
 **How sure:** the earliest wrong step is measured on one run (s-white-3,
 every target of two white frames dumped); with the program made, a world
 frame's depth fills and it is not white (s-noskip-1), but later world frames
@@ -166,10 +170,30 @@ owner.
 - `17af85f1`, `477b52e7`, `8b437ab6` (untranslated, whole-wave section) are
   dropped every world frame, in s-noskip-1 too; they are not in the chain.
 
+## `0452`'s translation read (2026-12-01, from its dump)
+
+- Its DXIL (PSV0): 128 threads, no wave size pin. It has no lane exchanges
+  (no DPP, swizzle, permute, `mbcnt`, lane reads but first-lane), so it
+  never takes the halves form; `VICTORY_PROBE_WAVE64` tests nothing here.
+- Its branches before barriers test values every lane reads from one LDS
+  address (frustum flag `ds_or` at 0x4f8, bounds at 1548 and 260..), so
+  they agree across host waves of any size; every LDS step of its tree
+  reductions has its `s_barrier`. Its append (`buffer_atomic_add` by
+  `soffset`, then `buffer_store_format_xyzw` by index) is word for word
+  `fc5e`'s, which works in good frames.
+- Its three exits: frustum (0x51c, none of its 128 vertices inside), the
+  pyramid (0x1028, goes on if bound depth `v5` >= the min of up to 16
+  gathered texels `v18`, 1.0 where none is taken), facing (0x1178, no
+  front triangle). No translation fault found by reading; which exit ends
+  its groups in a white frame is not measured.
+
 ## Next
 
-- [ ] Whether the white is the laptop's memory and load speed (the title
-      culling what is not streamed in yet): `laptop-memory`.
+- [ ] Which of `0452`'s three exits ends its groups in a white frame,
+      with `v5` and `v18` (no probe does this yet: a per-exit counter in
+      the translation, like `VICTORY_PROBE_STORES`). Frustum points at its
+      matrix (the 456-byte view record), pyramid at the texture or depth
+      convention, facing at its vertex reads.
 
 - [x] A no-skip run capturing sparse frames well into the world (with
       target dumps): walk back from a white frame again (s-white-5).
