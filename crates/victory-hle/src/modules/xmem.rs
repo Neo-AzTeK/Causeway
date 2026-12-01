@@ -126,6 +126,16 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    // Read-write memory committed where we choose: the card driver's, used
+    // by the card in place (`victory_gpu::um`), when it can give it.
+    if base.is_null()
+        && kind & MEM_COMMIT != 0
+        && !placeholder
+        && protect == PAGE_READWRITE
+        && let Some(at) = unified_block(size, lowest, highest, requirements.Alignment)
+    {
+        return at;
+    }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -325,6 +335,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // Blocks of a page or more: the card driver's memory where it gives
+    // it, below 2^40 and used by the card in place; the host heap's lie
+    // above and are copied for the GPU.
+    if size >= PAGE
+        && layout.align() <= PAGE
+        && let Some(at) = unified_block(size, 1 << 32, address_range(0).1, PAGE)
+    {
+        return at;
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -351,7 +370,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
-    if address.is_null() {
+    if address.is_null() || unified_free(address as usize) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
@@ -370,6 +389,74 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             Layout::from_size_align_unchecked(size, align),
         );
     }
+}
+
+/// Blocks the card driver backs whole (`unified_block`), by address: their
+/// length and pool.
+static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = Mutex::new(BTreeMap::new());
+
+/// `size` bytes (whole pages) of the card driver's memory at an address in
+/// `[lowest, highest]` aligned to `align` (64 KiB at least), committed and
+/// read-write; `None` when unified memory is off or a step fails, and the
+/// caller then allocates as before.
+fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
+    use victory_gpu::um::{SPACE, title};
+    if !title::active() || size < PAGE {
+        return None;
+    }
+    let len = size.next_multiple_of(PAGE);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest.max(SPACE.0) as *mut c_void,
+        HighestEndingAddress: highest.min(title::highest()) as *mut c_void,
+        Alignment: align.max(PAGE),
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a placeholder of our choice; `requirements` outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        return None;
+    }
+    let Some(pool) = title::Pool::new(len).filter(|pool| pool.show(0, len, at)) else {
+        // SAFETY: the placeholder just reserved, still one.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        return None;
+    };
+    victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
+    UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
+    Some(at as *mut c_void)
+}
+
+/// Whether `at` starts a block of [`unified_block`].
+pub(crate) fn is_unified(at: usize) -> bool {
+    UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&at)
+}
+
+/// Frees the block of [`unified_block`] starting at `at`; false if none
+/// does.
+pub(crate) fn unified_free(at: usize) -> bool {
+    let Some((len, pool)) = UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
+        return false;
+    };
+    // The GPU side's copies over it go first.
+    victory_gpu::title_memory_remapped(at, len);
+    victory_gpu::um::title::hide(at, len);
+    // SAFETY: a placeholder of ours again (`hide`), released whole.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    drop(pool);
+    victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, -(len as i64));
+    true
 }
 
 /// A retail console has no tools memory.
