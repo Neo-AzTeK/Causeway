@@ -410,7 +410,9 @@ fn runtime_memory(at: usize, views: bool) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE)
+    // Title memory the card driver shows is committed private memory to
+    // the host, and a view all the same.
+    n != 0 && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !crate::um::holds(page))
 }
 
 impl Drop for Tracked {
@@ -1438,7 +1440,7 @@ fn plain_pages(first: usize, last: usize) -> Vec<(usize, usize)> {
         if region_end <= at {
             break;
         }
-        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !watched(at, 4096) {
+        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !watched(at, 4096) && !crate::um::holds(at) {
             let (a, b) = (at / PAGE, region_end.div_ceil(PAGE));
             match runs.last_mut() {
                 Some((_, l)) if *l >= a => *l = (*l).max(b),

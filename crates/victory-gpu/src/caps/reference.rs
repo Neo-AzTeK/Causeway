@@ -8,7 +8,7 @@
 //! what it reports and update the source with it; the profile's own comment
 //! says which figures that reading did not cover.
 
-use super::{AdapterInfo, Caps, ExistingHeaps, MemoryCaps, ShaderModel, WaveLanes};
+use super::{AdapterInfo, Caps, ExistingHeaps, MemoryCaps, ShaderModel, UnifiedMemoryCaps, WaveLanes};
 use std::collections::BTreeMap;
 
 const GIB: u64 = 1 << 30;
@@ -56,6 +56,7 @@ pub const PROFILES: &[Profile] = &[
             date: "2026-11-27",
         },
     },
+    documented(amd_rdna2_radv_um),
 ];
 
 fn base(name: &str, vendor_id: u32, wave: (u32, u32), tiers: (u8, u8, u8)) -> Caps {
@@ -80,6 +81,7 @@ fn base(name: &str, vendor_id: u32, wave: (u32, u32), tiers: (u8, u8, u8)) -> Ca
         gpu_upload_heap: Some(false),
         memory: MemoryCaps { budget: Some(7 * GIB), dedicated: 8 * GIB, shared: 16 * GIB },
         existing_heaps: ExistingHeaps::None,
+        unified_memory: None,
         formats: BTreeMap::new(),
         workarounds: Vec::new(),
     }
@@ -220,6 +222,24 @@ pub fn amd_rdna2_vkd3d() -> Caps {
         // ("HVV access is viable") and offers the heap type.
         gpu_upload_heap: Some(true),
         ..base("amd-rdna2-vkd3d", 0x1002, (32, 64), (3, 4, 1))
+    }
+}
+
+/// The same laptop card on the RADV that `tools/radv-um/setup.sh` builds:
+/// title memory is the driver's own. Documented from the patch's behaviour,
+/// not read from a probe yet; existing heaps as vkd3d-proton offers them.
+pub fn amd_rdna2_radv_um() -> Caps {
+    Caps {
+        adapter: AdapterInfo { name: "amd-rdna2-radv-um".into(), ..amd_rdna2_vkd3d().adapter },
+        existing_heaps: ExistingHeaps::Whole,
+        unified_memory: Some(UnifiedMemoryCaps {
+            shows_at_address: true,
+            takes_title_space: true,
+            moves_pages: true,
+            node_test: true,
+            card_room: Some(4 * GIB),
+        }),
+        ..amd_rdna2_vkd3d()
     }
 }
 

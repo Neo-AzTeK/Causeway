@@ -1,0 +1,238 @@
+//! Title memory from the card driver, for `victory-hle`'s XMem: pools of
+//! the driver's memory in place of file-mapping sections, shown at the
+//! title's addresses in place of section views.
+//!
+//! A shown range is first committed in Wine's books (private read-write
+//! memory replacing the placeholder), then the driver puts its pages over
+//! it. Wine then lets `VirtualProtect` guard the range, and the guards hold
+//! on the driver's pages (write tracking, `crate::watch`, keeps working); a
+//! placeholder the driver covers directly reads as reserved there, and
+//! `VirtualProtect` refuses it. Hiding undoes both: the driver takes its
+//! pages away, then the range goes back to a placeholder.
+
+use std::ffi::c_void;
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows_sys::Win32::System::Memory as mem;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use super::driver::{Driver, driver};
+use crate::caps::AdapterInfo;
+
+/// The driver, when title memory is to come from it: `VICTORY_UM` on and a
+/// driver that shows memory at our addresses and took the title range.
+/// shortcut: picked before D3D12 has a device, so with no adapter to
+/// match: the first discrete card (`docs/TODO/radv-unified-memory.md`).
+fn usable() -> Option<&'static Driver> {
+    driver(&AdapterInfo::default()).filter(|d| d.caps.takes_title_space)
+}
+
+/// Whether title memory comes from the card driver in this process.
+pub fn active() -> bool {
+    usable().is_some()
+}
+
+/// The ranges pools show now, by address: their lengths. Wine sees them as
+/// plain committed memory, which `crate::watch` must not take for the C
+/// heap.
+static SHOWN: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// Whether a pool shows the page at `at`.
+pub(crate) fn holds(at: usize) -> bool {
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    shown.range(..=at).next_back().is_some_and(|(&start, &len)| at < start + len)
+}
+
+/// Whether pools show all of `[at, at + n)`, through shown ranges that
+/// follow one another.
+pub(crate) fn covers(at: usize, n: usize) -> bool {
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n.max(1));
+    let Some((&start, &len)) = shown.range(..=at).next_back() else { return false };
+    let mut reach = start + len;
+    if reach <= at {
+        return false;
+    }
+    while reach < end {
+        match shown.get(&reach) {
+            Some(&len) => reach += len,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Bytes of title pools alive, for the log and the ledger.
+static POOLED: AtomicU64 = AtomicU64::new(0);
+
+/// Driver memory for title pages, freed when dropped (after every range
+/// showing it is hidden: the caller keeps it alive while shown).
+pub struct Pool {
+    memory: u64,
+    window: usize,
+    len: usize,
+}
+
+impl Pool {
+    /// `len` bytes of system memory the card reads in place; `None` when
+    /// unified memory is off or the driver gives none.
+    pub fn new(len: usize) -> Option<Pool> {
+        let d = usable()?;
+        let (memory, window) = d.memory_of(len as u64, d.ram)?;
+        let total = POOLED.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+        tracing::debug!(mb = len >> 20, total_mb = total >> 20, "unified memory: title pool");
+        Some(Pool { memory, window, len })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The driver's own mapping of the pool, `len` bytes: writes there are
+    /// seen at every title address showing the pool, and by the card.
+    pub fn window(&self) -> *mut u8 {
+        self.window as *mut u8
+    }
+
+    /// Shows `len` bytes from `offset` at `at`, which must lie in one
+    /// placeholder of the title's (page aligned, inside `um::SPACE`);
+    /// false, with the placeholder as it was, if Wine or the driver refuse.
+    pub fn show(&self, offset: usize, len: usize, at: usize) -> bool {
+        let Some(d) = usable() else { return false };
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return false;
+        }
+        // SAFETY: `[at, at + len)` is a placeholder range of the title's:
+        // split out (harmless when it is the whole placeholder), then
+        // committed in its place; both act only on placeholders.
+        let committed = unsafe {
+            mem::VirtualFree(at as *mut c_void, len, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                at as *mut c_void,
+                len,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        if committed != at {
+            tracing::warn!(at = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "unified memory: not a placeholder");
+            return false;
+        }
+        if d.show(self.memory, offset as u64, len, at) {
+            SHOWN.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+            return true;
+        }
+        tracing::warn!(at = format_args!("{at:#x}"), len, "unified memory: the driver did not show a pool");
+        // SAFETY: the range just committed, back to a placeholder.
+        unsafe { mem::VirtualFree(at as *mut c_void, len, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) };
+        false
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let Some(d) = usable() {
+            d.free_memory(self.memory);
+        }
+        POOLED.fetch_sub(self.len as u64, Ordering::Relaxed);
+    }
+}
+
+/// Takes back `[at, at + len)`, which one `Pool::show` showed whole, and
+/// leaves a placeholder there.
+pub fn hide(at: usize, len: usize) {
+    SHOWN.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    if let Some(d) = usable() {
+        d.hide(at, len);
+    }
+    // SAFETY: a range `Pool::show` committed; it becomes a placeholder.
+    unsafe { mem::VirtualFree(at as *mut c_void, len, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) };
+}
+
+/// The highest title address unified memory may give: the end of the range
+/// the driver took as card addresses.
+pub fn highest() -> usize {
+    super::SPACE.1 - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pool shown at two placeholders: both addresses and the window
+    /// share bytes, a guard on one faults writes there only, and hiding
+    /// gives the placeholders back.
+    #[test]
+    fn pool_shown_twice_shares_and_guards() {
+        if !active() {
+            println!("skipped: VICTORY_UM off or no driver alias");
+            return;
+        }
+        const N: usize = 4 << 20;
+        let place = || {
+            let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: (1usize << 32) as *mut c_void,
+                HighestEndingAddress: highest() as *mut c_void,
+                Alignment: N,
+            };
+            let mut p = mem::MEM_EXTENDED_PARAMETER::default();
+            p.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            p.Anonymous2.Pointer = (&raw mut req).cast();
+            // SAFETY: a fresh placeholder of ours.
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null_mut(),
+                    N,
+                    mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                    mem::PAGE_NOACCESS,
+                    &mut p,
+                    1,
+                )
+            };
+            at as usize
+        };
+        let (a, b) = (place(), place());
+        assert!(a != 0 && b != 0);
+        let pool = Pool::new(N).expect("pool");
+        // Half of the pool at each, the second half at `b`'s second half.
+        assert!(pool.show(0, N, a));
+        assert!(pool.show(N / 2, N / 2, b + N / 2));
+        // SAFETY: shown ranges and the pool's window.
+        unsafe {
+            (a as *mut u64).add(N / 16).write_volatile(7);
+            assert_eq!(((b + N / 2) as *const u64).read_volatile(), 7);
+            assert_eq!((pool.window() as *const u64).add(N / 16).read_volatile(), 7);
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn IsBadWritePtr(p: *const c_void, n: usize) -> i32;
+        }
+        let mut old = 0;
+        // SAFETY: our shown range; only its protection changes.
+        assert_ne!(unsafe { mem::VirtualProtect(a as *const c_void, 65536, mem::PAGE_READONLY, &mut old) }, 0);
+        // SAFETY: probes by catching the fault.
+        unsafe {
+            assert_ne!(IsBadWritePtr(a as *const c_void, 8), 0);
+            assert_eq!(IsBadWritePtr((a + 65536) as *const c_void, 8), 0);
+            mem::VirtualProtect(a as *const c_void, 65536, mem::PAGE_READWRITE, &mut old);
+        }
+        assert!(holds(a + N - 1) && holds(b + N / 2) && !holds(b));
+        assert!(covers(a, N) && covers(b + N / 2, N / 2) && !covers(b + N / 2 - 1, 2));
+        hide(a, N);
+        hide(b + N / 2, N / 2);
+        assert!(!holds(a));
+        // Placeholders again: the same range takes a pool once more.
+        assert!(pool.show(0, N / 2, a));
+        hide(a, N / 2);
+    }
+}

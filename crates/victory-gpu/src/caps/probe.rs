@@ -76,6 +76,7 @@ impl Caps {
             gpu_upload_heap: o16.map(|o| o.GPUUploadHeapSupported.as_bool()),
             memory,
             existing_heaps: existing_heaps(device),
+            unified_memory: None,
             formats: formats
                 .iter()
                 .filter_map(|&f| {
@@ -95,6 +96,8 @@ impl Caps {
             workarounds: Vec::new(),
         };
         caps.apply_workarounds(WORKAROUNDS);
+        // After the workarounds: the driver is picked by the adapter's ids.
+        caps.unified_memory = crate::um::driver::caps(&caps.adapter);
         tracing::info!("host caps (generation {}): {}", caps.generation, caps.summary());
         caps
     }

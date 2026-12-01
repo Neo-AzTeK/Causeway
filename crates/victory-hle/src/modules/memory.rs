@@ -34,6 +34,14 @@ pub extern "system" fn VirtualAlloc(address: *const c_void, size: usize, kind: u
 /// See the module notes. A release takes off what the allocation had
 /// committed, asked before it goes.
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    // The card driver's blocks (`xmem`): released through it; a decommit
+    // keeps them whole (the host's would leave the driver's pages shown).
+    if crate::modules::xmem::is_unified(address as usize) {
+        return match kind {
+            MEM_RELEASE => crate::modules::xmem::unified_free(address as usize).into(),
+            _ => 1,
+        };
+    }
     let committed = match kind {
         MEM_RELEASE => committed_in(address as usize),
         MEM_DECOMMIT => size,

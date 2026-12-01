@@ -565,3 +565,48 @@ fn gpu_upload_copies_need_the_heap_and_memory_of_its_own() {
     let igpu = Caps { gpu_upload_heap: Some(true), ..reference::intel_igpu() };
     assert!(!gpu_upload_copies(&igpu) && !gpu_upload_copies(&Caps { gpu_upload_heap: Some(true), ..reference::warp() }));
 }
+
+/// Unified memory needs the alias, the title's range and opened heaps; each
+/// missing one is a refusal. Paging and video memory follow what the driver
+/// said, unknown room being none.
+#[test]
+fn unified_memory_needs_alias_space_and_opened_heaps() {
+    const B: [bool; 2] = [false, true];
+    const HEAPS: [ExistingHeaps; 3] = [ExistingHeaps::None, ExistingHeaps::Whole, ExistingHeaps::Part];
+    assert!(unified_memory(&Caps::unknown()).is_err());
+    for shows_at_address in B {
+        for takes_title_space in B {
+            for moves_pages in B {
+                for existing_heaps in HEAPS {
+                    for card_room in [None, Some(4u64 << 30)] {
+                        let um = UnifiedMemoryCaps {
+                            shows_at_address,
+                            takes_title_space,
+                            moves_pages,
+                            node_test: false,
+                            card_room,
+                        };
+                        let c = Caps { unified_memory: Some(um), existing_heaps, ..Caps::unknown() };
+                        let ok = shows_at_address && takes_title_space && existing_heaps != ExistingHeaps::None;
+                        match unified_memory(&c) {
+                            Ok(plan) => {
+                                assert!(ok, "{um:?} {existing_heaps:?}");
+                                assert_eq!(plan.paging, moves_pages);
+                                assert_eq!(plan.card_room, card_room.unwrap_or(0));
+                            }
+                            Err(refusal) => {
+                                assert!(!ok, "{um:?} {existing_heaps:?}");
+                                assert!(!refusal.to_string().is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Only the patched RADV has it: every profile without it is refused.
+    for c in reference::all() {
+        assert_eq!(unified_memory(&c).is_ok(), c.unified_memory.is_some(), "{}", c.adapter.name);
+    }
+    assert!(unified_memory(&reference::amd_rdna2_radv_um()).is_ok());
+}

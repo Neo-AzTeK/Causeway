@@ -80,7 +80,13 @@ fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    // Unified memory: below the end of the range the card driver took.
+    let highest = if victory_gpu::um::title::active() {
+        victory_gpu::um::title::highest()
+    } else {
+        usize::MAX
+    };
+    (1 << 32, ((1 << bits) - 1).min(highest))
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -119,6 +125,16 @@ pub extern "system" fn XMemVirtualAlloc(
             return base;
         }
         protect = PAGE_NOACCESS;
+    }
+    // Read-write memory committed where we choose: the card driver's, used
+    // by the card in place (`victory_gpu::um`), when it can give it.
+    if base.is_null()
+        && kind & MEM_COMMIT != 0
+        && !placeholder
+        && protect == PAGE_READWRITE
+        && let Some(at) = unified_block(size, lowest, highest, requirements.Alignment)
+    {
+        return at;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
@@ -319,6 +335,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // Blocks of a page or more: the card driver's memory where it gives
+    // it, below 2^40 and used by the card in place; the host heap's lie
+    // above and are copied for the GPU.
+    if size >= PAGE
+        && layout.align() <= PAGE
+        && let Some(at) = unified_block(size, 1 << 32, address_range(0).1, PAGE)
+    {
+        return at;
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -345,7 +370,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
-    if address.is_null() {
+    if address.is_null() || unified_free(address as usize) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
@@ -366,6 +391,77 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Blocks the card driver backs whole (`unified_block`), by address: their
+/// length and pool.
+static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = Mutex::new(BTreeMap::new());
+
+/// `size` bytes (whole pages) of the card driver's memory at an address in
+/// `[lowest, highest]` aligned to `align` (64 KiB at least), committed and
+/// read-write; `None` when unified memory is off or a step fails, and the
+/// caller then allocates as before.
+/// Only with `VICTORY_UM_BLOCKS=1` too: the title has lost the device
+/// before its menu with it (`docs/TODO/radv-unified-memory.md`).
+fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
+    use victory_gpu::um::{SPACE, title};
+    static WANTED: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").is_ok_and(|v| v == "1"));
+    if !*WANTED || !title::active() || size < PAGE {
+        return None;
+    }
+    let len = size.next_multiple_of(PAGE);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest.max(SPACE.0) as *mut c_void,
+        HighestEndingAddress: highest.min(title::highest()) as *mut c_void,
+        Alignment: align.max(PAGE),
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a placeholder of our choice; `requirements` outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null_mut(),
+            len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        return None;
+    }
+    let Some(pool) = title::Pool::new(len).filter(|pool| pool.show(0, len, at)) else {
+        // SAFETY: the placeholder just reserved, still one.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        return None;
+    };
+    victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
+    UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
+    Some(at as *mut c_void)
+}
+
+/// Whether `at` starts a block of [`unified_block`].
+pub(crate) fn is_unified(at: usize) -> bool {
+    UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&at)
+}
+
+/// Frees the block of [`unified_block`] starting at `at`; false if none
+/// does.
+pub(crate) fn unified_free(at: usize) -> bool {
+    let Some((len, pool)) = UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
+        return false;
+    };
+    // The GPU side's copies over it go first.
+    victory_gpu::title_memory_remapped(at, len);
+    victory_gpu::um::title::hide(at, len);
+    // SAFETY: a placeholder of ours again (`hide`), released whole.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    drop(pool);
+    victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, -(len as i64));
+    true
+}
+
 /// A retail console has no tools memory.
 pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
     0
@@ -380,13 +476,16 @@ const PAGE: usize = 64 << 10;
 
 /// A section, the flags the title allocated its pages with, its size, and
 /// a number naming it for the process's life (the GPU side opens it whole,
-/// `victory_gpu::title_memory_section`), and whether it is committed.
+/// `victory_gpu::title_memory_section`), and whether it is committed. With
+/// unified memory (`victory_gpu::um`) the card driver's pool instead of a
+/// section, and a null handle.
 struct Section(
     HANDLE,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] u64,
     usize,
     usize,
     bool,
+    Option<victory_gpu::um::title::Pool>,
 );
 
 /// The next [`Section`] number.
@@ -402,8 +501,10 @@ impl Drop for Section {
         if self.4 {
             victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleSections, -(self.2 as i64));
         }
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        if !self.0.is_null() {
+            // SAFETY: our handle; views keep the section alive on their own.
+            unsafe { CloseHandle(self.0) };
+        }
     }
 }
 
@@ -572,6 +673,17 @@ const SECTION_LIMIT: usize = 1 << 30;
 /// committing a reserved one page by page costs a wineserver request each
 /// that scans every range committed so far: committed there always.
 fn section(size: usize, flags: u64) -> Option<Arc<Section>> {
+    if victory_gpu::um::title::active() {
+        // The card driver's memory, which the card uses where the title
+        // sees it; nothing to open as a section.
+        let Some(pool) = victory_gpu::um::title::Pool::new(size) else {
+            tracing::warn!(size, "XMemAllocatePhysicalPages: the card driver gave no pool");
+            return None;
+        };
+        victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleSections, size as i64);
+        let number = SECTIONS.fetch_add(1, Ordering::Relaxed);
+        return Some(Arc::new(Section(std::ptr::null_mut(), flags, size, number, true, Some(pool))));
+    }
     let in_place = std::env::var("VICTORY_IN_PLACE").map_or(true, |v| v != "0");
     let kinds: &[u32] = if on_wine() {
         &[SEC_COMMIT]
@@ -597,7 +709,7 @@ fn section(size: usize, flags: u64) -> Option<Arc<Section>> {
             if kind == SEC_COMMIT {
                 victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleSections, size as i64);
             }
-            return Some(Arc::new(Section(handle, flags, size, SECTIONS.fetch_add(1, Ordering::Relaxed), kind == SEC_COMMIT)));
+            return Some(Arc::new(Section(handle, flags, size, SECTIONS.fetch_add(1, Ordering::Relaxed), kind == SEC_COMMIT, None)));
         }
         error = Some(std::io::Error::last_os_error());
     }
@@ -624,10 +736,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 }
 
 /// A view of our own on consecutive slices of one section, committed and
-/// writable, unmapped when dropped.
+/// writable, unmapped when dropped; or part of a pool's window, which stays.
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    ours: bool,
 }
 
 impl View {
@@ -635,6 +748,15 @@ impl View {
     fn map(slice: &Slice, n: usize) -> Option<View> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+        if let Some(pool) = &slice.section.5 {
+            if offset as usize + len > pool.len() {
+                return None;
+            }
+            // SAFETY: inside the pool's window (checked above), which lives
+            // while the slice holds the section.
+            let at = unsafe { pool.window().add(offset as usize) };
+            return Some(View { at: MEMORY_MAPPED_VIEW_ADDRESS { Value: at.cast() }, len, ours: false });
+        }
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
@@ -648,7 +770,7 @@ impl View {
         if at.Value.is_null() {
             return None;
         }
-        let view = View { at, len };
+        let view = View { at, len, ours: true };
         commit(at.Value as usize, len).then_some(view)
     }
 
@@ -663,6 +785,9 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if !self.ours {
+            return;
+        }
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -856,6 +981,13 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    if let Some(pool) = &slice.section.5 {
+        if !pool.show(slice.index * PAGE, len, base) {
+            return false;
+        }
+        shown(physical, base, len, slice);
+        return true;
+    }
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
@@ -891,6 +1023,22 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    // The GPU side uses the section in place where it can open it whole.
+    victory_gpu::title_memory_section(
+        base,
+        len,
+        slice.section.3,
+        slice.section.0 as isize,
+        slice.section.2 as u64,
+        (slice.index * PAGE) as u64,
+    );
+    shown(physical, base, len, slice);
+    true
+}
+
+/// Notes a new view at `[base, base + len)` of `slice` on, for the GPU
+/// side and for later unmaps.
+fn shown(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     #[cfg(feature = "diagnostics")]
     victory_gpu::memclass::note(base, len, victory_gpu::memclass::Class::Physical(slice.section.1));
     // New contents, read-write: the GPU side's copies no longer guard it.
@@ -901,17 +1049,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         victory_gpu::title_memory_aliased(base + k * PAGE, shown);
         shown.push(base + k * PAGE);
     }
-    // The GPU side uses the section in place where it can open it whole.
-    victory_gpu::title_memory_section(
-        base,
-        len,
-        slice.section.3,
-        slice.section.0 as isize,
-        slice.section.2 as u64,
-        (slice.index * PAGE) as u64,
-    );
     physical.views.insert(base, (len, slice));
-    true
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1010,16 +1148,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
         }
         victory_gpu::title_memory_remapped(at, size);
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        };
+        if slice.section.5.is_some() {
+            victory_gpu::um::title::hide(at, size);
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+        }
         if at < base {
             map(physical, at, base - at, slice.clone());
         }

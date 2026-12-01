@@ -91,3 +91,6 @@ Thumbs.db
 
 # This machine's GPUs, written by `cargo xtask setup`.
 /victory.hardware.toml
+
+# Driver builds of tools/radv-um/setup.sh.
+/tools/radv-um/deps/
