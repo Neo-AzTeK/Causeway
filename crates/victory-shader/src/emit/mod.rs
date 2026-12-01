@@ -498,15 +498,36 @@ pub struct Options {
     /// are recorded in the bitmap of written pages ([`MEMORY_SPACE`] `u0`),
     /// from this byte on ([`STORE_PROBE_BYTES`]; the host makes every such
     /// bitmap that long, as a root view has no bounds).
-    pub store_probe: Option<u32>,
+    pub store_probe: Option<StoreProbe>,
 }
+
+/// Diagnostics written into a translated program ([`Options::store_probe`]):
+/// both kinds of record go to the same area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreProbe {
+    /// The area's first byte in the bitmap of written pages.
+    pub at: u32,
+    /// Far stores are recorded.
+    pub stores: bool,
+    /// Instruction places (byte offsets in the program; `u32::MAX`: none):
+    /// where the group's first host thread runs one, a record of the place,
+    /// [`PLACE_RECORD`], its first two vector operands, the group and the
+    /// thread (`VICTORY_PROBE_PLACES`).
+    pub places: [u32; 4],
+}
+
+/// The second dword of a [`StoreProbe::places`] record (no store's offset is
+/// this, as the far ones are below 2^32 - 1 past their view).
+pub const PLACE_RECORD: u32 = u32::MAX;
 
 /// How far past its view's address [`Options::store_probe`] records a store.
 pub const STORE_PROBE_FAR: u32 = 1 << 24;
 /// Bytes of one record of [`Options::store_probe`], eight dwords: the
 /// instruction's place in the program, the offset, the address it is added
 /// to (low dword, high dword), the group's x, the host thread's flat
-/// index in it, two zeros. The first holds only the number of records asked for.
+/// index in it, two zeros. The first holds only the number of records asked for
+/// and, from its second dword, how often each of [`StoreProbe::places`] was
+/// reached.
 pub const STORE_PROBE_RECORD: u32 = 32;
 /// Bytes of the area [`Options::store_probe`] writes to.
 pub const STORE_PROBE_BYTES: u32 = 512 * STORE_PROBE_RECORD;

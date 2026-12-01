@@ -247,7 +247,12 @@ fn cached(
         // shortcut: not where the records go (`memory::mark_bytes`): a
         // diagnostics build that moves it needs a fresh cache.
         | u8::from(options.store_probe.is_some()) << 6;
-    let input = [&build[..], &[device], container].concat();
+    // The places probed are part of the key too (none: no bytes).
+    let places: Vec<u8> = options
+        .store_probe
+        .filter(|p| p.places[0] != u32::MAX)
+        .map_or_else(Vec::new, |p| p.places.iter().flat_map(|x| x.to_le_bytes()).collect());
+    let input = [&build[..], &[device], &places[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
