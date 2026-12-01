@@ -1,7 +1,7 @@
 # pipeline-library-wine
 
 rank: 28  
-status: fixed, not yet seen in a run
+status: fixed
 
 **Effect:** under vkd3d-proton the host pipeline library is not made ("no
 host pipeline library: pipelines are not kept"), so every run rebuilds every
@@ -13,7 +13,6 @@ now asked for with a null blob of length 0 (`pipeline::library::empty`).
 `a_rejected_blob_gives_an_empty_library` failed under Wine before and passes
 now, with a serialize and reopen of the library. Idea from the foxhound fork.
 
-## Next
-
-- [ ] Two Wine runs in a row: the second logs "host pipeline library loaded"
-      and makes fewer pipelines. Then close this file.
+**Seen in runs:** two Wine runs in a row on `fork-ideas` (Series S): the
+first makes and saves the library, the second loads it, starts the title's
+pipelines early, and draws dropped while compiling fall to near none.

@@ -10,11 +10,14 @@ Not a ranked problem.
       unchanged runs skipped before the guard lock, preparing on its own
       thread, changed-bytes uploads on a copy queue.
 - [ ] Taken from the forks foxhound and victory-amd (ideas, our own code),
-      not yet seen in a run: the empty pipeline library under Wine
-      (`pipeline-library-wine`), refusals of dynamic slots counted
-      (`descriptor-slots`), mesh records run as (x, 1, 1) whatever their
-      other counts hold (`indirect.rs`, `mesh.rs`: a record stored as
-      (n, 0, 0) ran nothing). Next run: count mesh groups run in the world.
+      the empty pipeline library under Wine (`pipeline-library-wine`, seen
+      working in runs); refusals of dynamic slots counted
+      (`descriptor-slots`; none in two Wine runs); mesh records run as
+      (x, 1, 1) whatever their other counts hold (`indirect.rs`, `mesh.rs`:
+      a record stored as (n, 0, 0) ran nothing). The mesh change is not
+      measured: no log line counts mesh groups or records with a zero count.
+      Next: count them in the clamp (diagnostics), or compare captured
+      world frames with and without it.
 - [ ] Fork ideas left, speed or not yet applicable here: a DXIL clean-up pass
       before the driver (dead code, integer folding, reused results and
       loads); max/min/med3 and legacy products as single host operations on
