@@ -99,7 +99,7 @@ const PROBE_AT: usize = ((CAPACITY + 1) * BLOCK / 8).next_multiple_of(256);
 /// Bytes of a bitmap of written and missed pages; with stores probed
 /// ([`store_probe`]), of every one, as root views have no bounds.
 fn mark_bytes() -> u64 {
-    let records = if store_probe_programs().is_empty() {
+    let records = if store_probe_programs().is_empty() && place_probe_programs().is_empty() {
         0
     } else {
         victory_shader::emit::STORE_PROBE_BYTES
@@ -118,15 +118,47 @@ fn store_probe_programs() -> &'static [String] {
     })
 }
 
-/// For a container `VICTORY_PROBE_STORES` names: where its translation
-/// records its far stores (`victory_shader::emit::Options::store_probe`).
-pub(crate) fn store_probe(container: &[u8]) -> Option<u32> {
-    let programs = store_probe_programs();
-    if programs.is_empty() {
+/// The programs of `VICTORY_PROBE_PLACES=<hash>:<place>[:<place>…][,…]`
+/// (diagnostics, with `VICTORY_PROBE_MISSES=1`), each with up to four
+/// instruction places (hexadecimal byte offsets) where its groups' first
+/// thread leaves a record.
+fn place_probe_programs() -> &'static [(String, [u32; 4])] {
+    static PROGRAMS: std::sync::OnceLock<Vec<(String, [u32; 4])>> = std::sync::OnceLock::new();
+    PROGRAMS.get_or_init(|| {
+        let named = std::env::var("VICTORY_PROBE_PLACES").ok().filter(|_| cfg!(feature = "diagnostics"));
+        let named = named.filter(|_| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"));
+        let Some(named) = named else { return Vec::new() };
+        named
+            .split(',')
+            .filter_map(|p| {
+                let mut parts = p.trim().split(':');
+                let hash = parts.next()?.to_ascii_lowercase();
+                let mut places = [u32::MAX; 4];
+                for (slot, x) in places.iter_mut().zip(parts) {
+                    *slot = u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()?;
+                }
+                Some((hash, places))
+            })
+            .collect()
+    })
+}
+
+/// For a container `VICTORY_PROBE_STORES` or `VICTORY_PROBE_PLACES` names:
+/// where and what its translation records
+/// (`victory_shader::emit::Options::store_probe`).
+pub(crate) fn store_probe(container: &[u8]) -> Option<victory_shader::emit::StoreProbe> {
+    let (stores, places) = (store_probe_programs(), place_probe_programs());
+    if stores.is_empty() && places.is_empty() {
         return None;
     }
     let hash = blake3::hash(container).to_hex();
-    programs.iter().any(|p| p == &hash[..16]).then_some(PROBE_AT as u32)
+    let hash = &hash[..16];
+    let probe = victory_shader::emit::StoreProbe {
+        at: PROBE_AT as u32,
+        stores: stores.iter().any(|p| p == hash),
+        places: places.iter().find(|(p, _)| p == hash).map_or([u32::MAX; 4], |p| p.1),
+    };
+    (probe.stores || probe.places[0] != u32::MAX).then_some(probe)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -237,16 +269,58 @@ pub(crate) mod miss_probe {
         // length was checked), and the run is over.
         let all = unsafe { std::slice::from_raw_parts_mut((bits.data + super::PROBE_AT) as *mut u32, words) };
         let asked = std::mem::take(&mut all[0]) as usize;
+        let reached: [u32; 4] = std::array::from_fn(|k| std::mem::take(&mut all[1 + k]));
         if asked == 0 {
             return;
+        }
+        if reached.iter().any(|&n| n > 0) {
+            tracing::info!(program, ?reached, "places reached, groups per listed place (probe)");
         }
         let record = STORE_PROBE_RECORD as usize / 4;
         let kept = asked.min(words / record - 1);
         let mut seen: BTreeMap<(u32, u64), (usize, [u32; 8])> = BTreeMap::new();
+        // Places ([`victory_shader::emit::PLACE_RECORD`]): groups per place,
+        // and per place the different operand pairs (at most 8 kept).
+        type Operands = BTreeMap<(u32, u32), usize>;
+        let mut places: BTreeMap<u32, (usize, Operands)> = BTreeMap::new();
+        let mut more: BTreeMap<u32, BTreeMap<(u32, u32), usize>> = BTreeMap::new();
         for r in all[record..].chunks_exact(record).take(kept) {
             let r: [u32; 8] = std::array::from_fn(|k| r[k]);
+            if r[1] == victory_shader::emit::PLACE_RECORD {
+                let e = places.entry(r[0]).or_default();
+                e.0 += 1;
+                if e.1.len() < 8 || e.1.contains_key(&(r[2], r[3])) {
+                    *e.1.entry((r[2], r[3])).or_default() += 1;
+                }
+                let m = more.entry(r[0]).or_default();
+                if m.len() < 8 || m.contains_key(&(r[6], r[7])) {
+                    *m.entry((r[6], r[7])).or_default() += 1;
+                }
+                continue;
+            }
             let base = u64::from(r[3]) << 32 | u64::from(r[2]);
             seen.entry((r[0], base)).or_insert((0, r)).0 += 1;
+        }
+        for (place, (groups, operands)) in &places {
+            let operands: Vec<String> = operands
+                .iter()
+                .map(|(&(a, b), n)| format!("{n}x ({a:#x} {:e}, {b:#x} {:e})", f32::from_bits(a), f32::from_bits(b)))
+                .collect();
+            let later: Vec<String> = more
+                .get(place)
+                .into_iter()
+                .flatten()
+                .map(|(&(a, b), n)| format!("{n}x ({a:#x}, {b:#x})"))
+                .collect();
+            tracing::info!(
+                program,
+                asked,
+                place = format_args!("{place:#x}"),
+                groups,
+                operands = operands.join("; "),
+                third_fourth = later.join("; "),
+                "place reached (probe)"
+            );
         }
         for (&(place, base), &(times, r)) in seen.iter().take(FAR_LINES) {
             tracing::info!(

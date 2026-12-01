@@ -302,6 +302,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Before anything is made with it (`VICTORY_RECORD`, docs/replay.md).
+        #[cfg(feature = "diagnostics")]
+        crate::replay::record::from_env(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1376,6 +1379,19 @@ fn timing() -> bool {
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
+    // The frame recorder names pipelines and resources in its reports.
+    #[cfg(feature = "diagnostics")]
+    if crate::replay::record::on() {
+        let text = text();
+        crate::replay::record::name(object, &text);
+        if dred_on()
+            && let Ok(object) = object.cast::<ID3D12Object>()
+        {
+            // SAFETY: a plain call on a live object.
+            let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text)) };
+        }
+        return;
+    }
     if dred_on()
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
@@ -4553,6 +4569,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = census {
                 crate::planes::log_census(frame, &buffer, &footprint);
+            }
+            // The frame recorder's frame ends here (`VICTORY_RECORD`).
+            #[cfg(feature = "diagnostics")]
+            match blend {
+                Some((b, _)) => crate::replay::record::present(&b.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                None => crate::replay::record::present(top, sources[0].1),
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);

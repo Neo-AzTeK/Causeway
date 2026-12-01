@@ -7,6 +7,10 @@ status: open
 Wine's compiler (`rootsig.rs`), the world draws (indirect drops near zero)
 but world frames present near-white (runs s-world-4, s-white-3).
 
+**Not this laptop only:** the owner sees the same white on Windows with an
+RTX 2060 Super (native D3D12, 2026-12-01): not vkd3d-proton, RADV, wave64
+hosts or this laptop's memory (`laptop-memory`).
+
 **How sure:** the earliest wrong step is measured on one run (s-white-3,
 every target of two white frames dumped); with the program made, a world
 frame's depth fills and it is not white (s-noskip-1), but later world frames
@@ -98,13 +102,119 @@ owner.
   (`title-null-write`, same site as before). Whether that black is a cut,
   a fade or a new failure is not known: no target dumps were taken.
 
+## Whole culling buffers (s-cullbuf-2..5, 2026-12-01)
+
+- `VICTORY_DUMP_BUFFERS=*:<bytes>` missed the culling chain's buffers: it
+  noted only heap views, and the chain binds them through tables. It notes
+  table buffers of listed frames now (`probe_small`); s-cullbuf-5 dumped
+  them.
+- The final passes' 26 MB output is not empty in a white frame: about 400k
+  words set, in its second to sixth MB, and it changes between world frames
+  3 and 5. The 4 KiB `VICTORY_PROBE_READS` window saw only its zero start,
+  so "find nothing visible" read from those lines is not shown. Its first
+  records repeat one 3-word pattern (packed bounds?), meaning not known.
+- In s-cullbuf-5 world frames 3 and 5 were both white (the cut came before
+  frame 3), so no good frame to compare yet: capture world frames 1 and 2.
+- Runs on this laptop fail half the time before the frames needed: a GPU
+  page fault in compute work in the world's first frames (s-cullbuf-3,
+  kernel: UTCL2 permission fault, TCP), the smoke's early stop on a slow
+  story load (s-cullbuf-4), the known breakpoint and null-write crashes.
+- Wildcard dumps are too big here: s-cullbuf-7 wrote 10 GB for one frame
+  and filled the disk. Use exact `<address>:<bytes>`, one or two frames.
+
+## The culling's two paths (s-noskip-1, s-white-5, s-cullbuf-7, s-cullcount-1)
+
+- The depth pass's mesh records live in `9146`'s 32 KiB UAV; `9146` fills
+  them from what `fc5e` and `0452` (indirect compute) leave. The title
+  sizes `fc5e` and `0452` through records in its per-frame low-memory ring
+  (no earlier pass in the list writes them).
+- Good frames (three runs): `fc5e` 662 groups, `0452` none. White frames:
+  `fc5e` 3 to 168, `0452` about 378, and the main mesh programs
+  (`7972997d`, `b7a81f5b`, `30332cf8`) get zero groups. So the title
+  switches paths at the cut, and the `0452` path yields no visible work.
+- The records are not stale on our side (`VICTORY_PROBE_COUNT`,
+  s-cullcount-1): zero when recorded, then title memory and our host copy
+  agree when the GPU reads them. Who fills them after recording (title CPU
+  before submit, or a GPU pass through the page table) is not shown.
+- `0452` is a wave64 program; this card's caps (32 to 64) leave
+  `wave64_native` off, so it runs as on NVIDIA. Which form it got (halves,
+  waves of 32) is not checked.
+- In s-cullbuf-7's listed frames `24f9` and `ebe4` never ran; in s-cull-2's
+  white frames they did. Not explained.
+
+## The counts frame by frame (s-cullcount-1)
+
+- Each world frame runs the chain twice in one list: `9146` (16 groups,
+  reset), `fc5e`, `0452`, `9146` (indirect), then `fc5e`, `0452`, `9146`
+  again. The second `fc5e`/`0452` records are zero in every frame.
+- Frame 2299 (first world frame): `fc5e` 662, `0452` 0, then a second pass
+  in the same frame `fc5e` 662, `0452` 678; 2300 the same (662/678). From
+  2301 on: `fc5e` 26 to 172, `0452` 245 to 802. Captures 2300 and 2301 are
+  the dark title card ("Vice City, two years ago"), 2304 and later white:
+  no world frame of this run drew, so its "good" frames are a title card.
+- `0452` is the only program of the chain that has work only in the white
+  path; with 0 groups in good frames its translation was never checked in
+  a frame that drew. It is a per-cluster cull, one group per cluster:
+  lanes load vertices, LDS tree reductions build bounds, a group-wide
+  `ds_or` tests facing, a pyramid gather tests occlusion, and one lane
+  appends the cluster (`buffer_atomic_add`, `buffer_store_format_xyzw`).
+  Under `wave64_native` off it gets two halves of 32.
+- Test of the halves form: `VICTORY_PROBE_WAVE64=0452…,fc5e…` asks both for
+  native waves of 64. No result yet: s-wave64-1 stopped on the slow story
+  load; s-wave64-2 and -3 ended in a whole-machine reboot from a fatal PCIe
+  error of the discrete GPU (kernel: `amdgpu … pci_channel_io_perm_failure`,
+  `AER: device recovery failed`, 13:14 and 14:58 on 2026-12-01; the first
+  before the title logged anything, the second still loading). The first
+  reboot left `world-white`'s new commit as empty git objects (moved to
+  `~/victory-data/git-empty-objects-20261201`, branch reset to its parent).
+- `17af85f1`, `477b52e7`, `8b437ab6` (untranslated, whole-wave section) are
+  dropped every world frame, in s-noskip-1 too; they are not in the chain.
+
+## `0452`'s translation read (2026-12-01, from its dump)
+
+- Its DXIL (PSV0): 128 threads, no wave size pin. It has no lane exchanges
+  (no DPP, swizzle, permute, `mbcnt`, lane reads but first-lane), so it
+  never takes the halves form; `VICTORY_PROBE_WAVE64` tests nothing here.
+- Its branches before barriers test values every lane reads from one LDS
+  address (frustum flag `ds_or` at 0x4f8, bounds at 1548 and 260..), so
+  they agree across host waves of any size; every LDS step of its tree
+  reductions has its `s_barrier`. Its append (`buffer_atomic_add` by
+  `soffset`, then `buffer_store_format_xyzw` by index) is word for word
+  `fc5e`'s, which works in good frames.
+- Its three exits: frustum (0x51c, none of its 128 vertices inside), the
+  pyramid (0x1028, goes on if bound depth `v5` >= the min of up to 16
+  gathered texels `v18`, 1.0 where none is taken), facing (0x1178, no
+  front triangle). No translation fault found by reading; which exit ends
+  its groups in a white frame is not measured.
+
+## Another tree checked (lobomfz/VIctory-xmem, 2026-12-01)
+
+- No fix for a white world there, and no issue about one; its users reach
+  the world. Its history is one squashed commit, so when it was fixed, if
+  it ever had the problem, does not show.
+- Its culling-related fixes are already in ours or do not apply: level
+  gathers read as four texel loads at the level (our `gather_at_level`
+  since 2026-11-24, same texels and offsets); grouped `s_buffer_load`
+  bounds (its #59: ours reads one dword per load through host views).
+  Its texture read-back to title memory (`texback`) is for the ocean's
+  maps only.
+
 ## Next
+
+- [ ] Which of `0452`'s three exits ends its groups in a white frame,
+      with `v5` and `v18` (no probe does this yet: a per-exit counter in
+      the translation, like `VICTORY_PROBE_STORES`). Frustum points at its
+      matrix (the 456-byte view record), pyramid at the texture or depth
+      convention, facing at its vertex reads.
 
 - [x] A no-skip run capturing sparse frames well into the world (with
       target dumps): walk back from a white frame again (s-white-5).
 - [ ] What the culling chain reads in a white frame against a good one:
       its candidate lists and constant buffers (`VICTORY_PROBE_READS`, now
-      on indirect calls too).
+      on indirect calls too). Next: in s-cullcount-1's `count` lines,
+      `fc5e`/`0452` sizes in good and white frames; then what `0452`
+      writes for `9146` (its UAVs, exact-address dumps) in a white frame,
+      and whether its translated form (halves or 32) is right.
 - [x] Ruled out: our indirect clamp's list budget (`VICTORY_OFF=budget`,
       s-budget-1: the same white, the culling's records still empty);
       Wine's HLSL compiler for our own passes (Microsoft's

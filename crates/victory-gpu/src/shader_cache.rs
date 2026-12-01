@@ -149,6 +149,7 @@ impl Device {
 /// (`victory_shader::emit::Options`).
 pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Result<HostShader, String>, bool) {
     let Device { min_lod_clamp, mesh_as_compute, wave64_native, lacks } = device;
+    let wave64_native = wave64_native || wave64_probe(container);
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`). Heap slots shaders pick by index
     // are marked read where [`read_marks`] says: the texture queue makes those first
@@ -172,6 +173,25 @@ pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Re
     }
 }
 
+/// Diagnostics: whether `VICTORY_PROBE_WAVE64` names this container's
+/// program (first 16 hex of its hash) and the host can run waves of 64. Such
+/// a program's console waves of 64 are asked for as waves of 64, not as two
+/// halves of 32, to tell whether the halves form is what goes wrong. The
+/// device bit of the cache key keeps those entries apart.
+fn wave64_probe(container: &[u8]) -> bool {
+    static PROGRAMS: OnceLock<Vec<String>> = OnceLock::new();
+    let programs = PROGRAMS.get_or_init(|| {
+        let named = std::env::var("VICTORY_PROBE_WAVE64").ok().filter(|_| cfg!(feature = "diagnostics"));
+        named.map_or_else(Vec::new, |s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).collect())
+    });
+    if programs.is_empty() {
+        return false;
+    }
+    let can = crate::host::host().is_some_and(|h| h.caps.wave.is_some_and(|w| w.max >= 64));
+    let hash = blake3::hash(container).to_hex();
+    can && programs.iter().any(|p| p == &hash[..16])
+}
+
 /// `shader`, unless the device cannot run it.
 fn runs_here(shader: HostShader, lacks: Lacks) -> Result<HostShader, String> {
     if lacks.doubles && victory_shader::emit::uses_doubles(&shader.dxil) {
@@ -188,6 +208,8 @@ fn runs_here(shader: HostShader, lacks: Lacks) -> Result<HostShader, String> {
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
+    /// Bytes after the container in the input (the probed places).
+    tail: usize,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -200,7 +222,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        Ok(encode(&(self.translate)(&input[33..])))
+        Ok(encode(&(self.translate)(&input[33..input.len() - self.tail])))
     }
 }
 
@@ -227,10 +249,17 @@ fn cached(
         // shortcut: not where the records go (`memory::mark_bytes`): a
         // diagnostics build that moves it needs a fresh cache.
         | u8::from(options.store_probe.is_some()) << 6;
-    let input = [&build[..], &[device], container].concat();
+    // The places probed are part of the key too, after the container (none:
+    // no bytes).
+    let places: Vec<u8> = options
+        .store_probe
+        .filter(|p| p.places[0] != u32::MAX)
+        .map_or_else(Vec::new, |p| p.places.iter().flat_map(|x| x.to_le_bytes()).collect());
+    let input = [&build[..], &[device], container, &places[..]].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
+        tail: places.len(),
     };
     for _ in 0..2 {
         let path = match cache.get_or_convert(&converter, &input) {

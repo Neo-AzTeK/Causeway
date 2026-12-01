@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 mod prebuild;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod replay;
 mod run;
 mod shader;
 mod textures;
@@ -131,6 +133,10 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Run a captured frame's GPU work again (diagnostics builds; see
+    /// docs/replay.md).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -204,6 +210,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Textures { jobs } => textures::run(jobs),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
     }
 }
