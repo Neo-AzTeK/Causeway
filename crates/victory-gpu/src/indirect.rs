@@ -55,10 +55,11 @@ uint clamped(uint at) {
         cost = g.x * g.y * g.z * 64;
         store3(at, g);
     } else {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128;
+        // Mesh dispatches: the console's are one-dimensional, so the
+        // second and third counts mean nothing (a title may store them as
+        // 0, which multiplied out would run nothing): run as (x, 1, 1).
+        uint3 g = uint3(min(args[at], 65535u), 1u, 1u);
+        cost = g.x * 128;
         store3(at, g);
     }
     return cost;
@@ -245,6 +246,12 @@ mod tests {
     /// it runs empty). One record more follows them and must stay as
     /// written. `None` without a host GPU.
     fn clamped(kind: u32, words: &[u32], records: u32, calls: u32) -> Option<Vec<u32>> {
+        let per = if kind == 0 { 4 } else if kind == 1 { 5 } else { 3 };
+        Some(clamped_words(kind, words, records, calls)?.into_iter().step_by(per).collect())
+    }
+
+    /// [`clamped`], every word of every record after.
+    fn clamped_words(kind: u32, words: &[u32], records: u32, calls: u32) -> Option<Vec<u32>> {
         let host = super::host()?;
         // Words in a record of `kind`.
         let per = match kind {
@@ -273,8 +280,7 @@ mod tests {
             for at in all - per..all {
                 assert_eq!(data.add(at).read_volatile(), words[at % words.len()]);
             }
-            let first = |i: usize| data.add(i * per).read_volatile();
-            Some((0..records as usize).map(first).collect())
+            Some((0..all - per).map(|i| data.add(i).read_volatile()).collect())
         }
     }
 
@@ -289,6 +295,16 @@ mod tests {
         assert_eq!(draws.iter().filter(|&&count| count != 0).count(), 2);
         let meshes = clamped(10, &[u32::MAX], 600, 1).unwrap();
         assert_eq!(meshes.iter().filter(|&&groups| groups != 0).count(), 16);
+    }
+
+    /// Mesh records run as (x, 1, 1) whatever their other two counts hold:
+    /// one stored as (5, 0, 0) runs five groups, not none.
+    #[test]
+    fn mesh_records_are_one_dimensional() {
+        let Some(meshes) = clamped_words(10, &[5, 0, 0, 7, 3, 9], 2, 1) else {
+            return; // no host GPU here
+        };
+        assert_eq!(meshes, [5, 1, 1, 7, 1, 1]);
     }
 
     /// The budget goes to the first records, in order: of 200 draws of

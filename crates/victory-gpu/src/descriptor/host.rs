@@ -609,22 +609,25 @@ impl HostHeap {
         self.take_or_warn(n, false)
     }
 
-    /// [`HostHeap::take`], warning the first time there is no such run.
+    /// [`HostHeap::take`], warning with the count of refusals since the
+    /// start when there is no such run, at every power of two of it.
     fn take_or_warn(&self, n: u32, top: bool) -> Option<u32> {
         if let Some(first) = self.take(n, top) {
             return Some(first);
         }
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if times.is_power_of_two() {
             let used = self.next.lock().unwrap_or_else(|e| e.into_inner()).1.iter().filter(|&&t| t).count();
             tracing::warn!(
                 n,
+                times,
                 used,
                 of = self.dynamic,
                 title_slots = self.count,
                 "no free dynamic descriptor slots: a table is not made"
             );
-        });
+        }
         None
     }
 

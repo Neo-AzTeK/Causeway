@@ -1,19 +1,18 @@
 # pipeline-library-wine
 
 rank: 28  
-status: open
+status: fixed
 
 **Effect:** under vkd3d-proton the host pipeline library is not made ("no
 host pipeline library: pipelines are not kept"), so every run rebuilds every
-pipeline: slow starts and stutter on the laptop. The test
-`pipeline::library::tests::a_rejected_blob_gives_an_empty_library` fails
-under Wine for the same reason ("an empty library").
+pipeline: slow starts and stutter on the laptop.
 
-**How sure:** the log line and the failing test; the cause inside
-vkd3d-proton's pipeline library support is not looked at. Speed, not the
-picture: after the problems above.
+**Cause:** the empty library was asked for with an empty slice, whose pointer
+is dangling, not null; vkd3d-proton refuses that with `E_INVALIDARG`. It is
+now asked for with a null blob of length 0 (`pipeline::library::empty`).
+`a_rejected_blob_gives_an_empty_library` failed under Wine before and passes
+now, with a serialize and reopen of the library. Idea from the foxhound fork.
 
-## Next
-
-- [ ] Why `CreatePipelineLibrary` refuses here (an empty blob, a size, a
-      version), and whether vkd3d-proton's own disk cache makes it moot.
+**Seen in runs:** two Wine runs in a row on `fork-ideas` (Series S): the
+first makes and saves the library, the second loads it, starts the title's
+pipelines early, and draws dropped while compiling fall to near none.

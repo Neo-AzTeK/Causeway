@@ -173,8 +173,8 @@ void main() {
     uint past = 0;
     for (uint r = 0; r < records; r++) {
         uint at3 = r * (stride / 4);
-        uint3 g = uint3(args[at3], args[at3 + 1], args[at3 + 2]);
-        uint x = (r < n && g.y != 0 && g.z != 0) ? g.x : 0;
+        // One-dimensional: the other two counts mean nothing (`crate::indirect`).
+        uint x = r < n ? args[at3] : 0;
         if (x > capacity - used) {
             past += x;
             x = 0;
