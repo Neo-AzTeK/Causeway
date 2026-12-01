@@ -10742,7 +10742,7 @@ impl<'a> Lower<'a> {
             at.insert(key, env.clone());
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
-                    return false;
+                return false;
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 if regs.is_empty() {
@@ -10770,8 +10770,17 @@ impl<'a> Lower<'a> {
                         _ => false,
                     })
                 };
+                // Not an op that uses its destination as an operand
+                // (accumulates, swaps, writes a half or one lane): the IR
+                // lists that read for every vector write alike.
+                let keeps_dst = |n: &str| {
+                    ["mac", "swap", "writelane", "movrel", "dot", "pk_", "16", "permlane", "interp"]
+                        .iter()
+                        .any(|k| n.contains(k))
+                };
                 let merge_only = full
                     && regs.iter().all(|r| matches!(r, Reg::V(_)))
+                    && !keeps_dst(inst.name())
                     && matches!(&inst.fields, Fields::Valu(w) if w.sdwa.is_none() && w.dpp.is_none() && !source(w));
                 if !merge_only
                     && inst.reads.iter().any(|r| regs.contains(&r.0))
@@ -10782,7 +10791,7 @@ impl<'a> Lower<'a> {
                         && inst.write(Reg::S(EXEC)).is_none()
                         && !inst.name().starts_with("s_setreg");
                     if !pure {
-                    return false;
+                        return false;
                     }
                     for &(r, w) in &inst.writes {
                         regs.insert(r);
@@ -10832,7 +10841,7 @@ impl<'a> Lower<'a> {
                 }
             };
             if !ok {
-                    return false;
+                return false;
             }
         }
         true

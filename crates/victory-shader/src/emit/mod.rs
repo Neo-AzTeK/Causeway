@@ -1974,6 +1974,56 @@ mod tests {
         assert!(!super::uses_barycentrics(&plain.dxil));
     }
 
+    /// Without `SV_Barycentrics`, a join of j with another value (the lanes
+    /// of one path rewrote it, the others keep j) is read after a branch on a
+    /// condition c, inside it, past a write of j under c (EXEC narrowed
+    /// again by the same compare, no branch). Every lane that reaches the
+/// read met c, so each rewrote j first: the program is made. It stays    /// refused where nothing rewrites j (a real read of j) and where the    /// rewrite uses the old j (`v_fmac_f32`; the IR lists the destination    /// read of every vector write alike).
+    #[test]
+    fn no_host_barycentrics_join_is_pruned_by_the_condition_every_rewriting_lane_met() {
+        let lacking = Options { no_barycentrics: true, ..Options::default() };
+        let program = |inner: u32, rewrite: u32| {
+            let words = [
+                0xC810_0000u32, // v_interp_p1_f32 v4, v0, attr0.x
+                0xC811_0001,    // v_interp_p2_f32 v4, v1, attr0.x
+                0x7E06_0280,    // v_mov_b32 v3, 0
+                0x7D88_0490,    // v_cmp_gt_u32 vcc_lo, 16, v2
+                0xBE97_3C6A,    // s_and_saveexec_b32 s23, vcc_lo
+                0xBF88_0001,    // s_cbranch_execz -> the join
+                0x7E02_0302,    // v_mov_b32 v1, v2: the other path's value
+                0xBEFE_0317,    // s_mov_b32 exec_lo, s23 (v1 joined with j)
+                0x7D82_0494,    // v_cmp_lt_u32 vcc_lo, 20, v2: c
+                0xBE96_3C6A,    // s_and_saveexec_b32 s22, vcc_lo
+                0xBF88_0005,    // s_cbranch_execz -> the end of the c block
+                inner,          // a pause: vcc_lo still holds c
+                0xBE94_3C6A,    // s_and_saveexec_b32 s20, vcc_lo
+                rewrite,        // j rewritten under it
+                0xBEFE_0314,    // s_mov_b32 exec_lo, s20
+                0x0606_0501,    // v_add_f32 v3, v1, v2: j read as a number
+                0xBEFE_0316,    // s_mov_b32 exec_lo, s22
+                0xF800_180F,
+                0x0303_0304, // exp mrt0, v4, v3, v3, v3 done vm
+                0xBF81_0000,
+            ];
+            let isg1 = rows(&[("TEXCOORD", 0, false), ("SV_Position", 3, false)], true);
+            let osg1 = rows(&[("SV_Target", 16, false)], false);
+            emit_pixel_with(&words, vec![texcoord(false)], 1 << 1 | 1 << 8, &isg1, &osg1, lacking)
+        };
+        const C: u32 = 0xBF80_0000; // s_nop 0: vcc_lo still holds c
+        const MOV_J: u32 = 0x7E02_0302; // v_mov_b32 v1, v2
+        const MOV_OTHER: u32 = 0x7E0C_0302; // v_mov_b32 v6, v2
+        const FMAC_J: u32 = 0x5602_0502; // v_fmac_f32 v1, v2, v2
+        let plain = program(C, MOV_J).unwrap();
+        assert!(!super::uses_barycentrics(&plain.dxil));
+        for (what, inner, rewrite) in [
+            ("no rewrite", C, MOV_OTHER),
+            ("the rewrite reads the old j", C, FMAC_J),
+        ] {
+            let Err(e) = program(inner, rewrite) else { panic!("{what}: made") };
+            assert!(e.to_string().contains("barycentrics read directly"), "{what}: {e}");
+        }
+    }
+
     /// A vertex shader passing `POSITION` through, with its z in every
     /// component of `TEXCOORD0` (row 0, where the pixel programs here take
     /// it).
