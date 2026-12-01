@@ -244,9 +244,9 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// B5G5R5A1 (no unordered access), which compute shaders write and later
 /// passes read; with its writes dropped they read zeros.
 /// A stand-in keeps at least as many mantissa bits as the format it stands
-/// for: R9G9B9E5's 9 bits under R11G11B10's 6 and 5 made hard steps of hue
-/// and level in the dark parts of the upscaled picture, which the grading
-/// lifts, so its stand-in is R16G16B16A16 float (10 bits).
+/// for, so its stand-in is R16G16B16A16 float (10 bits) for R9G9B9E5's 9.
+/// R11G11B10's 6 and 5 bits were seen to give hard steps in the dark parts
+/// of the upscaled picture; that they are the cause is not yet shown.
 /// shortcut: the texture's bytes are the stand-in's, so what the title
 /// reads of them on the CPU, uploads into it, or copies between it and a
 /// texture of the first format is wrong or left out; B5G5R5A1 keeps more
@@ -4564,6 +4564,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// The table itself, not a copy of it: a host that renders to B5G5R5A1
+    /// but has no unordered access to it must get a stand-in for it, since
+    /// compute passes write that format and later draws read it (without
+    /// one the writes are dropped and every read is zero), and a host with
+    /// both uses must get none.
     #[test]
     fn the_stand_in_table_covers_a_format_without_unordered_access() {
         const RENDER_ONLY: u32 = 1;
