@@ -115,6 +115,28 @@ owner.
   page fault in compute work in the world's first frames (s-cullbuf-3,
   kernel: UTCL2 permission fault, TCP), the smoke's early stop on a slow
   story load (s-cullbuf-4), the known breakpoint and null-write crashes.
+- Wildcard dumps are too big here: s-cullbuf-7 wrote 10 GB for one frame
+  and filled the disk. Use exact `<address>:<bytes>`, one or two frames.
+
+## The culling's two paths (s-noskip-1, s-white-5, s-cullbuf-7, s-cullcount-1)
+
+- The depth pass's mesh records live in `9146`'s 32 KiB UAV; `9146` fills
+  them from what `fc5e` and `0452` (indirect compute) leave. The title
+  sizes `fc5e` and `0452` through records in its per-frame low-memory ring
+  (no earlier pass in the list writes them).
+- Good frames (three runs): `fc5e` 662 groups, `0452` none. White frames:
+  `fc5e` 3 to 168, `0452` about 378, and the main mesh programs
+  (`7972997d`, `b7a81f5b`, `30332cf8`) get zero groups. So the title
+  switches paths at the cut, and the `0452` path yields no visible work.
+- The records are not stale on our side (`VICTORY_PROBE_COUNT`,
+  s-cullcount-1): zero when recorded, then title memory and our host copy
+  agree when the GPU reads them. Who fills them after recording (title CPU
+  before submit, or a GPU pass through the page table) is not shown.
+- `0452` is a wave64 program; this card's caps (32 to 64) leave
+  `wave64_native` off, so it runs as on NVIDIA. Which form it got (halves,
+  waves of 32) is not checked.
+- In s-cullbuf-7's listed frames `24f9` and `ebe4` never ran; in s-cull-2's
+  white frames they did. Not explained.
 
 ## Next
 
@@ -122,8 +144,10 @@ owner.
       target dumps): walk back from a white frame again (s-white-5).
 - [ ] What the culling chain reads in a white frame against a good one:
       its candidate lists and constant buffers (`VICTORY_PROBE_READS`, now
-      on indirect calls too). Next: whole dumps (`*:52428800,*:26214400`)
-      of world frames 1, 2 and 5, then the mesh calls' indirect records.
+      on indirect calls too). Next: in s-cullcount-1's `count` lines,
+      `fc5e`/`0452` sizes in good and white frames; then what `0452`
+      writes for `9146` (its UAVs, exact-address dumps) in a white frame,
+      and whether its translated form (halves or 32) is right.
 - [x] Ruled out: our indirect clamp's list budget (`VICTORY_OFF=budget`,
       s-budget-1: the same white, the culling's records still empty);
       Wine's HLSL compiler for our own passes (Microsoft's
