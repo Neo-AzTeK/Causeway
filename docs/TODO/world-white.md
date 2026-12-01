@@ -168,6 +168,9 @@ owner.
 
 ## Next
 
+- [ ] Whether the white is the laptop's memory and load speed (the title
+      culling what is not streamed in yet): `laptop-memory`.
+
 - [x] A no-skip run capturing sparse frames well into the world (with
       target dumps): walk back from a white frame again (s-white-5).
 - [ ] What the culling chain reads in a white frame against a good one:
