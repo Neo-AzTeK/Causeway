@@ -511,8 +511,8 @@ pub struct StoreProbe {
     pub stores: bool,
     /// Instruction places (byte offsets in the program; `u32::MAX`: none):
     /// where the group's first host thread runs one, a record of the place,
-    /// [`PLACE_RECORD`], its first two register operands, the group and the
-    /// thread (`VICTORY_PROBE_PLACES`).
+    /// [`PLACE_RECORD`], its first two register operands, the group, the
+    /// thread and its next two operands (`VICTORY_PROBE_PLACES`).
     pub places: [u32; 4],
 }
 

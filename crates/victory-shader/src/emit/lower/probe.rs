@@ -58,7 +58,7 @@ impl Lower<'_> {
     }
 
     /// Records that the group's first host thread runs the instruction at
-    /// `site`, with its first two register operands (vector or scalar)
+    /// `site`, with its first four register operands (vector or scalar)
     /// ([`super::super::StoreProbe::places`]).
     pub(super) fn probe_place(&mut self, site: Site, at: u32) -> Result<(), Why> {
         if self.s.threads.is_none() {
@@ -68,12 +68,12 @@ impl Lower<'_> {
         let place = inst.machine.offset as u32;
         let mut operands = Vec::new();
         for &(reg, v) in &inst.reads {
-            if matches!(reg, Reg::V(_) | Reg::S(_)) && operands.len() < 2 {
+            if matches!(reg, Reg::V(_) | Reg::S(_)) && operands.len() < 4 {
                 operands.push(self.i32_of(v)?);
             }
         }
         let none = self.s.m.i32(0);
-        operands.resize(2, none);
+        operands.resize(4, none);
         let active = self.register_guard(site.0, site.1)?;
         let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
             return Err("a group id");
@@ -110,7 +110,7 @@ impl Lower<'_> {
         let (place, mark, half) = (self.s.m.i32(place), self.s.m.i32(PLACE_RECORD), self.s.m.i32(16));
         let second = self.s.m.bin(self.cur, Bin::Add, to, half);
         let (all, align, void) = (self.s.m.i8(0xF), self.s.m.i32(4), self.s.t.void);
-        let rows = [[place, mark, operands[0], operands[1]], [group, thread, none, none]];
+        let rows = [[place, mark, operands[0], operands[1]], [group, thread, operands[2], operands[3]]];
         for (to, v) in [(to, rows[0]), (second, rows[1])] {
             let args = [records, to, iu, v[0], v[1], v[2], v[3], all, align];
             self.s

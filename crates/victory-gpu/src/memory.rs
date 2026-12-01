@@ -283,6 +283,7 @@ pub(crate) mod miss_probe {
         // and per place the different operand pairs (at most 8 kept).
         type Operands = BTreeMap<(u32, u32), usize>;
         let mut places: BTreeMap<u32, (usize, Operands)> = BTreeMap::new();
+        let mut more: BTreeMap<u32, BTreeMap<(u32, u32), usize>> = BTreeMap::new();
         for r in all[record..].chunks_exact(record).take(kept) {
             let r: [u32; 8] = std::array::from_fn(|k| r[k]);
             if r[1] == victory_shader::emit::PLACE_RECORD {
@@ -290,6 +291,10 @@ pub(crate) mod miss_probe {
                 e.0 += 1;
                 if e.1.len() < 8 || e.1.contains_key(&(r[2], r[3])) {
                     *e.1.entry((r[2], r[3])).or_default() += 1;
+                }
+                let m = more.entry(r[0]).or_default();
+                if m.len() < 8 || m.contains_key(&(r[6], r[7])) {
+                    *m.entry((r[6], r[7])).or_default() += 1;
                 }
                 continue;
             }
@@ -301,12 +306,19 @@ pub(crate) mod miss_probe {
                 .iter()
                 .map(|(&(a, b), n)| format!("{n}x ({a:#x} {:e}, {b:#x} {:e})", f32::from_bits(a), f32::from_bits(b)))
                 .collect();
+            let later: Vec<String> = more
+                .get(place)
+                .into_iter()
+                .flatten()
+                .map(|(&(a, b), n)| format!("{n}x ({a:#x}, {b:#x})"))
+                .collect();
             tracing::info!(
                 program,
                 asked,
                 place = format_args!("{place:#x}"),
                 groups,
                 operands = operands.join("; "),
+                third_fourth = later.join("; "),
                 "place reached (probe)"
             );
         }
