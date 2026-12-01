@@ -55,9 +55,32 @@ flicker and motion blur are not judged.
         capture; shots after the window shot, and the boot and menu art, are
         not compared. Capture a subtitle moment and a later shot.
 
+## Seen on a lit run with the sampler fix (one frame in ten captured)
+
+The room is lit now (sun on shirt, hair edge and window), so these are what
+is left, most damaging first:
+
+11. [ ] The room arrives piece by piece over minutes, even with a warm
+        pipeline cache: walls missing for the first world frames (the yard is
+        seen through them), then bunk, poster and papers late. Draws dropped
+        while their pipelines compile fall from about 450 to 50 a frame over
+        three minutes, with pipelines made at about one a second
+        (`compile-backlog`).
+12. [ ] Saturated blue blocks sit exactly where the papers under the bunk
+        should be, and fade to dark blue over later frames; the papers never
+        show. The blocks came back on main (they were gone with the alias
+        reverted), so the alias was not their only cause.
+13. [ ] Hair is black even brightened, where the reference is brown with
+        highlights. Two pixel programs that read barycentrics do not
+        translate on hosts without them (`untranslated-shaders`): check
+        whether they are the hair.
+14. [ ] Bunk and window frame lack their orange-red paint (the bunk region
+        is about 25 times darker than the reference); walls are cool grey
+        where the reference is warm rose. Items 3 and 4, re-measured lit.
+
 ## Confirmed gone on main (do not chase)
 
-- Bottom-edge triangles; blue-white tile blocks (alias reverted); missing
+- Bottom-edge triangles; missing
   frosted glass and yard people. No missing or extra mesh was found once the
   room has arrived (compare late).
 
