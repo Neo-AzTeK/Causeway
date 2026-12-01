@@ -17,6 +17,20 @@
 
 #[cfg(windows)]
 pub(crate) mod driver;
+#[cfg(windows)]
+pub mod title;
+
+/// Whether the card driver's pool shows title memory at `at` (never off
+/// Windows).
+pub(crate) fn holds(at: usize) -> bool {
+    #[cfg(windows)]
+    return title::holds(at);
+    #[cfg(not(windows))]
+    {
+        let _ = at;
+        false
+    }
+}
 
 /// The unit of the title's unified address range: a reservation's size and
 /// alignment there. Large enough that a page table of the range stays small.

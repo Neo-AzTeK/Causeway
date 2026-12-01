@@ -80,7 +80,13 @@ fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
-    (1 << 32, (1 << bits) - 1)
+    // Unified memory: below the end of the range the card driver took.
+    let highest = if victory_gpu::um::title::active() {
+        victory_gpu::um::title::highest()
+    } else {
+        usize::MAX
+    };
+    (1 << 32, ((1 << bits) - 1).min(highest))
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -380,13 +386,16 @@ const PAGE: usize = 64 << 10;
 
 /// A section, the flags the title allocated its pages with, its size, and
 /// a number naming it for the process's life (the GPU side opens it whole,
-/// `victory_gpu::title_memory_section`), and whether it is committed.
+/// `victory_gpu::title_memory_section`), and whether it is committed. With
+/// unified memory (`victory_gpu::um`) the card driver's pool instead of a
+/// section, and a null handle.
 struct Section(
     HANDLE,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] u64,
     usize,
     usize,
     bool,
+    Option<victory_gpu::um::title::Pool>,
 );
 
 /// The next [`Section`] number.
@@ -402,8 +411,10 @@ impl Drop for Section {
         if self.4 {
             victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleSections, -(self.2 as i64));
         }
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        if !self.0.is_null() {
+            // SAFETY: our handle; views keep the section alive on their own.
+            unsafe { CloseHandle(self.0) };
+        }
     }
 }
 
@@ -572,6 +583,17 @@ const SECTION_LIMIT: usize = 1 << 30;
 /// committing a reserved one page by page costs a wineserver request each
 /// that scans every range committed so far: committed there always.
 fn section(size: usize, flags: u64) -> Option<Arc<Section>> {
+    if victory_gpu::um::title::active() {
+        // The card driver's memory, which the card uses where the title
+        // sees it; nothing to open as a section.
+        let Some(pool) = victory_gpu::um::title::Pool::new(size) else {
+            tracing::warn!(size, "XMemAllocatePhysicalPages: the card driver gave no pool");
+            return None;
+        };
+        victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleSections, size as i64);
+        let number = SECTIONS.fetch_add(1, Ordering::Relaxed);
+        return Some(Arc::new(Section(std::ptr::null_mut(), flags, size, number, true, Some(pool))));
+    }
     let in_place = std::env::var("VICTORY_IN_PLACE").map_or(true, |v| v != "0");
     let kinds: &[u32] = if on_wine() {
         &[SEC_COMMIT]
@@ -597,7 +619,7 @@ fn section(size: usize, flags: u64) -> Option<Arc<Section>> {
             if kind == SEC_COMMIT {
                 victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleSections, size as i64);
             }
-            return Some(Arc::new(Section(handle, flags, size, SECTIONS.fetch_add(1, Ordering::Relaxed), kind == SEC_COMMIT)));
+            return Some(Arc::new(Section(handle, flags, size, SECTIONS.fetch_add(1, Ordering::Relaxed), kind == SEC_COMMIT, None)));
         }
         error = Some(std::io::Error::last_os_error());
     }
@@ -624,10 +646,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 }
 
 /// A view of our own on consecutive slices of one section, committed and
-/// writable, unmapped when dropped.
+/// writable, unmapped when dropped; or part of a pool's window, which stays.
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    ours: bool,
 }
 
 impl View {
@@ -635,6 +658,15 @@ impl View {
     fn map(slice: &Slice, n: usize) -> Option<View> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+        if let Some(pool) = &slice.section.5 {
+            if offset as usize + len > pool.len() {
+                return None;
+            }
+            // SAFETY: inside the pool's window (checked above), which lives
+            // while the slice holds the section.
+            let at = unsafe { pool.window().add(offset as usize) };
+            return Some(View { at: MEMORY_MAPPED_VIEW_ADDRESS { Value: at.cast() }, len, ours: false });
+        }
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
@@ -648,7 +680,7 @@ impl View {
         if at.Value.is_null() {
             return None;
         }
-        let view = View { at, len };
+        let view = View { at, len, ours: true };
         commit(at.Value as usize, len).then_some(view)
     }
 
@@ -663,6 +695,9 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if !self.ours {
+            return;
+        }
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
     }
@@ -856,6 +891,13 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    if let Some(pool) = &slice.section.5 {
+        if !pool.show(slice.index * PAGE, len, base) {
+            return false;
+        }
+        shown(physical, base, len, slice);
+        return true;
+    }
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
@@ -891,6 +933,22 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    // The GPU side uses the section in place where it can open it whole.
+    victory_gpu::title_memory_section(
+        base,
+        len,
+        slice.section.3,
+        slice.section.0 as isize,
+        slice.section.2 as u64,
+        (slice.index * PAGE) as u64,
+    );
+    shown(physical, base, len, slice);
+    true
+}
+
+/// Notes a new view at `[base, base + len)` of `slice` on, for the GPU
+/// side and for later unmaps.
+fn shown(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     #[cfg(feature = "diagnostics")]
     victory_gpu::memclass::note(base, len, victory_gpu::memclass::Class::Physical(slice.section.1));
     // New contents, read-write: the GPU side's copies no longer guard it.
@@ -901,17 +959,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         victory_gpu::title_memory_aliased(base + k * PAGE, shown);
         shown.push(base + k * PAGE);
     }
-    // The GPU side uses the section in place where it can open it whole.
-    victory_gpu::title_memory_section(
-        base,
-        len,
-        slice.section.3,
-        slice.section.0 as isize,
-        slice.section.2 as u64,
-        (slice.index * PAGE) as u64,
-    );
     physical.views.insert(base, (len, slice));
-    true
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1010,16 +1058,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
         }
         victory_gpu::title_memory_remapped(at, size);
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        };
+        if slice.section.5.is_some() {
+            victory_gpu::um::title::hide(at, size);
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+        }
         if at < base {
             map(physical, at, base - at, slice.clone());
         }
