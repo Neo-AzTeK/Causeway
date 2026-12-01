@@ -478,7 +478,10 @@ impl Capture {
     fn snapshot(&mut self, r: &Recorder, all: &[Arc<Res>]) -> Result<(), Fault> {
         let device = self.worker.device.clone();
         let mut pieces: Vec<Piece> = Vec::new();
-        for res in all.iter().filter(|res| res.seen == Seen::No) {
+        // Textures whatever memory they are in: the host layer keeps title
+        // textures in heaps over title memory, which the CPU sees, and what
+        // the CPU changes is taken of buffers only.
+        for res in all.iter().filter(|res| res.seen == Seen::No || !res.is_buffer()) {
             if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
                 continue;
             }
