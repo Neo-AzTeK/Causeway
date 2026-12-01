@@ -959,6 +959,25 @@ impl State {
                     }
                 }
             }
+            // A probed program that reads no title memory still writes its
+            // records to its own bitmap (`VICTORY_PROBE_PLACES`).
+            #[cfg(feature = "diagnostics")]
+            if stage.memory.is_none()
+                && let Some(param) = stage.memory_dirty
+                && crate::memory::miss_probe::on()
+                && self.memory_map(list).is_some()
+                && let Some((_, map)) = &self.memory
+            {
+                let dirty = map.program_dirty(list, &p.name);
+                // SAFETY: an open list; the bitmap lives with the memory map.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootUnorderedAccessView(param, dirty);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, dirty);
+                    }
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
