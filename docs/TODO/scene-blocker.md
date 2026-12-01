@@ -27,9 +27,18 @@ items are not explained.
       part is bounce/indirect light. One of its low-resolution targets stays
       empty in dark runs; find what should fill it.
 - [ ] Surfaces far too dark in most runs (also no warm sun light and no bounce
-      on them, and no lifted shadows), lit in a few, with one binary; this is
-      not the room's arrival (it stays dark after). Repeat a lit run's settings
-      to see how often lit happens, then compare lit and dark targets.
+      on them, and no lifted shadows), lit in a few; this is not the room's
+      arrival (it stays dark after). Lit and dark come in streaks by time of
+      day, whatever the build: several builds were lit in the same half hour,
+      then all dark for hours. So a state that one run leaves for the next
+      decides it, not the code. Likeliest: the title's own saved storage (an
+      in-game clock or weather); the early pipeline list is the other
+      candidate. Find the state from existing runs first, then prove it by
+      restoring it.
+- [x] Withdrawn as causes of the darkness: the commits of the fork-ideas
+      merge (lit and dark on the same builds), and every input of the
+      lighting programs held in title memory (no binding slot separates lit
+      from dark runs).
 - [ ] The room arrives during the early world frames, a few frames earlier or
       later per run, so a capture taken then shows walls missing or blurry. Our
       texture queue is ruled out (waiting for it changed nothing). Capture later,
