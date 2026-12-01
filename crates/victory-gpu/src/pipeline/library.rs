@@ -307,7 +307,34 @@ impl Part {
         } else if !top {
             tracing::info!("no host pipeline library yet; starting an empty one");
         }
-        Some(Part { library: make(&[]).ok()?, _blob: Blob::default() })
+        match empty(device) {
+            Ok(library) => Some(Part { library, _blob: Blob::default() }),
+            Err(e) => {
+                tracing::info!(error = %e, "empty host pipeline library refused: pipelines are not kept");
+                None
+            }
+        }
+    }
+}
+
+/// A new empty library, asked for with a null blob of length 0 as Direct3D 12
+/// documents. An empty slice's pointer is dangling, not null, and
+/// vkd3d-proton refuses it with `E_INVALIDARG`, so under Wine no library was
+/// ever made (`docs/TODO/pipeline-library-wine.md`).
+fn empty(device: &ID3D12Device1) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    let mut out = std::ptr::null_mut();
+    // SAFETY: a null blob of length 0 asks for a new empty library; on success
+    // `out` holds one owned reference, which `from_raw` takes over.
+    unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            std::ptr::null(),
+            0,
+            &ID3D12PipelineLibrary::IID,
+            &mut out,
+        )
+        .ok()?;
+        ID3D12PipelineLibrary::from_raw(out).cast()
     }
 }
 
@@ -1070,10 +1097,18 @@ mod tests {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = Part::open(&device, Blob::Owned(b"not a pipeline library".repeat(16)), false).expect("an empty library");
-        // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(library._blob.is_empty());
+        for blob in [Blob::default(), Blob::Owned(b"not a pipeline library".repeat(16))] {
+            let library = Part::open(&device, blob, false).expect("an empty library");
+            assert!(library._blob.is_empty());
+            // SAFETY: a plain query on a live library.
+            let size = unsafe { library.library.GetSerializedSize() };
+            assert!(size > 0);
+            let mut bytes = vec![0; size];
+            // SAFETY: a live library into a destination of its exact size.
+            unsafe { library.library.Serialize(&mut bytes) }.expect("serialized");
+            let reopened = Part::open(&device, Blob::Owned(bytes), false).expect("reopened");
+            assert!(!reopened._blob.is_empty(), "its own serialized bytes were rejected");
+        }
     }
 
     /// A save writes the newest file of each name, in order; from the first
