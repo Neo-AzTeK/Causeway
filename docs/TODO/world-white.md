@@ -155,6 +155,14 @@ owner.
   `ds_or` tests facing, a pyramid gather tests occlusion, and one lane
   appends the cluster (`buffer_atomic_add`, `buffer_store_format_xyzw`).
   Under `wave64_native` off it gets two halves of 32.
+- Test of the halves form: `VICTORY_PROBE_WAVE64=0452…,fc5e…` asks both for
+  native waves of 64. No result yet: s-wave64-1 stopped on the slow story
+  load; s-wave64-2 and -3 ended in a whole-machine reboot from a fatal PCIe
+  error of the discrete GPU (kernel: `amdgpu … pci_channel_io_perm_failure`,
+  `AER: device recovery failed`, 13:14 and 14:58 on 2026-12-01; the first
+  before the title logged anything, the second still loading). The first
+  reboot left `world-white`'s new commit as empty git objects (moved to
+  `~/victory-data/git-empty-objects-20261201`, branch reset to its parent).
 - `17af85f1`, `477b52e7`, `8b437ab6` (untranslated, whole-wave section) are
   dropped every world frame, in s-noskip-1 too; they are not in the chain.
 
