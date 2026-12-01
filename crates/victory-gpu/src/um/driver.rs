@@ -204,7 +204,7 @@ type Unmap2 = unsafe extern "system" fn(usize, *const UnmapInfo) -> i32;
 
 /// One Vulkan device of ours on the card D3D12 uses, and the entry points
 /// the alias needs.
-#[expect(dead_code, reason = "title pools, docs/TODO/radv-unified-memory.md step 2")]
+#[cfg_attr(not(test), expect(dead_code, reason = "title pools, docs/TODO/radv-unified-memory.md step 2"))]
 pub(crate) struct Driver {
     device: usize,
     allocate: Allocate,
@@ -588,5 +588,25 @@ impl Driver {
     pub(crate) fn usage(&self) -> Option<(u64, u64)> {
         let mut usage = [0u64; 4];
         self.op(usage.as_mut_ptr().cast(), 0, USAGE, 0, 0).then_some((usage[0], usage[1]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probe on this machine's driver. Run with `VICTORY_UM=1` and the
+    /// environment of `tools/radv-um/env.sh`; skipped otherwise.
+    #[test]
+    fn probe_on_this_driver() {
+        if !crate::switch::on("VICTORY_UM") {
+            println!("skipped: VICTORY_UM off");
+            return;
+        }
+        let caps = caps(&AdapterInfo::default());
+        println!("unified memory caps: {caps:?}");
+        if let Some(d) = driver(&AdapterInfo::default()) {
+            println!("ram type {}, vram {:?}, usage {:?}", d.ram, d.vram, d.usage());
+        }
     }
 }

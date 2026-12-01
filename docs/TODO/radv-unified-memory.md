@@ -37,13 +37,13 @@ from what theirs does (`CONTRIBUTING.md`, related projects).
   (`um/driver.rs`), the caps field, planner and fake profile
   (`amd_rdna2_radv_um`), tests of the planner. `.patch` added to the policy
   allowlist.
+- Step 1, verified 2026-12-01 (RX 6650 XT/6800S class, 8 GiB, Wine 11.23):
+  `setup.sh` applies and builds Mesa and vkd3d-proton; `um::driver`'s probe
+  test (`VICTORY_UM=1`, `env.sh`) reports every alias feature, 2 GiB of
+  video memory for title pools.
 
 ## Next
 
-- [ ] Step 1, verify: free disk space (the dev laptop had 4 GB) and install
-      mingw-w64, run `tools/radv-um/setup.sh`, then a run with
-      `VICTORY_UM=1` must log the driver's caps with all of
-      `shows_at_address`, `takes_title_space`, `moves_pages` true.
 - [ ] Step 2: `xmem.rs` pools and maps through `um` (theirs: `um::pool`,
       `alias`, `unalias`, `span`); the address range clamped to `um::SPACE`.
       What their `xmem.rs` changes, all to be gated on the plan here:
