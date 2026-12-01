@@ -208,6 +208,8 @@ fn runs_here(shader: HostShader, lacks: Lacks) -> Result<HostShader, String> {
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
+    /// Bytes after the container in the input (the probed places).
+    tail: usize,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -220,7 +222,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        Ok(encode(&(self.translate)(&input[33..])))
+        Ok(encode(&(self.translate)(&input[33..input.len() - self.tail])))
     }
 }
 
@@ -247,15 +249,17 @@ fn cached(
         // shortcut: not where the records go (`memory::mark_bytes`): a
         // diagnostics build that moves it needs a fresh cache.
         | u8::from(options.store_probe.is_some()) << 6;
-    // The places probed are part of the key too (none: no bytes).
+    // The places probed are part of the key too, after the container (none:
+    // no bytes).
     let places: Vec<u8> = options
         .store_probe
         .filter(|p| p.places[0] != u32::MAX)
         .map_or_else(Vec::new, |p| p.places.iter().flat_map(|x| x.to_le_bytes()).collect());
-    let input = [&build[..], &[device], &places[..], container].concat();
+    let input = [&build[..], &[device], container, &places[..]].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
+        tail: places.len(),
     };
     for _ in 0..2 {
         let path = match cache.get_or_convert(&converter, &input) {
