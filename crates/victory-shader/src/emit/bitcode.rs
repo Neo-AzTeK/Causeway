@@ -486,6 +486,177 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// The back edges `(from, header)` of the blocks reached from the
+    /// entry: an edge to a block still on a depth-first walk's stack, taken
+    /// in successor order (as [`Module::write`] lays blocks out). Each once.
+    fn back_edges(&self) -> Vec<(usize, usize)> {
+        // 0 unseen, 1 on the walk's stack, 2 done.
+        let mut state = vec![0u8; self.blocks.len()];
+        let mut back = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if state[s] == 0 => {
+                    state[s] = 1;
+                    stack.push((s, 0));
+                }
+                Some(&s) if state[s] == 1 && !back.contains(&(b, s)) => back.push((b, s)),
+                Some(_) => {}
+                None => {
+                    state[b] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        back
+    }
+
+    /// `block`'s branches to `from` go to `to` instead, and `from`'s phis
+    /// take what they took from `block` from `to`.
+    fn retarget(&mut self, block: usize, from: usize, to: usize) {
+        let swap = |t: usize| if t == from { to } else { t };
+        self.blocks[block].term = match self.blocks[block].term {
+            Some(Term::Br(t)) => Some(Term::Br(swap(t))),
+            Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, swap(t), swap(f))),
+            t => t,
+        };
+        for &p in &self.blocks[from].phis {
+            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                for (_, b) in incoming.iter_mut().filter(|(_, b)| *b == block) {
+                    *b = to;
+                }
+            }
+        }
+    }
+
+    /// Gives every loop header one back edge and every block at most one,
+    /// as DXC's loops have. Lowering may leave a header several latches (a
+    /// loop continued from several places) or a block branching back to
+    /// two headers. vkd3d-proton's dxil-spirv (every release up to v3.1)
+    /// keeps one back edge per block when it looks at shaders with lane
+    /// reads before structurizing, and on such a CFG its dominator search
+    /// never ends (docs/TODO/vkd3d-compute-recursion.md).
+    pub fn single_back_edges(&mut self) {
+        // A header's latches go through one new latch, which takes the
+        // header's phi values from them.
+        let back = self.back_edges();
+        let mut headers: Vec<usize> = back.iter().map(|&(_, h)| h).collect();
+        headers.sort_unstable();
+        headers.dedup();
+        for h in headers {
+            let latches: Vec<usize> = back.iter().filter(|&&(_, x)| x == h).map(|&(b, _)| b).collect();
+            if latches.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            for p in self.blocks[h].phis.clone() {
+                let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                    continue;
+                };
+                let (from, rest): (Vec<_>, Vec<_>) = incoming.iter().partition(|(_, b)| latches.contains(b));
+                if from.is_empty() {
+                    continue;
+                }
+                let merged = self.phi(latch, self.insts[p as usize].ty);
+                self.set_phi(merged, from);
+                let mut incoming = rest;
+                incoming.push((merged, latch));
+                self.set_phi(V::Inst(p), incoming);
+            }
+            for &b in &latches {
+                let swap = |t: usize| if t == h { latch } else { t };
+                self.blocks[b].term = match self.blocks[b].term {
+                    Some(Term::Br(t)) => Some(Term::Br(swap(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, swap(t), swap(f))),
+                    t => t,
+                };
+            }
+            self.terminate(latch, Term::Br(h));
+        }
+        // A block's second back edge goes through a latch of its own.
+        let back = self.back_edges();
+        let mut kept: Vec<usize> = Vec::new();
+        for (b, h) in back {
+            if kept.contains(&b) {
+                let latch = self.new_block();
+                self.retarget(b, h, latch);
+                self.terminate(latch, Term::Br(h));
+            } else {
+                kept.push(b);
+            }
+        }
+    }
+
+    /// The blocks reached from the entry in reverse postorder of a
+    /// depth-first walk in successor order, and each block's place in it
+    /// (`u64::MAX` if not reached).
+    fn reverse_postorder(&self) -> (Vec<usize>, Vec<u64>) {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let mut pos = vec![u64::MAX; self.blocks.len()];
+        for (n, &b) in post.iter().enumerate() {
+            pos[b] = n as u64;
+        }
+        (post, pos)
+    }
+
+    /// The empty latches [`Module::write`] folds, as `(predecessor,
+    /// header)` by block: an empty latch (only a branch back to its loop
+    /// header) is folded into its one predecessor, so the exiting block is
+    /// the latch as in DXC's loops; the AMD driver hangs on divergent loops
+    /// otherwise. Never into a block that would then branch back twice
+    /// ([`Module::single_back_edges`]). `post` is the reverse postorder,
+    /// `pos` each block's place in it.
+    fn latch_folds(&self, post: &[usize], pos: &[u64], live: &[bool]) -> Vec<Option<(usize, usize)>> {
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        // Whether a block branches back already (to an earlier block).
+        let mut back = vec![false; self.blocks.len()];
+        for &b in post {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+                back[b] |= pos[s] <= pos[b];
+            }
+        }
+        let mut fold = vec![None; self.blocks.len()];
+        for &b in post {
+            let blk = &self.blocks[b];
+            if let (Some(Term::Br(h)), true, [p]) = (
+                blk.term,
+                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
+                &preds[b][..],
+            ) && pos[h] < pos[b]
+                && !succs(*p).contains(&h)
+                && !back[*p]
+            {
+                fold[b] = Some((*p, h));
+                back[*p] = true;
+            }
+        }
+        fold
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -674,53 +845,8 @@ impl Module {
         // Blocks are laid out in reverse postorder, so every block follows
         // its forward predecessors (drivers take a branch to an earlier
         // block for a loop's back edge).
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
-        for (n, &b) in post.iter().enumerate() {
-            pos[b] = n as u64;
-        }
-        // An empty latch (only a branch back to its loop header) is folded
-        // into its one predecessor, so the exiting block is the latch as in
-        // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
-        for &b in &post {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        let mut fold = vec![None; self.blocks.len()];
-        for &b in &post {
-            let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
-                blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
-                &preds[b][..],
-            ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
-            {
-                fold[b] = Some((*p, h));
-            }
-        }
+        let (post, pos) = self.reverse_postorder();
+        let fold = self.latch_folds(&post, &pos, &live);
         let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
@@ -1219,6 +1345,158 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    /// The back edges each block and each header has as `write` lays the
+    /// blocks out (folded latches counted as their predecessor's): at most
+    /// one per block, one per header (dxil-spirv before its fix keeps one).
+    fn assert_single_back_edges(m: &Module) {
+        let live = m.live();
+        let (post, pos) = m.reverse_postorder();
+        let fold = m.latch_folds(&post, &pos, &live);
+        let mut by_block = HashMap::new();
+        let mut by_header = HashMap::new();
+        for &b in post.iter().filter(|&&b| fold[b].is_none()) {
+            for &s in successors(m.blocks[b].term).iter() {
+                let (to, folded) = match fold[s] {
+                    Some((_, h)) => (h, true),
+                    None => (s, false),
+                };
+                if pos[to] <= pos[b] || folded {
+                    *by_block.entry(b).or_insert(0) += 1;
+                    *by_header.entry(to).or_insert(0) += 1;
+                }
+            }
+        }
+        assert!(by_block.values().all(|&n| n == 1), "blocks branching back: {by_block:?}");
+        assert!(by_header.values().all(|&n| n == 1), "back edges by header: {by_header:?}");
+    }
+
+    /// A loop continued from two blocks gets one latch, whose phi takes
+    /// each block's value for the header's phi.
+    #[test]
+    fn two_latches_become_one() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![i32t]);
+        let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, a, b, exit] = [(); 5].map(|_| m.new_block());
+        let (z, one, two, ten) = (m.i32(0), m.i32(1), m.i32(2), m.i32(10));
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        let odd = m.bin(head, Bin::And, i, one);
+        let c = m.cmp(head, pred::EQ, odd, z);
+        m.terminate(head, Term::CondBr(c, a, b));
+        let ia = m.bin(a, Bin::Add, i, one);
+        m.terminate(a, Term::Br(head));
+        let ib = m.bin(b, Bin::Add, i, two);
+        let more = m.cmp(b, pred::IULT, ib, ten);
+        m.terminate(b, Term::CondBr(more, head, exit));
+        m.set_phi(i, vec![(z, entry), (ia, a), (ib, b)]);
+        let _ = m.call(exit, f, vec![ib]);
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.back_edges().len(), 2);
+
+        m.single_back_edges();
+        let back = m.back_edges();
+        let [(latch, h)] = back[..] else { panic!("back edges {back:?}") };
+        assert_eq!(h, head);
+        assert!(matches!(m.blocks[a].term, Some(Term::Br(t)) if t == latch));
+        assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, e)) if t == latch && e == exit));
+        let V::Inst(p) = i else { unreachable!() };
+        let Op::Phi(incoming) = &m.insts[p as usize].op else { unreachable!() };
+        let [(V::Const(_), from_entry), (merged, from_latch)] = incoming[..] else {
+            panic!("header phi {incoming:?}")
+        };
+        assert_eq!((from_entry, from_latch), (entry, latch));
+        let V::Inst(q) = merged else { panic!() };
+        assert_eq!(m.blocks[latch].phis, vec![q]);
+        let Op::Phi(merged_in) = &m.insts[q as usize].op else { unreachable!() };
+        assert_eq!(merged_in.len(), 2);
+        assert!(merged_in.iter().any(|&(v, from)| from == a && matches!(v, V::Inst(_)) && v == ia));
+        assert!(merged_in.iter().any(|&(v, from)| from == b && v == ib));
+        assert_single_back_edges(&m);
+        assert!(!m.write().is_empty());
+    }
+
+    /// A block whose two branches are both back edges, to an inner and an
+    /// outer loop's header (through empty latches or straight): one of
+    /// them goes through a latch of its own, which is not folded back.
+    #[test]
+    fn block_branching_back_twice_keeps_one() {
+        for latches in [false, true] {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let fty = m.func_ty(void, vec![i32t]);
+            let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let [entry, outer, inner, x, lo, li, exit] = [(); 7].map(|_| m.new_block());
+            let (z, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+            m.terminate(entry, Term::Br(outer));
+            let o = m.phi(outer, i32t);
+            let done = m.cmp(outer, pred::IUGE, o, ten);
+            m.terminate(outer, Term::CondBr(done, exit, inner));
+            let i = m.phi(inner, i32t);
+            m.terminate(inner, Term::Br(x));
+            let next = m.bin(x, Bin::Add, i, one);
+            let again = m.cmp(x, pred::IULT, next, o);
+            let (to_inner, to_outer) = if latches { (li, lo) } else { (inner, outer) };
+            m.terminate(x, Term::CondBr(again, to_inner, to_outer));
+            m.terminate(li, Term::Br(inner));
+            m.terminate(lo, Term::Br(outer));
+            let (from_inner, from_outer) = if latches { (li, lo) } else { (x, x) };
+            m.set_phi(i, vec![(z, outer), (next, from_inner)]);
+            m.set_phi(o, vec![(z, entry), (next, from_outer)]);
+            let _ = m.call(exit, f, vec![o]);
+            m.terminate(exit, Term::Ret);
+
+            m.single_back_edges();
+            assert_single_back_edges(&m);
+            // The header phis still take x's value through whatever latch.
+            for (phi, header) in [(i, inner), (o, outer)] {
+                let V::Inst(p) = phi else { unreachable!() };
+                let Op::Phi(incoming) = &m.insts[p as usize].op else { unreachable!() };
+                let back = m.back_edges();
+                assert!(
+                    incoming.iter().any(|&(v, from)| v == next && back.contains(&(from, header))),
+                    "latches={latches} header {header}: {incoming:?} back {back:?} terms {:?}",
+                    m.blocks.iter().map(|b| b.term).collect::<Vec<_>>()
+                );
+            }
+            assert!(!m.write().is_empty());
+        }
+    }
+
+    /// Without the guard, the two empty latches of the test above fold into
+    /// x, which then branches back twice.
+    #[test]
+    fn latches_never_fold_into_a_second_back_edge() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, outer, inner, x, lo, li, exit] = [(); 7].map(|_| m.new_block());
+        let (z, ten) = (m.i32(0), m.i32(10));
+        m.terminate(entry, Term::Br(outer));
+        let c = m.cmp(outer, pred::IULT, z, ten);
+        m.terminate(outer, Term::CondBr(c, inner, exit));
+        m.terminate(inner, Term::Br(x));
+        m.terminate(x, Term::CondBr(c, li, lo));
+        m.terminate(li, Term::Br(inner));
+        m.terminate(lo, Term::Br(outer));
+        m.terminate(exit, Term::Ret);
+        let _ = i32t;
+        let live = m.live();
+        let (post, pos) = m.reverse_postorder();
+        let fold = m.latch_folds(&post, &pos, &live);
+        assert_eq!(fold.iter().filter(|f| f.is_some()).count(), 1);
+        assert_single_back_edges(&m);
     }
 
     #[test]

@@ -36,7 +36,22 @@ const BUSY_OTHER: f64 = 20.0;
 const BUSY_PART: f64 = 0.25;
 /// Processes that mean a build is going on. Not cargo: the one that runs this
 /// run waits for it.
-const COMPILERS: &[&str] = &["rustc.exe", "clippy-driver.exe", "link.exe", "rust-lld.exe", "cl.exe"];
+/// Native Linux tools are named as `machine::processes` names them, with
+/// `.exe` added.
+const COMPILERS: &[&str] = &[
+    "rustc.exe",
+    "clippy-driver.exe",
+    "link.exe",
+    "lld-link.exe",
+    "rust-lld.exe",
+    "cl.exe",
+    "clang-cl.exe",
+    "cc.exe",
+    "gcc.exe",
+    "clang.exe",
+    "ld.exe",
+    "ld.lld.exe",
+];
 
 /// Processor time since boot over all cores, in 100 ns.
 #[derive(Clone, Copy, Debug)]
@@ -62,9 +77,28 @@ pub fn system_times() -> Option<Times> {
     Some(Times { busy: all.saturating_sub(idle), all })
 }
 
+/// From `/proc/stat`'s first line, in clock ticks turned to 100 ns.
 #[cfg(not(windows))]
 pub fn system_times() -> Option<Times> {
-    None
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    system_times_of(stat.lines().next()?)
+}
+
+/// Clock ticks (`USER_HZ`) to 100 ns.
+// shortcut: USER_HZ is 100 on every Linux this runs on; not asked of sysconf.
+#[cfg(not(windows))]
+pub const TICK: u64 = 100_000;
+
+/// `cpu  user nice system idle iowait irq softirq steal ...` (guest time is
+/// within user already): busy is all less idle and waiting for I/O.
+#[cfg(not(windows))]
+fn system_times_of(line: &str) -> Option<Times> {
+    let mut words = line.split_whitespace();
+    (words.next()? == "cpu").then_some(())?;
+    let ticks: Vec<u64> = words.take(8).map(str::parse).collect::<Result<_, _>>().ok()?;
+    let all: u64 = ticks.iter().sum();
+    let idle = ticks.get(3)? + ticks.get(4).copied().unwrap_or(0);
+    Some(Times { busy: (all - idle) * TICK, all: all * TICK })
 }
 
 /// Memory the machine has free, in bytes.
@@ -115,9 +149,25 @@ pub fn free_memory() -> Option<Free> {
     (read != 0).then_some(Free { commit: status.ullAvailPageFile, ram: status.ullAvailPhys })
 }
 
+/// From `/proc/meminfo`. Commit: what RAM and swap can still back
+/// (`MemAvailable` + `SwapFree`). Not `CommitLimit` less `Committed_AS`: with
+/// overcommit (the default) the limit is not enforced, and other programs'
+/// promises push it under any need while nothing is short.
 #[cfg(not(windows))]
 pub fn free_memory() -> Option<Free> {
-    None
+    free_memory_of(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(windows))]
+fn free_memory_of(meminfo: &str) -> Option<Free> {
+    let kb = |key: &str| {
+        meminfo.lines().find_map(|l| {
+            let rest = l.strip_prefix(key)?.strip_prefix(':')?;
+            rest.split_whitespace().next()?.parse::<u64>().ok().map(|k| k * 1024)
+        })
+    };
+    let ram = kb("MemAvailable")?;
+    Some(Free { commit: ram + kb("SwapFree").unwrap_or(0), ram })
 }
 
 /// How many compiler and linker processes run.
@@ -154,7 +204,8 @@ pub fn compilers_running() -> usize {
 
 #[cfg(not(windows))]
 pub fn compilers_running() -> usize {
-    0
+    crate::machine::processes()
+        .map_or(0, |all| all.iter().filter(|p| is_compiler(&p.name)).count())
 }
 
 fn is_compiler(name: &str) -> bool {
@@ -390,6 +441,16 @@ mod tests {
 
     const fn free(commit_gb: u64, ram_gb: u64) -> Option<Free> {
         Some(Free { commit: commit_gb * GB, ram: ram_gb * GB })
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_counters_are_read() {
+        let t = system_times_of("cpu  10 1 4 80 5 0 0 0 0 0").unwrap();
+        assert_eq!((t.busy, t.all), (15 * TICK, 100 * TICK));
+        assert!(system_times_of("cpu0 1 2 3 4").is_none());
+        let f = free_memory_of("MemTotal: 9 kB\nMemAvailable:  2 kB\nSwapFree: 3 kB\n").unwrap();
+        assert_eq!((f.ram, f.commit), (2048, 5120));
     }
 
     #[test]

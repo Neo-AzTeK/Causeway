@@ -607,7 +607,12 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        #[cfg(feature = "diagnostics")]
+        let looking = crate::copystat::rec(crate::copystat::Rec::Pipeline);
+        let found = crate::pipeline::host_pipeline(self.pipeline as This);
+        #[cfg(feature = "diagnostics")]
+        drop(looking);
+        let Some(p) = found else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -691,6 +696,8 @@ impl State {
     /// False if the draw or dispatch must not run: a table it reads could
     /// not be made.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _part = crate::copystat::rec(crate::copystat::Rec::Bind);
         let l = &list.list;
         // A depth copy of ours (`crate::twin`) since the last one ran a
         // compute pipeline.
@@ -765,6 +772,8 @@ impl State {
             {
                 // Textures shaders pick by index that no table made yet:
                 // made now, so that the submission uploads them.
+                #[cfg(feature = "diagnostics")]
+                let _part = crate::copystat::rec(crate::copystat::Rec::HeapTextures);
                 host.serve_textures(crate::frame::current());
                 list.defer_heap(&host.viewed);
             }
@@ -1130,7 +1139,12 @@ impl State {
             dropped(list, self.pipeline, "dispatch", &self.written_text());
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        #[cfg(feature = "diagnostics")]
+        let looking = crate::copystat::rec(crate::copystat::Rec::Pipeline);
+        let found = crate::pipeline::host_pipeline(self.pipeline as This);
+        #[cfg(feature = "diagnostics")]
+        drop(looking);
+        let Some(p) = found else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -1203,19 +1217,21 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
-        #[cfg(feature = "diagnostics")]
-        self.probe_small(list, true);
-        #[cfg(feature = "diagnostics")]
-        self.probe_window(list);
-        #[cfg(feature = "diagnostics")]
-        self.probe_count(list, [x, y, z], None);
-        #[cfg(feature = "diagnostics")]
-        self.probe_writers(list, true);
+        {
+            let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+            list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+            self.probe_small(list, true);
+            self.probe_window(list);
+            self.probe_count(list, [x, y, z], None);
+            self.probe_writers(list, true);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
-        self.probe_written(list);
+        {
+            let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+            self.probe_written(list);
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1519,6 +1535,8 @@ impl State {
     /// Within a list, the same table holding the same descriptors is made
     /// once.
     fn tables(&mut self, list: &HostList, used: &[UsedResource], compute: bool) -> Vec<(u8, u32)> {
+        #[cfg(feature = "diagnostics")]
+        let _part = crate::copystat::rec(crate::copystat::Rec::Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Vec<u8> = Vec::new();
         // Tables reaching past a host heap smaller than the title's (a
@@ -1717,18 +1735,48 @@ impl State {
                     View::Constant(address, size) => Some((address, u64::from(size))),
                     ref v => crate::descriptor::host::buffer_range(v),
                 };
-                let Some((at, len)) = range.filter(|r| r.1 <= 64) else {
+                // Programs `VICTORY_PROBE_READS` lists: every table buffer,
+                // summed up (`Shadow::peek_summary`).
+                let listed = probed_reads(&stage.shader.hash);
+                let most = if listed { 4096 } else { 64 };
+                let Some((at, len)) = range.filter(|r| r.1 <= most || listed) else {
                     continue;
                 };
-                let Some(shadow) = crate::shadow::find(at, len) else { continue };
+                let Some(shadow) = crate::shadow::find(at, len.min(most)) else { continue };
                 let who = format!("{} {:?} s{}+{} {at:#x}+{len}", stage.shader.hash, u.kind, u.slot, u.table_offset_dwords);
                 let (s, w) = (shadow.clone(), who.clone());
+                if listed {
+                    list.defer_host(move || tracing::info!(target: "victory_gpu::trace", "read {w} at submission: {}", s.peek_summary(at, len)));
+                    list.defer_after(move || tracing::info!(target: "victory_gpu::trace", "read {who} after the list: {}", shadow.peek_summary(at, len)));
+                    continue;
+                }
                 list.defer_host(move || tracing::info!(target: "victory_gpu::trace", "small {w} at submission: {}", s.peek(at, len)));
                 list.defer_after(move || tracing::info!(target: "victory_gpu::trace", "small {who} after the list: {}", shadow.peek(at, len)));
             }
         }
     }
 
+}
+
+/// Whether `VICTORY_PROBE_READS` (comma-separated shader hashes) lists
+/// `hash` (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn probed_reads(hash: &str) -> bool {
+    static LISTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| {
+            std::env::var("VICTORY_PROBE_READS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .iter()
+        .any(|h| h == hash)
+}
+
+impl State {
     /// With `VICTORY_PROBE_WINDOW=<hash>:<user data index>[:big]`, in a listed
     /// frame: for a dispatch of that program, each table buffer over 64 bytes
     /// as title memory and as its host copy at the submission, at the byte
@@ -2201,11 +2249,12 @@ impl State {
                 (vertices, first)
             };
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
-            self.probe_small(list, false);
-            #[cfg(feature = "diagnostics")]
-            self.probe_writers(list, false);
+            {
+                let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+                list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+                self.probe_small(list, false);
+                self.probe_writers(list, false);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2303,9 +2352,11 @@ impl State {
         let ran = !rects && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
-            self.probe_writers(list, false);
+            {
+                let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
+                list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+                self.probe_writers(list, false);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -2335,6 +2386,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _part = crate::copystat::rec(crate::copystat::Rec::Indirect);
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -2483,6 +2536,8 @@ impl State {
             self.probe_count(list, [0; 3], Some((arguments, len)));
         }
         #[cfg(feature = "diagnostics")]
+        self.probe_small(list, kind == DISPATCH);
+        #[cfg(feature = "diagnostics")]
         self.probe_writers(list, kind == DISPATCH);
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
@@ -2556,6 +2611,8 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
 /// writes through the view mark their pages (every translated shader's do);
 /// the host's own (clears) do not.
 fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
+    #[cfg(feature = "diagnostics")]
+    let _part = crate::copystat::rec(crate::copystat::Rec::Readable);
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);

@@ -50,6 +50,7 @@ impl Caps {
         let o7 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>(device, D3D12_FEATURE_D3D12_OPTIONS7);
         let o9 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS9>(device, D3D12_FEATURE_D3D12_OPTIONS9);
         let o11 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS11>(device, D3D12_FEATURE_D3D12_OPTIONS11);
+        let o16 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>(device, D3D12_FEATURE_D3D12_OPTIONS16);
         let o19 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>(device, D3D12_FEATURE_D3D12_OPTIONS19);
         let arch = query::<D3D12_FEATURE_DATA_ARCHITECTURE1>(device, D3D12_FEATURE_ARCHITECTURE1);
         let va = query::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>(device, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT);
@@ -72,6 +73,7 @@ impl Caps {
             doubles: options.map(|o| o.DoublePrecisionFloatShaderOps.as_bool()),
             barycentrics: o3.map(|o| o.BarycentricsSupported.as_bool()),
             uma: arch.map(|a| a.UMA.as_bool()),
+            gpu_upload_heap: o16.map(|o| o.GPUUploadHeapSupported.as_bool()),
             memory,
             existing_heaps: existing_heaps(device),
             formats: formats

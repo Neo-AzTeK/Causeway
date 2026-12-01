@@ -118,6 +118,7 @@ fn unknown_means_unsupported() {
     assert!(heap_indexing(&c).is_err());
     assert_eq!(memory_plan(&c).source, BudgetSource::Fallback);
     assert!(format_choice(&c, &[(28, 1)]).is_err());
+    assert!(!gpu_upload_copies(&c));
 }
 
 #[test]
@@ -204,6 +205,7 @@ fn plans_do_not_depend_on_vendor_or_driver() {
         assert_eq!(mesh_shaders(&base), mesh_shaders(&other));
         assert_eq!(atomics64_heap(&base), atomics64_heap(&other));
         assert_eq!(aniso_point_mip(&base), aniso_point_mip(&other));
+        assert_eq!(gpu_upload_copies(&base), gpu_upload_copies(&other));
     }
 }
 
@@ -540,4 +542,26 @@ fn reserved_address_space_needs_forty_bits_and_tier_two() {
     // A probed profile is taken; one not probed yet is refused, never assumed.
     assert_eq!(reserved_address_space(&reference::amd_rdna2_vkd3d()), Ok(()));
     assert!(reserved_address_space(&reference::nvidia_pascal()).is_err());
+}
+
+/// Copies go in GPU upload heaps only where the device says it has them and
+/// says it is not UMA; either answer unknown keeps them in system memory.
+#[test]
+fn gpu_upload_copies_need_the_heap_and_memory_of_its_own() {
+    const FLAGS: [Option<bool>; 3] = [None, Some(false), Some(true)];
+    for gpu_upload_heap in FLAGS {
+        for uma in FLAGS {
+            let c = Caps { gpu_upload_heap, uma, ..Caps::unknown() };
+            let want = matches!((gpu_upload_heap, uma), (Some(true), Some(false)));
+            assert_eq!(gpu_upload_copies(&c), want, "heap {gpu_upload_heap:?} uma {uma:?}");
+        }
+    }
+    // The laptop's probe offers them; the NVIDIA generations, as profiled,
+    // and the integrated parts do not use them.
+    assert!(gpu_upload_copies(&reference::amd_rdna2_vkd3d()));
+    for c in reference::nvidia_generations() {
+        assert!(!gpu_upload_copies(&c), "{}", c.adapter.name);
+    }
+    let igpu = Caps { gpu_upload_heap: Some(true), ..reference::intel_igpu() };
+    assert!(!gpu_upload_copies(&igpu) && !gpu_upload_copies(&Caps { gpu_upload_heap: Some(true), ..reference::warp() }));
 }

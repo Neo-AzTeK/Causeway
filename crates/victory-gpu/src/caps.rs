@@ -38,7 +38,7 @@ mod address_probe;
 
 pub use planner::{
     BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryPlan, WaveNeed, WavePlan, aniso_point_mip,
-    atomics64_heap, barycentrics, binding_plan, doubles, format_choice, heap_indexing, memory_plan, mesh_shaders,
+    atomics64_heap, barycentrics, binding_plan, doubles, format_choice, gpu_upload_copies, heap_indexing, memory_plan, mesh_shaders,
     min_lod_clamp, reserved_textures, wave64_native, wave_plan, reserved_address_space, TITLE_ADDRESS_BITS,
 };
 
@@ -134,6 +134,9 @@ pub struct Caps {
     /// The adapter shares memory with the CPU (`CacheCoherentUMA` is not
     /// required).
     pub uma: Option<bool>,
+    /// `GPUUploadHeapSupported` (OPTIONS16): buffers in video memory the CPU
+    /// maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR).
+    pub gpu_upload_heap: Option<bool>,
     pub memory: MemoryCaps,
     /// Which form of opening existing memory as a heap the device has
     /// (`OpenExistingHeapFromAddress`): the GPU then uses title memory in
@@ -202,8 +205,8 @@ impl Caps {
         }
         format!(
             "{} (vendor {:#06x}, device {:#06x}{}): waves {}, SM {}, binding tier {}, \
-             tiled tier {}, VA bits per resource {}, mesh tier {}, UMA {}, budget {}, existing heaps {:?}, \
-             workarounds {:?}",
+             tiled tier {}, VA bits per resource {}, mesh tier {}, UMA {}, GPU upload heaps {}, budget {}, \
+             existing heaps {:?}, workarounds {:?}",
             self.adapter.name,
             self.adapter.vendor_id,
             self.adapter.device_id,
@@ -215,6 +218,7 @@ impl Caps {
             o(self.va_bits_per_resource),
             o(self.mesh_tier),
             o(self.uma),
+            o(self.gpu_upload_heap),
             o(self.memory.budget),
             self.existing_heaps,
             self.workarounds,

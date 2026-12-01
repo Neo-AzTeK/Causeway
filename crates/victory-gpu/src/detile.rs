@@ -77,6 +77,40 @@ static POOL: Mutex<[Vec<Buffer>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 /// A buffer a list holds; back to the pool when the list is reset.
 pub(crate) struct Pooled(Option<Buffer>);
 
+/// Of [`Plan::record`] (diagnostics): calls, buffers made (not from the
+/// pool), microseconds making them, microseconds getting both buffers,
+/// microseconds filling the upload one, microseconds in all.
+#[cfg(feature = "diagnostics")]
+static RECORDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`RECORDS`] since the last call, times in ms.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_records() -> [f64; 6] {
+    let mut out = [0.0; 6];
+    for (i, o) in out.iter_mut().enumerate() {
+        let v = RECORDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+        *o = if i >= 2 { v / 1e3 } else { v };
+    }
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_record(i: usize, v: u64) {
+    RECORDS[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts one [`Plan::record`] call and its time when dropped.
+#[cfg(feature = "diagnostics")]
+struct Recording(std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Recording {
+    fn drop(&mut self) {
+        note_record(0, 1);
+        note_record(5, self.0.elapsed().as_micros() as u64);
+    }
+}
+
 impl Pooled {
     fn get(host: &crate::host::Host, size: u64, upload: bool) -> Option<Pooled> {
         let size = if size > POOLED {
@@ -90,12 +124,20 @@ impl Pooled {
             return Some(Pooled(Some(idle.swap_remove(i))));
         }
         drop(pool);
-        let (resource, data) = if upload {
+        #[cfg(feature = "diagnostics")]
+        let making = std::time::Instant::now();
+        let made = if upload {
             let (resource, data) = host.upload_buffer(size)?;
             (resource, data as usize)
         } else {
             (host.unordered_buffer(size)?, 0)
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            note_record(1, 1);
+            note_record(2, making.elapsed().as_micros() as u64);
+        }
+        let (resource, data) = made;
         Some(Pooled(Some(Buffer {
             resource,
             data,
@@ -252,6 +294,8 @@ impl Plan {
     ) -> bool {
         const COMMON: u32 = 0;
         const COPY_DEST: u32 = 0x400;
+        #[cfg(feature = "diagnostics")]
+        let _recording = Recording(std::time::Instant::now());
         let (Some(host), Some(converter)) = (host(), converter()) else {
             return false;
         };
@@ -277,6 +321,8 @@ impl Plan {
             joined
         });
         let size = (self.tiled + self.tables.len() * 4) as u64;
+        #[cfg(feature = "diagnostics")]
+        let getting = std::time::Instant::now();
         let (Some(from), Some(to)) = (
             Pooled::get(host, size, true),
             Pooled::get(host, self.linear, false),
@@ -288,7 +334,13 @@ impl Plan {
         let output = to.buffer().resource.clone();
         list.keep_pooled(from);
         list.keep_pooled(to);
+        #[cfg(feature = "diagnostics")]
+        let filling = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        note_record(3, filling.duration_since(getting).as_micros() as u64);
         fill(data, &ranges);
+        #[cfg(feature = "diagnostics")]
+        note_record(4, filling.elapsed().as_micros() as u64);
         // SAFETY: the upload buffer holds the tables after the tiled bytes,
         // at a multiple of 4.
         unsafe {

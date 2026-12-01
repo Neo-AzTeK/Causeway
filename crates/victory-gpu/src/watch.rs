@@ -974,23 +974,46 @@ pub(crate) fn read_lazy(src: usize, dst: *mut u8, len: usize) -> bool {
         let to = ((page + 1) * PAGE).min(end);
         // SAFETY: the caller's destination holds `len` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(dst.add(at - src), to - at) };
-        let read = match entries.iter().find(|e| e.0 == page) {
+        #[cfg(feature = "diagnostics")]
+        let piece = std::time::Instant::now();
+        let (read, _kind) = match entries.iter().find(|e| e.0 == page) {
             Some((_, entry)) if entry.loaded(at % PAGE, at % PAGE + out.len()) => {
-                entry.read(at % PAGE, out)
+                (entry.read(at % PAGE, out), 0)
             }
             // Part of it is in memory, behind the protection: filled first.
             Some(_) => {
                 fill_unlocked(page);
-                crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len())
+                (crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len()), 1)
             }
-            None => crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len()),
+            None => (crate::host::read_kernel(at as *const u8, out.as_mut_ptr(), out.len()), 2),
         };
+        #[cfg(feature = "diagnostics")]
+        LAZY_SPLIT.with(|s| {
+            s[_kind * 2].set(s[_kind * 2].get() + piece.elapsed().as_micros() as u64);
+            s[_kind * 2 + 1].set(s[_kind * 2 + 1].get() + 1);
+        });
         if !read {
             return false;
         }
         at = to;
     }
     true
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// [`read_lazy`]'s pages on this thread since [`take_lazy_split`], by
+    /// how each was read: from its load, filled first, from memory alone;
+    /// microseconds and pages of each (diagnostics).
+    static LAZY_SPLIT: [std::cell::Cell<u64>; 6] =
+        const { [const { std::cell::Cell::new(0) }; 6] };
+}
+
+/// [`read_lazy`]'s pages on this thread since the last call (see
+/// `LAZY_SPLIT`), and starts over.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_lazy_split() -> [u64; 6] {
+    LAZY_SPLIT.with(|s| s.each_ref().map(|c| c.replace(0)))
 }
 
 /// Per page of `[at, at + len)`: 1 left without bytes by a disk load, 2

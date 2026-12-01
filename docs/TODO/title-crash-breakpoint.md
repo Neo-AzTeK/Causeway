@@ -8,4 +8,7 @@ status: open
 **How sure:** reproduced only with `VICTORY_PROBE_INPLACE_WRITES=1`, where two
 objects in the report lie in a page a shader had just written in place
 (`memory-misses`): there it looks like a symptom of that. Not known for the
-first stop.
+first stop. A second stop, without probes (s-base-on-2, about 9 min into
+the world): the title's breakpoint on several threads, its crash report
+naming `0x80004001` (E_NOTIMPL) with its tile heap nearly full (3795 of
+3977 MB) and the texture queue out of room.

@@ -553,6 +553,27 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
 
 #[cfg(test)]
 mod tests {
+    /// Set when a submission starts preparing with no hold in force.
+    pub(super) static PREPARED_UNHELD: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// A submission's preparation, wait and copy-back are held time
+    /// (`pause`): with title memory paged in through swap they last tens
+    /// of seconds, and the title's watchdog, counting its own sleeps,
+    /// otherwise ends the title as hung.
+    #[test]
+    fn a_submission_is_held_time_for_the_title() {
+        use std::sync::atomic::Ordering;
+        let Some(host) = super::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        assert!(!PREPARED_UNHELD.load(Ordering::Relaxed), "a submission prepared with no hold");
+    }
+
     /// Groups put before the runs' own (the probe's video-memory copy)
     /// shift every run by one: group 0 is no run, and the last run's group
     /// comes before the read-back of the marks, which is no run either.
@@ -1672,6 +1693,16 @@ impl Host {
         // One left running completes first, so preparing still finds the
         // GPU idle and every earlier write back in title memory.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Preparing, the wait and copy-back are time the console's title
+        // would not spend: kept out of its long sleeps (`pause`), or a
+        // stall of tens of seconds (title memory paged in through swap)
+        // looks like a hang to the title's watchdog, which ends it. Counted
+        // only once no frame was presented for a while.
+        let _held = crate::pause::hold();
+        #[cfg(test)]
+        if !crate::pause::holding() {
+            tests::PREPARED_UNHELD.store(true, Ordering::Relaxed);
+        }
         self.wait_landed();
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -3731,22 +3762,65 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+    #[cfg(feature = "diagnostics")]
+    COPY_PATH.set(2);
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
-    // that fails), zeros for what cannot be read.
-    for_pieces(src as usize, len, 64 << 10, |at, n| {
+    // that fails), zeros for what cannot be read. A piece that fails is
+    // asked of first: memory not committed from there reads as zeros to
+    // its end without a fault per page (each a trip through the exception
+    // handlers, 10 MB/s in the world's streamed textures).
+    let end = src as usize + len;
+    let mut at = src as usize;
+    while at < end {
+        let next = ((at / (64 << 10) + 1) * (64 << 10)).min(end);
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
-            for_pieces(at, n, 4 << 10, |at, n| {
-                let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    // SAFETY: inside the destination, which is mapped.
-                    unsafe { to.write_bytes(0, n) };
-                }
-            });
+        if read(at as *const u8, to, next - at) {
+            at = next;
+            continue;
         }
-    });
+        if let Some(hole) = uncommitted_to(at, end) {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::Unmapped, (hole - at) as u64);
+                HOLES.with(|h| {
+                    h[0].set(h[0].get() + (hole - at) as u64);
+                    h[1].set(h[1].get() + 1);
+                });
+            }
+            // SAFETY: inside the destination, which is mapped.
+            unsafe { to.write_bytes(0, hole - at) };
+            at = hole;
+            continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        HOLES.with(|h| h[1].set(h[1].get() + 1));
+        for_pieces(at, next - at, 4 << 10, |at, n| {
+            let to = dst.wrapping_add(at - src as usize);
+            if !read(at as *const u8, to, n) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                // SAFETY: inside the destination, which is mapped.
+                unsafe { to.write_bytes(0, n) };
+            }
+        });
+        at = next;
+    }
+}
+
+/// Where the memory not committed at `at` ends, at most `end`: none if
+/// `at` is committed, or a page disk loads left without bytes lies in it
+/// (read from its load, `watch::read_lazy`).
+fn uncommitted_to(at: usize, end: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State == MEM_COMMIT {
+        return None;
+    }
+    let to = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+    (to > at && !crate::watch::lazy_within(at, to - at)).then_some(to)
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
@@ -3772,8 +3846,35 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     copied || {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed::new(crate::copystat::C::LazyReadUs);
+        #[cfg(feature = "diagnostics")]
+        COPY_PATH.set(COPY_PATH.get().max(1));
         crate::watch::read_lazy(src as usize, dst, len)
     }
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The slowest way [`copy_mapped`] went on this thread since
+    /// [`take_copy_path`]: 0 one copy, 1 through `watch::read_lazy`, 2 in
+    /// pieces after a failure (diagnostics).
+    static COPY_PATH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Bytes [`copy_mapped`] zeroed as not committed without trying them,
+    /// and the pieces it asked `VirtualQuery` of, since [`take_holes`].
+    static HOLES: [std::cell::Cell<u64>; 2] = const { [const { std::cell::Cell::new(0) }; 2] };
+}
+
+/// `HOLES` on this thread since the last call, and starts over
+/// (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_holes() -> [u64; 2] {
+    HOLES.with(|h| h.each_ref().map(|c| c.replace(0)))
+}
+
+/// The slowest way copies went on this thread since the last call, and
+/// starts over (diagnostics, see `COPY_PATH`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_copy_path() -> u8 {
+    COPY_PATH.replace(0)
 }
 
 /// [`read`] of memory alone.
@@ -3883,6 +3984,27 @@ mod title_copies {
         assert!(to[..BLOCK].iter().all(|&b| b == 7));
         assert!(to[BLOCK..2 * BLOCK].iter().all(|&b| b == 0));
         assert!(to[2 * BLOCK..].iter().all(|&b| b == 7));
+        release(holes);
+    }
+
+    #[test]
+    fn copies_read_memory_not_committed_as_zeros_to_its_end() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let holes = holed(7);
+        // The hole starts 16 KiB into the first block and ends 16 KiB into
+        // the last: pieces that fail part way.
+        // SAFETY: inside the reservation.
+        unsafe {
+            let hole = holes.add(BLOCK - (48 << 10));
+            assert_ne!(VirtualFree(hole.cast(), 48 << 10, MEM_DECOMMIT), 0);
+            assert_ne!(VirtualFree(holes.add(2 * BLOCK).cast(), 16 << 10, MEM_DECOMMIT), 0);
+        }
+        let mut to = vec![0xeeu8; 3 * BLOCK];
+        copy_mapped(to.as_mut_ptr(), holes, 3 * BLOCK, false);
+        let (hole, back) = (BLOCK - (48 << 10), 2 * BLOCK + (16 << 10));
+        assert!(to[..hole].iter().all(|&b| b == 7));
+        assert!(to[hole..back].iter().all(|&b| b == 0));
+        assert!(to[back..].iter().all(|&b| b == 7));
         release(holes);
     }
 
@@ -4211,6 +4333,7 @@ impl Meter {
                     free >> 20
                 );
             }
+            crate::upload::log(frames);
             #[cfg(feature = "diagnostics")]
             crate::texture::log_uploads();
             tracing::info!(

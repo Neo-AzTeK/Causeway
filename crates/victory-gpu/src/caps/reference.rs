@@ -75,6 +75,9 @@ fn base(name: &str, vendor_id: u32, wave: (u32, u32), tiers: (u8, u8, u8)) -> Ca
         doubles: Some(true),
         barycentrics: Some(true),
         uma: Some(false),
+        // Off unless a device's own probe said so: a card needs a resizable
+        // BAR and a runtime and driver that offer the heap type.
+        gpu_upload_heap: Some(false),
         memory: MemoryCaps { budget: Some(7 * GIB), dedicated: 8 * GIB, shared: 16 * GIB },
         existing_heaps: ExistingHeaps::None,
         formats: BTreeMap::new(),
@@ -213,6 +216,9 @@ pub fn amd_rdna2_vkd3d() -> Caps {
         },
         // Probed (`caps::address_probe`): one 2^40 reserved buffer is made.
         va_bits_per_resource: Some(40),
+        // vkd3d-proton logs that the CPU can map all of video memory
+        // ("HVV access is viable") and offers the heap type.
+        gpu_upload_heap: Some(true),
         ..base("amd-rdna2-vkd3d", 0x1002, (32, 64), (3, 4, 1))
     }
 }

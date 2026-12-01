@@ -5,17 +5,125 @@ status: open
 
 **Effect:** on the Linux laptop (vkd3d-proton), once our passes build with
 Wine's compiler (`rootsig.rs`), the world draws (indirect drops near zero)
-but the last world frame presented is near-white with a faint dot grid,
-the one before black (run s-world-4). Likely the "white screen" seen before.
+but world frames present near-white (runs s-world-4, s-white-3).
 
-**How sure:** one frame, at about 0.1 fps; the run ended on
-`title-null-write`. Rank is a placeholder for the owner.
+**How sure:** the earliest wrong step is measured on one run (s-white-3,
+every target of two white frames dumped); with the program made, a world
+frame's depth fills and it is not white (s-noskip-1), but later world frames
+are not seen yet. Rank is a placeholder for the
+owner.
+
+## What the dumps show (s-white-3)
+
+- The main scene depth (the 1280x720 depth-stencil target) holds nothing
+  but a thin band at the bottom edge: no draw of the frame writes it (its
+  dump names no writer). The scene's full-size float colour targets are
+  black. So the world's geometry never reaches the scene: only sky, sun
+  glare and full-screen passes do.
+- Exposure works on what is there: the frame's average-luminance target
+  holds ordinary values (tiny-target log lines), the light passes downstream
+  of it are bright, and the tone-mapped full-size targets saturate. White
+  is a sky-only scene tone-mapped, not a broken exposure pass.
+- The skipped programs (`vkd3d-compute-recursion`) are dispatched every world
+  frame. One of them is shaped like GPU culling: many atomic adds and stores
+  into read-write buffers, one with a 16-byte stride (indirect arguments).
+  Never run, its visible lists and draw arguments stay empty, and the
+  scene's indirect draws draw nothing. Likely the earliest wrong step; the
+  three others write images (two) and one buffer.
+- After the white frames the device was removed (after a long stall while
+  memory was paged through swap), and every later frame is black because
+  nothing draws (`VICTORY_SURVIVE_REMOVAL`). That black is not this
+  problem's; earlier runs' black world frames may share this cause.
+
+## With the pass made (vkd3d-proton fixed, no skip list)
+
+- s-noskip-1, a world frame: the main depth holds buildings, road and wires
+  (about half the screen covered, against almost nothing before), and the
+  presented frame is a dark fade-in with a subtitle, not white. The link
+  from the culling-shaped pass to the empty depth is shown.
+- s-emit-1 (the prefix's old vkd3d-proton, our emitter's single back
+  edges, no skip list): the four pipelines made; its one world frame has
+  the main depth partly covered and is not white.
+- s-final-1 (vkd3d-proton master, a new build with a cold shader cache):
+  the one world frame is black, nothing drawn yet while pipelines are
+  made; not evidence either way.
+- Not yet seen: later world frames (both runs ended on `title-null-write`
+  within a few world frames, with many pipelines still being made).
+
+- Not fixed: in s-rec-1 (no skips, no capture) the owner saw the world
+  white again, later than the frames checked so far, which were only the
+  world's first ones (a fade-in). The empty depth in s-white-3 was with
+  the culling-shaped pass skipped; why it is white with the pass made is
+  open.
+
+## With every pass made (s-white-5, no skips)
+
+- A captured white world frame has the same signature as before: main
+  depth empty, scene colour targets black, tone-mapped output saturated.
+- The depth pass is a run of indirect mesh dispatches whose arguments one
+  pass resets each frame and a short chain of indirect compute passes
+  fills (culling). In the white frame the chain runs with work, yet every
+  mesh call of the depth pass gets zero groups; in a frame whose depth
+  filled (s-noskip-1) some of them had work. The culling decides nothing
+  is visible: its inputs (camera constants, an occlusion pyramid) or our
+  translation of its atomics are the suspects.
+
+## The camera cut (s-dxc-1, s-budget-1)
+
+- The world's first shot draws geometry; the white starts at the first
+  frame of the next shot: the culling's view data (planes, projection)
+  changes wholly there, and from then on its two final passes find
+  nothing visible although their candidate lists are full.
+- Not the occlusion pyramid they gather: it is read before this frame's is
+  built, and the one left by the frame before reads as far everywhere.
+- The white lasts until the device is lost, minutes later: every black
+  frame after it starts with the loss (amdgpu: not enough memory for a
+  command submission), never a next shot. Through the white our buffer
+  copies and the GPU's share of system memory grow steadily: the title is
+  loading. On a 32 GB machine (Windows, NVIDIA) the intro went on.
+- Open: whether the new shot's surroundings are not streamed in yet (the
+  laptop runs at a fraction of a frame per second, paging through swap),
+  or the culling's test fails on its data.
+
+## Copies in video memory (s-gpuup-1)
+
+- Buffer copies in GPU upload heaps (`crate::upload`): the GPU's share of
+  system memory stayed well under the kernel's limit through the white,
+  and the device was not lost (no amdgpu error in the kernel log). The
+  device loss after the white was memory, as thought.
+- The white is unchanged: the world's first shot drew, the next frames
+  captured were white. Later, from a frame that bound many pipelines for
+  the first time, a captured frame was black, and the last frames drew
+  far fewer draws, then none, before the title's watchdog ended the run
+  (`title-null-write`, same site as before). Whether that black is a cut,
+  a fade or a new failure is not known: no target dumps were taken.
 
 ## Next
 
-- [ ] A world run with `VICTORY_CAPTURE_FRAMES` dense around the world's
-      entry and `VICTORY_DUMP_TARGETS=1`: walk back from the presented
-      frame to the first target that saturates (`cargo xtask dumps`).
-- [ ] Check whether a program `vkd3d-compute-recursion` skips is the
-      exposure or luminance pass (its outputs never written); if so, that
-      fix is this one's.
+- [x] A no-skip run capturing sparse frames well into the world (with
+      target dumps): walk back from a white frame again (s-white-5).
+- [ ] What the culling chain reads in a white frame against a good one:
+      its candidate lists and constant buffers (`VICTORY_PROBE_READS`, now
+      on indirect calls too).
+- [x] Ruled out: our indirect clamp's list budget (`VICTORY_OFF=budget`,
+      s-budget-1: the same white, the culling's records still empty);
+      Wine's HLSL compiler for our own passes (Microsoft's
+      `d3dcompiler_47` beside the binary, s-dxc-1: the same white);
+      the host's wave size (RADV forced to waves of 32: still
+      white, owner-observed); the occlusion pyramid (in a white frame its
+      tiles hold the far distance: it hides nothing); the culling reading
+      depth metadata we lack (its pyramid pass reads the depth buffer
+      through ordinary views).
+- [ ] s-white-4 (no skips): the device was removed in the world, right
+      after a submission running the culling-shaped pass among others; the
+      window kept showing the last frame (white, interface text fine), and
+      every capture after it is black. Next run: DRED on, captures from
+      the world's first frames.
+
+- [ ] With copies in video memory, a run with target dumps of the frames
+      after the white (from the frame that binds many new pipelines on):
+      is the black frame a cut or a failure?
+- [ ] A world run that outlives `title-null-write`: world frames neither
+      white nor black once pipelines are made; then close this problem.
+- [ ] Which draws write the main depth on Windows (other machine), and
+      whether they are indirect with arguments that pass writes.

@@ -143,11 +143,10 @@ pub(crate) fn has_room_for_read(budget: u64, usage: u64, own: u64, lowered: u64)
 }
 
 /// Whether a buffer copy of `size` bytes may be placed in video memory
-/// (`crate::vramcopy`), with the figures of [`has_room_for_read`]: what is
+/// (`crate::upload`, `crate::vramcopy`), with the figures of [`has_room_for_read`]: what is
 /// resident less the lowered bytes, with the copy, stays under
 /// [`COPY_PCT`]. Copies are not lowered: once made they count until freed,
 /// and a copy past the line goes to system memory (slower, never missing).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn has_room_for_copy(budget: u64, usage: u64, own: u64, lowered: u64, size: u64) -> bool {
     let held = usage.saturating_sub(lowered).max(own.saturating_sub(lowered));
     percent(budget, held.saturating_add(size)) < COPY_PCT
@@ -175,9 +174,7 @@ pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) ->
 }
 
 #[cfg(windows)]
-pub(crate) use host::{init, room, room_for_read, tick};
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use host::room_for_copy;
+pub(crate) use host::{init, room, room_for_copy, room_for_read, tick};
 
 #[cfg(windows)]
 mod host {
@@ -244,7 +241,6 @@ mod host {
 
     /// [`has_room_for_copy`] now for `size` bytes, from the same figures
     /// as [`room_for_read`].
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn room_for_copy(size: u64) -> bool {
         let Some(monitor) = MONITOR.get() else {
             return true;

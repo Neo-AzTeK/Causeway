@@ -42,6 +42,18 @@ slow Series S world run):
   pages (the copy-back line, owed vs filled), so the copy-back can be lazy.
 - If none holds, report it; do not pick by cost alone.
 
+## Copies in GPU upload heaps
+
+Where the device offers GPU upload heaps (`caps::gpu_upload_copies`), host
+copies of title buffers and windows live in video memory the CPU maps
+(`crate::upload`), not in system memory: on the 15 GB laptop that kept the
+GPU's share of system memory under the kernel's limit (s-gpuup-1). The
+CPU never reads that mapping (a direct read is orders of magnitude slower
+than from system memory, `shadow::tests::copy_back_speed`): snapshots and
+copy-backs read through a GPU copy into a readback buffer. Whichever model
+is chosen, its home for loaded and GPU-only pages can be such a heap where
+offered. Copies of single views (`shadow::exact`) stay in system memory.
+
 ## Next
 
 - [ ] The probe on the GTX 1070 and on native Windows

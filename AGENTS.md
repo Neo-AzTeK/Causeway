@@ -12,6 +12,15 @@ The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 - Commit what is verified before a long step; say what is unverified.
 - `target/**` reads are denied on purpose.
 
+## Context budget
+
+- Pipe long command output through `tail -n 50`, `grep` or `head`; never
+  dump a full log.
+- `cargo xtask smoke`: redirect output to a log file in the session
+  scratchpad, then grep or tail it.
+- Read large files with `offset`/`limit`; `grep -n` first to find the lines.
+- Don't re-read a file already read this session unless it changed.
+
 ## Index
 
 - [todo](docs/TODO/README.md): ranked problems, one file each
