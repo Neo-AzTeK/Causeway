@@ -138,6 +138,26 @@ owner.
 - In s-cullbuf-7's listed frames `24f9` and `ebe4` never ran; in s-cull-2's
   white frames they did. Not explained.
 
+## The counts frame by frame (s-cullcount-1)
+
+- Each world frame runs the chain twice in one list: `9146` (16 groups,
+  reset), `fc5e`, `0452`, `9146` (indirect), then `fc5e`, `0452`, `9146`
+  again. The second `fc5e`/`0452` records are zero in every frame.
+- Frame 2299 (first world frame): `fc5e` 662, `0452` 0, then a second pass
+  in the same frame `fc5e` 662, `0452` 678; 2300 the same (662/678). From
+  2301 on: `fc5e` 26 to 172, `0452` 245 to 802. Captures 2300 and 2301 are
+  the dark title card ("Vice City, two years ago"), 2304 and later white:
+  no world frame of this run drew, so its "good" frames are a title card.
+- `0452` is the only program of the chain that has work only in the white
+  path; with 0 groups in good frames its translation was never checked in
+  a frame that drew. It is a per-cluster cull, one group per cluster:
+  lanes load vertices, LDS tree reductions build bounds, a group-wide
+  `ds_or` tests facing, a pyramid gather tests occlusion, and one lane
+  appends the cluster (`buffer_atomic_add`, `buffer_store_format_xyzw`).
+  Under `wave64_native` off it gets two halves of 32.
+- `17af85f1`, `477b52e7`, `8b437ab6` (untranslated, whole-wave section) are
+  dropped every world frame, in s-noskip-1 too; they are not in the chain.
+
 ## Next
 
 - [x] A no-skip run capturing sparse frames well into the world (with
