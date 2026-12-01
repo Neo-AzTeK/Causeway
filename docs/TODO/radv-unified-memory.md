@@ -57,6 +57,10 @@ from what theirs does (`CONTRIBUTING.md`, related projects).
   refreshes per frame 3289 / 1371 MB (12978 / 12112 MB); copy-back
   496 ms (635); frame 5800 ms (6003). Watches rose: 9623 / 823 ms per
   frame (2705 / 410 ms), so preparing barely moved (4930 ms, 4961).
+- Run um-4 (HEAD a2d2e20, `VICTORY_UM=1` only): world reached, no device
+  loss; copy-back 340 ms, refreshes 2211 / 880 MB per frame, watches
+  4684 / 431 ms, frame 5699 ms. Frame time stays within run-to-run noise:
+  preparing (about 4.9 s) is not memory movement.
 
 ## Next
 
