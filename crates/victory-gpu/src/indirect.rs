@@ -137,6 +137,9 @@ fn clamp() -> Option<&'static Clamp> {
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let (root, pso) = crate::rootsig::compute_pipeline(device, SOURCE, s!("clamp"), 0, "argument clamp")?;
+    // `victory replay --skip-clamps` finds it by this name.
+    #[cfg(feature = "diagnostics")]
+    crate::host::name(&pso, || crate::replay::play::CLAMP.into());
     Ok(Clamp { root, pso })
 }
 
