@@ -178,6 +178,37 @@ pub(super) unsafe fn again(
     }
 }
 
+/// Runs `f` with each object of `objects` that points at a shim of ours
+/// pointing at its own table instead, then at its shim again. For calls
+/// that take objects as arguments: vkd3d-proton knows its objects by their
+/// table and takes one with another table for none (an access violation in
+/// `ExecuteCommandLists` under Wine).
+///
+/// # Safety
+/// Each of `objects` is a live COM object no other thread calls meanwhile.
+pub(super) unsafe fn bare<R>(objects: &[*mut c_void], f: impl FnOnce() -> R) -> R {
+    let shims: Vec<(*mut c_void, usize)> = {
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        objects
+            .iter()
+            .filter(|o| !o.is_null())
+            // SAFETY: the caller's.
+            .map(|&o| (o, unsafe { table(o) }))
+            .filter(|(_, at)| made.contains(at))
+            .collect()
+    };
+    for &(o, _) in &shims {
+        // SAFETY: the caller's; `o` points at a shim, which holds its own table.
+        unsafe { o.cast::<*const usize>().write((*shim(o)).orig) };
+    }
+    let out = f();
+    for &(o, at) in &shims {
+        // SAFETY: the caller's.
+        unsafe { o.cast::<usize>().write(at) };
+    }
+    out
+}
+
 /// Gives the object its own table back, if it points at a shim of ours
 /// (tests).
 ///
@@ -341,6 +372,11 @@ mod tests {
             again(this, shim, patch);
             assert!(ours(this) && table(this) != shim);
             assert_eq!(call(&mut a, 0), 230 + 1000);
+            // Bare for a call, then shimmed again.
+            let shim = table(this);
+            let inside = bare(&[this, std::ptr::null_mut()], || table(this));
+            assert_eq!(inside, (&raw const other) as usize);
+            assert_eq!(table(this), shim);
             remove(this);
             assert!(std::ptr::eq(a.vtbl, &other));
             assert_eq!(call(&mut a, 0), 115);
