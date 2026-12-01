@@ -199,6 +199,24 @@ owner.
 - With `0452` refused (exits-1) the world is white from the same frame:
   its output is not what makes or breaks the picture by itself.
 
+## The scene is drawn; exposure runs away (exits-5, exits-6, 2026-12-02)
+
+- `9146` only resets mesh records to `(0, 1, 1, 0)`; `0452`'s atomic is
+  what counts their groups. With `VICTORY_PROBE_COUNT` now on indirect
+  mesh calls (exits-5), white frames have 70 to 400 mesh calls with work,
+  host copy equal to title memory after the list.
+- Target dumps of a white frame (exits-6, world frame 12): main depth and
+  G-buffer hold the characters, street, palms; the lit scene colour (640x360
+  and 1280x720 float) is a normal dusk picture. The white comes after it.
+- The 1x1 RGBA16F target `c3ed…` writes (exposure?): title card (world 2)
+  (43, 1851); world 8 and 12 (9984, 9984), apparently a cap, and the
+  5x3 one `4996…` writes is near it too. Exposure at its maximum
+  makes a lit scene white. Why it gets there (frame time of 5 s in an
+  adaptation step, or a wrong luminance input) is being measured.
+- Not all world geometry reaches the main depth: other targets (the
+  `34fb51…` and `f0c91b…` passes) show a car and buildings it lacks. Second
+  problem, after the white.
+
 ## Another tree checked (lobomfz/VIctory-xmem, 2026-12-01)
 
 - No fix for a white world there, and no issue about one; its users reach
