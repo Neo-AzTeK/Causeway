@@ -76,7 +76,10 @@ items are not explained.
       per-tile light lists, come and go from frame to frame in the interior
       shot, and the wrong input is not known. Next: dump the light lists and
       lights of a frame with blocks and compare its tiles with their
-      neighbours'. Restore the alias once that is settled.
+      neighbours'. Restore the alias once that is settled. With the alias
+      reverted the blocks still come in some late frames; in three late frames
+      without them, the same pass leaves the bunk corner near zero while its
+      base colour is bright, so an empty or wrong light list fits both.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness

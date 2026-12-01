@@ -69,7 +69,13 @@ is left, most damaging first:
 12. [ ] Saturated blue blocks sit exactly where the papers under the bunk
         should be, and fade to dark blue over later frames; the papers never
         show. The blocks came back on main (they were gone with the alias
-        reverted), so the alias was not their only cause.
+        reverted), so the alias was not their only cause. The papers are in
+        the base-colour target on this build (three late frames, two runs);
+        the tiled lighting pass leaves the whole bunk corner, papers
+        included, near zero. The blocks come and go per frame: none of the
+        three dumped frames had them, so which pass writes the blue is still
+        open. Next: dump the per-tile light list that pass reads (see
+        `scene-blocker`) at a late world frame and read the corner's tiles.
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. Two pixel programs that read barycentrics do not
         translate on hosts without them (`untranslated-shaders`): check
@@ -77,6 +83,12 @@ is left, most damaging first:
 14. [ ] Bunk and window frame lack their orange-red paint (the bunk region
         is about 25 times darker than the reference); walls are cool grey
         where the reference is warm rose. Items 3 and 4, re-measured lit.
+        The bunk rails and window frame are blue-grey in the base-colour
+        target itself: open whether the reference's orange-red is paint (a
+        base-colour defect) or warm light on blue metal (the lighting loss of
+        item 12). The two volume-writing compute programs that do not
+        translate (`untranslated-shaders`) are a lead for the walls' colour,
+        not tested.
 
 ## Confirmed gone on main (do not chase)
 
