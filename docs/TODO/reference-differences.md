@@ -77,6 +77,11 @@ is left, most damaging first:
 14. [ ] Bunk and window frame lack their orange-red paint (the bunk region
         is about 25 times darker than the reference); walls are cool grey
         where the reference is warm rose. Items 3 and 4, re-measured lit.
+15. [ ] The window frame's vertical bar and the frosted-glass distortion
+        are drawn over the girl's head and ponytail for several frames once
+        the room arrives (strong for about 20 frames, then a faint bright
+        line through the hair): the glass and frame are behind her, so a
+        later pass does not see her depth.
 
 ## Confirmed gone on main (do not chase)
 
