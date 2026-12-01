@@ -1735,6 +1735,11 @@ impl State {
                     View::Constant(address, size) => Some((address, u64::from(size))),
                     ref v => crate::descriptor::host::buffer_range(v),
                 };
+                // Table buffers too, not only heap views (`describe`), for
+                // `VICTORY_DUMP_BUFFERS=*:<bytes>`.
+                if let Some((at, len)) = range {
+                    crate::capture::note_buffer(at, len);
+                }
                 // Programs `VICTORY_PROBE_READS` lists: every table buffer,
                 // summed up (`Shadow::peek_summary`).
                 let listed = probed_reads(&stage.shader.hash);

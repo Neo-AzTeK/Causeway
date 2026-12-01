@@ -98,13 +98,32 @@ owner.
   (`title-null-write`, same site as before). Whether that black is a cut,
   a fade or a new failure is not known: no target dumps were taken.
 
+## Whole culling buffers (s-cullbuf-2..5, 2026-12-01)
+
+- `VICTORY_DUMP_BUFFERS=*:<bytes>` missed the culling chain's buffers: it
+  noted only heap views, and the chain binds them through tables. It notes
+  table buffers of listed frames now (`probe_small`); s-cullbuf-5 dumped
+  them.
+- The final passes' 26 MB output is not empty in a white frame: about 400k
+  words set, in its second to sixth MB, and it changes between world frames
+  3 and 5. The 4 KiB `VICTORY_PROBE_READS` window saw only its zero start,
+  so "find nothing visible" read from those lines is not shown. Its first
+  records repeat one 3-word pattern (packed bounds?), meaning not known.
+- In s-cullbuf-5 world frames 3 and 5 were both white (the cut came before
+  frame 3), so no good frame to compare yet: capture world frames 1 and 2.
+- Runs on this laptop fail half the time before the frames needed: a GPU
+  page fault in compute work in the world's first frames (s-cullbuf-3,
+  kernel: UTCL2 permission fault, TCP), the smoke's early stop on a slow
+  story load (s-cullbuf-4), the known breakpoint and null-write crashes.
+
 ## Next
 
 - [x] A no-skip run capturing sparse frames well into the world (with
       target dumps): walk back from a white frame again (s-white-5).
 - [ ] What the culling chain reads in a white frame against a good one:
       its candidate lists and constant buffers (`VICTORY_PROBE_READS`, now
-      on indirect calls too).
+      on indirect calls too). Next: whole dumps (`*:52428800,*:26214400`)
+      of world frames 1, 2 and 5, then the mesh calls' indirect records.
 - [x] Ruled out: our indirect clamp's list budget (`VICTORY_OFF=budget`,
       s-budget-1: the same white, the culling's records still empty);
       Wine's HLSL compiler for our own passes (Microsoft's
