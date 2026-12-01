@@ -58,7 +58,7 @@ impl Lower<'_> {
     }
 
     /// Records that the group's first host thread runs the instruction at
-    /// `site`, with its first two vector operands
+    /// `site`, with its first two register operands (vector or scalar)
     /// ([`super::super::StoreProbe::places`]).
     pub(super) fn probe_place(&mut self, site: Site, at: u32) -> Result<(), Why> {
         if self.s.threads.is_none() {
@@ -68,7 +68,7 @@ impl Lower<'_> {
         let place = inst.machine.offset as u32;
         let mut operands = Vec::new();
         for &(reg, v) in &inst.reads {
-            if matches!(reg, Reg::V(_)) && operands.len() < 2 {
+            if matches!(reg, Reg::V(_) | Reg::S(_)) && operands.len() < 2 {
                 operands.push(self.i32_of(v)?);
             }
         }
