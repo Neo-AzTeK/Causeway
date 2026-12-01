@@ -91,6 +91,9 @@ pub(crate) struct HostHeap {
     addresses: std::sync::OnceLock<Option<(ID3D12Resource, usize, u64)>>,
     /// What the title slots view that title memory feeds (`crate::bindless`).
     pub(crate) viewed: std::sync::Arc<crate::bindless::Viewed>,
+    /// Sampler heaps: whether it holds the reserved immediate samplers
+    /// (`crate::pipeline::samplers`).
+    reserved_samplers: bool,
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -487,7 +490,7 @@ impl HostHeap {
                 Some((buffer, data as usize))
             })
             .flatten();
-        let h = HostHeap {
+        let mut h = HostHeap {
             heap,
             cpu,
             step,
@@ -520,6 +523,7 @@ impl HostHeap {
             marks,
             addresses: std::sync::OnceLock::new(),
             viewed: Default::default(),
+            reserved_samplers: false,
         };
         if !sampler {
             crate::bindless::register(&h.viewed);
@@ -539,6 +543,8 @@ impl HostHeap {
         if !sampler {
             h.raw_view_at(total - 1, None, 0, 0, false);
             h.raw_view_at(total - 2, None, 0, 0, true);
+        } else {
+            h.reserved_samplers = crate::pipeline::samplers::register(&h.heap, title_count, total);
         }
         Some(h)
     }
@@ -1011,6 +1017,12 @@ impl HostHeap {
     }
 
     /// The shader-visible handle of slot `index`.
+    /// A sampler heap's table of the reserved immediate samplers, if it
+    /// holds them (`crate::pipeline::samplers`).
+    pub(crate) fn sampler_table(&self) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        (self.sampler && self.reserved_samplers).then(|| self.gpu(crate::pipeline::samplers::FIRST))
+    }
+
     pub(crate) fn gpu(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
         let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() };

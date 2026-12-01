@@ -321,7 +321,7 @@ impl Part {
 /// documents. An empty slice's pointer is dangling, not null, and
 /// vkd3d-proton refuses it with `E_INVALIDARG`, so under Wine no library was
 /// ever made (`docs/TODO/pipeline-library-wine.md`).
-fn empty(device: &ID3D12Device1) -> windows::core::Result<ID3D12PipelineLibrary1> {
+pub(super) fn empty(device: &ID3D12Device1) -> windows::core::Result<ID3D12PipelineLibrary1> {
     let mut out = std::ptr::null_mut();
     // SAFETY: a null blob of length 0 asks for a new empty library; on success
     // `out` holds one owned reference, which `from_raw` takes over.
@@ -436,13 +436,23 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// there with the same description, else made by `create` and stored. A
 /// name asked for by several threads is loaded or made by one at a time
 /// (the others then find it in the library); different names overlap.
+/// Without a name it is made, neither loaded nor stored (a pipeline with
+/// static samplers, `super::samplers`).
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn pipeline(
-    name: &str,
+    name: Option<&str>,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    crate::ledger::probe(|| pipeline_here(name, load, create))
+    crate::ledger::probe(|| match name {
+        Some(name) => pipeline_here(name, load, create),
+        None => {
+            #[cfg(feature = "diagnostics")]
+            LAST.set(Some(("unstored".to_owned(), false)));
+            MADE.fetch_add(1, Ordering::Relaxed);
+            create()
+        }
+    })
 }
 
 fn pipeline_here(

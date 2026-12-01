@@ -806,6 +806,8 @@ pub(crate) mod host;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Host pipelines made and loaded from the library since start (the
 /// memory census).
