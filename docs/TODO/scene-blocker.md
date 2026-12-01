@@ -46,11 +46,19 @@ items are not explained.
       the loaded pipeline stay open, a plain remake returns the same wrong
       code. Root signatures are made from many threads, so the order and
       the picture change per run.
-      Next: title pipelines get no static samplers; each distinct sampler
-      has a slot in a reserved part of every host sampler heap and a stage's
+      Fixed on branch `claude/sampler-slots-f30f9d` (`pipeline::samplers`):
+      title pipelines get no static samplers; each distinct sampler has a
+      slot in a reserved part of every host sampler heap and a stage's
       samplers are one descriptor table, so the offsets sit in the root
-      signature and a different layout can only miss the library. Then
-      confirm in the title: the mask as the shader asks, not only a lit room.
+      signature and a different layout can only miss the library. A
+      two-process test reproduces the fault with static samplers (ignored
+      control) and passes with the slots. In the title, with a reused cache
+      folder (dark 5 of 6 before): lit 2 of 2 judged runs (a third never
+      reached the frame), the mask at the lit level, and its tiled cascade
+      program's compares and plain samples read as decoded, which no run
+      before showed; the first run on an empty folder is lit as well.
+      Open: one of those runs shows two thin dark streaks over the window,
+      not judged.
 - [x] Withdrawn as causes of the darkness: the commits of the fork-ideas
       merge (lit and dark on the same builds), and every input of the
       lighting programs held in title memory (no binding slot separates lit
