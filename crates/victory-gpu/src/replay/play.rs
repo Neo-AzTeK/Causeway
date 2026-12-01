@@ -833,6 +833,11 @@ impl Player {
                 unsafe { std::mem::transmute::<[u32; 5], D3D12_CLEAR_VALUE>(c) }
             });
             let clear = clear.as_ref().map(|c| c as *const _);
+            // A reserved texture's tiled layout is made with the driver's own.
+            let mut desc = desc;
+            if !matches!(r.place, Place::Placed { .. }) && desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
+                desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            }
             // SAFETY: plain creation from a description the host took.
             let result = unsafe {
                 match &r.place {
@@ -1500,6 +1505,22 @@ impl Player {
         // these resources lie (to change a value of the captured frame in a copy of its files).
         if let Ok(v) = std::env::var("VICTORY_REPLAY_WHERE") {
             let wanted: HashSet<u32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            for r in self.frame.resources.iter().filter(|r| wanted.contains(&r.id)) {
+                println!("where {} is {:?}", r.id, r.place);
+            }
+            if v.trim() == "all" {
+                let mut kinds: std::collections::BTreeMap<String, (u32, u32, u32, u32)> = Default::default();
+                for r in &self.frame.resources {
+                    let k = format!("{:?}", r.place).split([' ', '{']).next().unwrap_or("").to_owned();
+                    let e = kinds.entry(k).or_default();
+                    if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 { e.0 += 1 } else { e.1 += 1 }
+                    e.2 = if e.2 == 0 { r.id } else { e.2.min(r.id) };
+                    e.3 = e.3.max(r.id);
+                }
+                for (k, (b, t, lo, hi)) in kinds {
+                    println!("where all {k}: {b} buffers, {t} textures, ids {lo}..{hi}");
+                }
+            }
             for c in self.frame.contents.iter().filter(|c| wanted.contains(&c.res)) {
                 println!("where {} contents first {} count {} len {} file {}", c.res, c.first, c.count, c.len, c.file);
             }

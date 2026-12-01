@@ -65,6 +65,21 @@ Runs and captures stay outside the repository (`smoke` refuses one inside). Chec
 memory the frame reads (gigabytes). On Windows, the same without
 `WINEPREFIX` and `systemd-run`.
 
+Without `WINEPREFIX` the run uses Wine's own d3d12 (upstream vkd3d, no
+feature level 12_0): every run then fails with "no host D3D12 device ...
+0x80070057".
+
+A saved scene on the laptop: `~/Causeway-runs/rec-6-capture`, frame 900 (the
+intro's loading art, before the world; recorded with `VICTORY_RECORD_AT=f900
+VICTORY_RECORD_ALWAYS=1`): 242 MB, loads in 2.4 s, and its replay's picture
+is the presented one byte for byte.
+
+`VICTORY_REPLAY_WHERE=<res>,...` on a replay prints where those resources'
+bytes lie in the capture and how each was made; `VICTORY_REPLAY_WHERE=all`
+counts resources by how they were made (a texture counted as `BackBuffer`
+that is no back buffer was made by a call the recorder does not hook, and
+has no contents in the capture).
+
 What a replay tests: the host D3D12 work our layer made for that frame, run
 again. A change to shader translation is tried with `--retranslate` then
 `--shaders`; a change to command translation, copies or memory needs a new

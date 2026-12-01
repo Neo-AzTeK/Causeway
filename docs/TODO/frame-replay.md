@@ -5,6 +5,10 @@ Not a ranked problem. Tool: `docs/replay.md` (`VICTORY_RECORD`,
 it replays our translation as it was and tests shader changes, not command
 translation.
 
+- [x] A pre-world frame restores exactly: `rec-6-capture` (f900), replay
+      picture equal to the presented one. Reserved textures (the title's
+      art, 862 of them) were recorded as back buffers with no contents until
+      `CreateReservedResource`/`2` and `CreateCommittedResource3` were hooked.
 - [ ] Record the stable world scene and check a replay's picture matches the
       presented one; the module's tests pass under Wine, no title capture is
       whole yet. On this laptop the capture starts (`w3`, ~1 GB of contents)

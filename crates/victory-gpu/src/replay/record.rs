@@ -974,6 +974,9 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
     );
     set!(t, ID3D12Device_Vtbl.CreateHeap = create_heap);
     set!(t, ID3D12Device_Vtbl.CreatePlacedResource = create_placed);
+    set!(t, ID3D12Device_Vtbl.CreateReservedResource = create_reserved);
+    set!(t, ID3D12Device10_Vtbl.CreateReservedResource2 = create_reserved2);
+    set!(t, ID3D12Device10_Vtbl.CreateCommittedResource3 = create_committed3);
     set!(t, ID3D12Device_Vtbl.CreateQueryHeap = create_queries);
     set!(
         t,
@@ -986,7 +989,6 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
 
 fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, DEVICE, NAMES:
-        ID3D12Device_Vtbl.CreateReservedResource,
         ID3D12Device_Vtbl.OpenSharedHandle,
         ID3D12Device4_Vtbl.CreateCommandList1,
         ID3D12Device4_Vtbl.CreateCommittedResource1,
@@ -996,9 +998,7 @@ fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)]
         ID3D12Device8_Vtbl.CreateCommittedResource2,
         ID3D12Device8_Vtbl.CreatePlacedResource1,
         ID3D12Device8_Vtbl.CreateSamplerFeedbackUnorderedAccessView,
-        ID3D12Device10_Vtbl.CreateCommittedResource3,
         ID3D12Device10_Vtbl.CreatePlacedResource2,
-        ID3D12Device10_Vtbl.CreateReservedResource2,
         ID3D12Device11_Vtbl.CreateSampler2,
     );
     NAMES
@@ -1667,6 +1667,91 @@ unsafe extern "system" fn create_committed(
                 flags: flags.0,
             };
             r.add(p, place, state.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+/// A reserved resource is recorded as one in GPU memory: a replay makes
+/// it committed and fills it from the capture, whatever tiles were mapped.
+fn reserved() -> Place {
+    Place::Committed {
+        props: gpu::from_props(&D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }),
+        flags: 0,
+    }
+}
+
+unsafe extern "system" fn create_reserved(
+    this: Ptr,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: as above.
+    unsafe {
+        let hr = own!(this, ID3D12Device_Vtbl.CreateReservedResource)(this, desc, state, clear, iid, out);
+        if let Some((r, p)) = made(hr, out) {
+            r.add(p, reserved(), state.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_reserved2(
+    this: Ptr,
+    desc: *const D3D12_RESOURCE_DESC,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    protected: Ptr,
+    castable: u32,
+    formats: *const DXGI_FORMAT,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: as above.
+    unsafe {
+        let hr = own!(this, ID3D12Device10_Vtbl.CreateReservedResource2)(
+            this, desc, layout, clear, protected, castable, formats, iid, out,
+        );
+        if let Some((r, p)) = made(hr, out) {
+            // A layout starts the texture in the common state for a replay.
+            r.add(p, reserved(), D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_committed3(
+    this: Ptr,
+    props: *const D3D12_HEAP_PROPERTIES,
+    flags: D3D12_HEAP_FLAGS,
+    desc: *const D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    protected: Ptr,
+    castable: u32,
+    formats: *const DXGI_FORMAT,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: as above.
+    unsafe {
+        let hr = own!(this, ID3D12Device10_Vtbl.CreateCommittedResource3)(
+            this, props, flags, desc, layout, clear, protected, castable, formats, iid, out,
+        );
+        if let Some((r, p)) = made(hr, out) {
+            let place = Place::Committed {
+                props: gpu::from_props(&*props),
+                flags: flags.0,
+            };
+            r.add(p, place, D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
         }
         hr
     }
