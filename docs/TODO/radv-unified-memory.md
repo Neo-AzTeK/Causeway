@@ -46,5 +46,17 @@ from what theirs does (`CONTRIBUTING.md`, related projects).
       `shows_at_address`, `takes_title_space`, `moves_pages` true.
 - [ ] Step 2: `xmem.rs` pools and maps through `um` (theirs: `um::pool`,
       `alias`, `unalias`, `span`); the address range clamped to `um::SPACE`.
+      What their `xmem.rs` changes, all to be gated on the plan here:
+      physical pages are driver pools, not file-mapping sections (so
+      `inplace` sections are off for them); committed read-write graphics
+      memory of `XMemVirtualAlloc` is shown from a pool (`back`/`unback`);
+      reservations are rounded to `um::CELL`; `XMemAllocDefault` takes
+      blocks of a page or more from unified memory; write-combined
+      reservations start on the card; `XMemVirtualQuery` reports pages the
+      driver maps on first touch as committed (their `um/lazy.rs`).
+      Their comments name the title: never copy them (rule #1).
+- [ ] `um::driver` is made at the first title allocation in step 2, before
+      the D3D12 device exists: it cannot match D3D12's adapter by ids then.
+      shortcut to take: the first discrete device; revisit with two cards.
 - [ ] Decide with the owner whether a title asking above `um::SPACE`
       (128 GiB) is refused or falls back to the current path.
