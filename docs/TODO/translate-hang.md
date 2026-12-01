@@ -17,8 +17,12 @@ seen in a title run. Rank is a placeholder until the owner ranks it.
 - [ ] Count the `Stop::Retry` rounds and time per round on one of them: a
       phi that keeps coming back, or rounds that each redo the whole
       program (quadratic).
-- [ ] Bound it: refuse with a reason past a number of rounds, with a test
-      on a synthetic program that needs many rounds.
+- [x] Bound it: `lower_with` refuses a program after 256 lowerings ("joins
+      that need too many lowerings"; test
+      `a_program_past_the_round_limit_is_refused`). The 256 is not measured:
+      not yet checked that it ends the two programs' passes (if one round is
+      itself what takes minutes, it does not), nor that no program that
+      translated before is now refused (census not run).
 - [ ] Overflows in the same passes are on threads Rust did not create
       (`'<unknown>'`, driver or vkd3d-proton), the workers going on: see
       `series-s-picture` for the title's own.
