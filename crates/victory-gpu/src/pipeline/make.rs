@@ -457,7 +457,6 @@ fn drained() {
 mod tests {
     use super::*;
 
-    /// The wait budget is 500 ms unless the variable gives milliseconds.
     #[test]
     fn the_worker_count_leaves_two_processors_unless_asked() {
         assert_eq!(worker_count(12, None), 10);
@@ -469,6 +468,7 @@ mod tests {
         assert_eq!(worker_count(12, Some("x")), 10);
     }
 
+    /// The wait budget is 500 ms unless the variable gives milliseconds.
     #[test]
     fn the_wait_budget_is_configurable() {
         assert_eq!(parse_budget(None), Duration::from_millis(500));
