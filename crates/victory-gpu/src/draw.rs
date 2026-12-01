@@ -2534,12 +2534,21 @@ impl State {
             why("no host signature");
             return false;
         }
-        args.refresh(list, arguments, len);
-        if let Some((s, at)) = &counter {
-            s.refresh(list, *at, 4);
+        {
+            #[cfg(feature = "diagnostics")]
+            let _part = crate::copystat::rec(crate::copystat::Rec::IndirectRefresh);
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
         }
         // Bounded first: the clamp binds a compute pipeline of its own.
-        if !crate::indirect::bound(list, &args.buffer, args.gpu(arguments), (kind, stride, max)) {
+        let bounded = {
+            #[cfg(feature = "diagnostics")]
+            let _part = crate::copystat::rec(crate::copystat::Rec::IndirectClamp);
+            crate::indirect::bound(list, &args.buffer, args.gpu(arguments), (kind, stride, max))
+        };
+        if !bounded {
             why("not bounded (no clamp, or arguments not 4-byte aligned)");
             return false;
         }

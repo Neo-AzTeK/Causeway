@@ -262,9 +262,14 @@ pub(crate) enum Rec {
     Probes,
     /// `State::execute_indirect`, whole.
     Indirect,
+    /// In `State::execute_indirect`: its records and count word brought up
+    /// to date from title memory.
+    IndirectRefresh,
+    /// In `State::execute_indirect`: the records' clamp (`indirect::bound`).
+    IndirectClamp,
 }
 
-const RECS: usize = 7;
+const RECS: usize = 9;
 
 /// Per [`Rec`]: count, nanoseconds.
 static REC: [[AtomicU64; 2]; RECS] = [const { [const { AtomicU64::new(0) }; 2] }; RECS];
@@ -671,12 +676,12 @@ pub(crate) fn log(frames: f64) {
         draws[1] / 1e6,
         draws[2] / 1e6
     );
-    let [pipe, bind, tables, readable, heap, probes, indirect] =
+    let [pipe, bind, tables, readable, heap, probes, indirect, refresh, clamp] =
         REC.each_ref().map(|r| r.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
     tracing::info!(
         "  recording parts per frame (all title threads): pipeline lookup {:.0} in {:.1} ms, bind {:.0} in {:.1} ms \
          (tables {:.1} ms, heap textures {:.1} ms), making textures readable {:.0} in {:.1} ms, \
-         probes and notes {:.1} ms; indirect calls {:.0} in {:.1} ms",
+         probes and notes {:.1} ms; indirect calls {:.0} in {:.1} ms (records refreshed {:.1} ms, clamped {:.1} ms)",
         pipe[0],
         pipe[1] / 1e6,
         bind[0],
@@ -687,7 +692,9 @@ pub(crate) fn log(frames: f64) {
         readable[1] / 1e6,
         probes[1] / 1e6,
         indirect[0],
-        indirect[1] / 1e6
+        indirect[1] / 1e6,
+        refresh[1] / 1e6,
+        clamp[1] / 1e6
     );
     let [mk, viewed, keep, for_view, exact_n, exact] = [0, 1, 2, 3, 4, 5].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(

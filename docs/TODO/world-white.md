@@ -213,6 +213,13 @@ owner.
   5x3 one `4996…` writes is near it too. Exposure at its maximum
   makes a lit scene white. Why it gets there (frame time of 5 s in an
   adaptation step, or a wrong luminance input) is being measured.
+- Not the luminance reductions' translation: `c3ed…` sums a 2-channel
+  image (count 1024 right), `4996…` takes 8x8 min/max with 64-lane
+  butterflies and `readlane 32` (lane count 64 right). Their input image is
+  already large (thousands): next, the pass that makes it (`c381…`, 64x64).
+- Speed as the cause is not supported: in long-1 the world's 3D frames stay
+  white for 120 frames (then the known `int3`), while a 2D credits card in
+  between draws right; a per-frame adaptation would have settled by then.
 - Not all world geometry reaches the main depth: other targets (the
   `34fb51…` and `f0c91b…` passes) show a car and buildings it lacks. Second
   problem, after the white.
