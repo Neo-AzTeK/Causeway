@@ -31,10 +31,16 @@ items are not explained.
       arrival (it stays dark after). Lit and dark come in streaks by time of
       day, whatever the build: several builds were lit in the same half hour,
       then all dark for hours. So a state that one run leaves for the next
-      decides it, not the code. Likeliest: the title's own saved storage (an
-      in-game clock or weather); the early pipeline list is the other
-      candidate. Find the state from existing runs first, then prove it by
-      restoring it.
+      decides it, not the code. The title's saves, its clock and the time of
+      day are ruled out: lit and dark runs show the same sky and yard, and
+      the dark room lacks both the sun inside it and the bounce on the walls.
+      The cache decides it: the first run on an empty cache folder is lit,
+      later runs on the same folder are dark, even when only the same build
+      filled it. Inferred: what the first world frames run (or how fast)
+      differs when pipelines are still being made. Dropping world-start work
+      on purpose washes the frame out instead, so it is not that simple.
+      Next: slow the first world frames without dropping anything, then find
+      which part of the cache (and which program) makes the difference.
 - [x] Withdrawn as causes of the darkness: the commits of the fork-ideas
       merge (lit and dark on the same builds), and every input of the
       lighting programs held in title memory (no binding slot separates lit
