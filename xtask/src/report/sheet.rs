@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// Frames on the sheet at most, its tiles' size, and its columns.
-const SHEET_FRAMES: usize = 6;
+const SHEET_FRAMES: usize = 12;
 const TILE: (usize, usize) = (480, 270);
 const COLUMNS: usize = 3;
 /// A pixel whose strongest channel is at most this is black.
@@ -228,17 +228,17 @@ mod tests {
     }
 
     #[test]
-    fn a_sheet_is_written_from_up_to_six_frames_and_reports_unreadable_ones() {
+    fn a_sheet_is_written_from_at_most_its_frames_and_reports_unreadable_ones() {
         let dir = std::env::temp_dir().join(format!("victory-sheet-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let paths: Vec<PathBuf> = (1..=8).map(|n| format!("frame-{n}00.png").into()).collect();
+        let paths: Vec<PathBuf> = (1..=16).map(|n| format!("frame-{n}00.png").into()).collect();
         let flat = encode(64, 36, &vec![120u8; 64 * 36 * 3]);
         let v = build(&paths, &dir, |p| (p != Path::new("frame-100.png")).then(|| flat.clone()));
-        assert_eq!(v.sheet, "contact-sheet.png (5 frames)");
-        assert_eq!((v.shares.len(), v.unreadable), (5, 1));
+        assert_eq!(v.sheet, "contact-sheet.png (11 frames)");
+        assert_eq!((v.shares.len(), v.unreadable), (11, 1));
         assert_eq!(v.mean(), Some(0.0));
         let sheet = decode(&std::fs::read(dir.join("contact-sheet.png")).unwrap()).unwrap();
-        assert_eq!((sheet.width, sheet.height), (3 * TILE.0, 2 * TILE.1));
+        assert_eq!((sheet.width, sheet.height), (3 * TILE.0, 4 * TILE.1));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(build(&[], &dir, |_| None).sheet.starts_with("none"));
     }

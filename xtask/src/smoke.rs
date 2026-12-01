@@ -98,6 +98,13 @@ fn parse_env(text: &str) -> Result<(String, String), String> {
 /// A frame is saved this often, at the rate the title presents at most.
 const CAPTURE_EVERY: u64 = 100;
 const CAPTURE_FPS: u64 = 30;
+/// Where the world arrives, frames are slow (about one a second), so one in
+/// `CAPTURE_EVERY` leaves a few world pictures and misses defects that come
+/// and go: from `WORLD_FROM` for `WORLD_SPAN` frames, one in `WORLD_EVERY`
+/// is saved too.
+const WORLD_FROM: u64 = 1000;
+const WORLD_SPAN: u64 = 2000;
+const WORLD_EVERY: u64 = 10;
 /// Frames saved at most: an environment variable holds 32,767 characters,
 /// and these numbers have 7 digits.
 const CAPTURES: u64 = 3000;
@@ -694,8 +701,12 @@ fn clean(command: &mut Command, names: impl Iterator<Item = OsString>) {
 fn capture_frames(seconds: u64) -> String {
     let frames = seconds * CAPTURE_FPS;
     let every = CAPTURE_EVERY.max(frames.div_ceil(CAPTURES));
-    let listed: Vec<_> = (1..=frames / every).map(|i| (i * every).to_string()).collect();
-    listed.join(",")
+    let world = (WORLD_FROM..WORLD_FROM + WORLD_SPAN).step_by(WORLD_EVERY as usize);
+    let mut listed: Vec<u64> = (1..=frames / every).map(|i| i * every).collect();
+    listed.extend(world.filter(|&f| f <= frames));
+    listed.sort_unstable();
+    listed.dedup();
+    listed.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// The diagnostics build a run makes (`queue run` makes it ahead of one).
@@ -1129,6 +1140,10 @@ mod tests {
         assert_eq!(capture_frames(10), "100,200,300");
         assert_eq!(capture_frames(1), "");
         assert!((10_000..32_000).contains(&capture_frames(86400).len()));
+        // Where the world arrives, one frame in ten.
+        let long = capture_frames(300);
+        assert!(long.contains(",1000,1010,1020,") && long.contains(",2990,3000,3100,"), "{long}");
+        assert!(!long.contains(",3010,"));
     }
 
     #[test]
