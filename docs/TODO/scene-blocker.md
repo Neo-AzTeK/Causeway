@@ -34,13 +34,23 @@ items are not explained.
       decides it, not the code. The title's saves, its clock and the time of
       day are ruled out: lit and dark runs show the same sky and yard, and
       the dark room lacks both the sun inside it and the bounce on the walls.
-      The cache decides it: the first run on an empty cache folder is lit,
-      later runs on the same folder are dark, even when only the same build
-      filled it. Inferred: what the first world frames run (or how fast)
-      differs when pipelines are still being made. Dropping world-start work
-      on purpose washes the frame out instead, so it is not that simple.
-      Next: slow the first world frames without dropping anything, then find
-      which part of the cache (and which program) makes the difference.
+      The first separating target is the sun shadow mask (written by the
+      tiled cascade programs): lit .034-.046 mean, dark .003-.008. Their
+      compares read 0 in dark runs, and their plain samples read with the
+      wrong filter in lit runs too, so a lit run is not a correct one.
+      Cause shown offline on this driver (ignored probe test on branch
+      `claude/static-samplers`): a DXIL pipeline loaded from a pipeline
+      library uses each static sampler by its position in the order the
+      device first saw distinct static samplers; a process that saw them in
+      another order samples with other samplers, and while the library and
+      the loaded pipeline stay open, a plain remake returns the same wrong
+      code. Root signatures are made from many threads, so the order and
+      the picture change per run.
+      Next: title pipelines get no static samplers; each distinct sampler
+      has a slot in a reserved part of every host sampler heap and a stage's
+      samplers are one descriptor table, so the offsets sit in the root
+      signature and a different layout can only miss the library. Then
+      confirm in the title: the mask as the shader asks, not only a lit room.
 - [x] Withdrawn as causes of the darkness: the commits of the fork-ideas
       merge (lit and dark on the same builds), and every input of the
       lighting programs held in title memory (no binding slot separates lit
