@@ -1277,7 +1277,7 @@ impl State {
             list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
             self.probe_small(list, true);
             self.probe_window(list);
-            self.probe_count(list, [x, y, z], None);
+            self.probe_count(list, [x, y, z], None, None, true);
             self.probe_writers(list, true);
         }
         // SAFETY: an open list with everything set.
@@ -1934,8 +1934,8 @@ impl State {
         }
     }
 
-    /// With `VICTORY_PROBE_COUNT=<hash>[,<hash>…]`, for each dispatch of those
-    /// programs: the group count, the root constants, and the first 16 bytes
+    /// With `VICTORY_PROBE_COUNT=<hash>[,<hash>…]`, for each dispatch (indirect
+    /// mesh calls too, with their count word) of those programs: the group count, the root constants, and the first 16 bytes
     /// (`VICTORY_PROBE_COUNT_BYTES`, up to 256) of each root view as title
     /// memory when recorded, and as title memory
     /// and as its host copy once the list has run (what the GPU read, unless
@@ -1945,7 +1945,7 @@ impl State {
     /// (`indirect`: its records' title address and bytes) also logs its
     /// records as title memory and as the host copy the GPU read them from.
     #[cfg(feature = "diagnostics")]
-    fn probe_count(&self, list: &HostList, groups: [u32; 3], indirect: Option<(u64, u64)>) {
+    fn probe_count(&self, list: &HostList, groups: [u32; 3], indirect: Option<(u64, u64)>, count: Option<u64>, compute: bool) {
         static SPEC: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
         let Some(hashes) = SPEC.get_or_init(|| {
             std::env::var("VICTORY_PROBE_COUNT").ok().map(|s| s.split(',').map(|h| h.trim().to_owned()).collect())
@@ -1971,7 +1971,7 @@ impl State {
         }
         let mut constants = Vec::new();
         let mut views = Vec::new();
-        for root in self.roots_ref(true) {
+        for root in self.roots_ref(compute) {
             match root {
                 Root::Constants(c) => constants.push(c.iter().take(8).copied().collect::<Vec<_>>()),
                 Root::View(address) => views.push((*address, head(*address, bytes))),
@@ -1988,6 +1988,8 @@ impl State {
         };
         // An indirect dispatch's records: title memory when recorded.
         let records = indirect.map(|(at, len)| (at, len, head(at, len.clamp(16, 256) / 4 * 4)));
+        // An indirect call's count word: title memory when recorded.
+        let count = count.map(|at| (at, head(at, 4)));
         // `VICTORY_PROBE_FOLLOW`: pointers in records of a root view, to follow.
         let follow: Vec<(u64, u64, Vec<u64>, u64)> = follows()
             .iter()
@@ -2005,6 +2007,15 @@ impl State {
                     text,
                     " | records {at:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
                     head(*at, len),
+                    crate::shadow::holding(*at).unwrap_or_else(|| "held by no copy".to_owned())
+                );
+            }
+            if let Some((at, recorded)) = &count {
+                let copy = crate::shadow::find(*at, 4).and_then(|s| s.peek_bytes(*at, 4)).map(|b| words(&b));
+                let _ = write!(
+                    text,
+                    " | count {at:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
+                    head(*at, 4),
                     crate::shadow::holding(*at).unwrap_or_else(|| "held by no copy".to_owned())
                 );
             }
@@ -2537,6 +2548,8 @@ impl State {
         if let Some(e) = emulated {
             // The clamped records are read as unordered access.
             crate::indirect::done(list, &args.buffer);
+            #[cfg(feature = "diagnostics")]
+            self.probe_count(list, [0; 3], Some((arguments, len)), counter.as_ref().map(|c| c.1), false);
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
             let ran = self.execute_mesh_emulated(list, e, (args.gpu(arguments), count), (stride, max));
             #[cfg(feature = "diagnostics")]
@@ -2592,8 +2605,8 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(feature = "diagnostics")]
-        if kind == DISPATCH {
-            self.probe_count(list, [0; 3], Some((arguments, len)));
+        if kind == DISPATCH || kind == MESH {
+            self.probe_count(list, [0; 3], Some((arguments, len)), count, kind == DISPATCH);
         }
         #[cfg(feature = "diagnostics")]
         self.probe_small(list, kind == DISPATCH);
