@@ -113,6 +113,10 @@ pub(crate) struct Parts<'a> {
     pub store_probe: Option<super::StoreProbe>,
 }
 
+/// A block, the registers holding the stale value and the branch conditions
+/// met on the way ([`Lowering::dead_on_edge`]).
+type Seen = (usize, BTreeSet<Reg>, Vec<(Bool, bool)>);
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
@@ -10688,17 +10692,24 @@ impl<'a> Lower<'a> {
     /// console compiler's flag after a join (`if (c) { x = load; f = .. }
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
+    /// The branch conditions the lane met (as [`Self::live_edges`] keeps
+    /// them) decide which edges it can take, and a write every lane makes on
+    /// the path (guarded by what the conditions make true) ends the stale
+    /// value: a barycentric overwritten under the flag the lane met.
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
         let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        // The branch conditions the lane met on its way (forward edges only,
+        // the last few: fewer are weaker, so sound), as `live_edges` keeps.
+        let seed = self.edge_known(Vec::new(), p.blocks[b].preds[n], b);
+        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]), seed)];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<Seen, HashMap<Value, u32>> = HashMap::new();
         let mut visits = 0;
-        while let Some((b, n, mut env, mut regs)) = work.pop() {
+        while let Some((b, n, mut env, mut regs, path)) = work.pop() {
             let block = &p.blocks[b];
             let known: Vec<_> = block
                 .phis
@@ -10716,7 +10727,7 @@ impl<'a> Lower<'a> {
                     tainted.insert(phi.value);
                 }
             }
-            let key = (b, regs.clone());
+            let key = (b, regs.clone(), path.clone());
             if let Some(old) = at.get(&key) {
                 let agreed: HashMap<Value, u32> = old
                     .iter()
@@ -10731,7 +10742,7 @@ impl<'a> Lower<'a> {
             at.insert(key, env.clone());
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
-                return false;
+                    return false;
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 if regs.is_empty() {
@@ -10742,7 +10753,28 @@ impl<'a> Lower<'a> {
                     return false;
                 }
                 // The closing branch is the lane's exit, tested below.
-                if inst.reads.iter().any(|r| regs.contains(&r.0))
+                // A write every lane makes reads the old value only to keep
+                // it for lanes it does not write (the IR's merge read).
+                let full = guard.is_none_or(|g| {
+                    !self.can_be(g, &env, &mut HashMap::new()).0 || {
+                        let mut k = path.clone();
+                        k.push((g, false));
+                        !st.bools.meet(&k)
+                    }
+                });
+                let source = |w: &crate::gfx10::Valu| {
+                    w.src.iter().any(|o| match *o {
+                        Operand::Vector { reg, dwords } => {
+                            (0..u16::from(dwords.max(1))).any(|k| regs.contains(&Reg::V(reg + k as u8)))
+                        }
+                        _ => false,
+                    })
+                };
+                let merge_only = full
+                    && regs.iter().all(|r| matches!(r, Reg::V(_)))
+                    && matches!(&inst.fields, Fields::Valu(w) if w.sdwa.is_none() && w.dpp.is_none() && !source(w));
+                if !merge_only
+                    && inst.reads.iter().any(|r| regs.contains(&r.0))
                     && !inst.name().starts_with("s_cbranch")
                 {
                     // Scalar arithmetic only passes the value on.
@@ -10750,13 +10782,15 @@ impl<'a> Lower<'a> {
                         && inst.write(Reg::S(EXEC)).is_none()
                         && !inst.name().starts_with("s_setreg");
                     if !pure {
-                        return false;
+                    return false;
                     }
                     for &(r, w) in &inst.writes {
                         regs.insert(r);
                         tainted.insert(w);
                     }
-                } else if guard.is_none() {
+                } else if full {
+                    // Written by every lane: unguarded, or guarded by what
+                    // is true for this lane on this path.
                     for w in &inst.writes {
                         regs.remove(&w.0);
                     }
@@ -10768,7 +10802,10 @@ impl<'a> Lower<'a> {
             let into = |t: usize| p.blocks[t].preds.iter().position(|&q| q == b);
             let mut go = |t: usize, env, regs| match into(t) {
                 Some(n) => {
-                    work.push((t, n, env, regs));
+                    let k = self.edge_known(path.clone(), b, t);
+                    if st.bools.meet(&k) {
+                        work.push((t, n, env, regs, k));
+                    }
                     true
                 }
                 None => false,
@@ -10795,10 +10832,27 @@ impl<'a> Lower<'a> {
                 }
             };
             if !ok {
-                return false;
+                    return false;
             }
         }
         true
+    }
+
+    /// `known` with what a lane leaving block `from` for `to` meets there:
+    /// the condition of the branch, on a forward edge; a back edge forgets.
+    fn edge_known(&self, mut known: Vec<(Bool, bool)>, from: usize, to: usize) -> Vec<(Bool, bool)> {
+        const MAX_KNOWN: usize = 4;
+        if self.rpo[to] <= self.rpo[from] {
+            return Vec::new();
+        }
+        if let LaneExit::Branch { when, taken, not_taken } = self.x.st.exits[from]
+            && taken != not_taken
+            && !self.x.st.wave_flow
+        {
+            known.push((when, taken == to));
+            known.drain(..known.len().saturating_sub(MAX_KNOWN));
+        }
+        known
     }
 
     /// Whether deciding `b`, given the values in `env`, may test an atom

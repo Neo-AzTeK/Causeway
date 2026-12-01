@@ -493,6 +493,12 @@ pub struct Options {
     /// A compute program is made for dispatches counted in threads (module
     /// notes, "Dispatches counted in threads"); other stages are unchanged.
     pub thread_totals: bool,
+    /// The host has no `SV_Barycentrics` (`caps::barycentrics`): a barycentric
+    /// register is not loaded from it for code that reads the register as a
+    /// number. Such a read has no host value; the program is made where no
+    /// lane that reads it exists (the proofs that serve other values with no
+    /// DXIL form, `unread.rs`) and refused where one may.
+    pub no_barycentrics: bool,
     /// Diagnostics: stores and atomics through root views that are title
     /// memory, at least [`STORE_PROBE_FAR`] bytes past their view's address,
     /// are recorded in the bitmap of written pages ([`MEMORY_SPACE`] `u0`),
@@ -799,7 +805,7 @@ fn emit_once(
     let l = match lowered(io) {
         // A register that holds barycentrics reaches more than an
         // interpolation: only then is the host asked for them.
-        Err(ShaderError::Unsupported { what: "barycentrics read directly", .. }) => {
+        Err(ShaderError::Unsupported { what: "barycentrics read directly", .. }) if !options.no_barycentrics => {
             let mut io = io.clone();
             io.barycentrics = io::direct_barycentrics(p, &io);
             lowered(&io)?
@@ -1805,6 +1811,17 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
+        emit_pixel_with(words, inputs, input_addr, isg1, osg1, Options::default())
+    }
+
+    fn emit_pixel_with(
+        words: &[u32],
+        inputs: Vec<crate::native::PsInput>,
+        input_addr: u32,
+        isg1: &[u8],
+        osg1: &[u8],
+        options: Options,
+    ) -> Result<HostShader, ShaderError> {
         let native = super::NativeProgram {
             stage: super::HwStage::Ps,
             wave64: false,
@@ -1825,7 +1842,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native)?;
-        let out = emit(&c, &native, &p, &st, &io, &res)?;
+        let out = emit_with(&c, &native, &p, &st, &io, &res, options)?;
         // dxil.dll, where there is one, checks the module.
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
@@ -1928,6 +1945,32 @@ mod tests {
         let direct = program(0x7E06_0301); // v_mov_b32 v3, v1
         assert!(super::uses_barycentrics(&direct.dxil));
         let plain = program(0x7E06_0302); // v_mov_b32 v3, v2
+        assert!(!super::uses_barycentrics(&plain.dxil));
+    }
+
+    /// On a host without `SV_Barycentrics` ([`Options::no_barycentrics`]) a
+    /// program that reads i or j as a number is refused rather than given a
+    /// host value it has no source for; one that only interpolates, or
+    /// overwrites them before reading, is made as before and asks for none.
+    #[test]
+    fn no_host_barycentrics_refuse_a_number_read_only() {
+        let lacking = Options { no_barycentrics: true, ..Options::default() };
+        let program = |read: u32| {
+            let words = [
+                0xC808_0000u32, // v_interp_p1_f32 v2, v0, attr0.x
+                0xC809_0001,    // v_interp_p2_f32 v2, v1, attr0.x
+                read,
+                0xF800_180F,
+                0x0303_0302, // exp mrt0, v2, v3, v3, v3 done vm
+                0xBF81_0000,
+            ];
+            let isg1 = rows(&[("TEXCOORD", 0, false)], true);
+            let osg1 = rows(&[("SV_Target", 16, false)], false);
+            emit_pixel_with(&words, vec![texcoord(false)], 1 << 1, &isg1, &osg1, lacking)
+        };
+        let direct = program(0x7E06_0301); // v_mov_b32 v3, v1
+        assert!(direct.unwrap_err().to_string().contains("barycentrics read directly"));
+        let plain = program(0x7E06_0302).unwrap(); // v_mov_b32 v3, v2
         assert!(!super::uses_barycentrics(&plain.dxil));
     }
 
