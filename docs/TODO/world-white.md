@@ -187,6 +187,18 @@ owner.
   front triangle). No translation fault found by reading; which exit ends
   its groups in a white frame is not measured.
 
+## Another tree checked (lobomfz/VIctory-xmem, 2026-12-01)
+
+- No fix for a white world there, and no issue about one; its users reach
+  the world. Its history is one squashed commit, so when it was fixed, if
+  it ever had the problem, does not show.
+- Its culling-related fixes are already in ours or do not apply: level
+  gathers read as four texel loads at the level (our `gather_at_level`
+  since 2026-11-24, same texels and offsets); grouped `s_buffer_load`
+  bounds (its #59: ours reads one dword per load through host views).
+  Its texture read-back to title memory (`texback`) is for the ocean's
+  maps only.
+
 ## Next
 
 - [ ] Which of `0452`'s three exits ends its groups in a white frame,
