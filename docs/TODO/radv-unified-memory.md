@@ -42,21 +42,41 @@ from what theirs does (`CONTRIBUTING.md`, related projects).
   test (`VICTORY_UM=1`, `env.sh`) reports every alias feature, 2 GiB of
   video memory for title pools.
 
+- Steps 2 and 3, code: `um::title` (driver pools shown at title
+  addresses: the placeholder is committed in Wine's books first, then the
+  driver covers it, so `VirtualProtect` guards still fault writes);
+  `xmem.rs` physical pages from pools, address ranges ending at
+  `um::SPACE`; `watch` takes shown ranges for views; `inplace::open`
+  places buffers over wholly shown ranges in the heap mirroring their
+  2 GiB-stride chunk of the range (opened once, kept, pins nothing).
+  Tests on the patched driver: `um::title` (share, guard, hide),
+  `inplace::tests::unified_*` (a GPU copy through the mirror).
+- Steps 2 and 3, verified 2026-12-01, run `um-1` against `um-base-1`
+  (both patched vkd3d, 240 s, default keys; RX 6800S): world reached, no
+  crash or device loss; 11 chunk mirrors, 18857 in-place opens (4454);
+  refreshes per frame 3289 / 1371 MB (12978 / 12112 MB); copy-back
+  496 ms (635); frame 5800 ms (6003). Watches rose: 9623 / 823 ms per
+  frame (2705 / 410 ms), so preparing barely moved (4930 ms, 4961).
+
 ## Next
 
-- [ ] Step 2: `xmem.rs` pools and maps through `um` (theirs: `um::pool`,
-      `alias`, `unalias`, `span`); the address range clamped to `um::SPACE`.
-      What their `xmem.rs` changes, all to be gated on the plan here:
-      physical pages are driver pools, not file-mapping sections (so
-      `inplace` sections are off for them); committed read-write graphics
-      memory of `XMemVirtualAlloc` is shown from a pool (`back`/`unback`);
-      reservations are rounded to `um::CELL`; `XMemAllocDefault` takes
-      blocks of a page or more from unified memory; write-combined
-      reservations start on the card; `XMemVirtualQuery` reports pages the
-      driver maps on first touch as committed (their `um/lazy.rs`).
-      Their comments name the title: never copy them (rule #1).
-- [ ] `um::driver` is made at the first title allocation in step 2, before
-      the D3D12 device exists: it cannot match D3D12's adapter by ids then.
-      shortcut to take: the first discrete device; revisit with two cards.
+- [ ] The 1.4 GB of refreshes left: the runtime's write-watched pools
+      (`XMemVirtualAlloc`). Theirs show committed graphics memory from a
+      pool too (`back`/`unback`); ours can open them in place already
+      (`VICTORY_IN_PLACE_POOLS=1`): try that first.
+- [ ] Why watches doubled with pools shown (`watch`, guards over shown
+      ranges that the GPU now uses in place).
+- [ ] Unrelated, seen while testing: 14 `inplace`/`memory`/`watch` GPU
+      tests fail on this machine with or without this branch and with
+      either vkd3d (the GPU reads zeros from opened sections).
+
+- [ ] Rest of their `xmem.rs`, not ported: reservations rounded to
+      `um::CELL`; `XMemAllocDefault` blocks of a page or more from unified
+      memory; write-combined reservations starting on the card (step 4);
+      lazy pages reported committed by `XMemVirtualQuery` (their
+      `um/lazy.rs`). Their comments name the title: never copy them.
+- [ ] `um::driver` is made at the first title allocation, before D3D12
+      has a device: shortcut taken, the first discrete card; revisit with
+      two cards.
 - [ ] Decide with the owner whether a title asking above `um::SPACE`
       (128 GiB) is refused or falls back to the current path.
