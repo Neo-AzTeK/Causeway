@@ -1978,7 +1978,10 @@ mod tests {
     /// of one path rewrote it, the others keep j) is read after a branch on a
     /// condition c, inside it, past a write of j under c (EXEC narrowed
     /// again by the same compare, no branch). Every lane that reaches the
-/// read met c, so each rewrote j first: the program is made. It stays    /// refused where nothing rewrites j (a real read of j) and where the    /// rewrite uses the old j (`v_fmac_f32`; the IR lists the destination    /// read of every vector write alike).
+    /// read met c, so each rewrote j first: the program is made. It stays
+    /// refused where nothing rewrites j (a real read of j) and where the
+    /// rewrite uses the old j (`v_fmac_f32`; the IR lists the destination
+    /// read of every vector write alike).
     #[test]
     fn no_host_barycentrics_join_is_pruned_by_the_condition_every_rewriting_lane_met() {
         let lacking = Options { no_barycentrics: true, ..Options::default() };
