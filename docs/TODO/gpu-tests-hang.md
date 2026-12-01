@@ -9,10 +9,21 @@ status: open
 
 ## Next
 
-- [ ] The `victory-gpu` lib test binary aborts with a stack buffer overrun
-      part way through on the GTX 1070, on main as well, with a different set
-      of failing tests each time. Every other test binary passes. Find the
-      first test that aborts (run them one at a time).
+- [x] The `victory-gpu` lib test binary aborted (STATUS_STACK_BUFFER_OVERRUN)
+      on the GTX 1070. Cause, measured: `caps::address_probe` makes a 2^40-byte
+      reserved buffer; the caps say 40 bits fit, but the driver loses the
+      device (0x887A0005, then 0x887A0020) and every other device of the
+      process with it, so the tests after it failed in a different set each
+      run and one ended in the abort. With that test skipped all 358 pass.
+      Fixed: the probe is `#[ignore]` (run it alone with `--ignored`).
+      Also fixed: `loose_memory_of_a_view_is_in_page_tables` failed in about a
+      third of parallel runs (view unmap refused until the heap is retired).
+      Suite 25 of 25 passing in parallel, 3 of 3 serial.
+- [ ] The GTX 1070 reports 40 address bits per resource but cannot hold a
+      2^40 reserved buffer (at 2^39 it is made, but a mapped tile does not keep
+      what is written; 2^38 works). Nothing outside the probe uses
+      `reserved_address_space` yet; before the reserved-buffer memory model
+      does, its limit must come from a measure, not from the caps bits.
 - [ ] Run the `victory-gpu` tests with the new shader changes.
 - [ ] Under Wine (vkd3d-proton, radv), on `main` at 9accf0d too: the
       `victory-gpu` lib suite run in parallel loses the device ("The CS has

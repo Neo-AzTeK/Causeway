@@ -162,7 +162,11 @@ fn read(buffer: &ID3D12Resource, n: usize) -> Vec<u8> {
     }
 }
 
+/// Run by itself (`--ignored`): a device that says it holds the span may
+/// lose it (and every other device of the process with it) when the buffer is
+/// made, which would fail the tests that share the host.
 #[test]
+#[ignore = "a probe: a driver may lose every device of the process when the span is made"]
 fn a_reserved_buffer_spans_the_title_addresses_and_unmapped_tiles_read_zeros() {
     let Some(host) = crate::host::host() else {
         println!("skipped: no host GPU");

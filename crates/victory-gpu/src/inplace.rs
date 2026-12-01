@@ -1977,6 +1977,24 @@ pub(crate) mod tests {
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) != 0 }
     }
 
+    /// Unmaps a view whose heaps are given up: Windows refuses while a heap
+    /// opened over it lives, and one given up is retired at the GPU's next
+    /// quiet point (another test's submission may be what reaches it), so
+    /// it is asked again after each settle; only never succeeding is a
+    /// failure.
+    pub(crate) fn unmap_once_retired(at: usize) -> bool {
+        for _ in 0..500 {
+            if let Some(host) = crate::host::host() {
+                host.settle();
+            }
+            if unmap(at) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
     /// A title buffer in a view: one in-place
     /// copy serves the buffer and loose memory of the view; nothing is
     /// refreshed or copied back; the GPU's copy lands in title memory; and
@@ -2004,7 +2022,7 @@ pub(crate) mod tests {
         crate::shadow::let_go(at as u64, len as u64);
         assert!(!has(crate::shadow::for_tables()), "let go: no longer named");
         drop(copy);
-        assert!(unmap(at), "the view unmaps once its copy let go");
+        assert!(unmap_once_retired(at), "the view unmaps once its copy let go");
     }
 
     #[test]
@@ -2053,7 +2071,7 @@ pub(crate) mod tests {
         crate::shadow::unregister(0x1a_5eed, buffer);
         crate::shadow::let_go(at as u64, len as u64);
         drop((copy, other));
-        assert!(unmap(at), "the view unmaps once its copy let go");
+        assert!(unmap_once_retired(at), "the view unmaps once its copy let go");
     }
 
     /// A device that opens no existing memory (fake caps): the buffer gets
