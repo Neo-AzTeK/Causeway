@@ -9,6 +9,10 @@ status: open
 
 ## Next
 
+- [ ] The `victory-gpu` lib test binary aborts with a stack buffer overrun
+      part way through on the GTX 1070, on main as well, with a different set
+      of failing tests each time. Every other test binary passes. Find the
+      first test that aborts (run them one at a time).
 - [ ] Run the `victory-gpu` tests with the new shader changes.
 - [ ] Under Wine (vkd3d-proton, radv), on `main` at 9accf0d too: the
       `victory-gpu` lib suite run in parallel loses the device ("The CS has
