@@ -104,6 +104,12 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
+    /// The bound sampler heap's table of reserved immediate samplers
+    /// (`crate::pipeline::samplers`), if it has them, and whether heaps
+    /// were bound since the host list began (a title binding none still
+    /// gets our sampler heap).
+    sampler_table: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    heaps_bound: bool,
     /// Tables made afresh that this list reads: (title heap, the record
     /// words (tag, view index, generation) of its title slots) → first
     /// dynamic slot. Views made from the same records are the same.
@@ -405,6 +411,7 @@ impl State {
     pub(crate) fn host_state_lost(&mut self) {
         // No title heaps (0) differ from what the host list has, too.
         (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
+        self.heaps_bound = false;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -809,6 +816,22 @@ impl State {
                 not_run("no dynamic slots for its tables");
                 return false;
             }
+            // Its immediate samplers: the bound sampler heap's reserved part.
+            if let Some(param) = stage.samplers {
+                let Some(table) = self.sampler_table else {
+                    once!("immediate samplers without a sampler heap holding them: dropped");
+                    not_run("no reserved samplers in the bound sampler heap");
+                    return false;
+                };
+                // SAFETY: an open list; the bound heap's slots.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootDescriptorTable(param, table);
+                    } else {
+                        l.SetGraphicsRootDescriptorTable(param, table);
+                    }
+                }
+            }
             // Root views a shader reads as title memory: the copies holding
             // their addresses go into the page table.
             let mut roots = Vec::new();
@@ -1049,7 +1072,7 @@ impl State {
         } else {
             self.heaps
         };
-        if self.host_heaps != want {
+        if self.host_heaps != want || !self.heaps_bound {
             let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = self
                 .heaps
                 .iter()
@@ -1060,10 +1083,23 @@ impl State {
             if memory_heap && let Some(h) = crate::memory::heap() {
                 heaps.insert(0, Some(h.heap.clone()));
             }
+            // The title's sampler heap, else ours: immediate samplers are
+            // read from its reserved part.
+            let title_samplers = (self.heaps[1] != 0)
+                .then(|| crate::descriptor::heap(self.heaps[1] as This).host())
+                .flatten();
+            self.sampler_table = match title_samplers {
+                Some(h) => h.sampler_table(),
+                None => crate::pipeline::samplers::own_heap().and_then(|h| {
+                    heaps.push(Some(h.clone()));
+                    crate::pipeline::samplers::table(h)
+                }),
+            };
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
             unsafe { list.list.SetDescriptorHeaps(&heaps) };
             self.host_heaps = want;
+            self.heaps_bound = true;
             self.host_roots = [0; 2];
         }
     }

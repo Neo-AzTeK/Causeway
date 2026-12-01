@@ -2,8 +2,9 @@
 //! title's graphics state with the translated shaders, under a root
 //! signature of our own that the translated shaders' bindings define
 //! (`victory_shader::emit`): per stage one block of root constants for the
-//! user data, root views for the title's root views, static samplers for
-//! the immediate samplers, and directly indexed heaps.
+//! user data, root views for the title's root views, a table of reserved
+//! sampler heap slots for the immediate samplers (`super::samplers`), and
+//! directly indexed heaps.
 //!
 //! Emulated mesh pipelines: where the host has no mesh
 //! shaders (`caps::mesh_shaders`), a title mesh pipeline is
@@ -311,6 +312,10 @@ pub(crate) struct Stage {
     pub(crate) memory_dirty: Option<u32>,
     /// Our root parameter of the heap's view addresses (`crate::memory`).
     pub(crate) view_addresses: Option<u32>,
+    /// Our root parameter of its sampler table: the bound sampler heap's
+    /// reserved part (`super::samplers`). None without immediate samplers,
+    /// or where they are static samplers.
+    pub(crate) samplers: Option<u32>,
     /// Its translation is the one for dispatches counted in threads.
     pub(crate) counted: bool,
 }
@@ -545,7 +550,10 @@ impl HostPipeline {
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        // Per stage: its immediate samplers as static samplers (the
+        // fallback), and as a table of reserved heap slots.
         let mut samplers = Vec::new();
+        let mut tables = Some(Vec::new());
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &pass.translation(shader)?.host;
@@ -558,6 +566,7 @@ impl HostPipeline {
                 memory: None,
                 memory_dirty: None,
                 view_addresses: None,
+                samplers: None,
                 counted: pass == Pass::Counted,
             };
             let dwords = t.user_data_dwords();
@@ -625,6 +634,15 @@ impl HostPipeline {
                         },
                         ShaderVisibility: visibility,
                     });
+                }
+            }
+            if let Some(list) = &mut tables {
+                match super::samplers::ranges(&t.static_samplers, aniso_point_mip_supported) {
+                    Some(ranges) => list.push((bound.len(), ranges, visibility)),
+                    None => {
+                        tracing::warn!(?shaders, "an immediate sampler without a reserved slot: static samplers, not stored");
+                        tables = None;
+                    }
                 }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -695,13 +713,50 @@ impl HostPipeline {
                 ShaderVisibility: visibility,
             });
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, as_compute) {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature refused");
-                return None;
+        // Immediate samplers as tables of reserved heap slots; static
+        // samplers only where that fails, and such a pipeline never goes
+        // through the library (`super::samplers`).
+        let with_tables = tables.and_then(|tables| {
+            let mut params = params.clone();
+            let mut at = Vec::new();
+            for (stage, ranges, visibility) in tables.iter().filter(|t| !t.1.is_empty()) {
+                at.push((*stage, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: ranges.len() as u32,
+                            pDescriptorRanges: ranges.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: *visibility,
+                });
             }
+            match root_signature(&host.device, &params, &[], as_compute) {
+                Ok(root) => Some((root, at)),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "root signature with sampler tables refused: static samplers, not stored");
+                    None
+                }
+            }
+        });
+        let stored = with_tables.is_some();
+        let (root, root_blob) = match with_tables {
+            Some((root, at)) => {
+                for (stage, param) in at {
+                    bound[stage].samplers = Some(param);
+                }
+                root
+            }
+            None => match root_signature(&host.device, &params, &samplers, as_compute) {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                    return None;
+                }
+            },
         };
+        let library_name = |name: String| stored.then_some(name);
         // The substitute pixel shader, when the title's is left out.
         let flat_ps = if flat { g.map(fallback::pixel_shader).unwrap_or_default() } else { Vec::new() };
         let code = |i: usize| {
@@ -749,9 +804,9 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = library_name(super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], ""));
             let made = super::library::pipeline(
-                &name,
+                name.as_deref(),
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
                 // SAFETY: as above.
@@ -789,13 +844,13 @@ impl HostPipeline {
         };
         let state = g.describe();
         if mesh.is_some() && !mesh_draw {
-            let name = super::library::name(
+            let name = library_name(super::library::name(
                 "mesh",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
-            );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, &name) {
+            ));
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, name.as_deref()) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -862,15 +917,15 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = super::library::name(
+        let name = library_name(super::library::name(
             "graphics",
             &root_blob,
             &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs],
             &state,
-        );
+        ));
         let started = std::time::Instant::now();
         let made = super::library::pipeline(
-            &name,
+            name.as_deref(),
             // SAFETY: the description points at live data.
             |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
             // SAFETY: as above.
@@ -984,7 +1039,7 @@ fn mesh_pipeline(
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
-    name: &str,
+    name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     let d3d = device;
