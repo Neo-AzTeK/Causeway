@@ -3453,11 +3453,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         // whether the read goes through a placed view, the texel expected.
         let cases: [(u32, u32, u32, bool, [f32; 4]); 4] = [
             // The host's own writer (the PC upscaler), then the title's view.
-            (67, 26, 67, false, WRITTEN),
+            (67, 10, 67, false, WRITTEN),
             // The title's unordered view in its own format.
             (67, 67, 67, false, WRITTEN),
             // A placed view of that memory in the title's format.
-            (67, 26, 67, true, WRITTEN),
+            (67, 10, 67, true, WRITTEN),
             // Really R11G11B10: the other format reads its bytes.
             (26, 26, 67, false, REINTERPRETED),
         ];

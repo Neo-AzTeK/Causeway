@@ -243,12 +243,15 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// console's R9G9B9E5 final colour (no rendering, no writes), and its
 /// B5G5R5A1 (no unordered access), which compute shaders write and later
 /// passes read; with its writes dropped they read zeros.
+/// A stand-in keeps at least as many mantissa bits as the format it stands
+/// for: R9G9B9E5's 9 bits under R11G11B10's 6 and 5 made hard steps of hue
+/// and level in the dark parts of the upscaled picture, which the grading
+/// lifts, so its stand-in is R16G16B16A16 float (10 bits).
 /// shortcut: the texture's bytes are the stand-in's, so what the title
 /// reads of them on the CPU, uploads into it, or copies between it and a
-/// texture of the first format is wrong or left out; R9G9B9E5's 9-bit
-/// mantissas become R11G11B10's 6 and 5 bits, and B5G5R5A1 keeps more
+/// texture of the first format is wrong or left out; B5G5R5A1 keeps more
 /// bits than the console would (its 1-bit alpha does not round).
-const STAND_INS: [(u32, u32); 2] = [(67, 26), (86, 28)];
+const STAND_INS: [(u32, u32); 2] = [(67, 10), (86, 28)];
 
 /// The format the host makes a texture the title renders to or writes in
 /// `format` in: its stand-in ([`STAND_INS`]) where the host has rendering
@@ -4541,6 +4544,26 @@ pub(crate) mod tests {
     /// compute passes write that format and later draws read it (without
     /// one the writes are dropped and every read is zero), and a host with
     /// both uses must get none.
+    #[test]
+    fn a_stand_in_keeps_the_precision_of_its_format() {
+        // Bits that tell neighbouring values apart in a format's coarsest
+        // channel (floats: the mantissa; normalised: all of them).
+        let bits = |format: u32| match format {
+            10 => 10,
+            26 => 5,
+            28 => 8,
+            67 => 9,
+            86 => 5,
+            other => panic!("format {other} has no precision listed"),
+        };
+        for (format, stand_in) in STAND_INS {
+            assert!(
+                bits(stand_in) >= bits(format),
+                "stand-in {stand_in} of {format} is coarser"
+            );
+        }
+    }
+
     #[test]
     fn the_stand_in_table_covers_a_format_without_unordered_access() {
         const RENDER_ONLY: u32 = 1;
