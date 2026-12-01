@@ -95,6 +95,7 @@ mod tiles;
 pub mod trail;
 #[cfg(windows)]
 mod twin;
+pub mod um;
 #[cfg(windows)]
 mod upload;
 #[cfg_attr(not(windows), allow(dead_code))]

@@ -40,6 +40,7 @@ pub use planner::{
     BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryPlan, WaveNeed, WavePlan, aniso_point_mip,
     atomics64_heap, barycentrics, binding_plan, doubles, format_choice, gpu_upload_copies, heap_indexing, memory_plan, mesh_shaders,
     min_lod_clamp, reserved_textures, wave64_native, wave_plan, reserved_address_space, TITLE_ADDRESS_BITS,
+    UnifiedMemoryPlan, unified_memory,
 };
 
 use std::collections::BTreeMap;
@@ -85,6 +86,28 @@ pub enum ExistingHeaps {
     /// Any page-aligned part of an allocation
     /// (`ID3D12Device13::OpenExistingHeapFromAddress1`).
     Part,
+}
+
+/// What the card driver's title-memory alias does, asked by using it once
+/// (`crate::um::driver`): a driver buffer shown at an address the process
+/// chose, the same address on the card. Only the RADV that
+/// `tools/radv-um/setup.sh` builds has it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnifiedMemoryCaps {
+    /// A buffer of the driver's, written through its own mapping, reads the
+    /// same at an address of ours it was shown at.
+    pub shows_at_address: bool,
+    /// The driver took the title's address range as card addresses
+    /// (`crate::um::SPACE`).
+    pub takes_title_space: bool,
+    /// Single pages of a pool move between system and video memory and
+    /// keep their bytes.
+    pub moves_pages: bool,
+    /// The driver runs the console's ray-tracing node test.
+    pub node_test: bool,
+    /// Video memory a CPU-visible memory type offers (resizable BAR), less
+    /// what is kept for the host; `None` when there is no such type.
+    pub card_room: Option<u64>,
 }
 
 /// Who the adapter is. For logs and [`WORKAROUNDS`] only.
@@ -142,6 +165,9 @@ pub struct Caps {
     /// (`OpenExistingHeapFromAddress`): the GPU then uses title memory in
     /// place, without a host copy (`crate::shadow`).
     pub existing_heaps: ExistingHeaps,
+    /// The card driver's title-memory alias: `None` when it was not asked
+    /// (`VICTORY_UM` off, or not Windows) or the driver has none.
+    pub unified_memory: Option<UnifiedMemoryCaps>,
     /// `D3D12_FORMAT_SUPPORT1` bits of each format the probe was asked for,
     /// by `DXGI_FORMAT` value. A format that was not asked for is absent,
     /// and absent means unsupported.
@@ -206,7 +232,7 @@ impl Caps {
         format!(
             "{} (vendor {:#06x}, device {:#06x}{}): waves {}, SM {}, binding tier {}, \
              tiled tier {}, VA bits per resource {}, mesh tier {}, UMA {}, GPU upload heaps {}, budget {}, \
-             existing heaps {:?}, workarounds {:?}",
+             existing heaps {:?}, unified memory {:?}, workarounds {:?}",
             self.adapter.name,
             self.adapter.vendor_id,
             self.adapter.device_id,
@@ -221,6 +247,7 @@ impl Caps {
             o(self.gpu_upload_heap),
             o(self.memory.budget),
             self.existing_heaps,
+            self.unified_memory,
             self.workarounds,
         )
     }

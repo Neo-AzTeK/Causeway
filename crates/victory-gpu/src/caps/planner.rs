@@ -6,7 +6,7 @@
 //!    `>=`, never `==`.
 //! 3. A refusal carries what was needed and what the host has.
 
-use super::{Caps, Refusal, ShaderModel};
+use super::{Caps, ExistingHeaps, Refusal, ShaderModel};
 
 /// Lane counts a shader needs to give the same results as on the console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,38 @@ pub fn aniso_point_mip(caps: &Caps) -> bool {
 /// the copies keep the write-back pages the CPU reads fast.
 pub fn gpu_upload_copies(caps: &Caps) -> bool {
     caps.gpu_upload_heap == Some(true) && caps.uma == Some(false)
+}
+
+/// How title memory is the card driver's own (`crate::um`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnifiedMemoryPlan {
+    /// Pages of title memory move between system and video memory as they
+    /// are used; otherwise each pool stays where it was made.
+    pub paging: bool,
+    /// Bytes of video memory title pools may take; 0 keeps them all in
+    /// system memory the card reads over the bus.
+    pub card_room: u64,
+}
+
+/// Whether title memory can be the card driver's own memory, shown to the
+/// title at its addresses and used by the card at the same ones, with no
+/// host copy. Needs the driver's alias at an address of ours, the title's
+/// address range taken as card addresses, and the device opening that range
+/// as heaps (`existing_heaps`), which is how D3D12 reaches it.
+pub fn unified_memory(caps: &Caps) -> Result<UnifiedMemoryPlan, Refusal> {
+    let Some(um) = caps.unified_memory else {
+        return Err(Refusal::new("a title-memory alias in the card driver", "one", "none"));
+    };
+    if !um.shows_at_address {
+        return Err(Refusal::new("driver memory shown at an address of ours", "yes", "no"));
+    }
+    if !um.takes_title_space {
+        return Err(Refusal::new("the title's address range as card addresses", "yes", "no"));
+    }
+    if caps.existing_heaps == ExistingHeaps::None {
+        return Err(Refusal::new("existing memory opened as a heap", "Whole or Part", "None"));
+    }
+    Ok(UnifiedMemoryPlan { paging: um.moves_pages, card_room: um.card_room.unwrap_or(0) })
 }
 
 /// Whether translated shaders can reach their descriptors. All of them index
