@@ -239,6 +239,35 @@ pub struct Log {
     blocks: Vec<DropBlock>,
     journal: Vec<String>,
     starve: starve::Starve,
+    /// The last save of the host pipeline library: what it says of both
+    /// caches.
+    caches: Option<Caches>,
+}
+
+/// Counts of the last "host pipeline library saved" line: since the start,
+/// host pipelines loaded from the library and made, and shaders taken from
+/// the shader cache and translated.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Caches {
+    loaded: u64,
+    made: u64,
+    shaders_cached: u64,
+    shaders_translated: u64,
+}
+
+impl Caches {
+    fn parse(line: &str) -> Option<Caches> {
+        if !line.contains("host pipeline library saved") {
+            return None;
+        }
+        let n = |key| field(line, key).and_then(|v| v.parse().ok());
+        Some(Caches {
+            loaded: n("loaded")?,
+            made: n("made")?,
+            shaders_cached: n("shaders_cached")?,
+            shaders_translated: n("shaders_translated")?,
+        })
+    }
 }
 
 /// One log interval's dropped draws: when it was in the world, the counts
@@ -471,6 +500,9 @@ impl Log {
             let (name, rest) = rest.split_once(" vendor=").unwrap_or((rest, ""));
             let vram = rest.split_once("vram_mb=").map_or("?", |(_, v)| v.split_whitespace().next().unwrap_or("?"));
             self.adapter_text = Some(format!("{} ({vram} MB)", name.trim()));
+        }
+        if let Some(caches) = Caches::parse(line) {
+            self.caches = Some(caches);
         }
         if let Some((_, caps)) = line.split_once("host D3D12 caps: ") {
             self.caps = Some(caps.trim().to_owned());
