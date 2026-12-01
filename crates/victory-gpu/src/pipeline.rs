@@ -516,8 +516,31 @@ pub(crate) fn compute_translation<'a>(this: This) -> Option<(&'a str, &'a Transl
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
     if let Some(why) = drop_reason(this) {
+        note_waited(this, &why);
         note_why(why);
     }
+}
+
+/// The pipelines draws dropped as still being made waited for since the
+/// last [`take_waited`], by identity (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+static WAITED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Notes the pipeline a drop for `why` waited for, if it is still being
+/// made (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_waited(this: This, why: &str) {
+    if make::cause_of(why) == 1 && !this.is_null() {
+        let id = Arc::as_ptr(&pipeline(this).host) as usize;
+        WAITED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id);
+    }
+}
+
+/// How many pipelines the draws dropped as still being made waited for
+/// since the last call (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn take_waited() -> usize {
+    WAITED.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |w| w.len())
 }
 
 /// [`note_drop`] for an indirect call of kind `kind`: counted once among the
@@ -527,6 +550,7 @@ pub(crate) fn note_indirect_drop(kind: u32, this: This) {
     if let Some(why) = drop_reason(this) {
         let mut missing = INDIRECT_MISSING.lock().unwrap_or_else(|e| e.into_inner());
         make::count_indirect(&mut missing, kind, &why);
+        note_waited(this, &why);
         note_why(why);
     }
 }

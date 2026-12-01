@@ -4286,6 +4286,8 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        #[cfg(feature = "diagnostics")]
+        let waited = crate::pipeline::take_waited();
         // Drained every window, as `drops` is, so both cover the same frames.
         #[cfg(feature = "diagnostics")]
         let missing = crate::pipeline::indirect_missing_line(frames);
@@ -4374,6 +4376,10 @@ impl Meter {
                 tracing::info!(
                     "dropped by cause: refused {refused:.1}, compiling {compiling:.1}, \
                      other {other:.1} draws/frame"
+                );
+                tracing::info!(
+                    pipelines = waited,
+                    "draws dropped as still being made waited for these pipelines"
                 );
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(

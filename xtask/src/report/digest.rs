@@ -252,12 +252,52 @@ impl Log {
         lines.join("\n") + "\n"
     }
 
+    /// How warm the caches were, and what this run leaves in them: a cache
+    /// copied from a run that ended with pipelines still being made lacks
+    /// those, and the next run makes them in its world, draws waiting.
+    fn cache_lines(&self) -> (String, Vec<String>) {
+        let Some(c) = self.caches else {
+            return ("caches: no library save logged".into(), Vec::new());
+        };
+        let world: Vec<&Rate> = self.world().collect();
+        let making = |r: Option<&&Rate>| r.map_or("n/a".to_owned(), |r| format!("{:.0}", r.making));
+        let line = format!(
+            "caches: shaders {} of {} from the cache; host pipelines {} loaded, {} made; \
+             being made at the world's first line {}, at its last {}",
+            c.shaders_cached,
+            c.shaders_cached + c.shaders_translated,
+            c.loaded,
+            c.made,
+            making(world.first()),
+            making(world.last()),
+        );
+        let mut warnings = Vec::new();
+        if c.shaders_cached == 0 && c.shaders_translated > 0 {
+            warnings.push(
+                "WARNING: no shader from the shader cache: a new cache or another translator; \
+                 the pipeline library may still hold their pipelines"
+                    .to_owned(),
+            );
+        }
+        if let Some(last) = world.last().filter(|r| r.making >= 1.0) {
+            warnings.push(format!(
+                "WARNING: {:.0} pipelines still being made at the end: the cache this run \
+                 leaves lacks them, a run from a copy of it makes them in its world",
+                last.making
+            ));
+        }
+        (line, warnings)
+    }
+
     fn run_section(&self, ctx: &Context) -> Vec<String> {
         let mut out = vec!["## 1. Run".to_owned(), ctx.build.clone()];
         let adapter = self.adapter_text.clone().unwrap_or_else(|| self.adapter().to_string());
         let caps = self.caps.as_deref().unwrap_or("not logged (this build predates the caps line)");
         out.push(format!("adapter: {adapter}; caps: {caps}"));
         let mut warnings = Vec::new();
+        let (caches, cold) = self.cache_lines();
+        out.push(caches);
+        warnings.extend(cold);
         match &self.switches {
             None => {
                 out.push("switches seen: not logged (this build predates the switch echo)".into());
@@ -632,6 +672,36 @@ mod tests {
         assert!(!d.contains("VICTORY_A was requested"), "{d}");
         let d = digest(&seen, &ctx(&[("VICTORY_A", "9")], Baseline::Off));
         assert!(d.contains("VICTORY_A seen with another value"), "{d}");
+    }
+
+    fn saved(made: u64, loaded: u64, cached: u64, translated: u64) -> String {
+        format!(
+            "{T}  INFO victory_gpu::pipeline::library: host pipeline library saved \
+             files=[\"host-pipelines.recent.bin\"] bytes=1 early=2 made={made} loaded={loaded} \
+             started_early=3 created=4 distinct=4 shaders_cached={cached} \
+             shaders_translated={translated}\n"
+        )
+    }
+
+    #[test]
+    fn a_cache_left_incomplete_or_cold_is_named() {
+        // The last save counts; the world's last line still has 7 being made.
+        let text = saved(1, 2, 0, 5) + &rate(2000) + &saved(196, 2532, 0, 2357) + &rate(2000);
+        let d = digest(&text, &ctx(&[], Baseline::Off));
+        assert!(
+            d.contains(
+                "caches: shaders 0 of 2357 from the cache; host pipelines 2532 loaded, 196 \
+                 made; being made at the world's first line 7, at its last 7"
+            ),
+            "{d}"
+        );
+        assert!(d.contains("WARNING: no shader from the shader cache"), "{d}");
+        assert!(d.contains("WARNING: 7 pipelines still being made at the end"), "{d}");
+        // A warm run that drained says neither.
+        let warm = saved(27, 2799, 2380, 25) + &rate(2000).replace("(7 being made)", "(0 being made)");
+        let d = digest(&warm, &ctx(&[], Baseline::Off));
+        assert!(d.contains("caches: shaders 2380 of 2405 from the cache"), "{d}");
+        assert!(!d.contains("WARNING"), "{d}");
     }
 
     #[test]

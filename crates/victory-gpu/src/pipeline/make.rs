@@ -338,12 +338,28 @@ fn wait(p: &Pending, frame: u64) {
 static QUEUES: (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar) =
     (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new());
 
-/// Hands `p` to the workers (half the logical processors, 2 to 8), started
-/// on first use.
+/// Workers for `logical` processors: `asked` (`VICTORY_PIPELINE_WORKERS`)
+/// if it is a number from 1 to `logical`, else all but two, 2 to 12.
+/// A cold make of the biggest compute programs is seconds of driver
+/// compile, nearly all of it processor time on the worker: two workers per
+/// core drained such a backlog faster than one, and the workers run below
+/// the title's threads.
+// shortcut: the cap is a guess at the memory a compile takes; measured on
+// one machine (6 cores, 12 logical).
+fn worker_count(logical: usize, asked: Option<&str>) -> usize {
+    asked
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| (1..=logical.max(1)).contains(&n))
+        .unwrap_or(logical.saturating_sub(2).clamp(2, 12))
+}
+
+/// Hands `p` to the workers ([`worker_count`]), started on first use.
 fn queue(p: Arc<Pending>, now: bool) {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = worker_count(logical, std::env::var("VICTORY_PIPELINE_WORKERS").ok().as_deref());
+        tracing::info!(workers = n, logical, "pipeline workers");
         (0..n)
             .filter(|i| {
                 let spawned = std::thread::Builder::new()
@@ -442,6 +458,17 @@ mod tests {
     use super::*;
 
     /// The wait budget is 500 ms unless the variable gives milliseconds.
+    #[test]
+    fn the_worker_count_leaves_two_processors_unless_asked() {
+        assert_eq!(worker_count(12, None), 10);
+        assert_eq!(worker_count(2, None), 2);
+        assert_eq!(worker_count(64, None), 12);
+        assert_eq!(worker_count(12, Some("6")), 6);
+        assert_eq!(worker_count(12, Some("13")), 10);
+        assert_eq!(worker_count(12, Some("0")), 10);
+        assert_eq!(worker_count(12, Some("x")), 10);
+    }
+
     #[test]
     fn the_wait_budget_is_configurable() {
         assert_eq!(parse_budget(None), Duration::from_millis(500));
