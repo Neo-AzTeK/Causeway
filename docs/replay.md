@@ -13,7 +13,8 @@ Off unless `VICTORY_RECORD` is set. Build with
 | variable | meaning |
 |---|---|
 | `VICTORY_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside the repository) |
-| `VICTORY_RECORD_AT=<seconds>` or `f<frame>` | when: seconds after the device was made, or a number of presents. Unset: only the trigger file |
+| `VICTORY_RECORD_AT=<seconds>`, `f<frame>` or `w<n>` | when: seconds after the device was made, a number of presents, or `n` frames after the world's first (the first with 500 draws, as `VICTORY_CAPTURE_WORLD` counts): the same scene whatever the menus and loading took. Unset: only the trigger file |
+| `VICTORY_RECORD_DISK=any` | no disk check: by default a capture whose contents would leave less than 2 GiB free on its disk fails (`failed.txt`) before writing them |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
@@ -45,6 +46,30 @@ capture of the card's memory is given up after `VICTORY_RECORD_LIMIT_S`
 seconds (20 when unset; 0: no limit): `failed.txt` says how far it got, the
 recorder stops, and the title goes on.
 
+## Save a scene once, replay it many times
+
+On the Linux laptop (Wine; `.exe` files run through binfmt), with the
+diagnostics build `target/x86_64-pc-windows-msvc/diag/victory.exe`
+(`docs/debugging.md`, smoke runs):
+
+    # once: a smoke run that records the frame 300 frames into the world
+    WINEPREFIX=$PWD/wineprefix systemd-run --user --scope -p MemoryMax=9G -p MemorySwapMax=3G -- \
+      cargo xtask smoke --exe <title exe> --out ~/Causeway-runs/<name> \
+        --exe-victory target/x86_64-pc-windows-msvc/diag/victory.exe --data-from <data folder outside the repository> \
+        --env VICTORY_RECORD=$HOME/Causeway-runs/<name>-capture --env VICTORY_RECORD_AT=w300
+    # then, as often as wanted, without the title (seconds):
+    WINEPREFIX=$PWD/wineprefix cargo xtask alone -- \
+      target/x86_64-pc-windows-msvc/diag/victory.exe replay ~/Causeway-runs/<name>-capture [switches below]
+
+Runs and captures stay outside the repository (`smoke` refuses one inside). Check `df -h ~` first: a capture holds the card
+memory the frame reads (gigabytes). On Windows, the same without
+`WINEPREFIX` and `systemd-run`.
+
+What a replay tests: the host D3D12 work our layer made for that frame, run
+again. A change to shader translation is tried with `--retranslate` then
+`--shaders`; a change to command translation, copies or memory needs a new
+recording.
+
 ## Running it
 
     victory replay <folder> [--loops 5] [--timing detailed] [experiments]
@@ -65,7 +90,6 @@ with the presented one.
 |---|---|
 | `--compare` | runs the frame unchanged and with the experiments turn by turn, and prints the difference |
 | `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run |
-| `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
@@ -77,10 +101,9 @@ with the presented one.
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
-| `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
 
@@ -163,7 +186,11 @@ The `--diverge` family runs the recorded copies without the merge.
   copies, and set the card's own results to the recorded ones.
 - The card's clocks are the system's: other programs on the card change the
   times.
+- Under vkd3d-proton (Wine), lists are recorded through method tables of
+  their own and get their own tables back for `ExecuteCommandLists`
+  (`hook::bare`): vkd3d-proton knows its objects by their table. An object
+  of ours passed to another vkd3d-proton call would need the same.
 
-Tests: `cargo test -p victory-gpu --features diagnostics` (`tests/replay.rs`
+Tests: `cargo xtask alone -- cargo test -p victory-gpu --features diagnostics` (under Wine as in `docs/debugging.md`) (`tests/replay.rs`
 runs a small program and compares every byte; `VICTORY_TEST_D3D_DEBUG=1` adds
 the debug layer) and `tests/replay_big.rs` (`--ignored`).
