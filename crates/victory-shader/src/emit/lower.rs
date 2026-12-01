@@ -124,15 +124,39 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with(parts, false)
 }
 
+/// Lowerings of one program past which it is refused: each retry redoes the
+/// whole program, so a program with many joins to leave missing can take
+/// minutes (`translate-hang`).
+// shortcut: a fixed count, not measured on the programs that hang; a program
+// that would settle past it is refused.
+const MAX_ROUNDS: usize = 256;
+
 /// [`lower`], with the longer proofs about joins or without (`emit::unread`).
 pub(crate) fn lower_with(parts: &Parts, long_proofs: bool) -> Result<Lowered, ShaderError> {
+    lower_rounds(parts, long_proofs, MAX_ROUNDS)
+}
+
+/// [`lower_with`], refused after `max_rounds` lowerings.
+pub(crate) fn lower_rounds(
+    parts: &Parts,
+    long_proofs: bool,
+    max_rounds: usize,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let mut rounds = 0;
     // A program of waves of 64 that waves of 32 can stand in for goes to the
     // host that way; if that fails, it asks for waves of 64 as before. A host
     // that runs waves of 64 gets them asked for at once.
     let mut virt = !parts.wave64_native;
     let mut failed = None;
     loop {
+        if rounds == max_rounds {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "joins that need too many lowerings",
+            });
+        }
+        rounds += 1;
         let mut l = Lower::new(parts, &bad, virt);
         l.long_proofs = long_proofs;
         let tried = l.virt;

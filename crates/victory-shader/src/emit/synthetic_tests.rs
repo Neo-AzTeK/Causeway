@@ -595,3 +595,92 @@ fn ordered_pixel_sections_use_rasterizer_ordered_views() {
     };
     assert_eq!(what, "a hardware SGPR input");
 }
+
+/// A uniform loop whose header reads SCC, which has no value on entry: the
+/// first lowering stops at the header's join and retries with it missing.
+/// Past the round limit the program is refused by that reason instead
+/// (`translate-hang`).
+#[test]
+fn a_program_past_the_round_limit_is_refused() {
+    let words: [u32; 15] = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0x8508_8081, // header: s_cselect_b32 s8, 1, 0
+        0x8007_8107, // s_add_u32 s7, s7, 1
+        0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+        0xBF85_FFFC, // s_cbranch_scc1 header
+        0x7E06_0208, // v_mov_b32 v3, s8
+        0xE070_1000,
+        0x800A_0310, // buffer_store_dword v3, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let used = |kind, table_offset_dwords, dwords, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data: 0,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![used(ResourceType::Uav, 16, 4, 0)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let parts = lower::Parts {
+        mesh_compute: false,
+        wave64_native: false,
+        thread_totals: false,
+        store_probe: None,
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        min_lod_clamp: false,
+        view_marks: false,
+        view_reads: false,
+    };
+    let what = |r: Result<lower::Lowered, crate::ShaderError>| match r {
+        Ok(_) => "lowered",
+        Err(crate::ShaderError::Unsupported { what, .. }) => what,
+        Err(_) => "another error",
+    };
+    assert_eq!(
+        what(lower::lower_rounds(&parts, false, 1)),
+        "joins that need too many lowerings"
+    );
+    assert_ne!(
+        what(lower::lower_rounds(&parts, false, 2)),
+        "joins that need too many lowerings"
+    );
+}
