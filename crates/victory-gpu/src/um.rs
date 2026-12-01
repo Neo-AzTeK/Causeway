@@ -20,6 +20,54 @@ pub(crate) mod driver;
 #[cfg(windows)]
 pub mod title;
 
+/// The card driver's mirrors of the title range: one card mapping of the
+/// whole of `SPACE`, which D3D12 opens chunk by chunk. A chunk starts every
+/// `STRIDE` bytes from `SPACE.0` and is `CHUNK` long (or to the range's
+/// end), so chunks overlap and any range of up to `CHUNK - STRIDE` bytes
+/// lies whole in the chunk its start falls in. The patched driver takes a
+/// heap opened at exactly those bounds as the mirror.
+pub(crate) mod mirror {
+    use super::SPACE;
+
+    pub(crate) const STRIDE: u64 = 2 << 30;
+    pub(crate) const CHUNK: u64 = 0xf000_0000;
+    const PAGE: u64 = 64 << 10;
+
+    /// The chunk holding `[at, at + n)` whole: its number, start and length.
+    pub(crate) fn chunk_of(at: u64, n: u64) -> Option<(usize, u64, u64)> {
+        let (first, end) = (SPACE.0 as u64, SPACE.1 as u64);
+        let (start, stop) = placed(at, n);
+        let stop = start.checked_add(stop)?;
+        if start < first || stop > end {
+            return None;
+        }
+        let k = (start - first) / STRIDE;
+        let chunk = first + k * STRIDE;
+        let len = CHUNK.min(end - chunk);
+        (stop <= chunk + len).then_some((k as usize, chunk, len))
+    }
+
+    /// The buffer over `[at, at + n)`: from the 64 KiB page holding `at`
+    /// (placements are page aligned) to the page end after it; start and
+    /// length.
+    pub(crate) fn placed(at: u64, n: u64) -> (u64, u64) {
+        let start = at & !(PAGE - 1);
+        (start, (at + n.max(1)).next_multiple_of(PAGE) - start)
+    }
+}
+
+/// Whether the card driver's pools show all of `[at, at + n)` (never off
+/// Windows).
+pub(crate) fn covers(at: usize, n: usize) -> bool {
+    #[cfg(windows)]
+    return title::covers(at, n);
+    #[cfg(not(windows))]
+    {
+        let _ = (at, n);
+        false
+    }
+}
+
 /// Whether the card driver's pool shows title memory at `at` (never off
 /// Windows).
 pub(crate) fn holds(at: usize) -> bool {
@@ -57,6 +105,25 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_range_lies_whole_in_one_mirror_chunk() {
+        use mirror::*;
+        let first = SPACE.0 as u64;
+        assert_eq!(chunk_of(first, 1), Some((0, first, CHUNK)));
+        // Past the first stride: the second chunk, which overlaps the first.
+        assert_eq!(chunk_of(first + STRIDE + 5, 10).map(|c| c.0), Some(1));
+        // A range crossing a stride boundary stays in the earlier chunk.
+        assert_eq!(chunk_of(first + STRIDE - 4096, 8192).map(|c| c.0), Some(0));
+        // The last chunk ends with the range; outside it, none.
+        let last = chunk_of(SPACE.1 as u64 - 4096, 4096).expect("last");
+        assert_eq!(last.1 + last.2, SPACE.1 as u64);
+        assert_eq!(chunk_of(SPACE.1 as u64, 1), None);
+        assert_eq!(chunk_of(0, 1), None);
+        // Too long for any chunk.
+        assert_eq!(chunk_of(first + STRIDE - 4096, CHUNK), None);
+        assert_eq!(placed(0x1_0001_2345, 16), (0x1_0001_0000, 64 << 10));
+    }
 
     #[test]
     fn card_room_is_a_quarter_with_a_floor() {

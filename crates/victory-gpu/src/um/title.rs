@@ -45,6 +45,25 @@ pub(crate) fn holds(at: usize) -> bool {
     shown.range(..=at).next_back().is_some_and(|(&start, &len)| at < start + len)
 }
 
+/// Whether pools show all of `[at, at + n)`, through shown ranges that
+/// follow one another.
+pub(crate) fn covers(at: usize, n: usize) -> bool {
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let end = at.saturating_add(n.max(1));
+    let Some((&start, &len)) = shown.range(..=at).next_back() else { return false };
+    let mut reach = start + len;
+    if reach <= at {
+        return false;
+    }
+    while reach < end {
+        match shown.get(&reach) {
+            Some(&len) => reach += len,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Bytes of title pools alive, for the log and the ledger.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 
@@ -208,6 +227,7 @@ mod tests {
             mem::VirtualProtect(a as *const c_void, 65536, mem::PAGE_READWRITE, &mut old);
         }
         assert!(holds(a + N - 1) && holds(b + N / 2) && !holds(b));
+        assert!(covers(a, N) && covers(b + N / 2, N / 2) && !covers(b + N / 2 - 1, 2));
         hide(a, N);
         hide(b + N / 2, N / 2);
         assert!(!holds(a));

@@ -995,6 +995,11 @@ pub(crate) fn open(at: u64, n: u64) -> Option<Opened> {
 
 fn open_here(at: u64, n: u64) -> Option<Opened> {
     let host = crate::host::host()?;
+    // Unified memory, wholly shown by the driver's pools; a range running
+    // past them is copied (the mirror reads zeros where nothing is shown).
+    if crate::um::holds(at as usize) {
+        return crate::um::covers(at as usize, n as usize).then(|| open_unified(host, at, n)).flatten();
+    }
     #[cfg(test)]
     let forced = FORM.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -1070,6 +1075,74 @@ fn open_here(at: u64, n: u64) -> Option<Opened> {
     }
 }
 
+/// The card driver's own title memory (`crate::um`): a buffer over
+/// `[at, at + n)` placed in the heap that mirrors its chunk of the title
+/// range. The patched driver keeps one card mapping of the whole range;
+/// a heap opened at a chunk's start, one chunk long, is that mapping, and
+/// shows whatever the driver shows at those addresses, now or later. So a
+/// chunk is opened once and kept, and nothing pins title addresses.
+fn open_unified(host: &crate::host::Host, at: u64, n: u64) -> Option<Opened> {
+    use crate::um::mirror;
+    static CHUNKS: std::sync::Mutex<Vec<Option<ID3D12Heap>>> = std::sync::Mutex::new(Vec::new());
+    static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if REFUSED.load(std::sync::atomic::Ordering::Relaxed) || crate::caps::unified_memory(&host.caps).is_err() {
+        return None;
+    }
+    let (k, chunk, chunk_len) = mirror::chunk_of(at, n)?;
+    let heap = {
+        let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        if chunks.len() <= k {
+            chunks.resize(k + 1, None);
+        }
+        match &chunks[k] {
+            Some(heap) => heap.clone(),
+            None => {
+                // SAFETY: the driver's mirror of the chunk: the address is
+                // the chunk's start, inside the range it took, and the heap
+                // reads what it shows there (zeros where nothing is).
+                let heap: windows::core::Result<ID3D12Heap> = unsafe {
+                    host.device.cast::<ID3D12Device13>().ok()?.OpenExistingHeapFromAddress1(chunk as *const _, chunk_len as usize)
+                };
+                match heap {
+                    Ok(heap) => {
+                        tracing::info!(chunk = k, "unified memory: the card's mirror of a title chunk opened");
+                        chunks[k] = Some(heap.clone());
+                        heap
+                    }
+                    Err(e) => {
+                        REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        refused(&e, chunk, chunk_len);
+                        return None;
+                    }
+                }
+            }
+        }
+    };
+    let (start, len) = mirror::placed(at, n);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer inside the chunk's heap (`mirror::chunk_of`), at a
+    // 64 KiB offset (`mirror::placed`).
+    let placed = unsafe { host.device.CreatePlacedResource(&heap, start - chunk, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+    match (placed, buffer) {
+        (Ok(()), Some(buffer)) => Some(Opened { buffer, heap, start, len, pins: false, place: None }),
+        (r, _) => {
+            refused(&r.err().unwrap_or_else(windows::core::Error::empty), start, len);
+            None
+        }
+    }
+}
+
 fn refused(e: &windows::core::Error, start: u64, len: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1117,6 +1190,55 @@ pub(crate) mod tests {
     /// pools are made) opened as a heap: the GPU copies one half into the
     /// other, and the CPU reads the result in the same memory. The CPU's own
     /// writes stay watched.
+    #[test]
+    fn unified_title_memory_is_used_through_its_chunk_mirror() {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !crate::um::title::active() {
+            eprintln!("skipped: VICTORY_UM off or no driver alias");
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let len = 4 * MIB;
+        let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut core::ffi::c_void,
+            HighestEndingAddress: crate::um::title::highest() as *mut core::ffi::c_void,
+            Alignment: len,
+        };
+        let mut p = mem::MEM_EXTENDED_PARAMETER::default();
+        p.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        p.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: a fresh placeholder of ours.
+        let at = unsafe {
+            mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), len, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, &mut p, 1)
+        } as usize;
+        assert_ne!(at, 0);
+        let pool = crate::um::title::Pool::new(len).expect("pool");
+        assert!(pool.show(0, len, at));
+        let words = at as *mut u32;
+        for i in 0..(64 << 10) / 4 {
+            // SAFETY: inside the shown range.
+            unsafe { words.add(i).write(0xC0DE_0000 | i as u32) };
+        }
+        let opened = super::open(at as u64 + 0x10, 2 * MIB as u64).expect("opened through the mirror");
+        assert_eq!((opened.start, opened.pins), (at as u64, false));
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; both ranges inside the buffer, apart.
+        unsafe { list.list.CopyBufferRegion(&opened.buffer, MIB as u64, &opened.buffer, 0, 64 << 10) };
+        list.close();
+        host.execute(&[&list]);
+        for i in [0usize, 1, 4095, (64 << 10) / 4 - 1] {
+            // SAFETY: inside the shown range; the GPU finished.
+            let got = unsafe { words.add(MIB / 4 + i).read_volatile() };
+            assert_eq!(got, 0xC0DE_0000 | i as u32, "dword {i} of the GPU's copy");
+        }
+        drop(opened);
+        crate::um::title::hide(at, len);
+    }
+
     #[test]
     fn title_style_memory_is_used_by_the_gpu_in_place() {
         let Some(host) = crate::host::host() else {
