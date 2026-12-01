@@ -187,6 +187,18 @@ owner.
   front triangle). No translation fault found by reading; which exit ends
   its groups in a white frame is not measured.
 
+## `0452`'s exits measured (exits-2, 2026-12-02)
+
+- `VICTORY_PROBE_PLACES=0452…:518:1020:116c:11c0`: in every world frame,
+  white ones too, most of its groups pass the frustum and the pyramid, and
+  each run appends 50 to 590 clusters (place `11c0`). It does not find
+  nothing visible: the loss is after its append (`9146`, the mesh records).
+- Its append's atomic returns 0, 1, 2, … per base (`0x7e0`, `0x7f0`, …),
+  so the atomic is right. A place on the atomic itself (`11b4`) makes the
+  program refuse to translate ("structured buffer of unknown stride").
+- With `0452` refused (exits-1) the world is white from the same frame:
+  its output is not what makes or breaks the picture by itself.
+
 ## Another tree checked (lobomfz/VIctory-xmem, 2026-12-01)
 
 - No fix for a white world there, and no issue about one; its users reach
