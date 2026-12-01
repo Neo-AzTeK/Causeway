@@ -18,6 +18,6 @@ warnings say which a run had and leaves.
       same build that plays.
 - [ ] Seed a cache for comparisons from a run whose digest shows none being
       made at its end (a longer run, or a second one from its copy).
-- [ ] Cold makes: the driver compile of the biggest compute programs dominates;
-      see whether more workers (`VICTORY_PIPELINE_WORKERS`) or smaller
-      translated programs shorten it.
+- [ ] Cold makes: the driver compile of the biggest compute programs dominates,
+      all processor time; workers now use all but two processors. Next: smaller
+      translated programs, or a pre-build of them.
