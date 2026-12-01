@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -145,6 +146,8 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
             let due = match r.settings.at {
                 At::Seconds(s) => r.began.elapsed().as_secs_f64() >= s,
                 At::Frame(f) => presents >= f,
+                At::World(n) => crate::capture::world()
+                    .is_some_and(|w| crate::queue::presented() >= w + n),
                 At::Trigger => false,
             };
             if due || r.settings.folder.join("go").exists() {
@@ -529,6 +532,7 @@ impl Capture {
                 }
             }
         }
+        room(r, pieces.iter().map(|p| p.len).sum())?;
         // Into batches, one read-back buffer each.
         let mut batches: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut at = 0u64;
@@ -1266,6 +1270,42 @@ fn zero(bytes: &[u8]) -> bool {
     // SAFETY: any bytes are a number.
     let (a, b, c) = unsafe { bytes.align_to::<u128>() };
     a.iter().chain(c).all(|&x| x == 0) && b.iter().all(|&x| x == 0)
+}
+
+/// Space left free on the capture's disk after the contents are written:
+/// a full disk breaks the machine, and the capture with it.
+const DISK_RESERVE: u64 = 2 << 30;
+
+/// Whether `bytes` more fit on the capture's disk with [`DISK_RESERVE`] to
+/// spare (`VICTORY_RECORD_DISK=any`: no check). The contents are at most
+/// that: pieces of zeros are not written.
+fn room(r: &Recorder, bytes: u64) -> Result<(), Fault> {
+    if std::env::var("VICTORY_RECORD_DISK").is_ok_and(|v| v == "any") {
+        return Ok(());
+    }
+    let wide: Vec<u16> = r.folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and an out value of ours.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    let mib = |b: u64| b >> 20;
+    if ok != 0 && free < bytes + DISK_RESERVE {
+        return Err(format!(
+            "the contents need up to {} MiB and {} MiB are free on the capture's disk ({} MiB kept free; VICTORY_RECORD_DISK=any: no check)",
+            mib(bytes),
+            mib(free),
+            mib(DISK_RESERVE)
+        )
+        .into());
+    }
+    tracing::info!(contents_mib = mib(bytes), free_mib = mib(free), "frame recorder: the contents fit on the disk");
+    Ok(())
 }
 
 fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {

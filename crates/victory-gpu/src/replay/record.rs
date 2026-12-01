@@ -49,13 +49,17 @@ pub enum At {
     Seconds(f64),
     /// A number of presents.
     Frame(u64),
+    /// Frames after the world's first (the first with 500 draws,
+    /// `crate::capture::world`): the same scene whatever the menus and
+    /// loading took.
+    World(u64),
     /// When a file named `go` appears in the folder (this works in the
     /// other cases too).
     Trigger,
 }
 
 impl Settings {
-    /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, or `f<frame>`),
+    /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, `f<frame>` or `w<frames after the world's first>`),
     /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
     pub fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
@@ -78,6 +82,9 @@ fn parse_at(text: &str) -> At {
     let text = text.trim();
     if let Some(frame) = text.strip_prefix('f').and_then(|n| n.parse().ok()) {
         return At::Frame(frame);
+    }
+    if let Some(frame) = text.strip_prefix('w').and_then(|n| n.parse().ok()) {
+        return At::World(frame);
     }
     match text.parse::<f64>() {
         Ok(s) => At::Seconds(s),
@@ -2737,6 +2744,7 @@ mod tests {
         assert_eq!(parse_at("120"), At::Seconds(120.0));
         assert_eq!(parse_at(" 1.5 "), At::Seconds(1.5));
         assert_eq!(parse_at("f900"), At::Frame(900));
+        assert_eq!(parse_at("w300"), At::World(300));
         assert_eq!(parse_at(""), At::Trigger);
         assert_eq!(parse_at("later"), At::Trigger);
     }

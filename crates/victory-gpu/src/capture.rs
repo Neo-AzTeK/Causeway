@@ -49,10 +49,16 @@ pub(crate) fn presented(n: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let drawn = crate::draw::drawn();
     let draws = drawn - LAST.swap(drawn, Relaxed).min(drawn);
-    if draws >= 500 && WORLD.get().is_none() && !world_offsets().is_empty() {
+    if draws >= 500 && WORLD.get().is_none() {
         let _ = WORLD.set(n);
-        tracing::info!(frame = n, draws, "the world's first frame (VICTORY_CAPTURE_WORLD counts from it)");
+        tracing::info!(frame = n, draws, "the world's first frame (VICTORY_CAPTURE_WORLD and VICTORY_RECORD_AT=w<n> count from it)");
     }
+}
+
+/// The world's first frame (the first with 500 draws), once it was shown:
+/// what `VICTORY_CAPTURE_WORLD` and `VICTORY_RECORD_AT=w<n>` count from.
+pub(crate) fn world() -> Option<u64> {
+    WORLD.get().copied()
 }
 
 /// Whether frame `n` is saved.
