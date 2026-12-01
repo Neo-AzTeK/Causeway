@@ -399,9 +399,12 @@ static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = 
 /// `[lowest, highest]` aligned to `align` (64 KiB at least), committed and
 /// read-write; `None` when unified memory is off or a step fails, and the
 /// caller then allocates as before.
+/// Only with `VICTORY_UM_BLOCKS=1` too: the title has lost the device
+/// before its menu with it (`docs/TODO/radv-unified-memory.md`).
 fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
     use victory_gpu::um::{SPACE, title};
-    if !title::active() || size < PAGE {
+    static WANTED: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").is_ok_and(|v| v == "1"));
+    if !*WANTED || !title::active() || size < PAGE {
         return None;
     }
     let len = size.next_multiple_of(PAGE);

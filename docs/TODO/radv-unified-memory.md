@@ -60,10 +60,17 @@ from what theirs does (`CONTRIBUTING.md`, related projects).
 
 ## Next
 
-- [ ] The 1.4 GB of refreshes left: the runtime's write-watched pools
-      (`XMemVirtualAlloc`). Theirs show committed graphics memory from a
-      pool too (`back`/`unback`); ours can open them in place already
-      (`VICTORY_IN_PLACE_POOLS=1`): try that first.
+- [ ] The 1.4 GB of refreshes left (um-1): committed `XMemVirtualAlloc`
+      memory at 4 GiB and up (8 MiB ranges, 4-5 copies a frame each) and
+      one `XMemAllocDefault` block in the host heap above 2^40 (20 MB, 7
+      copies a frame, 147 MB). `VICTORY_IN_PLACE_POOLS=1` with UM (run
+      um-2) opened none of them: refreshes unchanged. Built:
+      `xmem::unified_block` serves both from pools (theirs: `back` and the
+      unified block), behind `VICTORY_UM_BLOCKS=1`: run um-3 with it lost
+      the device before the menu at submission 53, after submissions of
+      2 and 5 s, with every refresh gone (0 MB) and no kernel GPU fault.
+      Next: find which block the hanging lists use (the title's queue
+      memory? the wait-on-memory probe at 0x198700000 was in one).
 - [ ] Why watches doubled with pools shown (`watch`, guards over shown
       ranges that the GPU now uses in place).
 - [ ] Unrelated, seen while testing: 14 `inplace`/`memory`/`watch` GPU
