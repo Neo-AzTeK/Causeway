@@ -3,7 +3,7 @@
 //! compatible between versions beyond the number in [`VERSION`].
 
 /// Changes with every change of the layout.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 
@@ -277,6 +277,42 @@ impl Slot {
     pub fn set_address(&mut self, address: u64) {
         self.desc[..8].copy_from_slice(&address.to_le_bytes());
     }
+
+    /// The bytes of its resource a buffer view reads, from its start: None
+    /// for all of it (no description, or not a buffer view). Typed views
+    /// count 16 bytes an element, the most a format has. A constant buffer
+    /// view's address must be an offset in its resource (as the capture
+    /// keeps them).
+    pub fn buffer_bytes(&self) -> Option<(u64, u64)> {
+        const BUFFER: u32 = 1;
+        const RAW: u32 = 1;
+        if self.described == 0 {
+            return None;
+        }
+        let d = &self.desc;
+        let u32_at = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        let u64_at = |i: usize| u64::from(u32_at(i)) | u64::from(u32_at(i + 4)) << 32;
+        let elements = |first: u64, n: u32, stride: u32, flags: u32| {
+            let size = match stride {
+                0 if flags & RAW != 0 => 4,
+                0 => 16,
+                s => u64::from(s),
+            };
+            let from = first.saturating_mul(size);
+            Some((from, from.saturating_add(u64::from(n).saturating_mul(size))))
+        };
+        match self.kind {
+            slot::CBV => {
+                let at = self.address();
+                Some((at, at.saturating_add(u64::from(u32_at(8)))))
+            }
+            // D3D12_SHADER_RESOURCE_VIEW_DESC: the buffer's part at 16.
+            slot::SRV if u32_at(4) == BUFFER => elements(u64_at(16), u32_at(24), u32_at(28), u32_at(32)),
+            // D3D12_UNORDERED_ACCESS_VIEW_DESC: the buffer's part at 8.
+            slot::UAV if u32_at(4) == BUFFER => elements(u64_at(8), u32_at(16), u32_at(20), u32_at(32)),
+            _ => None,
+        }
+    }
 }
 
 impl Wire for Slot {
@@ -373,12 +409,15 @@ wire_enum! {
         31 Indirect { signature: u32, most: u32, args: u32, at: u64, count: u32, count_at: u64 },
         32 WriteImmediate { all: Vec<(Va, u32, i32)> },
         33 DepthBounds { min: f32, max: f32 },
+        /// `ClearUnorderedAccessViewUint` (`Float`: the values' bits): the
+        /// slot of the GPU handle, the view at the CPU one.
+        34 ClearUav { heap: u32, slot: u32, view: Slot, res: u32, values: [u32; 4], float: bool, rects: Vec<[i32; 4]> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 33;
+const LAST_CMD: u8 = 34;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -403,6 +442,7 @@ impl Cmd {
                     | Cmd::ResolveRegion { .. }
                     | Cmd::ClearDepth { .. }
                     | Cmd::ClearTarget { .. }
+                    | Cmd::ClearUav { .. }
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
@@ -473,6 +513,9 @@ wire_struct! {
         /// Made after the frame started.
         late: bool,
         name: String,
+        /// The formats its views may take beside its family's
+        /// (`CreateCommittedResource3`, `CreateReservedResource2`).
+        castable: Vec<i32>,
     }
 }
 
@@ -777,6 +820,15 @@ pub(crate) mod tests {
                 color: [1.0, 2.0, 3.0, 4.0],
                 rects: Vec::new(),
             },
+            Cmd::ClearUav {
+                heap: 2,
+                slot: 9,
+                view: view(),
+                res: 1,
+                values: [1, 2, 3, 4],
+                float: true,
+                rects: vec![[0, 0, 8, 8]],
+            },
             Cmd::Discard {
                 res: 1,
                 rects,
@@ -879,6 +931,7 @@ pub(crate) mod tests {
             idle: false,
             late: true,
             name: "a texture".into(),
+            castable: vec![42, 67],
         };
         let frame = Frame {
             adapter: "a card".into(),

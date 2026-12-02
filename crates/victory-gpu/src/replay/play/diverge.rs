@@ -505,6 +505,7 @@ impl Player {
         // SAFETY: an open list.
         unsafe { l.1.Close()? };
         lists.push(l);
+        self.views_for(unit.submit)?;
         for l in &lists {
             // SAFETY: a closed list; waited for before it goes.
             unsafe { self.worker.queue.ExecuteCommandLists(&[Some(l.1.cast()?)]) };
@@ -1123,8 +1124,18 @@ impl Player {
                     say(self.describe(cmds, command));
                     let mut values = [[0u32; 16]; 3];
                     let mut heap = NONE;
+                    let mut tables: BTreeMap<(bool, u32), (u32, u32)> = BTreeMap::new();
                     for c in &cmds[..command] {
                         match c {
+                            Cmd::RootSignature { graphics, .. } => tables.retain(|k, _| k.0 != *graphics),
+                            Cmd::Table {
+                                graphics,
+                                param,
+                                heap,
+                                slot,
+                            } => {
+                                tables.insert((*graphics, *param), (*heap, *slot));
+                            }
                             Cmd::Constants {
                                 param,
                                 offset,
@@ -1152,6 +1163,19 @@ impl Player {
                         .filter(|v| *v > 64)
                         .collect();
                     bases.dedup();
+                    // What the bound tables start with (their own heap).
+                    for (&(graphics, param), &(table_heap, first)) in &tables {
+                        let kind = if graphics { "graphics" } else { "compute" };
+                        say(format!("{kind} table {param}: heap {table_heap} from slot {first}"));
+                        for k in 0..12 {
+                            let s = self.slot_at(table_heap, first + k, i);
+                            if s.kind != slot::EMPTY {
+                                say(format!("  slot {first}+{k}: {}", self.slot_text(&s)));
+                            } else {
+                                say(format!("  slot {first}+{k}: never written"));
+                            }
+                        }
+                    }
                     for base in bases {
                         for k in 0..12 {
                             let s = self.slot_at(heap, base + k, i);

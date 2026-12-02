@@ -9,11 +9,13 @@ in seconds, then make sessions use them. Most useful first.
 
 ## Tools
 
-1. [ ] World-frame replay (`frame-replay`): record the stable window shot,
-       then the intake scene, on this machine, and check that the replay's
-       picture equals the presented one. Blocked on memory while the capture
-       is written (`laptop-memory`): stream it to disk, or record fewer
-       resources (only those the frame reads).
+1. [ ] World-frame replay (`frame-replay`): a world frame (w12, an early
+       world shot) is saved on the Windows machine and replays equal to the
+       presented picture but for rounding (`docs/replay.md`, saved scenes);
+       a second recording of it does not yet (27.8 dB).
+       Left: the stable window shot (w95) and the intake scene are past what
+       a 300 s run reaches here; a capture takes ~52 s and 2 of 5 had the
+       title end itself.
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture
