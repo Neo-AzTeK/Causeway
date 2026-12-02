@@ -36,6 +36,7 @@ pub mod look;
 mod merge;
 pub mod pixel;
 pub mod query;
+pub mod sim;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -115,6 +116,8 @@ pub struct Options {
     /// With `compare`: what each texture the frame writes holds after each
     /// run, as a difference.
     pub diff_targets: bool,
+    /// The software adapter (WARP) instead of the card.
+    pub warp: bool,
 }
 
 impl Default for Options {
@@ -146,6 +149,7 @@ impl Default for Options {
             breadcrumbs: false,
             tweaks: Tweaks::default(),
             diff_targets: false,
+            warp: false,
         }
     }
 }
@@ -640,7 +644,7 @@ impl Player {
         let folder = find(folder)?;
         let began = Instant::now();
         let frame = Frame::read(&folder.join("frame.bin"))?;
-        let (device, info) = make_device(&frame, options.debug, options.breadcrumbs)?;
+        let (device, info) = make_device(&frame, options.debug, options.breadcrumbs, options.warp)?;
         // SAFETY: plain creation and queries.
         let (queue, frequency) = unsafe {
             let queue: ID3D12CommandQueue =
@@ -2726,10 +2730,23 @@ impl Player {
             count.max(1) as u64 * 8,
             D3D12_RESOURCE_FLAG_NONE,
         )?;
+        // A run that ends early (`until`) takes no later submission's CPU writes: they are
+        // of what runs after it.
+        let stop = o.until.and_then(|(list, _)| {
+            let mut lists = 0;
+            self.frame.submits.iter().position(|s| {
+                lists += s.lists.iter().filter(|&&l| l != MISSING).count() as u32;
+                lists > list
+            })
+        });
         let mut next = 0u32;
         let mut steps = Vec::new();
         for (i, lists) in submits.iter().enumerate() {
-            let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
+            let parts = self
+                .delta_parts
+                .get(i)
+                .filter(|p| !p.is_empty())
+                .filter(|_| stop.is_none_or(|s| i <= s));
             let delta = match (parts, &self.deltas) {
                 (Some(parts), Some(from)) => {
                     let open = self.open(&heap, &mut next)?;
@@ -4033,7 +4050,7 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
+fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool, warp: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
     // SAFETY: plain creation and queries.
     unsafe {
         if debug {
@@ -4061,7 +4078,13 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
         }
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut adapter = None;
+        if warp {
+            adapter = Some(factory.EnumWarpAdapter::<IDXGIAdapter1>()?);
+        }
         for i in 0.. {
+            if adapter.is_some() {
+                break;
+            }
             let Ok(a) = factory.EnumAdapters1(i) else {
                 break;
             };

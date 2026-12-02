@@ -1,5 +1,5 @@
-//! `--writers`, `--readers` (static and measured) and the state experiments
-//! (`--pso`, `--root`, `--sampler`, `--compare --diff-targets`) on a small
+//! `--writers`, `--readers` (static and measured), the state experiments
+//! (`--pso`, `--root`, `--sampler`, `--compare --diff-targets`) and one command alone (`--extract`, `sim`) on a small
 //! program recorded once: a dispatch that writes a buffer that draws read, a
 //! copy into another, a buffer nothing writes, overlapping quads under a depth
 //! test, and textured quads sampled through a heap sampler and a static one.
@@ -9,6 +9,7 @@
 use std::mem::ManuallyDrop;
 
 use victory_gpu::replay::play::query::{self, Query, Target};
+use victory_gpu::replay::play::sim::{self, Check, Extract};
 use victory_gpu::replay::play::{self, Options, Player};
 use victory_gpu::replay::record::{self, At, Settings};
 use victory_gpu::replay::tweak::Tweaks;
@@ -796,4 +797,105 @@ fn queries_and_state_experiments() {
     assert!(notes.iter().any(|n| n.contains("'target'") && n.contains("texels differ")), "{notes:?}");
     // The buffers nothing in the experiment touches are the same.
     assert!(!notes.iter().any(|n| n.contains("'masks'") && n.contains("differ")), "{notes:?}");
+
+    one_command_alone(&folder, dir.path());
+}
+
+/// The place (`<list>:<command>`) a listing line starts with.
+fn place_of(lines: &[String], text: &str) -> (u32, usize) {
+    let line = lines.iter().find(|l| l.contains(text)).unwrap_or_else(|| panic!("no line with {text}: {lines:#?}"));
+    let (list, command) = line.trim_start().split(' ').next().unwrap().split_once(':').unwrap();
+    (list.parse().unwrap(), command.parse().unwrap())
+}
+
+/// The file names of the shaders of the pipelines named, by the number of
+/// their stage (1 vertex, 2 pixel, 6 compute).
+fn shader_files(folder: &std::path::Path, pipeline: &str) -> std::collections::BTreeMap<u32, String> {
+    play::dump(folder, pipeline)
+        .unwrap()
+        .iter()
+        .flat_map(|l| l.split_whitespace().filter(|w| w.ends_with(".dxil")).map(str::to_owned).collect::<Vec<_>>())
+        .filter_map(|w| {
+            let (kind, name) = w.split_once('=')?;
+            Some((kind.parse().ok()?, name.to_owned()))
+        })
+        .collect()
+}
+
+/// One dispatch and one draw taken out of the capture and run alone: the
+/// outputs are the recorded ones; another shader gives other ones, and says
+/// where.
+fn one_command_alone(folder: &std::path::Path, scratch: &std::path::Path) {
+    let dispatch = place_of(&ask(folder, true, "masks"), "Dispatch 1x1x1");
+    let draw = place_of(&ask(folder, false, "masks"), "Draw 6 vertices");
+    let options = Options::default();
+    let out = scratch.join("extracts");
+    let mut player = Player::load(folder, &options).unwrap();
+    let mut said = Vec::new();
+    for (name, at) in [("dispatch", dispatch), ("draw", draw)] {
+        let x = Extract { at, folder: out.join(name), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true };
+        player.extract(&options, &x, &mut |l| said.push(l)).unwrap();
+    }
+    println!("{}", said.join("\n"));
+    assert!(said.iter().any(|l| l.contains("Dispatch") && l.contains("mask writer")), "{said:#?}");
+    // A command that is not a draw or dispatch, and a place that is not there.
+    let copy = Extract { at: (dispatch.0, 0), folder: out.join("none"), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true };
+    assert!(player.extract(&options, &copy, &mut |_| {}).is_err());
+    let none = Extract { at: (9999, 0), ..copy };
+    assert!(player.extract(&options, &none, &mut |_| {}).unwrap_err().to_string().contains("no list"));
+    drop(player);
+
+    let check = Check::default();
+    for name in ["dispatch", "draw"] {
+        let done = sim::simulate(&out.join(name), &Options::default(), &check).unwrap();
+        println!("{}", done.text());
+        assert!(!done.outputs.is_empty(), "{name} has outputs");
+        assert!(done.same(), "{name}: {}", done.text());
+        // On the software adapter too (the same here: whole numbers, one colour a pixel).
+        let warp = Options { warp: true, ..Options::default() };
+        let done = sim::simulate(&out.join(name), &warp, &Check { tolerance: 1e-3, ..Check::default() }).unwrap();
+        assert!(done.same(), "{name} on WARP: {}", done.text());
+        let size = std::fs::metadata(out.join(name).join("contents.bin")).unwrap().len();
+        assert!(size < 1 << 20, "{name}: contents.bin is small, {size}");
+    }
+    // The dispatch writes the masks; the draw its target and depth.
+    // A baseline made by the recorded program on this machine: the same program matches it, the changed one not.
+    let make = Check { make_baseline: true, ..Check::default() };
+    let base = Check { baseline: true, ..Check::default() };
+    assert!(sim::simulate(&out.join("dispatch"), &Options::default(), &make).unwrap().same());
+    assert!(out.join("dispatch").join("baseline.bin").exists());
+    assert!(sim::simulate(&out.join("dispatch"), &Options::default(), &base).unwrap().same());
+    let done = sim::simulate(&out.join("dispatch"), &Options::default(), &check).unwrap();
+    assert!(done.outputs.iter().any(|o| o.what.contains("'masks'") && o.total == 256), "{}", done.text());
+    let done = sim::simulate(&out.join("draw"), &Options::default(), &check).unwrap();
+    assert!(done.outputs.iter().any(|o| o.what.contains("'target'") && o.unit == "texels"), "{}", done.text());
+    assert!(done.outputs.iter().any(|o| o.what.contains("'depth'")), "{}", done.text());
+
+    // Another shader in place of the recorded one: the difference is found and placed.
+    let shaders = scratch.join("changed");
+    std::fs::create_dir_all(&shaders).unwrap();
+    let writer = shader_files(folder, "mask writer");
+    let changed = WRITER.replace("id.x + 1 + seed", "id.x + 2 + seed");
+    let code = split(&compile(&changed, s!("main"), s!("cs_5_1"))).1;
+    std::fs::write(shaders.join(&writer[&6]), code).unwrap();
+    let options = Options { shaders: Some(shaders.clone()), ..Options::default() };
+    let done = sim::simulate(&out.join("dispatch"), &options, &check).unwrap();
+    println!("{}", done.text());
+    assert!(!done.same(), "{}", done.text());
+    assert!(!sim::simulate(&out.join("dispatch"), &options, &base).unwrap().same(), "against the baseline too");
+    let masks = done.outputs.iter().find(|o| o.what.contains("'masks'")).unwrap();
+    assert_eq!(masks.differ, 64, "one byte of each of 64 words: {}", done.text());
+    assert!(masks.first[0].contains("byte 0x0:"), "{:?}", masks.first);
+    // The draw is the same with the compute shader changed, and different with its own.
+    let done = sim::simulate(&out.join("draw"), &options, &check).unwrap();
+    assert!(done.same(), "{}", done.text());
+    let colors = shader_files(folder, "color quads");
+    let changed = HEAP.replace("color.rgb * (float)", "color.rgb * 0.5 * (float)");
+    let full = format!("{COMMON}{changed}");
+    std::fs::write(shaders.join(&colors[&2]), split(&compile(&full, s!("ps_color"), s!("ps_5_1"))).1).unwrap();
+    let done = sim::simulate(&out.join("draw"), &options, &check).unwrap();
+    println!("{}", done.text());
+    let target = done.outputs.iter().find(|o| o.what.contains("'target'")).unwrap();
+    assert!(target.differ > 100 && target.psnr.is_some_and(|p| p.is_finite()), "{}", done.text());
+    assert!(!target.first.is_empty());
 }

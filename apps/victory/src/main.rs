@@ -137,6 +137,11 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(Box<replay::Replay>),
+    /// Run the one command of a capture made by `victory replay --extract`
+    /// again, on the card or WARP, and compare what it writes with what it
+    /// wrote (diagnostics builds; see docs/replay.md).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    Sim(replay::Sim),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -212,6 +217,8 @@ fn main() -> Result<()> {
         Command::Textures { jobs } => textures::run(jobs),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        Command::Sim(options) => replay::simulate(options),
         Command::Config => show_config(),
     }
 }

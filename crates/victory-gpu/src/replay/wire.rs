@@ -600,6 +600,52 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// What a one-command capture (`victory replay --extract`) expects, in
+    /// `sim.bin` beside its `frame.bin` (docs/replay.md): the command it holds,
+    /// and what the command wrote when it ran in the capture it was taken from.
+    Sim {
+        /// The command as it reads in a listing, for reports.
+        what: String,
+        /// The capture it was taken from, with the command's place in it.
+        source: String,
+        /// The pipeline the command ran (its id in `Frame::pipelines`).
+        pso: u32,
+        /// The bytes after the command, in `expected.bin`: of a buffer `len`
+        /// bytes from `first`; of a texture the one subresource `first`, laid
+        /// out as `GetCopyableFootprints` lays it out.
+        outputs: Vec<Content>,
+    }
+}
+
+/// The first bytes of `sim.bin`.
+pub const SIM_MAGIC: [u8; 8] = *b"VICSIM\0\0";
+
+impl Sim {
+    pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = SIM_MAGIC.to_vec();
+        VERSION.put(&mut out);
+        self.put(&mut out);
+        std::fs::write(path, out)
+    }
+
+    pub fn read(path: &std::path::Path) -> anyhow::Result<Sim> {
+        let bytes = std::fs::read(path)?;
+        let mut from = Dec::new(&bytes);
+        if from.take(8)? != SIM_MAGIC {
+            return Err(Bad("it is not a one-command capture").into());
+        }
+        if u32::get(&mut from)? != VERSION {
+            return Err(Bad("it was made by another version").into());
+        }
+        let sim = Sim::get(&mut from)?;
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after its end").into());
+        }
+        Ok(sim)
+    }
+}
+
+wire_struct! {
     Frame {
         adapter: String,
         vendor: u32,

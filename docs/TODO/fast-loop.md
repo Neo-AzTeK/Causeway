@@ -83,9 +83,15 @@ in seconds, then make sessions use them. Most useful first.
        `CAUSEWAY_QUEUE_PRIORITY`); an older xtask can still take the lock
        between queued runs; the memory check only applies with `--quiet`;
        `queue gate` is unit-tested for its plan, not yet run end to end.
-8. [ ] An offline shader simulator kept in the repository: run one
+8. [x] An offline shader simulator kept in the repository: run one
        translated program on saved inputs (WARP or the GPU) and compare its
-       output with the recorded one.
+       output with the recorded one. `victory replay --extract <list>:<command>`
+       and `victory sim <folder>` (docs/replay.md, "One command alone").
+       Left: the extract walks what bindless shaders may pick only by slot
+       distance (`--reach`), so a lighting dispatch needs 490 MB of inputs
+       and the recorded output carries the replay's own noise (use
+       `--make-baseline`); no pixel-level debugging of a draw (which
+       primitive, which instance); one command per folder (no sequences).
 
 ## Making sessions use them
 

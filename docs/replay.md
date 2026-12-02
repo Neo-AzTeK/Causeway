@@ -328,6 +328,86 @@ report counts them). `--no-merge` runs the copies as recorded.
 
 The `--diverge` family runs the recorded copies without the merge.
 
+## One command alone: `--extract` and `victory sim`
+
+Whether a translated shader computes the right value does not need the 5 GB
+capture: it needs the one command's inputs.
+
+    victory replay <capture> --extract <list>:<command> --out <folder>
+    victory sim <folder> [--shaders <retranslated folder>] [--warp]
+
+`--extract` plays the capture twice with `--until` (just before the command:
+the inputs; through it: what it wrote) and saves a capture of its own, with
+one submission and one list. The list holds the last setting of each kind
+before the command (pipeline, root signature, heaps, tables, constants, root
+views, targets, viewport ...) and the command. Resources keep their numbers
+(placed ones become committed). The folder is a normal capture (`frame.bin`,
+`contents.bin`, `shaders.bin`, empty `deltas.bin`, `notes.txt`) plus `sim.bin`
+(the command, the outputs) and `expected.bin` (the outputs after the command).
+What goes in comes from the `--readers/--writers` walk looked at one command
+(`analyse_at`): what is bound, what a root view or table names (bytes a view
+names, not the whole buffer), and, for a bindless shader, the heap slots its
+root constants lead to. `notes.txt` lists each input and each access, with
+"only if the shader picks it" for the second kind.
+
+| switch | does |
+|---|---|
+| `--extract <list>:<command>` | repeatable; one folder each under `--out` when more than one |
+| `--out <folder>` | where it goes (not on C:) |
+| `--reach <n>` | slots after a root constant that leads into a heap that count (default 16): a bindless shader picks views by numbers read from data; raise it when `sim` gives zeros (4096 takes every view near; ~500 MB for a lighting dispatch) |
+| `--max-mb <n>` | refuses to save more inputs than this (default 2048) |
+| `--whole` | keeps buffers whole, not only what their views name |
+| `--also <id>` | a resource kept whole with all its views (repeatable) |
+| `--no-locals` | leaves out what the commands before it in its list wrote (copies, clears) |
+
+`victory sim <folder>` makes only those resources, runs the command once
+(`--warp`: on the software adapter) and compares each output with the
+recorded one: per output the number of differing texels or bytes, the
+greatest difference, PSNR (textures of numbers; peak is the largest value, at
+least 1) and the first places with both values (`--show <n>`). Buffers are
+compared by 32-bit word, floats within `--tolerance` (relative, at least 1;
+default 0, with `--warp` 0.001). Exit code 1 when an output differs.
+`--shaders <folder>` runs `<hash>.dxil` files from `--retranslate` in place of
+the recorded ones, so a changed translation is judged on the one command in
+about a second (load 0.3 to 0.8 s, command under 1 ms on the GTX 1070,
+15 to 160 ms on WARP). `--inputs` also checks that each input is in its
+resource as saved.
+
+The recorded output is not repeatable where earlier passes give out places
+with atomics (see "Runs that differ"): replaying the frame twice makes
+another input for the same command. `--extract` takes the inputs the command
+only reads from the run that made the outputs, but the ones it also writes
+(a target that is blended into) and everything the command reads that was
+made by such a pass differ run to run. So `sim` of a lighting dispatch whose
+inputs are made by culling shows about 11% of the texels one half-precision
+step away from the recorded ones, which is the difference of two replays of
+the same command (measured: 108069 texels between two extractions of wrec-12
+`187:39`, 106938 between the sim and the recording). To judge a shader change
+without that noise, `sim <folder> --make-baseline` runs the recorded program
+and saves what it makes here (`baseline.bin`, `baseline-sim.bin`); `sim
+<folder> --baseline [--shaders <folder>] [--warp]` then compares with that.
+On the card the recorded program matches its baseline exactly; WARP matched
+to 72 dB on the lighting dispatch (786 of 921600 texels off by a float's
+last bits).
+
+Checked on `C:/Users/theod/causeway-captures/wrec-12/capture-1`:
+
+| command | extract | `sim` |
+|---|---|---|
+| `187:39` lighting dispatch 160x90 (pso 7990), `--reach 4096` | 490 MB inputs, 117 outputs, 6 s | card: output texture 60 dB against the recording (noise above), 0 off against its baseline; WARP 72 dB against the baseline; 1 s with load |
+| `193:18` draw, pixel shader writing render target 0 | 76 MB inputs, 3 outputs, 3 s | 54 dB against the recording (target blended over the lighting output), baseline: 0 off on the card and WARP |
+
+(In a capture numbered like wrec-10/11 the lighting dispatch is `215:39`; in
+wrec-12 the compute-queue lists are submissions of their own, so list 215 is a
+barrier and the dispatch is `187:39`.)
+
+Limits: a shader that picks descriptors by numbers read from buffers can use a
+view no walk reaches (`--reach`, `--also`); a view of a resource not kept is a
+null view (reads give zeros, `sim` shows it as a difference). Only the
+command is run: nothing it depends on from a command in another list.
+Descriptors are by value (their heap slots keep their numbers); samplers all
+stay. A later submission's CPU copies no longer run in a `--until` run.
+
 ## Limits
 
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,
