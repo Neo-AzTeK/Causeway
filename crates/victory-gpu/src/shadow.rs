@@ -1876,8 +1876,24 @@ pub(crate) fn holder(at: u64) -> String {
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// [`in_place`] for memory the card driver's pools show, or for non-lazy
+/// section-backed memory (`ExistingHeaps`), so GPU texture detiling reads
+/// directly from title memory with zero CPU staging copy while never forcing
+/// `DiskLazy` pages into host RAM.
+pub(crate) fn in_place_for_detile(at: u64, n: u64) -> Option<Arc<Shadow>> {
+    let end = at.saturating_add(n.max(1) - 1);
+    if crate::um::holds(at as usize) && crate::um::holds(end as usize) {
+        return in_place(at, n);
+    }
+    if !crate::watch::lazy_within(at as usize, n as usize) {
+        return in_place(at, n);
+    }
+    None
+}
+
 /// [`in_place`] for memory the card driver's pools show, none elsewhere:
 /// no host copy is made, on any device.
+#[allow(dead_code)]
 pub(crate) fn in_place_pooled(at: u64, n: u64) -> Option<Arc<Shadow>> {
     if !crate::um::holds(at as usize) || !crate::um::holds((at + n.max(1) - 1) as usize) {
         return None;

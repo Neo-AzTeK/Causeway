@@ -82,7 +82,7 @@ impl Caps {
             non_local_budget,
             os_memory,
             vulkan_native: None,
-            native_swizzle: None,
+            native_swizzle: options.map(|o| o.StandardSwizzle64KBSupported.as_bool()),
             existing_heaps: existing_heaps(device),
             unified_memory: None,
             formats: formats

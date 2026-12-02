@@ -154,6 +154,77 @@ static POOL: Mutex<[Vec<Buffer>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 /// A buffer a list holds; back to the pool when the list is reset.
 pub(crate) struct Pooled(Option<Buffer>);
 
+/// Per-list conversion buffer arena: bump-allocates upload ranges (offset
+/// tables and tiled bytes) out of shared 16 MiB pooled chunks, and reuses one
+/// VRAM UAV linear scratch buffer per queue (`[main, compute]`) across all
+/// textures in the submission.
+#[derive(Default)]
+pub(crate) struct Arena {
+    upload: Option<(Pooled, u64, u64)>,
+    scratch: [Option<(Pooled, u64, bool)>; 2],
+    retired: Vec<Pooled>,
+}
+
+impl Arena {
+    const UPLOAD_CHUNK: u64 = 16 << 20;
+    const SCRATCH_MIN: u64 = 4 << 20;
+
+    fn alloc_upload(&mut self, host: &crate::host::Host, size: u64) -> Option<(*mut u8, u64)> {
+        let aligned = size.max(1).next_multiple_of(256);
+        if aligned > Self::UPLOAD_CHUNK / 2 {
+            let p = Pooled::get(host, aligned, true)?;
+            let data = p.buffer().data as *mut u8;
+            // SAFETY: valid D3D12 buffer resource.
+            let gpu_va = unsafe { p.buffer().resource.GetGPUVirtualAddress() };
+            self.retired.push(p);
+            return Some((data, gpu_va));
+        }
+        let need_new = self
+            .upload
+            .as_ref()
+            .is_none_or(|(p, _, used)| used.saturating_add(aligned) > p.buffer().size);
+        if need_new {
+            if let Some((old, _, _)) = self.upload.take() {
+                self.retired.push(old);
+            }
+            let p = Pooled::get(host, Self::UPLOAD_CHUNK, true)?;
+            // SAFETY: valid D3D12 buffer resource.
+            let gpu_va = unsafe { p.buffer().resource.GetGPUVirtualAddress() };
+            self.upload = Some((p, gpu_va, 0));
+        }
+        let (p, gpu_va, used) = self.upload.as_mut()?;
+        let off = *used;
+        *used += aligned;
+        // SAFETY: `off + aligned <= p.buffer().size`.
+        let ptr = unsafe { (p.buffer().data as *mut u8).add(off as usize) };
+        Some((ptr, *gpu_va + off))
+    }
+
+    fn acquire_scratch(
+        &mut self,
+        host: &crate::host::Host,
+        queue_idx: usize,
+        min_size: u64,
+    ) -> Option<(ID3D12Resource, u64, bool)> {
+        if let Some((p, gpu_va, in_copy_src)) = self.scratch[queue_idx].as_mut()
+            && p.buffer().size >= min_size
+        {
+            let needs_uav_barrier = *in_copy_src;
+            *in_copy_src = true;
+            return Some((p.buffer().resource.clone(), *gpu_va, needs_uav_barrier));
+        }
+        if let Some((old, _, _)) = self.scratch[queue_idx].take() {
+            self.retired.push(old);
+        }
+        let p = Pooled::get(host, min_size.max(Self::SCRATCH_MIN), false)?;
+        let res = p.buffer().resource.clone();
+        // SAFETY: valid D3D12 buffer resource.
+        let gpu_va = unsafe { res.GetGPUVirtualAddress() };
+        self.scratch[queue_idx] = Some((p, gpu_va, true));
+        Some((res, gpu_va, false))
+    }
+}
+
 /// Of [`Plan::record`] (diagnostics): calls, buffers made (not from the
 /// pool), microseconds making them, microseconds getting both buffers,
 /// microseconds filling the upload one, microseconds in all.
@@ -430,23 +501,22 @@ impl Plan {
             joined
         });
         // The tiled bytes where they lie, with the tables apart; else both
-        // in one upload buffer, the bytes filled from title memory.
+        // in one upload slice, the bytes filled from title memory.
         let apart = source.zip(if self.small { converter_small(true) } else { converter_apart() });
         let tables_at = if apart.is_some() { 0 } else { self.tiled };
         let size = (tables_at + self.tables.len() * 4) as u64;
         #[cfg(feature = "diagnostics")]
         let getting = std::time::Instant::now();
-        let (Some(from), Some(to)) = (
-            Pooled::get(host, size, true),
-            Pooled::get(host, self.linear, false),
-        ) else {
+        let queue_idx = usize::from(on.is_some());
+        let Some(((data, input_va), (output, output_va, needs_uav_barrier))) =
+            list.with_detile_arena(|arena| {
+                let up = arena.alloc_upload(host, size)?;
+                let sc = arena.acquire_scratch(host, queue_idx, self.linear)?;
+                Some((up, sc))
+            })
+        else {
             return false;
         };
-        let input = from.buffer().resource.clone();
-        let data = from.buffer().data as *mut u8;
-        let output = to.buffer().resource.clone();
-        list.keep_pooled(from);
-        list.keep_pooled(to);
         #[cfg(feature = "diagnostics")]
         let filling = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -463,7 +533,7 @@ impl Plan {
         }
         #[cfg(feature = "diagnostics")]
         note_record(4, filling.elapsed().as_micros() as u64);
-        // SAFETY: the upload buffer holds the tables at `tables_at`, a
+        // SAFETY: the upload slice holds the tables at `tables_at`, a
         // multiple of 4.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -476,23 +546,30 @@ impl Plan {
         // prelude leaves the texture common, and it is common again after.
         let l = on.unwrap_or(&list.list);
         // SAFETY: an open list of the runtime's; live buffers, kept by the
-        // list (an in-place source by the caller's `Shadow::refresh`); the
-        // constants and dispatches stay inside them (`new`).
+        // list's arena (an in-place source by the caller's `Shadow::refresh`);
+        // the constants and dispatches stay inside them (`new`).
         unsafe {
+            if needs_uav_barrier {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
             match apart {
                 Some((tiled, c)) => {
                     l.SetComputeRootSignature(&c.root);
                     l.SetPipelineState(&c.pso);
                     l.SetComputeRootShaderResourceView(1, tiled);
-                    l.SetComputeRootShaderResourceView(3, input.GetGPUVirtualAddress());
+                    l.SetComputeRootShaderResourceView(3, input_va);
                 }
                 None => {
                     l.SetComputeRootSignature(&converter.root);
                     l.SetPipelineState(&converter.pso);
-                    l.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+                    l.SetComputeRootShaderResourceView(1, input_va);
                 }
             }
-            l.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(2, output_va);
             for &i in &chosen {
                 let s = &self.subresources[i];
                 let mut constants = s.constants;
@@ -596,12 +673,12 @@ fn converter_apart() -> Option<&'static Converter> {
     .as_ref()
 }
 
-/// Whether elements of 1 or 2 bytes are detiled on the GPU
-/// (`VICTORY_SMALL_DETILE=1`; the CPU detiles them otherwise, as before).
+/// Whether elements of 1 or 2 bytes are detiled on the GPU: enabled by
+/// default on compute-capable hosts unless `VICTORY_SMALL_DETILE=0`.
 /// Always in tests, which compare both ways.
 fn small_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test) || *ON.get_or_init(|| crate::switch::on("VICTORY_SMALL_DETILE"))
+    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_SMALL_DETILE").ok().as_deref() != Some("0"))
 }
 
 /// The converters of [`small_source`] (`apart`: tables in their own

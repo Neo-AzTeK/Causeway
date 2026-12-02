@@ -438,16 +438,16 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     None
 }
 
-/// `VICTORY_SPREAD_UPLOADS=1`: [`uploads`] detiles the CPU way's changed
-/// textures together on [`crate::pool`], then records their copies, instead
-/// of one after another. Off by default until a run shows it safe.
+/// Parallel texture upload fills across [`crate::pool`]: enabled by default
+/// (opt-out with `VICTORY_SPREAD_UPLOADS=0`), parallelizing GPU detile upload
+/// fills (`Deferred::run`) and CPU-path texture refreshes across all cores.
 fn spread_uploads() -> bool {
     #[cfg(test)]
     if tests::SPREAD.get() {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SPREAD_UPLOADS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_SPREAD_UPLOADS").ok().as_deref() != Some("0"))
 }
 
 /// The upload list between submissions. A submission takes it out and its

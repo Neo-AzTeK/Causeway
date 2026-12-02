@@ -609,8 +609,11 @@ pub(crate) mod pool {
                 return 0;
             };
             let budget = crate::caps::memory_plan(&host.caps).budget;
-            let default_on = crate::caps::texture_storage_plan(&host.caps)
-                == crate::caps::TextureStoragePlan::SparseTilePool;
+            let default_on = matches!(
+                crate::caps::texture_storage_plan(&host.caps),
+                crate::caps::TextureStoragePlan::SparseTilePool
+                    | crate::caps::TextureStoragePlan::NativeSwizzle
+            );
             let setting = std::env::var("VICTORY_TEXTURE_POOL").ok();
             let Some(bytes) = size_for(setting.as_deref(), budget, default_on) else {
                 return 0;

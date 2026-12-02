@@ -1604,6 +1604,8 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// Conversion buffers (`crate::detile`), pooled again at the reset.
     pooled: Vec<crate::detile::Pooled>,
+    /// Per-list bump arena and reusable scratch buffers for GPU texture detiling.
+    detile_arena: crate::detile::Arena,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -3545,6 +3547,10 @@ impl HostList {
 
     pub(crate) fn keep_pooled(&self, buffer: crate::detile::Pooled) {
         self.deferred().pooled.push(buffer);
+    }
+
+    pub(crate) fn with_detile_arena<R>(&self, f: impl FnOnce(&mut crate::detile::Arena) -> R) -> R {
+        f(&mut self.deferred().detile_arena)
     }
 
     /// Whether this is the first time since the reset that the list asks

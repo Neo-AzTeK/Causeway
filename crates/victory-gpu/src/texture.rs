@@ -1208,12 +1208,12 @@ impl Staging {
                         );
                     }
                 };
-                // Memory the card driver's pools show: read where it lies,
-                // not filled into an upload buffer (`VICTORY_UM`).
+                // Memory the card driver's pools or non-lazy sections show: read
+                // where it lies, not filled into an upload buffer.
                 let source = match &changed {
                     Changed::Mapped(memory, _) if crate::switch::kept("detile_in_place") => {
                         let (at, n) = (*memory as u64, plan.tiled() as u64);
-                        crate::shadow::in_place_pooled(at, n).map(|shadow| {
+                        crate::shadow::in_place_for_detile(at, n).map(|shadow| {
                             shadow.refresh(list, at, n);
                             shadow.gpu(at)
                         })
