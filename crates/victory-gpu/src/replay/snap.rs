@@ -73,13 +73,32 @@ impl Phase {
     }
 }
 
-/// A submission to a queue other than the drawing one: left out.
-pub(super) fn other_queue(r: &Recorder, lists: u32) {
+/// Lists of these types are recorded: those of the drawing queue and of the
+/// compute and copy queues, which the replay sends on its one queue.
+pub(super) fn recorded_kind(kind: i32) -> bool {
+    [
+        D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE.0,
+        D3D12_COMMAND_LIST_TYPE_COPY.0,
+    ]
+    .contains(&kind)
+}
+
+/// A submission to a queue other than the drawing one, while a frame is
+/// captured: told in the notes (a compute or copy queue's lists are in the
+/// capture as submissions of their own; their fences are not replayed).
+pub(super) fn other_queue(r: &Recorder, kind: i32, lists: u32) {
     if r.watching.load(Ordering::SeqCst) {
-        r.problem_times(
-            "lists sent to a queue other than the drawing one are not in the capture",
-            u64::from(lists),
-        );
+        let what = match kind {
+            k if k == D3D12_COMMAND_LIST_TYPE_COMPUTE.0 => {
+                "lists of a compute queue were recorded as submissions of their own, replayed on the drawing queue"
+            }
+            k if k == D3D12_COMMAND_LIST_TYPE_COPY.0 => {
+                "lists of a copy queue were recorded as submissions of their own, replayed on the drawing queue"
+            }
+            _ => "lists sent to a queue of another kind are not in the capture",
+        };
+        r.problem_times(what, u64::from(lists));
     }
 }
 

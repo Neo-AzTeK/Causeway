@@ -1407,8 +1407,7 @@ unsafe extern "system" fn create_list(
             }
             {
                 let mut inner = lock(&state.inner);
-                inner.whole =
-                    r.armed.load(Ordering::SeqCst) && kind == D3D12_COMMAND_LIST_TYPE_DIRECT;
+                inner.whole = r.armed.load(Ordering::SeqCst) && snap::recorded_kind(kind.0);
                 begin(&mut inner, r, pso);
             }
             for q in all {
@@ -2100,11 +2099,17 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             return go();
         };
         let kind = hook::state::<QueueState>(this).kind;
+        let all = std::slice::from_raw_parts(lists, n as usize);
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
-            snap::other_queue(r, n);
+            // A compute or copy queue's lists are part of the frame, in the
+            // order they were sent.
+            if r.watching.load(Ordering::SeqCst) && snap::recorded_kind(kind) {
+                snap::other_queue(r, kind, n);
+                return snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
+            }
+            snap::other_queue(r, kind, n);
             return go();
         }
-        let all = std::slice::from_raw_parts(lists, n as usize);
         snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
     }
 }
@@ -2155,8 +2160,7 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
         {
             let mut inner = lock(&state.inner);
             inner.closed = None;
-            inner.whole =
-                r.armed.load(Ordering::SeqCst) && state.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0;
+            inner.whole = r.armed.load(Ordering::SeqCst) && snap::recorded_kind(state.kind);
             begin(&mut inner, r, pso);
         }
         hr

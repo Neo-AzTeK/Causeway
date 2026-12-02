@@ -1938,7 +1938,7 @@ impl Player {
         if let Ok(v) = std::env::var("VICTORY_REPLAY_WHERE") {
             let wanted: HashSet<u32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
             for r in self.frame.resources.iter().filter(|r| wanted.contains(&r.id)) {
-                println!("where {} is {:?}", r.id, r.place);
+                println!("where {} is {:?} made_in {} late {} idle {} subs {}", r.id, r.place, r.made_in, r.late, r.idle, r.state.len());
             }
             if v.trim() == "all" {
                 let mut kinds: std::collections::BTreeMap<String, (u32, u32, u32, u32)> = Default::default();
@@ -1949,6 +1949,13 @@ impl Player {
                     e.2 = if e.2 == 0 { r.id } else { e.2.min(r.id) };
                     e.3 = e.3.max(r.id);
                 }
+                let late: Vec<&super::wire::Resource> = self.frame.resources.iter().filter(|r| r.late).collect();
+                println!(
+                    "where all late: {} resources made during the frame ({} textures), ids {:?}",
+                    late.len(),
+                    late.iter().filter(|r| r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0).count(),
+                    late.iter().take(40).map(|r| (r.id, r.made_in)).collect::<Vec<_>>()
+                );
                 for (k, (b, t, lo, hi)) in kinds {
                     println!("where all {k}: {b} buffers, {t} textures, ids {lo}..{hi}");
                 }

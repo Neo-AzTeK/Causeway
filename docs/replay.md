@@ -30,7 +30,8 @@ in the folder mean it is done; `failed.txt` that it failed.
 
 **Read `notes.txt`**: everything that could not be recorded is listed there
 (and in every replay's report). Only the line with the totals, waits of the
-drawing queue and lists of another queue (the relay's copies) are expected.
+drawing queue are expected; lists of other queues are listed there as
+recorded submissions of their own.
 
 Measured on a made-up frame of a title's size (12,000 resources, 1.5 million
 views, 30 submissions, 40,000 calls): a frame takes 3-10 ms more with the
@@ -292,7 +293,13 @@ The `--diverge` family runs the recorded copies without the merge.
   `CreatePlacedResource1`, `2`, `CreateReservedResource1`),
   the queue's `UpdateTileMappings` (a world frame calls it 19 times).
 - Not kept: contents of multisampled textures, of textures in memory the CPU
-  sees, and of texture levels over 256 MB; resources of other queues' work.
+  sees, and of texture levels over 256 MB.
+- Lists of a compute or copy queue are recorded as submissions of their own
+  and replayed on the drawing queue (the order of the queues' fences is
+  kept by their waits; the real overlap is not). `notes.txt` says how many.
+  Lists of other kinds (video) are not in the capture. A copy-kind list on
+  the drawing queue gets no implicit texture state promotion: untested for
+  textures.
 - Texture states come from the barriers seen. A resource that overlaps the
   one last used (aliasing) is taken as without contents.
 - Addresses in memory are not rewritten: indirect arguments with addresses
