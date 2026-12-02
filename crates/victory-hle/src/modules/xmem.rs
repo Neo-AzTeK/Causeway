@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -402,17 +402,29 @@ static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = 
 /// Only with `VICTORY_UM_BLOCKS` too: the title has lost the device
 /// before its menu with it (`docs/TODO/radv-unified-memory.md`). `1`: both
 /// sources; `virtual`: `XMemVirtualAlloc` commits only; `default`:
-/// `XMemAllocDefault` blocks only.
+/// `XMemAllocDefault` blocks only. A source followed by `@<mask>` (hex)
+/// serves only the blocks of it whose number (in the order asked, from 0)
+/// is a bit of the mask (diagnostics: which block loses the device).
 fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
     use victory_gpu::um::{SPACE, title};
     static WANTED: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").ok());
-    let wanted = match WANTED.as_deref() {
-        Some("1") => true,
-        Some("virtual") => source == Source::Virtual,
-        Some("default") => source == Source::Default,
+    static ASKED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let (sources, mask) = match WANTED.as_deref().map(|w| w.split_once('@').unwrap_or((w, ""))) {
+        Some((sources, mask)) => (sources, u64::from_str_radix(mask.trim_start_matches("0x"), 16).unwrap_or(u64::MAX)),
+        None => return None,
+    };
+    let wanted = match sources {
+        "1" => true,
+        "virtual" => source == Source::Virtual,
+        "default" => source == Source::Default,
         _ => false,
     };
     if !wanted || !title::active() || size < PAGE {
+        return None;
+    }
+    let number = ASKED[source as usize].fetch_add(1, Ordering::Relaxed);
+    if number >= 64 || mask & (1 << number) == 0 {
+        tracing::info!(?source, number, kb = size >> 10, "unified memory: title block left to the host");
         return None;
     }
     let len = size.next_multiple_of(PAGE);
@@ -446,7 +458,7 @@ fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, ali
     };
     victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
     UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
-    tracing::info!(?source, at = format_args!("{at:#x}"), kb = len >> 10, "unified memory: title block");
+    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, "unified memory: title block");
     Some(at as *mut c_void)
 }
 
