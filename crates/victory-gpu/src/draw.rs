@@ -2021,6 +2021,11 @@ impl State {
             }
             for (address, recorded) in &views {
                 let copy = crate::shadow::find(*address, 16).and_then(|s| s.peek_bytes(*address, bytes)).map(|b| words(&b));
+                if let (Some(limit), Some(c)) = (arm_limit(), &copy)
+                    && c.get(1).is_some_and(|w| w.wrapping_shl(6).wrapping_add(64) >= limit)
+                {
+                    arm_writers(*address & !0xFFFF, 0x2_0000);
+                }
                 let _ = write!(
                     text,
                     " | view {address:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
@@ -2865,8 +2870,46 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 /// watched range.
 #[cfg(feature = "diagnostics")]
 fn writers_range() -> Option<(u64, u64)> {
-    static SPEC: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
-    *SPEC.get_or_init(|| std::env::var("VICTORY_PROBE_WRITERS").ok().and_then(|v| parse_range(&v)))
+    static SPEC: std::sync::OnceLock<(Option<(u64, u64)>, bool)> = std::sync::OnceLock::new();
+    let (fixed, auto) = SPEC.get_or_init(|| match std::env::var("VICTORY_PROBE_WRITERS") {
+        Ok(v) if v.trim() == "auto" => (None, true),
+        Ok(v) => (parse_range(&v), false),
+        Err(_) => (None, false),
+    });
+    if *auto {
+        *ARMED.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        *fixed
+    }
+}
+
+/// The range `VICTORY_PROBE_WRITERS=auto` watches, once [`arm_writers`] set it.
+#[cfg(feature = "diagnostics")]
+static ARMED: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+/// `VICTORY_PROBE_ARM_WORD1=<hex bytes>`: with `VICTORY_PROBE_COUNT` and
+/// `VICTORY_PROBE_WRITERS=auto`, the first root view whose host copy holds a
+/// second dword that, as a copy program reads it (`dword * 64 + 64`, 32
+/// bits), is at least this many bytes (a size word read as garbage) makes
+/// that view's 128 KiB the watched range, from then on.
+#[cfg(feature = "diagnostics")]
+fn arm_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_PROBE_ARM_WORD1")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+    })
+}
+
+/// Sets the range of `VICTORY_PROBE_WRITERS=auto` once; later calls change nothing.
+#[cfg(feature = "diagnostics")]
+fn arm_writers(start: u64, len: u64) {
+    let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    if armed.is_none() && std::env::var("VICTORY_PROBE_WRITERS").is_ok_and(|v| v.trim() == "auto") {
+        *armed = Some((start, len));
+        tracing::info!(target: "victory_gpu::trace", "writers armed on {start:#x}+{len:#x} frame {}", crate::queue::presented() + 1);
+    }
 }
 
 #[cfg(feature = "diagnostics")]
