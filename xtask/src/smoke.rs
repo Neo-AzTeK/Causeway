@@ -27,6 +27,11 @@ pub struct Smoke {
     /// and new or empty unless only judging a log.
     #[arg(long)]
     out: PathBuf,
+    /// Reference folder (outside the repository, with `regions.toml`): the
+    /// digest then compares the world frames with it (`xtask refcmp`).
+    /// Default: the `VICTORY_REF_DIR` environment variable, else no compare.
+    #[arg(long)]
+    refs: Option<PathBuf>,
     /// How long the title runs. Without --gate the world also ends it, after
     /// `WORLD_CAP` seconds of world.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
@@ -168,7 +173,10 @@ pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     // The digest: pictures first, for the metrics hold their measure.
     let frames: Vec<PathBuf> =
         log.world_frames().into_iter().map(|f| beside(&log_path, f)).collect();
-    let visual = sheet::build(&frames, &args.out, |p| std::fs::read(p).ok());
+    let mut visual = sheet::build(&frames, &args.out, |p| std::fs::read(p).ok());
+    if let Some(refs) = crate::refcmp::refs_dir(args.refs.as_deref()) {
+        visual.reference = crate::refcmp::digest_lines(&refs, &frames);
+    }
     let (build, mut requested) = run_info(root, &log_path);
     requested.extend(args.envs.iter().cloned());
     let baseline = match &args.baseline {
@@ -1374,6 +1382,7 @@ mod tests {
         let args = Smoke {
             exe: None,
             out: root.join("smoke-out"),
+            refs: None,
             seconds: 1,
             why: None,
             gate: false,

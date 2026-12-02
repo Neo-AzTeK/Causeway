@@ -7,6 +7,7 @@ mod compare;
 mod dumps;
 mod load;
 mod policy;
+mod refcmp;
 mod report;
 mod setup;
 mod smoke;
@@ -58,6 +59,10 @@ enum Cmd {
     /// Where the title's threads were in our code at each stack dump of a run
     /// (`VICTORY_STACKS`), and a tally of the functions they ran or waited in.
     Stacks(stacks::Stacks),
+    /// Our frame against the closest picture of the real game (a reference
+    /// folder outside the repository): brightness and colour per named
+    /// region, and a whole-frame score.
+    Refcmp(refcmp::Refcmp),
 }
 
 fn main() -> Result<()> {
@@ -69,6 +74,7 @@ fn main() -> Result<()> {
         Cmd::Compare(args) => compare::run(&args),
         Cmd::Dumps(args) => dumps::run(&args),
         Cmd::Stacks(args) => stacks::run(&args),
+        Cmd::Refcmp(args) => refcmp::run(&args),
         Cmd::Setup { game_dir } => setup::run(&root, game_dir.as_deref()),
     }
 }

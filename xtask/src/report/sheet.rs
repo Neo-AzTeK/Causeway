@@ -29,6 +29,9 @@ pub struct Visual {
     pub shares: Vec<(u64, f64)>,
     /// Frames asked for, that could not be read.
     pub unreadable: usize,
+    /// Lines of the reference compare (`xtask refcmp`), when a reference
+    /// folder was named; empty otherwise.
+    pub reference: Vec<String>,
 }
 
 impl Visual {

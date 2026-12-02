@@ -23,10 +23,12 @@ in seconds, then make sessions use them. Most useful first.
 4. [ ] A scene library: one recording per scene we judge (window shot,
        intake, yard), each paired with its reference frames outside the
        repository; one command replays all of them and reports per scene.
-5. [ ] Reference compare in xtask: pick the closest reference frame, align
-       it, and print brightness and colour per named region in the digest of
-       every run and replay. "Fixed" becomes a measured number. Today it is a
-       script run by hand outside the repository.
+5. [x] Reference compare in xtask (`cargo xtask refcmp`, `docs/debugging.md`):
+       pick the closest reference frame, align it, and print brightness and
+       colour per named region; the smoke digest gets a line per scene when
+       `--refs`/`VICTORY_REF_DIR` names the reference folder. "Fixed" is a
+       measured number. Not yet: the digest of a replay (item 1) calls it, and
+       scenes other than the window shot have no regions file.
 6. [x] Captures and target dumps counted from the world's first frame by
        default (world+N), so a run cannot miss its frame: smoke sets
        `VICTORY_CAPTURE_WORLD` (one in 10 for 2000 frames), the digest names
