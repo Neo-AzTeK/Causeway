@@ -106,6 +106,7 @@ pub(super) fn other_queue(r: &Recorder, kind: i32, lists: u32) {
 pub(super) fn submit(
     r: &Recorder,
     queue: &ID3D12CommandQueue,
+    kind: i32,
     lists: &[*mut std::ffi::c_void],
     go: impl FnOnce(),
 ) {
@@ -128,7 +129,7 @@ pub(super) fn submit(
             .map(|c| c.as_ref().and_then(|c| c.0.clone()))
             .collect();
         let _ours = Ours::new();
-        if let Err(e) = c.submit(r, queue, &commands) {
+        if let Err(e) = c.submit(r, queue, kind, &commands) {
             stop(r, &mut phase, &*e);
         }
     }
@@ -467,6 +468,8 @@ struct Capture {
     deltas: File,
     delta_at: AtomicU64,
     lists: Vec<Arc<Vec<u8>>>,
+    /// The kind of queue each of `lists` was first sent to.
+    kinds: Vec<i32>,
     submits: Vec<wire::Submit>,
     presents: Vec<wire::Present>,
     present_file: File,
@@ -535,6 +538,7 @@ impl Capture {
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
             lists: Vec::new(),
+            kinds: Vec::new(),
             submits: Vec::new(),
             presents: Vec::new(),
             present_file: File::create(r.folder.join("present.bin"))?,
@@ -1039,6 +1043,7 @@ impl Capture {
         &mut self,
         r: &Recorder,
         _queue: &ID3D12CommandQueue,
+        kind: i32,
         lists: &[Option<Arc<Vec<u8>>>],
     ) -> Result<(), Fault> {
         let first = !self.started;
@@ -1104,6 +1109,7 @@ impl Capture {
                     Some(i) => i as u32,
                     None => {
                         self.lists.push(commands.clone());
+                        self.kinds.push(kind);
                         self.lists.len() as u32 - 1
                     }
                 },
@@ -1319,8 +1325,9 @@ impl Capture {
             lists: self
                 .lists
                 .iter()
-                .map(|l| wire::List {
-                    kind: D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+                .zip(&self.kinds)
+                .map(|(l, &kind)| wire::List {
+                    kind,
                     commands: wire::Blob(l.to_vec()),
                 })
                 .collect(),

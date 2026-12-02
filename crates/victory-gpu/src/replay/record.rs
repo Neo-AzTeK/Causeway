@@ -2105,12 +2105,12 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             // order they were sent.
             if r.watching.load(Ordering::SeqCst) && snap::recorded_kind(kind) {
                 snap::other_queue(r, kind, n);
-                return snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
+                return snap::submit(r, &borrow::<ID3D12CommandQueue>(this), kind, all, go);
             }
             snap::other_queue(r, kind, n);
             return go();
         }
-        snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
+        snap::submit(r, &borrow::<ID3D12CommandQueue>(this), kind, all, go);
     }
 }
 

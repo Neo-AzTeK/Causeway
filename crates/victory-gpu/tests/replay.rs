@@ -1761,6 +1761,23 @@ fn a_frame_is_recorded_and_replayed() {
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
 
+    // The capture says which queue each list was sent to.
+    let (mut kinds, mut copy_submissions) = (Vec::new(), Vec::new());
+    play::listing(dir.path(), (0, 10_000), &mut |l| {
+        if l.starts_with("list ") {
+            let kind = l.rsplit_once("kind ").unwrap().1.to_owned();
+            if kind == "3" {
+                let sub = l.split_once("of submission ").unwrap().1;
+                copy_submissions.push(sub.split(',').next().unwrap().parse::<u32>().unwrap());
+            }
+            kinds.push(kind);
+        }
+    })
+    .unwrap();
+    let copies = kinds.iter().filter(|k| *k == "3").count();
+    assert!(copies >= 1, "a copy queue's list has its kind: {kinds:?}");
+    assert!(kinds.iter().any(|k| k == "0"), "{kinds:?}");
+
     let plain = Options {
         loops: 3,
         ..Default::default()
@@ -1845,6 +1862,17 @@ fn a_frame_is_recorded_and_replayed() {
         ..plain.clone()
     };
     player.run(&some).unwrap();
+    // Without the copy queue's submissions the texture only they write keeps
+    // what it held at the frame's start.
+    let queue_less = Options {
+        skip_submissions: copy_submissions,
+        ..plain.clone()
+    };
+    let report = player.run(&queue_less).unwrap();
+    assert!(report.notes.iter().any(|n| n.contains("--skip-submission")), "{:?}", report.notes);
+    let id = player.named("queued").unwrap();
+    assert_ne!(rows(&player.contents(id).unwrap().unwrap()), expected.queued);
+    check(&mut player, &plain, &expected, "after --skip-submission");
     let skip = Options {
         skip_shaders: vec!["a drawing".into()],
         ..plain.clone()
