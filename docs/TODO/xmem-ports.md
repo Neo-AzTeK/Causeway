@@ -51,6 +51,15 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
        (raw-records-1) fills run 161 MB in 381 ms and heap texture uploads
        take 256 ms of the 2516 ms preparing; the frame goes to 3044
        refreshes (926 MB), moves 427 ms and watches 460 ms: step 2.
+   Found (2026-12-02, `VICTORY_UM_BLOCKS=virtual@<mask>` bisect, runs
+   umb-*): the device loss is GTT room, not a wrong block. The kernel
+   logs `Not enough memory for command submission!`. GTT is 7.6 GB here
+   (`mem_info_gtt_total`, half of RAM); the 8 `XMemVirtualAlloc` blocks
+   total 2.9 GB, the first two 1.16 + 1.28 GB back to back. Each alone
+   reaches the world, blocks 2+3 too; 0+1 hang, 0-3 and all-but-5 lose
+   the device. Block 0 alone peaks at 6371 MB GTT used (pools 1162 MB).
+   Next: serve a block only while the GTT has room for it, the rest from
+   the host as before; then measure refreshes against raw-records-1.
 4. [ ] Submissions pipelined by default (theirs: a lane thread, 64 in
        flight, present sent ahead): measure our `VICTORY_ASYNC=1` first.
 5. [ ] Recording off the title's threads (theirs: the title thread appends
