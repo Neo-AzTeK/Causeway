@@ -42,7 +42,7 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
        0). Then the 1.4 GB left: `XMemVirtualAlloc` above 4 GiB and
        `XMemAllocDefault` blocks from driver memory (`VICTORY_UM_BLOCKS`,
        device lost before the menu in um-3: find which block hangs).
-3. [x] Not ours: CPU reads of card memory (their `e790442`, `f68c5c9`,
+3. [ ] WRONG, reopened 2026-12-02: residency is the missing step (radv-unified-memory step 4). Was: "Not ours": CPU reads of card memory (their `e790442`, `f68c5c9`,
        `82d0777`) matter because xmem moves title pages to video memory.
        Ours never does: title pools are host-cached system memory
        (`um/driver.rs` `ram` kind), and nothing calls `paged(.., true)` or
@@ -271,3 +271,9 @@ switch whose default is the old behaviour until measured; tests skip
   of card memory go through GPU copies; submissions in a lane, recording
   on worker threads. We keep host copies of non-pool memory (buffer
   copies 2.6 GB, host textures 6.8 GB made), serial submissions.
+
+## NEXT (owner, 2026-12-02): residency, radv-unified-memory step 4
+
+Read xmem/main first: 4442ec5, 9582439 (picking pages), 518bc1b (mover),
+f68c5c9 (reads take card pages down), e790442 (pull.rs), 2039e43 (budgets).
+Write the port plan here for the owner's review before any code.
