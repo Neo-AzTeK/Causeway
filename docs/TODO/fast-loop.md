@@ -103,10 +103,11 @@ in seconds, then make sessions use them. Most useful first.
       120 s after the first world line (the world arrives ~70 s after launch
       and the window shot ~60 world frames later, so a two-minute cap from
       launch would never show it). `--world-lines` needs `--gate`.
-- [ ] Session briefs name the scene recording, the replay commands and the
-      reference-compare target a fix must reach.
-- [ ] Each tool, once built, is documented in `docs/debugging.md` or
-      `docs/replay.md` and named in the index of `AGENTS.md`.
+- [x] Session briefs name the scene recording, the replay commands and the
+      reference-compare target a fix must reach (`AGENTS.md` owner rules).
+- [x] Each tool, once built, is documented in `docs/debugging.md` or
+      `docs/replay.md` and named in the index of `AGENTS.md` (queue, replay,
+      extract/sim, scenes, refcmp).
 
 ## Order
 
