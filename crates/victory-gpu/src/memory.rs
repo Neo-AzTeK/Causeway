@@ -99,7 +99,7 @@ const PROBE_AT: usize = ((CAPACITY + 1) * BLOCK / 8).next_multiple_of(256);
 /// Bytes of a bitmap of written and missed pages; with stores probed
 /// ([`store_probe`]), of every one, as root views have no bounds.
 fn mark_bytes() -> u64 {
-    let records = if store_probe_programs().is_empty() && place_probe_programs().is_empty() {
+    let records = if store_probe_programs().is_empty() && place_probe_programs().is_empty() && loop_probe_programs().is_none() {
         0
     } else {
         victory_shader::emit::STORE_PROBE_BYTES
@@ -116,6 +116,26 @@ fn store_probe_programs() -> &'static [String] {
         let named = named.filter(|_| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"));
         named.map_or_else(Vec::new, |s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).collect())
     })
+}
+
+/// The programs of `VICTORY_PROBE_LOOPS=all` or `=<hash>[,<hash>...]`
+/// (diagnostics, with `VICTORY_PROBE_MISSES=1`) whose compute loops are
+/// counted: `Some(vec![])` is every program.
+fn loop_probe_programs() -> Option<&'static [String]> {
+    static PROGRAMS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    PROGRAMS
+        .get_or_init(|| {
+            let named = std::env::var("VICTORY_PROBE_LOOPS").ok().filter(|_| cfg!(feature = "diagnostics"));
+            let named = named.filter(|_| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"));
+            named.map(|s| {
+                if s.trim().eq_ignore_ascii_case("all") {
+                    Vec::new()
+                } else {
+                    s.split(',').map(|h| h.trim().to_ascii_lowercase()).collect()
+                }
+            })
+        })
+        .as_deref()
 }
 
 /// The programs of `VICTORY_PROBE_PLACES=<hash>:<place>[:<place>…][,…]`
@@ -148,7 +168,8 @@ fn place_probe_programs() -> &'static [(String, [u32; 4])] {
 /// (`victory_shader::emit::Options::store_probe`).
 pub(crate) fn store_probe(container: &[u8]) -> Option<victory_shader::emit::StoreProbe> {
     let (stores, places) = (store_probe_programs(), place_probe_programs());
-    if stores.is_empty() && places.is_empty() {
+    let loops = loop_probe_programs();
+    if stores.is_empty() && places.is_empty() && loops.is_none() {
         return None;
     }
     let hash = blake3::hash(container).to_hex();
@@ -157,8 +178,9 @@ pub(crate) fn store_probe(container: &[u8]) -> Option<victory_shader::emit::Stor
         at: PROBE_AT as u32,
         stores: stores.iter().any(|p| p == hash),
         places: places.iter().find(|(p, _)| p == hash).map_or([u32::MAX; 4], |p| p.1),
+        loops: loops.is_some_and(|l| l.is_empty() || l.iter().any(|p| p == hash)),
     };
-    (probe.stores || probe.places[0] != u32::MAX).then_some(probe)
+    (probe.stores || probe.places[0] != u32::MAX || probe.loops).then_some(probe)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -254,6 +276,24 @@ pub(crate) mod miss_probe {
         }
     }
 
+    /// `VICTORY_PROBE_LOOPS`: logs when `program` has a lane that went round
+    /// a loop more often than before (`most`, over 255), or lanes stopped by
+    /// a loop's limit for the first time and each time their number doubles.
+    fn loops_noted(program: &str, cut: u32, most: u32) {
+        if cut == 0 && most <= victory_shader::emit::LOOP_PROBE_FROM {
+            return;
+        }
+        static SEEN: Mutex<BTreeMap<String, (u32, u64)>> = Mutex::new(BTreeMap::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let e = seen.entry(program.to_owned()).or_default();
+        let (was_most, was_cut) = *e;
+        e.0 = e.0.max(most);
+        e.1 += u64::from(cut);
+        if most > was_most || (cut > 0 && (was_cut == 0 || e.1 >= was_cut * 2)) {
+            tracing::info!(program, most = e.0, lanes_stopped = e.1, "loops (probe)");
+        }
+    }
+
     /// Logs the far stores `program` recorded in this run and clears them
     /// ([`super::store_probe`]): per run, at most [`FAR_LINES`] lines, one
     /// per different store (its place and the address it is added to).
@@ -269,6 +309,9 @@ pub(crate) mod miss_probe {
         // length was checked), and the run is over.
         let all = unsafe { std::slice::from_raw_parts_mut((bits.data + super::PROBE_AT) as *mut u32, words) };
         let asked = std::mem::take(&mut all[0]) as usize;
+        let cut = std::mem::take(&mut all[victory_shader::emit::LOOP_PROBE_CUT as usize]);
+        let most = std::mem::take(&mut all[victory_shader::emit::LOOP_PROBE_MAX as usize]);
+        loops_noted(program, cut, most);
         let reached: [u32; 4] = std::array::from_fn(|k| std::mem::take(&mut all[1 + k]));
         if asked == 0 {
             return;

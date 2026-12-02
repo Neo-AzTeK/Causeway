@@ -311,9 +311,11 @@ impl Lower<'_> {
             .any_took(end, &latches, h)
             .ok_or("a loop without a back edge")?;
         let (phi, entered, before) = self.linear.as_ref().expect("linear").header_on[&h];
-        self.s.m.set_phi(phi, vec![(entered, before), (again, end)]);
         let any = self.group_vote(again)?;
         let ok = self.count_iteration(h, pred::IULT);
+        // The loop probe may have moved on to a new block.
+        let end = self.cur;
+        self.s.m.set_phi(phi, vec![(entered, before), (again, end)]);
         let repeat = self.s.m.bin(end, Bin::And, any, ok);
         let after = self.s.m.new_block();
         let header = self.block[h].expect("reachable");

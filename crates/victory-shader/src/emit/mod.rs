@@ -520,7 +520,19 @@ pub struct StoreProbe {
     /// [`PLACE_RECORD`], its first two register operands, the group, the
     /// thread and its next two operands (`VICTORY_PROBE_PLACES`).
     pub places: [u32; 4],
+    /// Compute loops are counted (`VICTORY_PROBE_LOOPS`): a lane past
+    /// [`LOOP_PROBE_FROM`] iterations of one loop raises the area's dword
+    /// [`LOOP_PROBE_MAX`] to its count, and one that reaches the loop's limit
+    /// adds 1 to the dword [`LOOP_PROBE_CUT`].
+    pub loops: bool,
 }
+
+/// Iterations of one loop after which [`StoreProbe::loops`] notes a lane.
+pub const LOOP_PROBE_FROM: u32 = 255;
+/// The dword of the probe area holding the most iterations a lane noted.
+pub const LOOP_PROBE_MAX: u32 = 6;
+/// The dword of the probe area counting lanes stopped by a loop's limit.
+pub const LOOP_PROBE_CUT: u32 = 5;
 
 /// The second dword of a [`StoreProbe::places`] record (no store's offset is
 /// this, as the far ones are below 2^32 - 1 past their view).

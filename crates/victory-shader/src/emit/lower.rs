@@ -504,7 +504,13 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 const PIXEL_LOOP_LIMIT: u32 = 1 << 7;
 /// Vertex and mesh loops.
 const GEOMETRY_LOOP_LIMIT: u32 = 1 << 8;
-const COMPUTE_LOOP_LIMIT: u32 = 1 << 12;
+/// Compute loops. A copy loop whose size is read from memory the host holds
+/// stale runs every lane to this limit, and its dispatch then takes seconds
+/// on a card that reads such memory slowly: at 4,096 a list of them ended in
+/// a driver timeout (device removed), so the limit stays low enough for one
+/// dispatch to finish well inside it (`docs/TODO/memory-misses.md`).
+// shortcut: a genuine compute loop of more iterations than this is cut short.
+const COMPUTE_LOOP_LIMIT: u32 = 1 << 9;
 
 /// The limit of a loop at `depth` under `setting` ([`super::loop_limit`]): a
 /// named one is shared by its nest; the default gives the stage's `cap`, or
@@ -10638,6 +10644,11 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        if let Some(super::StoreProbe { at, loops: true, .. }) = self.x.store_probe {
+            self.probe_loop(next, self.limits[&to], at);
+        }
+        // The probe may have moved on to a new block.
+        let c = self.cur;
         let limit = self.s.m.i32(self.limits[&to]);
         self.counters
             .get_mut(&to)
