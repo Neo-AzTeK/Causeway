@@ -49,6 +49,48 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// [`SOURCE`] with the tables in a buffer of their own (`t1`), the tiled
+/// bytes read where they lie: title memory the GPU uses in place
+/// ([`Plan::record`]'s `source`).
+const SOURCE_APART: &str = r#"
+#define SIGNATURE "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), SRV(t1)"
+cbuffer Parameters : register(b0) {
+    uint RowDwords;
+    uint Height;
+    uint ElementDwords;
+    uint Out;
+    uint Pitch;
+    uint SlicePitch;
+    uint Columns;
+    uint Rows;
+};
+ByteAddressBuffer Tiled : register(t0);
+RWByteAddressBuffer Linear : register(u0);
+ByteAddressBuffer Tables : register(t1);
+
+[RootSignature(SIGNATURE)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= RowDwords) return;
+    uint column = Tables.Load(Columns + (id.x / ElementDwords) * 4);
+    uint row = Tables.Load(Rows + (id.z * Height + id.y) * 4);
+    Linear.Store(Out + id.z * SlicePitch + id.y * Pitch + id.x * 4,
+        Tiled.Load(row + column + (id.x % ElementDwords) * 4));
+}
+"#;
+
+/// Of [`Plan::record`] (diagnostics): conversions that read the tiled
+/// bytes in place, and their bytes; those filled from title memory.
+#[cfg(feature = "diagnostics")]
+static SOURCES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`SOURCES`] since the last call: (in place, MB), (filled, MB).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_sources() -> [(u64, f64); 2] {
+    let s = SOURCES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    [(s[0], s[1] as f64 / 1e6), (s[2], s[3] as f64 / 1e6)]
+}
+
 struct Subresource {
     constants: [u32; 8],
     groups: [u32; 3],
@@ -177,6 +219,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// Bytes of tiled memory the conversion reads.
+    pub(crate) fn tiled(&self) -> usize {
+        self.tiled
+    }
+
     /// None: this texture is detiled on the CPU.
     pub(crate) fn new(
         layout: &victory_formats::texture::Layout,
@@ -294,6 +341,7 @@ impl Plan {
         dirty: Option<&[(usize, usize)]>,
         kept: u64,
         on: Option<&ID3D12GraphicsCommandList>,
+        source: Option<u64>,
         fill: impl FnOnce(*mut u8, &[(usize, usize)]),
     ) -> bool {
         const COMMON: u32 = 0;
@@ -325,7 +373,11 @@ impl Plan {
             }
             joined
         });
-        let size = (self.tiled + self.tables.len() * 4) as u64;
+        // The tiled bytes where they lie, with the tables apart; else both
+        // in one upload buffer, the bytes filled from title memory.
+        let apart = source.zip(converter_apart());
+        let tables_at = if apart.is_some() { 0 } else { self.tiled };
+        let size = (tables_at + self.tables.len() * 4) as u64;
         #[cfg(feature = "diagnostics")]
         let getting = std::time::Instant::now();
         let (Some(from), Some(to)) = (
@@ -343,15 +395,24 @@ impl Plan {
         let filling = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         note_record(3, filling.duration_since(getting).as_micros() as u64);
-        fill(data, &ranges);
+        #[cfg(feature = "diagnostics")]
+        {
+            let bytes: usize = ranges.iter().map(|&(a, b)| b - a).sum();
+            let k = if apart.is_some() { 0 } else { 2 };
+            SOURCES[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SOURCES[k + 1].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if apart.is_none() {
+            fill(data, &ranges);
+        }
         #[cfg(feature = "diagnostics")]
         note_record(4, filling.elapsed().as_micros() as u64);
-        // SAFETY: the upload buffer holds the tables after the tiled bytes,
-        // at a multiple of 4.
+        // SAFETY: the upload buffer holds the tables at `tables_at`, a
+        // multiple of 4.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 self.tables.as_ptr(),
-                data.add(self.tiled).cast::<u32>(),
+                data.add(tables_at).cast::<u32>(),
                 self.tables.len(),
             );
         }
@@ -359,15 +420,30 @@ impl Plan {
         // prelude leaves the texture common, and it is common again after.
         let l = on.unwrap_or(&list.list);
         // SAFETY: an open list of the runtime's; live buffers, kept by the
-        // list; the constants and dispatches stay inside them (`new`).
+        // list (an in-place source by the caller's `Shadow::refresh`); the
+        // constants and dispatches stay inside them (`new`).
         unsafe {
-            l.SetComputeRootSignature(&converter.root);
-            l.SetPipelineState(&converter.pso);
-            l.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+            match apart {
+                Some((tiled, c)) => {
+                    l.SetComputeRootSignature(&c.root);
+                    l.SetPipelineState(&c.pso);
+                    l.SetComputeRootShaderResourceView(1, tiled);
+                    l.SetComputeRootShaderResourceView(3, input.GetGPUVirtualAddress());
+                }
+                None => {
+                    l.SetComputeRootSignature(&converter.root);
+                    l.SetPipelineState(&converter.pso);
+                    l.SetComputeRootShaderResourceView(1, input.GetGPUVirtualAddress());
+                }
+            }
             l.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
             for &i in &chosen {
                 let s = &self.subresources[i];
-                l.SetComputeRoot32BitConstants(0, 8, s.constants.as_ptr().cast(), 0);
+                let mut constants = s.constants;
+                // The tables' offsets, from their own buffer's start.
+                constants[6] -= (self.tiled - tables_at) as u32;
+                constants[7] -= (self.tiled - tables_at) as u32;
+                l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                 let [x, y, z] = s.groups;
                 l.Dispatch(x, y, z);
             }
@@ -447,6 +523,23 @@ fn converter() -> Option<&'static Converter> {
     .as_ref()
 }
 
+/// The converter of [`SOURCE_APART`]: made on first use (only where title
+/// memory is used in place).
+fn converter_apart() -> Option<&'static Converter> {
+    static MADE: std::sync::OnceLock<Option<Converter>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let device = &host()?.device;
+        match crate::rootsig::compute_pipeline(device, SOURCE_APART, s!("detile apart"), 0, "detiling shader, tables apart") {
+            Ok((root, pso)) => Some(Converter { root, pso }),
+            Err(e) => {
+                tracing::warn!(error = %e, "textures in place are detiled from a copy: no detiling shader with tables apart");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 fn compile() -> windows::core::Result<Converter> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let (root, pso) = crate::rootsig::compute_pipeline(device, SOURCE, s!("detile"), 0, "detiling shader")?;
@@ -463,5 +556,121 @@ mod tests {
             return; // no host GPU here
         }
         assert!(super::converter().is_some());
+    }
+
+    /// The same tiled bytes detile to the same texels read where they lie
+    /// (`source`, tables apart) as filled into the upload buffer, and both
+    /// as the CPU detiles them.
+    #[test]
+    fn tiled_bytes_read_where_they_lie_detile_as_filled_ones_do() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+        let Some(host) = super::host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        if super::converter().is_none() || super::converter_apart().is_none() {
+            println!("skipped: no detiling shader");
+            return;
+        }
+        let (w, h) = (64u32, 64u32);
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D,
+        })
+        .unwrap();
+        let tiled: Vec<u8> = (0..layout.size as u32 / 4).flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()).collect();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()];
+        let (mut rows, mut total) = ([0u32], 0u64);
+        // SAFETY: outputs for one subresource.
+        unsafe { host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)) };
+        let plan = super::Plan::new(&layout, &footprints, &rows, 1, total).expect("a GPU plan");
+        let pitch = footprints[0].Footprint.RowPitch as usize;
+
+        let run = |apart: bool| -> Vec<u8> {
+            let made = |heap: D3D12_HEAP_TYPE, d: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| {
+                let mut r: Option<ID3D12Resource> = None;
+                let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                // SAFETY: plain creation.
+                unsafe { host.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, d, state, None, &mut r) }.unwrap();
+                r.unwrap()
+            };
+            let texture = made(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COPY_DEST);
+            let buffer = |size: u64| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let back = made(D3D12_HEAP_TYPE_READBACK, &buffer(total), D3D12_RESOURCE_STATE_COPY_DEST);
+            let (lying, data) = host.upload_buffer(tiled.len() as u64).unwrap();
+            // SAFETY: the upload buffer holds the tiled bytes.
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), data, tiled.len()) };
+            let list = host.new_list().unwrap();
+            // SAFETY: a live buffer.
+            let source = apart.then(|| unsafe { lying.GetGPUVirtualAddress() });
+            let recorded = plan.record(&list, std::ptr::null(), &texture, &footprints, None, 0, None, source, |to, ranges| {
+                assert!(!apart, "bytes read where they lie are not filled");
+                for &(a, b) in ranges {
+                    // SAFETY: the upload buffer holds the tiled bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), to.add(a), b - a) };
+                }
+            });
+            assert!(recorded);
+            // SAFETY: an open list; live resources in the states named.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprints[0] },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.close();
+            host.execute(&[&list]);
+            host.settle();
+            let mut got = std::ptr::null_mut();
+            // SAFETY: a read-back buffer the GPU finished writing.
+            unsafe { back.Map(0, None, Some(&mut got)) }.unwrap();
+            // SAFETY: the mapping holds `total` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(got.cast::<u8>(), total as usize) }.to_vec();
+            drop(list);
+            bytes
+        };
+        let mut expected = vec![0u8; total as usize];
+        layout.detile(&tiled, 0, 0, &mut expected, pitch, pitch * h as usize).unwrap();
+        let row = w as usize * 4;
+        let rows_of = |b: &[u8]| (0..h as usize).flat_map(|y| b[y * pitch..][..row].to_vec()).collect::<Vec<u8>>();
+        let (filled, apart) = (run(false), run(true));
+        assert_eq!(rows_of(&filled), rows_of(&expected), "filled: as the CPU detiles");
+        assert_eq!(rows_of(&apart), rows_of(&expected), "read where they lie: as the CPU detiles");
     }
 }

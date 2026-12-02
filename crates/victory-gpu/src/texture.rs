@@ -487,6 +487,12 @@ pub(crate) fn log_uploads() {
     #[cfg(not(windows))]
     let by: Vec<String> = Vec::new();
     let records = crate::detile::take_records();
+    let [(apart, apart_mb), (filled, filled_mb)] = crate::detile::take_sources();
+    if apart + filled > 0 {
+        tracing::info!(
+            "GPU detiles since the last line: {apart} read title memory in place ({apart_mb:.0} MB), {filled} from an upload buffer filled ({filled_mb:.0} MB)"
+        );
+    }
     let fills = FILLS.each_ref().map(|f| (f[0].swap(0, Relaxed) as f64 / 1e3, mb(f[1].swap(0, Relaxed))));
     tracing::info!(
         "texture uploads by way since the last line: CPU detiled {:.0} ms {:.0} MB, GPU detiled {:.0} ms {:.0} MB (records {:.0} in {:.0} ms: getting buffers {:.0} ms, {:.0} made in {:.0} ms, filling {:.0} ms: tracked memory {:.0} ms {:.0} MB, read ahead {:.0} ms {:.0} MB); tracked uploads' pages by writer since the start (1 title code, 2 kernel, 4 GPU, 0 none seen; VICTORY_PROBE_CLASSES=1): {}",
@@ -1202,6 +1208,18 @@ impl Staging {
                         );
                     }
                 };
+                // Memory the card driver's pools show: read where it lies,
+                // not filled into an upload buffer (`VICTORY_UM`).
+                let source = match &changed {
+                    Changed::Mapped(memory, _) => {
+                        let (at, n) = (*memory as u64, plan.tiled() as u64);
+                        crate::shadow::in_place_pooled(at, n).map(|shadow| {
+                            shadow.refresh(list, at, n);
+                            shadow.gpu(at)
+                        })
+                    }
+                    _ => None,
+                };
                 plan.record(
                     list,
                     resource,
@@ -1210,6 +1228,7 @@ impl Staging {
                     dirty,
                     kept,
                     detiles.as_mut().map(|d| d.list()),
+                    source,
                     |to, ranges| {
                         #[cfg(feature = "diagnostics")]
                         let filling = std::time::Instant::now();

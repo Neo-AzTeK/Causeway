@@ -1876,6 +1876,15 @@ pub(crate) fn holder(at: u64) -> String {
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// [`in_place`] for memory the card driver's pools show, none elsewhere:
+/// no host copy is made, on any device.
+pub(crate) fn in_place_pooled(at: u64, n: u64) -> Option<Arc<Shadow>> {
+    if !crate::um::holds(at as usize) || !crate::um::holds((at + n.max(1) - 1) as usize) {
+        return None;
+    }
+    in_place(at, n)
+}
+
 /// The in-place copy of the view holding `[at, at + n)`, opened on first
 /// use; none where it needs a host copy (`crate::inplace::open`).
 fn in_place(at: u64, n: u64) -> Option<Arc<Shadow>> {
