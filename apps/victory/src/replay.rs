@@ -242,9 +242,69 @@ pub(crate) struct Replay {
     /// title's files.
     #[arg(long)]
     retranslate: Option<PathBuf>,
+    /// Save one draw or dispatch as a small capture of its own (`<list>:<command>`,
+    /// repeatable; see --out, --reach): play the capture up to it, keep the
+    /// pipeline, bindings and exactly the resources it can touch, and what it
+    /// wrote. `victory sim` runs that.
+    #[arg(long)]
+    extract: Vec<String>,
+    /// With --extract: the folder (with several commands, one folder
+    /// `<list>-<command>` each inside it).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// With --extract: the most megabytes of contents a capture may hold.
+    #[arg(long, default_value_t = 2048)]
+    max_mb: u64,
+    /// Use the software adapter (WARP) instead of the card.
+    #[arg(long)]
+    warp: bool,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+}
+
+/// `victory sim`: the one command of a capture made by `--extract`, run again.
+#[derive(Args)]
+pub(crate) struct Sim {
+    /// The folder `victory replay --extract` made.
+    folder: PathBuf,
+    /// Run this folder's shaders in place of the recorded ones (`<hash>.dxil`,
+    /// from `victory replay <capture> --retranslate <folder>`).
+    #[arg(long)]
+    shaders: Option<PathBuf>,
+    /// Run on the software adapter (WARP) instead of the card.
+    #[arg(long)]
+    warp: bool,
+    /// Values that differ by no more than this, relative to their size (at
+    /// least 1), are the same (default: 0 on the card, 0.001 with --warp).
+    #[arg(long)]
+    tolerance: Option<f64>,
+    /// How many of the first different places are listed for each output.
+    #[arg(long, default_value_t = 8)]
+    show: usize,
+    /// Use the D3D12 debug layer (slow).
+    #[arg(long)]
+    debug_layer: bool,
+}
+
+/// Runs the command; the exit code is 1 when an output differs.
+pub(crate) fn simulate(s: Sim) -> Result<()> {
+    let options = Options {
+        shaders: s.shaders,
+        warp: s.warp,
+        debug: s.debug_layer,
+        ..Default::default()
+    };
+    let check = play::sim::Check {
+        tolerance: s.tolerance.unwrap_or(if s.warp { 1e-3 } else { 0.0 }),
+        show: s.show,
+    };
+    let done = play::sim::simulate(&s.folder, &options, &check)?;
+    print!("{}", done.text());
+    if !done.same() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// `3..7` (both included) or `5`.
@@ -329,7 +389,26 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         breadcrumbs: r.breadcrumbs,
         tweaks,
         diff_targets: r.diff_targets,
+        warp: r.warp,
     };
+    if !r.extract.is_empty() {
+        let out = r.out.clone().context("--extract needs --out <folder>")?;
+        let mut at = Vec::new();
+        for text in &r.extract {
+            let place = text
+                .split_once(':')
+                .and_then(|(l, c)| Some((l.trim().parse().ok()?, c.trim().parse().ok()?)))
+                .with_context(|| format!("--extract {text}: not <list>:<command>"))?;
+            at.push(place);
+        }
+        let mut player = play::Player::load(&r.folder, &options)?;
+        for place in &at {
+            let folder = if at.len() == 1 { out.clone() } else { out.join(format!("{}-{}", place.0, place.1)) };
+            let x = play::sim::Extract { at: *place, folder, reach: r.reach, most: r.max_mb << 20 };
+            player.extract(&options, &x, &mut |line| println!("{line}"))?;
+        }
+        return Ok(());
+    }
     if let Some(text) = &r.slots {
         let (list, command) = text
             .split_once(':')

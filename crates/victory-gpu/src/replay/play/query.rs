@@ -407,11 +407,24 @@ struct Walk<'a> {
     out: Vec<Access>,
     seen: HashSet<(At, u32, bool, How, Option<(u64, u64)>, Parts)>,
     submit: usize,
+    /// Only this command's accesses.
+    only: Option<(u32, usize)>,
 }
 
 /// Every access to the resources in `wanted` that the frame's commands and
 /// CPU make, in order, and where each submission's first list lies.
 pub fn analyse(frame: &Frame, wanted: &HashSet<u32>, span: u32) -> Result<(Vec<Access>, Vec<u32>)> {
+    analyse_at(frame, wanted, span, None)
+}
+
+/// As [`analyse`]; with `only` (a list and command), the accesses of that
+/// command alone (the views it names, as the frame has them at that time).
+pub fn analyse_at(
+    frame: &Frame,
+    wanted: &HashSet<u32>,
+    span: u32,
+    only: Option<(u32, usize)>,
+) -> Result<(Vec<Access>, Vec<u32>)> {
     let mut w = Walk {
         frame,
         wanted,
@@ -432,6 +445,7 @@ pub fn analyse(frame: &Frame, wanted: &HashSet<u32>, span: u32) -> Result<(Vec<A
         out: Vec::new(),
         seen: HashSet::new(),
         submit: 0,
+        only,
     };
     // The views of the heaps as the frame starts.
     for h in &frame.descriptor_heaps {
@@ -470,6 +484,11 @@ pub fn analyse(frame: &Frame, wanted: &HashSet<u32>, span: u32) -> Result<(Vec<A
 }
 
 impl Walk<'_> {
+    /// Whether the walk looks at one command only and this is not it.
+    fn skipped(&self, at: At) -> bool {
+        self.only.is_some_and(|(l, c)| at != At::Command(l, c))
+    }
+
     fn width(&self, res: u32) -> u64 {
         self.resources.get(&res).map_or(0, |r| r.desc.width)
     }
@@ -497,6 +516,9 @@ impl Walk<'_> {
         range: Option<(u64, u64)>,
         parts: Parts,
     ) {
+        if self.skipped(at) {
+            return;
+        }
         if !self.wanted.contains(&res) || !self.seen.insert((at, res, write, how, range, parts)) {
             return;
         }
@@ -616,6 +638,9 @@ impl Walk<'_> {
 
     /// A draw or dispatch.
     fn work(&mut self, at: At, c: &Cmd, l: &List) {
+        if self.skipped(at) {
+            return;
+        }
         let what = describe(c);
         let pso = l.pso;
         let graphics = !l.compute;
@@ -762,6 +787,9 @@ impl Walk<'_> {
 
     /// A copy, clear, resolve or other command that is not a draw.
     fn other(&mut self, at: At, c: &Cmd) {
+        if self.skipped(at) {
+            return;
+        }
         let what = describe(c);
         let none = NONE;
         let whole = |w: &Self, res: u32| w.is_buffer(res).then(|| (0, w.width(res)));
