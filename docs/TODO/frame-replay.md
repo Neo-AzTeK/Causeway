@@ -30,10 +30,34 @@ translation.
       Proven: the capture with the change replays at ~70+ dB. Not proven: that
       the lists were *the* cause (one capture each, other data: wrec-11 was
       not re-recorded with the old recorder, so there is no controlled pair),
-      and the 3 loops differ in rounding only. Left: a copy-kind list on the
-      drawing queue gets no implicit texture promotion (tested for a buffer
-      copy only); lists of both kinds are replayed on one queue, so their
-      real overlap is not.
+      and the 3 loops differ in rounding only. Lists of both kinds are replayed
+      on one queue, so their real overlap is not. A copy-kind list on the
+      drawing queue gets implicit texture promotion: tested 2026-12-02 (a
+      texture only a copy-queue list writes, `tests/replay.rs`, also with the
+      debug layer): works, no fix needed.
+- [ ] wrec-11's cause, **undecided** (2026-12-02, `fast-loop-tests`). Captures
+      did not say which queue a list ran on (`List.kind` was always direct);
+      now the recorder stores it (`--listing` prints `kind`, 0 direct, 2
+      compute, 3 copy) and `--skip-submission <n>,<n>` runs those submissions'
+      barriers alone. Two new world captures, both with the 2 compute lists as
+      submissions 4 and 9, neither the stairs scene: **wrec-13**
+      (w12 = the "NINE MONTHS AGO" title card, blurred): whole 43.0 / 58.1 /
+      64.6 / 70.3 dB over 4 loops in 2 runs, with `--skip-submission 4,9`
+      71.8 / 58.2 / 42.7 / 54.8 dB, the shadow atlas (#8934) byte-identical
+      both ways. **wrec-14** (w12 = another blurred intro shot, a hand and a
+      lamp post): whole 28.3 / 27.9 / 23.7 dB, skipped 22.7 / 27.0 / 21.9 dB.
+      So: (a) skipping the compute submissions changes nothing outside the
+      loop noise on these two scenes, (b) wrec-14 replays at ~26 dB although
+      its compute lists are recorded: recording them is **not sufficient** for
+      a good replay, so "the missing compute lists were the cause of wrec-11"
+      is at best partial (wrec-12's 75.6 dB may be the scene), not proven and
+      not the only cause; (c) w12 landed on the stairs in wrec-10/11/12 but on
+      other shots in wrec-13/14, so `world+N` does not name one scene per run
+      (fast-loop item 6); (d) replay repeatability depends on the scene:
+      wrec-13's loops spread 42 to 71 dB, wrec-12's 71 to 75. To decide: a
+      capture of the stairs scene made with this recorder (w12 hit it 3 times
+      of 5; a run that reaches the scene by picture, not by count), then
+      `--skip-submission` on it; and what makes wrec-14 replay at 26 dB.
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs

@@ -13,8 +13,13 @@ in seconds, then make sessions use them. Most useful first.
        world shot) is saved on the Windows machine and replays equal to the
        presented picture but for rounding (`docs/replay.md`, saved scenes):
        wrec-10 73.5 dB, wrec-12 75.6 dB. wrec-11 (27.8 dB) was a recording
-       that lacked the compute-queue lists; recorded since (see
-       `frame-replay.md`: cause likely, not proven by a controlled pair).
+       that lacked the compute-queue lists; recorded since. Cause
+       **undecided** (2026-12-02): a replay with those 2 submissions left out
+       (`--skip-submission`, captures now carry each list's queue kind) was
+       tried on wrec-13 and wrec-14, which are not the stairs scene: no change
+       beyond noise, and wrec-14 replays at ~26 dB although it has them, so the
+       lists are not sufficient; see `frame-replay.md` for the numbers.
+       Replay noise depends on the scene (wrec-13 loops 42-71 dB).
        Left: the stable window shot (w95) and the intake scene are past what
        a 300 s run reaches here; a capture takes ~52 s and 2 of 5 had the
        title end itself.
@@ -74,7 +79,11 @@ in seconds, then make sessions use them. Most useful first.
 6. [x] Captures and target dumps counted from the world's first frame by
        default (world+N), so a run cannot miss its frame: smoke sets
        `VICTORY_CAPTURE_WORLD` (one in 10 for 2000 frames), the digest names
-       the world's first frame. File names stay absolute.
+       the world's first frame. File names stay absolute. Limit found
+       2026-12-02: the count names a frame, not a scene: `w12` was the stairs
+       in wrec-10/11/12 but the "NINE MONTHS AGO" card in wrec-13 and a blurred
+       hand shot in wrec-14 (game time runs with real time, and a run's frames
+       are 0.2-0.8 fps), so a capture of a given scene needs a picture check.
 7. [x] A GPU queue (`cargo xtask queue`, `docs/debugging.md`): smoke and
        alone queue by priority (gate, owner, experiment; FIFO within), the
        reason a request waits is shown by `queue`, dead requests are taken
