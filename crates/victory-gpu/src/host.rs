@@ -1788,7 +1788,11 @@ impl Host {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let journaling = crate::watch::Timed::new(crate::copystat::C::JournalUs);
         journal_push(*submitted + 1, runs);
+        #[cfg(feature = "diagnostics")]
+        drop(journaling);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
@@ -1797,6 +1801,8 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            let converting_timer = crate::watch::Timed::new(crate::copystat::C::ConvertUs);
             if let Some(converted) = converting.record(self, std::mem::take(&mut batch.convert)) {
                 converted.touch_textures();
                 if let Some(prelude) = converted.prelude() {
@@ -1804,6 +1810,8 @@ impl Host {
                 }
                 lists.push(converted.list.cast().ok());
             }
+            #[cfg(feature = "diagnostics")]
+            drop(converting_timer);
             #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed::new(crate::copystat::C::PreludeUs);
             if let Some(prelude) = list.prelude() {
@@ -1831,6 +1839,8 @@ impl Host {
         // the remap take the bytes their addresses show, after the steps
         // above wrote title memory (given back once the GPU is done). One
         // list's lock at a time: a submission may name a list twice.
+        #[cfg(feature = "diagnostics")]
+        let lend_timer = crate::watch::Timed::new(crate::copystat::C::LendUs);
         let lending = {
             let mut let_go: Vec<InPlaceUse> = Vec::new();
             // Each range once: lists declare overlapping views many times.
@@ -1861,6 +1871,8 @@ impl Host {
             }
             crate::inplace::lend(let_go.iter().map(|(s, r)| (&**s, r)))
         };
+        #[cfg(feature = "diagnostics")]
+        drop(lend_timer);
         // The ranges the lists' shaders write in place, each once
         // (marked written once they have run).
         let written_in_place: Vec<(u64, u64)> = runs

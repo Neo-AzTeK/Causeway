@@ -131,6 +131,11 @@ pub(crate) enum C {
     LastFlushUs,
     ResidentUs,
     MarksUs,
+    /// Preparing, untimed before: the journal entry, conversion lists
+    /// recorded, in-place pages filled and lent.
+    JournalUs,
+    ConvertUs,
+    LendUs,
     PrepareUs,
     /// Title heap slots synced (their page written), and of all mirrored
     /// slots those made again.
@@ -603,6 +608,32 @@ pub(crate) fn log(frames: f64) {
         },
         ms(c[C::LazyReadUs as usize]),
     );
+    {
+        // The parts of preparing that do not overlap, and what is left of
+        // the whole: steps, then the work around them in `Host::submit`.
+        let parts = [
+            ("steps", [C::StepRefreshUs, C::StepCopyUs, C::StepWorkUs, C::StepGpuWriteUs, C::StepTextureUs, C::StepHeapUs, C::StepMemoryUs].iter().map(|&k| c[k as usize]).sum::<f64>()),
+            ("last batch", c[C::LastFlushUs as usize]),
+            ("heaps synced", c[C::SyncHeapsUs as usize]),
+            ("heap texture uploads", c[C::UploadsUs as usize]),
+            ("conversion lists", c[C::ConvertUs as usize]),
+            ("in-place lending", c[C::LendUs as usize]),
+            ("preludes", c[C::PreludeUs as usize]),
+            ("textures touched", c[C::TouchUs as usize]),
+            ("residency", c[C::ResidentUs as usize]),
+            ("mark reads", c[C::MarksUs as usize]),
+            ("journal", c[C::JournalUs as usize]),
+        ];
+        let all = c[C::PrepareUs as usize];
+        let named: f64 = parts.iter().map(|(_, v)| v).sum();
+        let list: Vec<String> = parts.iter().map(|(n, v)| format!("{n} {:.1}", ms(*v))).collect();
+        tracing::info!(
+            "preparing per frame, adding up: {:.1} ms = {}, unattributed {:.1}",
+            ms(all),
+            list.join(", "),
+            ms(all - named)
+        );
+    }
     tracing::info!(
         "change checks per frame: {:.0} pages given to copy, {:.0} distinct in their frame; stay changed: {:.0} covered in part, {:.0} not guarded",
         c[C::TakenPages as usize],
