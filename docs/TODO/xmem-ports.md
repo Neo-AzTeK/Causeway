@@ -42,9 +42,15 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
        0). Then the 1.4 GB left: `XMemVirtualAlloc` above 4 GiB and
        `XMemAllocDefault` blocks from driver memory (`VICTORY_UM_BLOCKS`,
        device lost before the menu in um-3: find which block hangs).
-3. [ ] CPU reads of card memory through a copy queue, and pages the CPU
-       reads moved to system memory (their `e790442`, `f68c5c9`): first
-       confirm that heap texture fills (4-17 MB/s) read card memory.
+3. [x] Not ours: CPU reads of card memory (their `e790442`, `f68c5c9`,
+       `82d0777`) matter because xmem moves title pages to video memory.
+       Ours never does: title pools are host-cached system memory
+       (`um/driver.rs` `ram` kind), and nothing calls `paged(.., true)` or
+       `place`. The 4-17 MB/s fills were s-fill-2, without `VICTORY_UM`, on
+       the "in pieces" path (copies that fault). Under `VICTORY_UM`
+       (raw-records-1) fills run 161 MB in 381 ms and heap texture uploads
+       take 256 ms of the 2516 ms preparing; the frame goes to 3044
+       refreshes (926 MB), moves 427 ms and watches 460 ms: step 2.
 4. [ ] Submissions pipelined by default (theirs: a lane thread, 64 in
        flight, present sent ahead): measure our `VICTORY_ASYNC=1` first.
 5. [ ] Recording off the title's threads (theirs: the title thread appends

@@ -132,7 +132,7 @@ pub extern "system" fn XMemVirtualAlloc(
         && kind & MEM_COMMIT != 0
         && !placeholder
         && protect == PAGE_READWRITE
-        && let Some(at) = unified_block(size, lowest, highest, requirements.Alignment)
+        && let Some(at) = unified_block(Source::Virtual, size, lowest, highest, requirements.Alignment)
     {
         return at;
     }
@@ -340,7 +340,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // above and are copied for the GPU.
     if size >= PAGE
         && layout.align() <= PAGE
-        && let Some(at) = unified_block(size, 1 << 32, address_range(0).1, PAGE)
+        && let Some(at) = unified_block(Source::Default, size, 1 << 32, address_range(0).1, PAGE)
     {
         return at;
     }
@@ -399,12 +399,20 @@ static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = 
 /// `[lowest, highest]` aligned to `align` (64 KiB at least), committed and
 /// read-write; `None` when unified memory is off or a step fails, and the
 /// caller then allocates as before.
-/// Only with `VICTORY_UM_BLOCKS=1` too: the title has lost the device
-/// before its menu with it (`docs/TODO/radv-unified-memory.md`).
-fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
+/// Only with `VICTORY_UM_BLOCKS` too: the title has lost the device
+/// before its menu with it (`docs/TODO/radv-unified-memory.md`). `1`: both
+/// sources; `virtual`: `XMemVirtualAlloc` commits only; `default`:
+/// `XMemAllocDefault` blocks only.
+fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
     use victory_gpu::um::{SPACE, title};
-    static WANTED: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").is_ok_and(|v| v == "1"));
-    if !*WANTED || !title::active() || size < PAGE {
+    static WANTED: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").ok());
+    let wanted = match WANTED.as_deref() {
+        Some("1") => true,
+        Some("virtual") => source == Source::Virtual,
+        Some("default") => source == Source::Default,
+        _ => false,
+    };
+    if !wanted || !title::active() || size < PAGE {
         return None;
     }
     let len = size.next_multiple_of(PAGE);
@@ -438,7 +446,17 @@ fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Op
     };
     victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
     UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
+    tracing::info!(?source, at = format_args!("{at:#x}"), kb = len >> 10, "unified memory: title block");
     Some(at as *mut c_void)
+}
+
+/// Where a block of [`unified_block`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A read-write `XMemVirtualAlloc` commit.
+    Virtual,
+    /// An `XMemAllocDefault` block.
+    Default,
 }
 
 /// Whether `at` starts a block of [`unified_block`].
