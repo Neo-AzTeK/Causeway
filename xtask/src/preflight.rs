@@ -141,6 +141,8 @@ pub fn disk_fast_enough(speed: f64, need: f64) -> bool {
 
 /// The tree (a folder with `.git` and `Cargo.toml`) a build sits in.
 pub fn tree_of(exe: &Path) -> Option<PathBuf> {
+    // A relative path's last ancestor is the empty path (the current folder).
+    let exe = std::path::absolute(exe).ok()?;
     exe.ancestors().skip(1).find(|d| d.join(".git").exists() && d.join("Cargo.toml").is_file()).map(Path::to_owned)
 }
 
@@ -250,6 +252,8 @@ mod tests {
         assert_eq!(tree_of(&exe).as_deref(), Some(dir.as_path()));
         assert!(newest_source(&dir).is_some());
         assert!(tree_of(&std::env::temp_dir().join("nowhere/victory.exe")).is_none());
+        // Relative to the current folder (tests run in this tree).
+        assert!(tree_of(Path::new("target/diag/victory.exe")).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
