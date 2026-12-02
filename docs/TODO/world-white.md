@@ -199,7 +199,7 @@ owner.
 - With `0452` refused (exits-1) the world is white from the same frame:
   its output is not what makes or breaks the picture by itself.
 
-## The scene is drawn; exposure runs away (exits-5, exits-6, 2026-12-02)
+## The scene is drawn; the white comes after it (exits-5, exits-6, 2026-12-02)
 
 - `9146` only resets mesh records to `(0, 1, 1, 0)`; `0452`'s atomic is
   what counts their groups. With `VICTORY_PROBE_COUNT` now on indirect
@@ -207,16 +207,25 @@ owner.
   host copy equal to title memory after the list.
 - Target dumps of a white frame (exits-6, world frame 12): main depth and
   G-buffer hold the characters, street, palms; the lit scene colour (640x360
-  and 1280x720 float) is a normal dusk picture. The white comes after it.
-- The 1x1 RGBA16F target `c3ed…` writes (exposure?): title card (world 2)
-  (43, 1851); world 8 and 12 (9984, 9984), apparently a cap, and the
-  5x3 one `4996…` writes is near it too. Exposure at its maximum
-  makes a lit scene white. Why it gets there (frame time of 5 s in an
-  adaptation step, or a wrong luminance input) is being measured.
-- Not the luminance reductions' translation: `c3ed…` sums a 2-channel
-  image (count 1024 right), `4996…` takes 8x8 min/max with 64-lane
-  butterflies and `readlane 32` (lane count 64 right). Their input image is
-  already large (thousands): next, the pass that makes it (`c381…`, 64x64).
+  and 1280x720 float) is a normal dusk picture. The 1920x1080 output
+  `fdce2a0a…` writes is white.
+- Not exposure (an earlier reading here was wrong): `c3ed…` and `4996…` are
+  a per-tile depth min/max (`4996…` reads an 80x45 R32G32 target: 16x16
+  tiles of 1280x720); their large values are far depths.
+- The output's chain is the title's upscaler DLL: `6a6c7b7f…` reads history,
+  scene, depth and motion, then `ba578b59…`, `17af85f1…`, `477b52e7…`,
+  `8b437ab6…` were dropped (not translated), then `fdce2a0a…` writes white.
+  `victory translate --list` on the DLL: 25 of 29 programs emitted.
+- Fixed in the translator (d26195c): the three whole-wave ones read a wave
+  OR back from lane 63 after the section; `ba578b59…` stores one channel.
+  29 of 29 emit now.
+- fsr-1 (d26195c): the world is no longer white. Frame 1140 presents the
+  dusk street (palms, wires, buildings); the upscaler's 1920x1080 output
+  holds the scene in frames 1138 and 1140 (white in exits-6). 1138 is a
+  grey fade, but the last 1920x1080 target dumped in it (`0xc30cca4410`)
+  is white. Only two world frames were captured (0.1 fps).
+- Left: geometry missing or blocky (the main-depth gap below); three other
+  whole-wave refusals (`5dc3…`, `6f22…`, `926c…`, also in exits-6).
 - Speed as the cause is not supported: in long-1 the world's 3D frames stay
   white for 120 frames (then the known `int3`), while a 2D credits card in
   between draws right; a per-frame adaptation would have settled by then.
