@@ -11,8 +11,10 @@ in seconds, then make sessions use them. Most useful first.
 
 1. [ ] World-frame replay (`frame-replay`): a world frame (w12, an early
        world shot) is saved on the Windows machine and replays equal to the
-       presented picture but for rounding (`docs/replay.md`, saved scenes);
-       a second recording of it does not yet (27.8 dB).
+       presented picture but for rounding (`docs/replay.md`, saved scenes):
+       wrec-10 73.5 dB, wrec-12 75.6 dB. wrec-11 (27.8 dB) was a recording
+       that lacked the compute-queue lists; recorded since (see
+       `frame-replay.md`: cause likely, not proven by a controlled pair).
        Left: the stable window shot (w95) and the intake scene are past what
        a 300 s run reaches here; a capture takes ~52 s and 2 of 5 had the
        title end itself.
@@ -24,8 +26,15 @@ in seconds, then make sessions use them. Most useful first.
        buffers, with the view's range and a certainty tag), and `--measured`
        (a copy of the range around each candidate, says which changed bytes).
        "Nothing writes it" is answered with the views of it in the heaps.
-       Tested on a small program (`tests/replay_state.rs`). Left: an answer
-       on a real world frame (no capture of one existed yet); what a shader
+       Tested on a small program (`tests/replay_state.rs`) and on a real
+       world frame (wrec-11, 2026-12-02): `--writers` of a target listed
+       exactly the draws the `--pixel` chain showed (plus one the texel did
+       not hit); `--writers`/`--measured` of a buffer range named the last
+       writer and showed no byte changed; correct, but coarse where a buffer
+       is bound whole as a UAV root view (the answer is the view's range),
+       and it answers "all zero at the start" for an input nothing writes
+       (it cannot say whether the real frame had content). Static answers
+       take ~0.1 s. Left: what a shader
        really touches inside a view's range is only known by `--measured`
        (reading the DXIL's handle indices would narrow bindless access);
        measured mode is of buffers (textures: `--pixel`, `--images`).
