@@ -345,6 +345,18 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     {
         return at;
     }
+    // With VICTORY_TRACKED_DEFAULT=1, blocks of a page or more are title
+    // virtual memory, write-watched like `XMemVirtualAlloc`'s: the GPU side
+    // copies the pages the title wrote, not the whole block for each
+    // submission that reads it (a 20 MB block, 147 MB a frame in run
+    // umb-alloc-1). Off by default until a run shows it.
+    if tracked_default(size, layout.align(), *TRACKED_DEFAULT) {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        if !at.is_null() {
+            TRACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -369,9 +381,28 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
+/// `VICTORY_TRACKED_DEFAULT=1` (see [`XMemAllocDefault`]).
+static TRACKED_DEFAULT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("VICTORY_TRACKED_DEFAULT").is_ok_and(|v| v != "0" && !v.is_empty()));
+
+/// [`XMemAllocDefault`] blocks that are title virtual memory, by address.
+static TRACKED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a block of `size` bytes aligned to `align` is served as title
+/// virtual memory: whole 64 KiB pages or more, no stricter alignment, and
+/// the switch `on`.
+fn tracked_default(size: usize, align: usize, on: bool) -> bool {
+    on && size >= PAGE && align <= PAGE
+}
+
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() || unified_free(address as usize) {
+        return;
+    }
+    if TRACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
+        // Its in-place copies go first; the release may wait for them.
+        victory_gpu::title_memory_release(address as usize);
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
@@ -1353,6 +1384,15 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    #[test]
+    fn only_page_blocks_are_tracked_and_only_when_asked() {
+        assert!(tracked_default(PAGE, 16, true));
+        assert!(tracked_default(20 * MIB, PAGE, true));
+        assert!(!tracked_default(20 * MIB, PAGE, false), "off by default");
+        assert!(!tracked_default(PAGE - 1, 16, true));
+        assert!(!tracked_default(PAGE, 2 * PAGE, true));
     }
 
     #[test]
