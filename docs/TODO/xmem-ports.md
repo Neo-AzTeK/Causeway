@@ -193,6 +193,19 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
 - card-b0-1 (that, 300 s): block 0's refreshes gone, but worse: frame
   1922 (1692 without), heap texture uploads 299 (170), and it hung after
   22 world lines (card-small-1: 41, no hang). Block 0 stays on the host.
+- card-small-600 (both switches, 600 s): fine for ~4.5 min (medians
+  frame 1959, preparing 1226), then video memory passes its budget
+  (9316 of 8573 MB used, DXGI; 3.3 GB of textures lowered; system memory
+  the GPU uses 7.09 GB) and submissions take 5-35 s, frames up to 46 s
+  (29-40 s "on the GPU": eviction). Runs without card pools climb too
+  (fsr-2: 9045 of 8573 MB; raw-records-1 7954 at its end): video memory
+  grows through a run; the card block's 1.28 GB reaches the wall sooner.
+  So `VICTORY_UM_CARD` stays off by default. Before it can be on: find
+  what grows video memory over a run (host textures and copies), or let
+  the card block's pages move to system memory under pressure (the
+  driver's paged pools, `Driver::paged` / `place`, instead of
+  `memory_of`). `VICTORY_SMALL_DETILE` is independent of this; on its
+  own (no card pools) not measured yet.
 - UM-only in-place tests failing before and after these commits (same
   six): `a_buffer_in_a_view_is_used_in_place`,
   `a_list_recorded_before_a_remap_sees_the_new_page`,
