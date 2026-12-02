@@ -15,8 +15,14 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
 
 ## Steps (in order)
 
-0. [ ] Run xmem itself on this laptop (capped scope, its own scripts read
-       first): how much of its 44 fps (5950X, RX 9070 XT) is left here.
+0. [x] Run xmem itself on this laptop: its one run here (built at f7f0360,
+       2026-12-02 01:06 UTC) ended 4 s after start, before any frame: the
+       title wrote to address 0 (unhandled), too early for the hang watchdog
+       of `title-null-write`. Not rebuilt at d044248: 2.2 GB disk free.
+       Its start measured this laptop's CPU reads of card memory: `rep
+       movsb` 41 MB/s, streaming loads 973 MB/s. Ours copy with `rep movsb`
+       only (`safecopy::copy`), and heap texture fills run at 4-17 MB/s:
+       step 3 first among the speed steps.
 1. [ ] Texture levels written by a host copy, per level (their `dbd059f`):
        (a) the CPU way records the staging copy into a list recorded before
        a copy into the texture and submitted after it, overwriting the
