@@ -174,6 +174,20 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, size as i64);
+        if let Some(vmm) = victory_gpu::vmm::global() {
+            let class = if original_protect & PAGE_WRITECOMBINE != 0 {
+                victory_gpu::vmm::AllocClass::WriteCombine
+            } else {
+                victory_gpu::vmm::AllocClass::ReadWrite
+            };
+            vmm.register_range(
+                at as u64,
+                size as u64,
+                class,
+                victory_gpu::vmm::PageHome::HostRam,
+                victory_gpu::vmm::next_tick(),
+            );
+        }
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -443,7 +457,7 @@ fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: us
     use victory_gpu::um::{SPACE, title};
     static WANTED: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").ok());
     static ASKED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-    let card = on_card(source, asked.2, *CARD_WRITE_COMBINED);
+    let card = on_card(source, asked.2, card_write_combined());
     let (sources, mask) = match WANTED.as_deref().map(|w| w.split_once('@').unwrap_or((w, ""))) {
         Some((sources, mask)) => (sources, u64::from_str_radix(mask.trim_start_matches("0x"), 16).unwrap_or(u64::MAX)),
         None if card => ("", u64::MAX),
@@ -516,8 +530,21 @@ fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: us
 /// read back.
 const PAGE_WRITECOMBINE: u32 = 0x400;
 
-/// `VICTORY_UM_CARD=1`: see [`on_card`].
-static CARD_WRITE_COMBINED: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UM_CARD").is_ok_and(|v| v == "1"));
+/// Whether `PAGE_WRITECOMBINE` virtual blocks should go directly to CPU-mapped
+/// on-card VRAM (`Pool::on_card`): enabled automatically when the driver
+/// reports on-card room (`um::title::on_card().1 > 0`, unless
+/// `VICTORY_UM_CARD=0`), or forced with `VICTORY_UM_CARD=1`.
+fn card_write_combined() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| match std::env::var("VICTORY_UM_CARD").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => victory_gpu::um::title::on_card().1 > 0,
+    }
+}
 
 /// Whether a block goes to video memory (`Pool::on_card`), when `on`
 /// (`VICTORY_UM_CARD=1`): an `XMemVirtualAlloc` commit asked write-combined

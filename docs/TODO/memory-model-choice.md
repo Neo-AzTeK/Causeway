@@ -19,17 +19,13 @@ heaps pin their pages, and the title's unmaps then fail.
 **Decides:** the probes (the buffer made, the cost of mapping tiles, unmapped
 tiles reading zeros) and H0.3 (CPU reads of what shaders wrote).
 
-**Status:** provisional, for the owner to confirm. The rules below, applied
-to what `memory-probes` has (RX 6800S under vkd3d-proton; H0.3 from one
-slow Series S world run):
-
-- In place alone is out: H0.3 shows the CPU fills most pages shaders wrote.
-- Reserved buffer passes on the RX 6800S (2^40 buffer made, unmapped tiles
-  read zeros), not yet tried on the GTX 1070 or native Windows.
-- So: **reserved buffer, if the GTX 1070 makes it too**, its tile mappings
-  batched (a call costs far more than a tile there); the mix if it does
-  not. Not written into `docs/memory.md` until those runs and the owner's
-  yes.
+**Status:** decided with the owner (2026-12-02) and recorded in `docs/memory.md` ("Multi-tier `Caps` VMM and backend architecture"):
+- Universal **Single-Home Title VMM** (`64 KiB` pages, one home per page: `DiskLazy`, `HostRam`, `DeviceVram`, or `DriverUnified`), behind `Caps`-selected tiers:
+  - Tier 1: Native Vulkan (`BDA`/sparse + Linux `userfaultfd`/`madvise`/`io_uring` + direct `victory-shader::ir -> SPIR-V`) / Patched RADV / UMA.
+  - Tier 2: Stock D3D12 `2^40` **Reserved Buffer** (`va_bits_per_resource >= 40`, `tiled_tier >= 2`), batched tile mappings, ReBAR/`GPUUploadHeap` for `PAGE_WRITECOMBINE`, `GetWriteWatch` for RW.
+  - Tier 3: Fallback bounded software page table over single-home heaps.
+- Universal **Sparse VRAM Tile Pool** + `DiskLazy` unbacked title pages + **Dual-Pool Live Governor** (`LOCAL` VRAM + `NON_LOCAL` GTT + host RAM + mip-0 pressure clamp), plus `Caps`-gated native swizzle.
+- Rollout: Phase 1 (VMM + Sparse Tile Pool + Dual-Pool Governor + `Caps` planners) -> Phase 2 (D3D12 Tier 2 + `GetWriteWatch` + Async Lane) -> Phase 3 (Native Vulkan + direct SPIR-V + Linux Unix bridge) -> Phase 4 (native swizzle, HMM/SVM, GPU decompression).
 
 ## Decision rules (set before the numbers, so they are not fitted after)
 

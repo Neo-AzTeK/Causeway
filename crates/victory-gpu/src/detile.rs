@@ -134,7 +134,7 @@ struct Subresource {
 }
 
 /// Buffers kept for the next conversion, up to this many bytes of each kind.
-const IDLE: u64 = 256 << 20;
+const IDLE: u64 = 128 << 20;
 /// Larger buffers are made for one use.
 const POOLED: u64 = 64 << 20;
 
@@ -197,7 +197,12 @@ impl Pooled {
         };
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let idle = &mut pool[usize::from(upload)];
-        if let Some(i) = idle.iter().position(|b| b.size == size) {
+        if let Some((i, _)) = idle
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.size >= size && b.size <= size.saturating_mul(4))
+            .min_by_key(|(_, b)| b.size)
+        {
             return Some(Pooled(Some(idle.swap_remove(i))));
         }
         drop(pool);

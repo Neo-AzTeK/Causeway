@@ -912,6 +912,7 @@ fn table_and_places(
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(CAPACITY, "title memory copies in more 256 MiB regions than a page table has room for: the rest read as missing"));
     }
+    let copy_pieces: Vec<Vec<(u64, u64)>> = copies.iter().map(|&(_, len)| pieces(len)).collect();
     let mut dwords = level1;
     for (entry, o) in owner.iter().enumerate() {
         let entry = match *o {
@@ -919,7 +920,7 @@ fn table_and_places(
                 let (start, len) = copies[k];
                 let page = ((blocks[entry / BLOCK] as u64) << 12) | (entry % BLOCK) as u64;
                 let p = piece_of(start, len, page);
-                let first = pieces(len)[p].0;
+                let first = copy_pieces[k][p].0;
                 [pairs[k][p], (start + first) as u32]
             }
             None => seen[entry].unwrap_or([null, 0]),

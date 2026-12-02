@@ -150,6 +150,48 @@ fn mirror(handle: u64) {
     }
 }
 
+#[cfg(windows)]
+static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+static PAGE_HASHES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (u64, [u64; 16])>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+fn hash_4k_chunks(bytes: &[u8]) -> [u64; 16] {
+    let mut hashes = [0u64; 16];
+    for (i, chunk) in bytes.chunks(4096).take(16).enumerate() {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for word in chunk.chunks_exact(8) {
+            let v = u64::from_ne_bytes(word.try_into().unwrap());
+            h = (h ^ v).wrapping_mul(0x100000001b3);
+        }
+        for &b in chunk.chunks_exact(8).remainder() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        hashes[i] = h;
+    }
+    hashes
+}
+
+#[cfg(windows)]
+fn changed_subranges(base: usize, len: usize, prev: Option<&[u64; 16]>, cur: &[u64; 16]) -> Vec<(usize, usize)> {
+    let n = len.div_ceil(4096).min(16);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for i in 0..n {
+        if prev.is_some_and(|p| p[i] == cur[i]) {
+            continue;
+        }
+        let from = base + i * 4096;
+        let to = (from + 4096).min(base + len);
+        match out.last_mut() {
+            Some((_, last_to)) if *last_to == from => *last_to = to,
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
 /// Mirrors what the title wrote into its shader-visible heaps without a
 /// call: the title copies descriptors (our records) into its heap
 /// as bytes, so only a change of its memory shows them. Each slot of a page
@@ -159,6 +201,8 @@ fn mirror(handle: u64) {
 /// heap at indices in their data, where a slot never mirrored reads nothing.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    let mut page_buf = [0u8; 65536];
+    let forget_gen = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
     // Held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
@@ -196,22 +240,38 @@ pub(crate) fn sync_heaps() {
             let page_size = crate::watch::PAGE;
             for page in (from & !(page_size - 1)..to).step_by(page_size) {
                 let (page, end) = (page.max(from), (page + page_size).min(to));
+                let len = end - page;
                 #[cfg(feature = "diagnostics")]
                 {
                     tally.pages += 1;
                     tally.pool += u64::from(crate::um::holds(page));
                 }
-                if !crate::host::read_into(page as *const u8, &mut [0u8; 4]) {
+                if !crate::host::read_into(page as *const u8, &mut page_buf[..len]) {
                     #[cfg(feature = "diagnostics")]
                     {
                         tally.unmapped += 1;
                     }
                     continue;
                 }
-                let (first, last) = ((page as u64 - start) / step, (end as u64 - start).div_ceil(step));
-                let last = last.min(u64::from(heap.desc.count));
-                if first < last {
-                    host.sync(first as u32, last as u32, |index| start + u64::from(index) * step);
+                let subranges = if page == (page & !(page_size - 1)) && len == page_size {
+                    let cur = hash_4k_chunks(&page_buf[..len]);
+                    let mut cache = PAGE_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = cache.get(&page).filter(|(g, _)| *g == forget_gen).map(|(_, h)| h);
+                    let ranges = changed_subranges(page, len, prev, &cur);
+                    if cache.len() >= 16384 && !cache.contains_key(&page) {
+                        cache.clear();
+                    }
+                    cache.insert(page, (forget_gen, cur));
+                    ranges
+                } else {
+                    vec![(page, end)]
+                };
+                for (sub_from, sub_to) in subranges {
+                    let (first, last) = ((sub_from as u64 - start) / step, (sub_to as u64 - start).div_ceil(step));
+                    let last = last.min(u64::from(heap.desc.count));
+                    if first < last {
+                        host.sync(first as u32, last as u32, |index| start + u64::from(index) * step);
+                    }
                 }
             }
         }
@@ -523,6 +583,8 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        #[cfg(windows)]
+        FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);

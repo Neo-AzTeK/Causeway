@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::System::Memory as mem;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::driver::{Driver, driver};
+use super::driver::{Driver, READ_WRITE, driver};
+use super::residency;
 use crate::caps::AdapterInfo;
 
 /// The driver, when title memory is to come from it: `VICTORY_UM` on and a
@@ -32,6 +33,12 @@ fn usable() -> Option<&'static Driver> {
 /// Whether title memory comes from the card driver in this process.
 pub fn active() -> bool {
     usable().is_some()
+}
+
+/// Whether the active driver alias supports moving paged pool pages between
+/// host RAM and VRAM (`UnifiedMemoryCaps::moves_pages`).
+pub(crate) fn moves_pages() -> bool {
+    usable().is_some_and(|d| d.caps.moves_pages)
 }
 
 /// The ranges pools show now, by address: their lengths. Wine sees them as
@@ -48,6 +55,12 @@ static CARD_SHOWN: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new())
 pub(crate) fn on_card_covers(at: usize, n: usize) -> bool {
     let shown = CARD_SHOWN.read().unwrap_or_else(|e| e.into_inner());
     shown.range(..=at).next_back().is_some_and(|(&start, &len)| at.saturating_add(n) <= start + len)
+}
+
+/// Whether any page of `[at, at + n)` is currently in video memory (either a
+/// fixed `Pool::on_card` range or a paged pool page).
+pub(crate) fn on_card_any(at: usize, n: usize) -> bool {
+    on_card_covers(at, n) || residency::any_on_card(at, n)
 }
 
 /// Copies `len` bytes from `src` to `dst` with streaming loads
@@ -187,6 +200,7 @@ pub struct Pool {
     window: usize,
     len: usize,
     card: bool,
+    residency: Option<usize>,
 }
 
 impl Pool {
@@ -194,10 +208,17 @@ impl Pool {
     /// unified memory is off or the driver gives none.
     pub fn new(len: usize) -> Option<Pool> {
         let d = usable()?;
+        if residency::enabled() && d.caps.moves_pages {
+            let window = d.paged(len as u64, false)?;
+            let id = residency::opened(window, len as u64, false, false);
+            let total = POOLED.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+            tracing::debug!(mb = len >> 20, total_mb = total >> 20, paged = true, "unified memory: title pool");
+            return Some(Pool { memory: 0, window, len, card: false, residency: id });
+        }
         let (memory, window) = d.memory_of(len as u64, d.ram)?;
         let total = POOLED.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
         tracing::debug!(mb = len >> 20, total_mb = total >> 20, "unified memory: title pool");
-        Some(Pool { memory, window, len, card: false })
+        Some(Pool { memory, window, len, card: false, residency: None })
     }
 
     /// `len` bytes of video memory the CPU maps (resizable BAR), as the
@@ -218,12 +239,21 @@ impl Pool {
                 Err(now) => on = now,
             }
         }
+        if residency::enabled() && d.caps.moves_pages {
+            let Some(window) = d.paged(len as u64, true) else {
+                ON_CARD.fetch_sub(len as u64, Ordering::Relaxed);
+                return None;
+            };
+            let id = residency::opened(window, len as u64, true, true);
+            tracing::debug!(mb = len >> 20, card_mb = (on + len as u64) >> 20, paged = true, "unified memory: title pool in video memory");
+            return Some(Pool { memory: 0, window, len, card: true, residency: id });
+        }
         let Some((memory, window)) = d.memory_of(len as u64, kind) else {
             ON_CARD.fetch_sub(len as u64, Ordering::Relaxed);
             return None;
         };
         tracing::debug!(mb = len >> 20, card_mb = (on + len as u64) >> 20, "unified memory: title pool in video memory");
-        Some(Pool { memory, window, len, card: true })
+        Some(Pool { memory, window, len, card: true, residency: None })
     }
 
     /// Whether the pool is video memory ([`Pool::on_card`]).
@@ -272,10 +302,26 @@ impl Pool {
             tracing::warn!(at = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "unified memory: not a placeholder");
             return false;
         }
-        if d.show(self.memory, offset as u64, len, at) {
+        let shown = if self.residency.is_some() {
+            d.show_as(0, self.window, offset as u64, len, at, READ_WRITE)
+        } else {
+            d.show(self.memory, offset as u64, len, at)
+        };
+        if shown {
             SHOWN.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
-            if self.card {
+            if let Some(id) = self.residency {
+                residency::shown(id, offset as u64, len, at);
+            } else if self.card {
                 CARD_SHOWN.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+            }
+            if let Some(vmm) = crate::vmm::global() {
+                vmm.register_range(
+                    at as u64,
+                    len as u64,
+                    crate::vmm::AllocClass::ReadWrite,
+                    crate::vmm::PageHome::DriverUnified { on_card: self.card && self.residency.is_none() },
+                    crate::vmm::next_tick(),
+                );
             }
             return true;
         }
@@ -288,7 +334,12 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        if let Some(d) = usable() {
+        if let Some(id) = self.residency {
+            residency::closed(id);
+            if let Some(d) = usable() {
+                d.paged_gone(self.window);
+            }
+        } else if let Some(d) = usable() {
             d.free_memory(self.memory);
         }
         let counter = if self.card { &ON_CARD } else { &POOLED };
@@ -307,6 +358,10 @@ pub fn on_card() -> (u64, u64) {
 pub fn hide(at: usize, len: usize) {
     SHOWN.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
     CARD_SHOWN.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    residency::hidden(at, len);
+    if let Some(vmm) = crate::vmm::global() {
+        vmm.unregister_range(at as u64, len as u64);
+    }
     if let Some(d) = usable() {
         d.hide(at, len);
     }

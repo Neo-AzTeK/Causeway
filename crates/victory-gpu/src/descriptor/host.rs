@@ -1405,7 +1405,7 @@ impl HostHeap {
             due.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
             due.into_iter().map(|((read, _), index, handle)| (index, handle, read)).collect()
         };
-        if self.by_reads.load(std::sync::atomic::Ordering::Relaxed) && !picked.is_empty() && !crate::vram::room() {
+        if self.by_reads.load(std::sync::atomic::Ordering::Relaxed) && !crate::vram::room() {
             self.give_back_unread(frame);
         }
         // Read slots come first, up to their own line: a shader reads them

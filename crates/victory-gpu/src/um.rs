@@ -18,6 +18,8 @@
 #[cfg(windows)]
 pub(crate) mod driver;
 #[cfg(windows)]
+pub(crate) mod residency;
+#[cfg(windows)]
 pub mod title;
 
 /// The card driver's mirrors of the title range: one card mapping of the

@@ -274,6 +274,8 @@ switch whose default is the old behaviour until measured; tests skip
 
 ## NEXT (owner, 2026-12-02): residency, radv-unified-memory step 4
 
-Read xmem/main first: 4442ec5, 9582439 (picking pages), 518bc1b (mover),
-f68c5c9 (reads take card pages down), e790442 (pull.rs), 2039e43 (budgets).
-Write the port plan here for the owner's review before any code.
+Port plan (behind `VICTORY_PAGES=1` + `caps::unified_memory` + `moves_pages` until a 600 s run holds):
+1. `um/residency.rs`: track `Paged` pools (`driver.paged`, `driver.place`, `driver.usage`), page states (`ON_CARD`, `TOUCHED`, `RETIRED`, `STRUCK`), `heat(at, len)` from GPU use (`inplace`), and `read_through(at, len)` from CPU reads (`host::read`). Background `govern()` thread promotes warm pages (`WARM = 2` hits) to VRAM within `card_room` and live VRAM budget (`vram` / `QueryVideoMemoryInfo`), and demotes cold/pressed/CPU-touched pages back to RAM.
+2. `um/title.rs`: `Pool::paged(len, card, combined)` uses `driver.paged` + `show_as(0, window, ...)`, notifies `residency::opened`/`shown`/`hidden`/`closed`, and `on_card_covers` checks `residency::window_on_card` / `any_on_card`.
+3. `pull.rs` (step 5, behind `VICTORY_CARD_PULL=1` when `VICTORY_PAGES=1`): dedicated `D3D12_COMMAND_LIST_TYPE_COPY` queue copies `>= 32 KiB` reads of card-resident title memory from the chunk mirror into a 4 MiB thread-local readback buffer instead of 11-14 MB/s uncached BAR reads.
+4. Tests: unit tests for `residency` page selection/runs/strikes + GPU test on patched RADV moving a paged pool between RAM and VRAM and reading via `pull`, then 600 s smoke run against `card-small-600`.

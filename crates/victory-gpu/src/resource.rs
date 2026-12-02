@@ -1510,57 +1510,68 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     ) else {
         return;
     };
-    if decision.free == 0 {
-        return;
+    let pressure = crate::vram::pressure();
+    if decision.free > 0 {
+        let now = now_ms();
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        // Textures at the lowest priority already are not lowered again.
+        let candidates: Vec<(usize, u64, u64)> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == NORMAL)
+            .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
+            .collect();
+        let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
+            .into_iter()
+            .map(|i| &live[i])
+            .collect();
+        let lowered = lower(device, &picked);
+        if lowered > 0 {
+            // Often (each texture that goes idle again): the budget line names
+            // what is being lowered.
+            tracing::debug!(
+                "lowered {} idle host textures ({:.0} MB) to the lowest residency priority",
+                picked.len(),
+                lowered as f64 / 1e6
+            );
+        }
+        // Lowering frees nothing until the process goes over its budget: of
+        // those lowered already, the ones no heap slot holds and no list
+        // reached for long are evicted ([`evict`]).
+        let idle_ms = decision.idle_ms.max(crate::vram::EVICT_IDLE_MS);
+        let candidates: Vec<(usize, u64, u64)> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| residency::lowest(l.residency.load(std::sync::atomic::Ordering::Acquire)))
+            .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
+            .collect();
+        let decision = crate::vram::Decision {
+            idle_ms,
+            ..decision
+        };
+        let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
+            .into_iter()
+            .map(|i| &live[i])
+            .collect();
+        let evicted = evict(device, &picked, now);
+        if evicted.0 > 0 {
+            tracing::info!(
+                "evicted {} idle host textures no heap slot holds ({:.0} MB)",
+                evicted.0,
+                evicted.1 as f64 / 1e6
+            );
+        }
+        drop(live);
     }
-    let now = now_ms();
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    // Textures at the lowest priority already are not lowered again.
-    let candidates: Vec<(usize, u64, u64)> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == NORMAL)
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
-        .collect();
-    let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
-        .into_iter()
-        .map(|i| &live[i])
-        .collect();
-    let lowered = lower(device, &picked);
-    if lowered > 0 {
-        // Often (each texture that goes idle again): the budget line names
-        // what is being lowered.
-        tracing::debug!(
-            "lowered {} idle host textures ({:.0} MB) to the lowest residency priority",
-            picked.len(),
-            lowered as f64 / 1e6
-        );
-    }
-    // Lowering frees nothing until the process goes over its budget: of
-    // those lowered already, the ones no heap slot holds and no list
-    // reached for long are evicted ([`evict`]).
-    let idle_ms = decision.idle_ms.max(crate::vram::EVICT_IDLE_MS);
-    let candidates: Vec<(usize, u64, u64)> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| residency::lowest(l.residency.load(std::sync::atomic::Ordering::Acquire)))
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
-        .collect();
-    let decision = crate::vram::Decision {
-        idle_ms,
-        ..decision
-    };
-    let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
-        .into_iter()
-        .map(|i| &live[i])
-        .collect();
-    let evicted = evict(device, &picked, now);
-    if evicted.0 > 0 {
-        tracing::info!(
-            "evicted {} idle host textures no heap slot holds ({:.0} MB)",
-            evicted.0,
-            evicted.1 as f64 / 1e6
-        );
+    if pressure.discard_disk_lazy {
+        let pages = crate::watch::discard_clean_filled(64);
+        if pages > 0 {
+            tracing::debug!(
+                pages,
+                mb = (pages * 64) / 1024,
+                "discarded clean disk-backed title pages under RAM/GTT pressure"
+            );
+        }
     }
 }
 
@@ -2805,9 +2816,10 @@ fn create_reserved(
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
-    if crate::tiles::held(memory as *const u8, layout)
-        .iter()
-        .all(|&h| h)
+    if !crate::tiles::pool::on()
+        && crate::tiles::held(memory as *const u8, layout)
+            .iter()
+            .all(|&h| h)
     {
         return None;
     }
@@ -4366,7 +4378,11 @@ pub(crate) mod tests {
             "level 0 not backed: {} of {whole}",
             copy.size()
         );
-        assert_eq!(copy.pages.objects().len(), 1);
+        if crate::tiles::pool::on() {
+            assert!(tiles.pooled(), "pooled reserved texture takes tiles from shared heaps");
+        } else {
+            assert_eq!(copy.pages.objects().len(), 1);
+        }
         assert!(tiles.due(u64::MAX), "level 0 still to back");
         // The title maps level 0: the next reach backs it.
         commit(level0.0, level0.1);
@@ -4376,7 +4392,11 @@ pub(crate) mod tests {
         let before = copy.size();
         assert!(host_resource(image).is_some());
         assert!(copy.size() > before, "level 0 backed");
-        assert_eq!(copy.pages.objects().len(), 2);
+        if crate::tiles::pool::on() {
+            assert!(tiles.pooled());
+        } else {
+            assert_eq!(copy.pages.objects().len(), 2);
+        }
         assert!(!tiles.due(u64::MAX), "every level backed");
         // Made resident and uploaded to.
         let list = host.new_list().unwrap();

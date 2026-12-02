@@ -341,7 +341,10 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         let caps = crate::caps::Caps::probe(&device, &[]);
+        let vmm = crate::vmm::init(&caps);
+        tracing::info!(plan = ?vmm.plan(), "title VMM initialized");
         crate::vram::init(adapter.clone(), &caps);
+        crate::reserved_va::init(&device, &queue, &caps);
         // An adapter that did not describe itself has no name.
         if !caps.adapter.name.is_empty() {
             tracing::info!(
@@ -3845,11 +3848,20 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // Video memory the title's pools show: mapped while shown, read
     // uncached, so with streaming loads (11 -> 14 MB/s in
     // `streaming_reads_of_video_memory_are_faster` on the laptop).
-    if !title_dst && crate::um::title::on_card_covers(src as usize, len) {
-        // SAFETY: the pool's shown range holds `[src, src + len)`; the
-        // caller's destination is `len` bytes it may write.
-        unsafe { crate::um::title::read_streaming(dst, src, len) };
-        return;
+    if !title_dst && crate::um::title::on_card_any(src as usize, len) {
+        if len >= crate::pull::LEAST
+            && let Some(host) = host()
+            && unsafe { crate::pull::read(host, src as usize, dst, len) }
+        {
+            return;
+        }
+        if crate::um::title::on_card_covers(src as usize, len) {
+            // SAFETY: the pool's shown range holds `[src, src + len)`; the
+            // caller's destination is `len` bytes it may write.
+            unsafe { crate::um::title::read_streaming(dst, src, len) };
+            return;
+        }
+        crate::um::residency::read_through(src as usize, len);
     }
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]

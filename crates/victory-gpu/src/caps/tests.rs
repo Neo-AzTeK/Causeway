@@ -206,6 +206,9 @@ fn plans_do_not_depend_on_vendor_or_driver() {
         assert_eq!(atomics64_heap(&base), atomics64_heap(&other));
         assert_eq!(aniso_point_mip(&base), aniso_point_mip(&other));
         assert_eq!(gpu_upload_copies(&base), gpu_upload_copies(&other));
+        assert_eq!(memory_backend(&base), memory_backend(&other));
+        assert_eq!(backend_plan(&base), backend_plan(&other));
+        assert_eq!(texture_storage_plan(&base), texture_storage_plan(&other));
     }
 }
 
@@ -609,4 +612,61 @@ fn unified_memory_needs_alias_space_and_opened_heaps() {
         assert_eq!(unified_memory(&c).is_ok(), c.unified_memory.is_some(), "{}", c.adapter.name);
     }
     assert!(unified_memory(&reference::amd_rdna2_radv_um()).is_ok());
+}
+
+/// The Title VMM memory-backend planner ranks Tier 1 (UnifiedNative) above
+/// Tier 2 (ReservedBuffer) above Tier 3 (SoftwareTable), and unknown caps
+/// always take the conservative fallback.
+#[test]
+fn memory_backend_and_texture_storage_follow_caps_tiers() {
+    let unknown = memory_backend(&Caps::unknown());
+    assert_eq!(unknown.tier, MemoryBackendTier::SoftwareTable);
+    assert!(!unknown.sparse_tile_pool && !unknown.rebar_direct_wc && !unknown.native_swizzle);
+    assert_eq!(backend_plan(&Caps::unknown()), BackendKind::D3D12);
+    assert_eq!(texture_storage_plan(&Caps::unknown()), TextureStoragePlan::Committed);
+
+    // Tier 2: 40-bit VA + Tiled Tier 2+ (standard modern D3D12 card).
+    let d3d_tier2 = reference::amd_rdna2_vkd3d();
+    let plan2 = memory_backend(&d3d_tier2);
+    assert_eq!(plan2.tier, MemoryBackendTier::ReservedBuffer);
+    assert!(plan2.sparse_tile_pool && plan2.rebar_direct_wc);
+    assert_eq!(texture_storage_plan(&d3d_tier2), TextureStoragePlan::SparseTilePool);
+
+    // Tier 1 via patched RADV unified memory.
+    let um = reference::amd_rdna2_radv_um();
+    let plan_um = memory_backend(&um);
+    assert_eq!(plan_um.tier, MemoryBackendTier::UnifiedNative);
+    assert_eq!(backend_plan(&um), BackendKind::D3D12);
+
+    // Tier 1 via native Vulkan with BDA + sparse buffer/image + native swizzle.
+    let vk = Caps {
+        vulkan_native: Some(VulkanCaps {
+            buffer_device_address: true,
+            sparse_residency_buffer: true,
+            sparse_residency_image_2d: true,
+            descriptor_buffer: true,
+            subgroup64: true,
+            memory_budget: true,
+            native_swizzle: true,
+        }),
+        ..Caps::unknown()
+    };
+    let plan_vk = memory_backend(&vk);
+    assert_eq!(backend_plan(&vk), BackendKind::VulkanNative);
+    assert_eq!(plan_vk.tier, MemoryBackendTier::UnifiedNative);
+    assert!(plan_vk.sparse_tile_pool && plan_vk.rebar_direct_wc && plan_vk.native_swizzle);
+    assert_eq!(texture_storage_plan(&vk), TextureStoragePlan::NativeSwizzle);
+
+    // Partial Vulkan caps without sparse image 2D fall back to D3D12.
+    let vk_partial = Caps {
+        vulkan_native: Some(VulkanCaps {
+            buffer_device_address: true,
+            sparse_residency_buffer: true,
+            sparse_residency_image_2d: false,
+            ..Default::default()
+        }),
+        ..Caps::unknown()
+    };
+    assert_eq!(backend_plan(&vk_partial), BackendKind::D3D12);
+    assert_eq!(memory_backend(&vk_partial).tier, MemoryBackendTier::SoftwareTable);
 }

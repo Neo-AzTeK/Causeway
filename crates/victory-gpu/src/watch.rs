@@ -316,19 +316,28 @@ pub(crate) fn is_title_memory(at: usize) -> bool {
 /// The 4 KiB parts of a 64 KiB page.
 const PART: usize = 4 << 10;
 
-/// `VICTORY_WRITE_WATCH=1`: a take copies of a changed page only the 4 KiB
-/// parts the system's write watch saw written since the page was last
-/// clean in every copy (the runtime's pools are write-watched for this,
-/// `victory_hle` xmem), not the whole 64 KiB; pages marked by anything but
-/// a title write fault go whole (`Guards::whole`). Off by default until a
-/// run shows it safe (`VICTORY_COUNT_CHANGED` says what it would save).
+/// `GetWriteWatch` 4 KiB sub-page dirty tracking: enabled automatically when
+/// `caps.os_memory.dirty_tracking == DirtyTracker::WriteWatch` (unless
+/// `VICTORY_WRITE_WATCH=0`), or forced with `VICTORY_WRITE_WATCH=1`. A take
+/// copies of a changed 64 KiB page only the 4 KiB parts the OS write watch saw
+/// written since the page was last clean in every copy (`victory_hle` xmem
+/// allocates private pools with `MEM_WRITE_WATCH`); pages marked by anything
+/// other than a title write fault go whole (`Guards::whole`).
 fn write_watch() -> bool {
     #[cfg(test)]
     if tests::WRITE_WATCH.get() {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WRITE_WATCH").is_ok_and(|v| v == "1"))
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| match std::env::var("VICTORY_WRITE_WATCH").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => crate::vmm::global()
+            .is_some_and(|v| v.plan().dirty_tracking == crate::caps::DirtyTracker::WriteWatch),
+    }
 }
 
 /// The parts of page `page` written since its watch was last reset, a bit
@@ -535,6 +544,9 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
     }
     if ok {
         g.filled.insert(page, entry.clone());
+        if let Some(vmm) = crate::vmm::global() {
+            vmm.set_home((page * PAGE) as u64, crate::vmm::PageHome::HostRam, crate::vmm::next_tick());
+        }
     } else {
         #[cfg(feature = "diagnostics")]
         crate::trail::step(
@@ -671,6 +683,17 @@ pub fn title_memory_lazy_run(
         crate::trail::step(page, "left without bytes", Some((load, offset + k * PAGE)));
     }
     crate::ledger::add(crate::ledger::Owner::LazyPages, (n * PAGE) as i64);
+    if n > 0
+        && let Some(vmm) = crate::vmm::global()
+    {
+        vmm.register_range(
+            at as u64,
+            (n * PAGE) as u64,
+            crate::vmm::AllocClass::DiskLazy,
+            crate::vmm::PageHome::DiskLazy { source_id: load.id(), offset: offset as u64 },
+            crate::vmm::next_tick(),
+        );
+    }
     n
 }
 
@@ -891,6 +914,55 @@ pub fn title_memory_freed(at: usize) {
             g.protected.remove(&page);
         }
     }
+    if let Some(vmm) = crate::vmm::global() {
+        vmm.unregister_range(at as u64, (end - at) as u64);
+    }
+}
+
+/// Discards up to `max_pages` clean, unheld, disk-backed pages from `g.filled`
+/// back to `g.lazy` (`PAGE_NOACCESS` + `DiscardVirtualMemory`) under host RAM
+/// or GTT pressure. Returns how many 64 KiB pages were discarded.
+pub(crate) fn discard_clean_filled(max_pages: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, PAGE_NOACCESS};
+    if max_pages == 0 {
+        return 0;
+    }
+    let mut g = guards();
+    let candidates: Vec<usize> = g
+        .filled
+        .iter()
+        .filter(|&(&page, entry)| {
+            entry.loaded(0, PAGE)
+                && !entry.gpu_written()
+                && !g.holders.contains_key(&page)
+                && !g.alias_of.contains_key(&page)
+                && !g.busy.iter().any(|&(a, b)| (a..b).contains(&page))
+        })
+        .take(max_pages)
+        .map(|(&page, _)| page)
+        .collect();
+    let mut discarded = 0usize;
+    let tick = crate::vmm::next_tick();
+    for page in candidates {
+        if !set_protection(page, PAGE_NOACCESS) {
+            continue;
+        }
+        let Some(entry) = g.filled.remove(&page) else {
+            continue;
+        };
+        let addr = page * PAGE;
+        // SAFETY: committed, read-only clean page whose bytes are reloaded from `entry`.
+        unsafe { DiscardVirtualMemory(addr as *mut _, PAGE) };
+        g.protected.insert(page);
+        g.lazy.insert(page, entry);
+        crate::ledger::add(crate::ledger::Owner::LazyFilled, -(PAGE as i64));
+        crate::ledger::add(crate::ledger::Owner::LazyPages, PAGE as i64);
+        if let Some(vmm) = crate::vmm::global() {
+            vmm.set_home(addr as u64, crate::vmm::PageHome::DiskLazy { source_id: 0, offset: 0 }, tick);
+        }
+        discarded += 1;
+    }
+    discarded
 }
 
 /// [`lazy_span`]'s answer: bytes `[from, to)` of the range (from its
@@ -1564,6 +1636,14 @@ fn changed_in(g: &mut Guards, first: usize, last: usize, save: bool, open_guarde
 /// lands: trackers armed for a page they had taken keep its bytes.
 fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guarded: bool) -> bool {
     let filled: Vec<usize> = g.filled.range(first..last).map(|(&p, _)| p).collect();
+    if !filled.is_empty()
+        && let Some(vmm) = crate::vmm::global()
+    {
+        let tick = crate::vmm::next_tick();
+        for &page in &filled {
+            vmm.mark_written((page * PAGE) as u64, PAGE as u64, tick);
+        }
+    }
     for page in filled {
         g.filled.remove(&page);
     }

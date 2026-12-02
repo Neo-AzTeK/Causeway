@@ -1150,12 +1150,22 @@ fn open_unified(host: &crate::host::Host, at: u64, n: u64) -> Option<Opened> {
     // 64 KiB offset (`mirror::placed`).
     let placed = unsafe { host.device.CreatePlacedResource(&heap, start - chunk, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
     match (placed, buffer) {
-        (Ok(()), Some(buffer)) => Some(Opened { buffer, heap, start, len, pins: false, place: None }),
+        (Ok(()), Some(buffer)) => {
+            crate::um::residency::heat(start as usize, len as usize);
+            Some(Opened { buffer, heap, start, len, pins: false, place: None })
+        }
         (r, _) => {
             refused(&r.err().unwrap_or_else(windows::core::Error::empty), start, len);
             None
         }
     }
+}
+
+/// Opens a buffer over `[at, at + n)` in its chunk mirror without recording
+/// an `Opened` entry (for card-side readbacks in [`crate::pull`]).
+pub(crate) fn unified_buffer(host: &crate::host::Host, at: u64, n: u64) -> Option<(ID3D12Resource, u64)> {
+    let opened = open_unified(host, at, n)?;
+    Some((opened.buffer, opened.start))
 }
 
 fn refused(e: &windows::core::Error, start: u64, len: u64) {

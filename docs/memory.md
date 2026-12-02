@@ -138,6 +138,54 @@ methods. Once added, each brings more recording, refreshes and GPU time.
 - **CPU-written memory stays in RAM**, used in place where the device opens it
   (sections), else a copy refreshed per change.
 
+### Multi-tier `Caps` VMM and backend architecture
+
+Every 64 KiB title page has one authoritative home (`DiskLazy`, `HostRam`,
+`DeviceVram`, or `DriverUnified`) tracked by a central Title VMM (`vmm.rs`).
+Pure `&Caps -> Plan` planners (`caps.rs`) choose the backing tier and OS/driver
+fast paths without branching on vendor or driver:
+
+1. **GPU addressing tiers (`caps::memory_backend`):**
+   - **Tier 1 (Native Vulkan / Unified / UMA / Patched RADV):** hardware GPU
+     virtual addresses (`VK_KHR_buffer_device_address` + sparse binding /
+     `VK_EXT_external_memory_host` / driver VA alias); no software page table.
+   - **Tier 2 (Stock D3D12, 40-bit VA & Tiled Tier 2+):** one `2^40` reserved
+     buffer (`CreateReservedResource` + batched `UpdateTileMappings`) mapping
+     each page directly to its single VRAM or upload/RAM heap tile.
+   - **Tier 3 (Fallback):** bounded software page table (`memory.rs`) over
+     single-home heaps.
+2. **Sparse VRAM tile pool + `DiskLazy` + optional native swizzle:**
+   - Disk-loaded texture pages stay unbacked (`DiskLazy`); host textures are
+     reserved/sparse images backed by one budgeted VRAM tile pool (`tiles.rs`).
+     Cold tiles unmap to `NULL` (safely reading zero on Tiled Tier 2+ / Vulkan
+     sparse without hanging heap-indexed shaders).
+   - Where `caps::native_swizzle` holds, sample console 64 KiB layouts in place
+     without detiling.
+3. **Allocation-class coherency & dirty tracking (`caps::dirty_tracking_plan`):**
+   - `DiskLazy` / GPU-only (`0x800`): zero dirty tracking (guarded only for
+     rare CPU faults).
+   - `PAGE_WRITECOMBINE`: direct CPU-mapped VRAM via ReBAR / `GPUUploadHeap` or
+     Tier 1 pools.
+   - General RW: ranked OS dirty tracking (`userfaultfd-wp` -> `GetWriteWatch`
+     -> `VirtualProtect`/VEH), paired with an async pipelined submission lane.
+4. **Dual-pool live governor (`vram.rs`):**
+   - Samples `LOCAL` VRAM, `NON_LOCAL` GTT/shared memory, and OS free RAM.
+   - Sheds memory proportionally: unmaps cold sparse tiles -> demotes cold VMM
+     pages (only while GTT/RAM headroom holds) -> discards clean `DiskLazy`
+     pages back to disk (`DiscardVirtualMemory` / `madvise(MADV_DONTNEED)`) ->
+     clamps mip-0 under extreme pressure.
+5. **Native Linux/Vulkan backend + direct SPIR-V emitter (`caps::backend_plan`):**
+   - On Linux (under Wine for PE loading), a Unix-side bridge exposes native
+     `userfaultfd`, `madvise`, `io_uring`, and host Vulkan alongside a direct
+     `victory-shader::ir -> SPIR-V` emitter (`PhysicalStorageBuffer64`,
+     native `SubgroupSize = 64`, `VK_EXT_descriptor_buffer`).
+
+Rollout order: (1) shared Title VMM + sparse tile pool + dual-pool governor +
+`Caps` planners on existing D3D12; (2) D3D12 Tier 2 (`2^40` reserved buffer +
+`GetWriteWatch` + async lane); (3) native Vulkan backend + direct SPIR-V
+emitter + Linux Unix bridge; (4) `Caps`-gated hardware/driver extensions
+(native swizzle, HMM/SVM, GPU DirectStorage decompression).
+
 ### Textures built from loads, tile by tile
 
 Replaces the per-submission heap texture uploads, with PC DirectStorage as a
