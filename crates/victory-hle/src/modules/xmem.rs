@@ -460,7 +460,9 @@ fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: us
         return None;
     }
     let number = ASKED[source as usize].fetch_add(1, Ordering::Relaxed);
-    if number >= 64 || mask & (1 << number) == 0 {
+    // A block for video memory is not the mask's to refuse: the mask picks
+    // what goes to system memory pools.
+    if !card && (number >= 64 || mask & (1 << number) == 0) {
         tracing::info!(?source, number, kb = size >> 10, asked = format_args!("{asked:x?}"), "unified memory: title block left to the host");
         return None;
     }

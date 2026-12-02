@@ -181,8 +181,15 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   laptop): textures of 1- and 2-byte elements (CPU-detiled) cost
   ~1.4-1.5 s per window in ten windows (4-10 MB each). Fix in 2aa25bb:
   `VICTORY_SMALL_DETILE=1` detiles them on the GPU (in place in pools);
-  streaming loads for what the CPU still reads there. Next run:
-  card-small-1 with both switches.
+  streaming loads for what the CPU still reads there. Run card-small-1
+  (both switches, 300 s): no CPU detiles left in any window (the load
+  windows held ~1.7 GB of them before); medians frame 1782 -> 1692,
+  preparing 1087 -> 981, GPU 259 -> 228, heap texture uploads 368 -> 170;
+  no device loss, no hang; frames drawn as before. Left refreshed:
+  ~66-117 MB a frame, 40 MB of it the 1.16 GB host block at
+  0x100000000 (block 0), 13-22 MB pool memory (0x5510000, the views off
+  16 bytes). Next: block 0 in a system memory pool with the card block
+  (`VICTORY_UM_BLOCKS=virtual@1`; the mask no longer refuses card blocks).
 - UM-only in-place tests failing before and after these commits (same
   six): `a_buffer_in_a_view_is_used_in_place`,
   `a_list_recorded_before_a_remap_sees_the_new_page`,
