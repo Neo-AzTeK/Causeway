@@ -1610,7 +1610,7 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
         "submissions,",
         "looks at what the CPU changed",
         "waits of the drawing queue",
-        "lists sent to a queue other than",
+        "lists of a copy queue were recorded as submissions of their own",
     ];
     assert!(
         !report
