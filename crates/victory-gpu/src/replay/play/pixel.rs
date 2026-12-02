@@ -257,7 +257,7 @@ impl Player {
     /// Says which commands change the texels under points of the picture.
     pub fn pixel(&mut self, o: &Options, p: &Pixels, say: &mut dyn FnMut(String)) -> Result<()> {
         let picture = self.picture_size().context("no picture was presented")?;
-        self.set_merging(o.merge)?;
+        self.set_merging(self.merges(o))?;
         let mut report = Report::default();
         let submits = self.edited(o, &mut report, &[]);
         let counts = self.counts_of(o, p, &submits)?;

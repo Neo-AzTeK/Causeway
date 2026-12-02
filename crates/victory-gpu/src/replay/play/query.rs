@@ -1185,7 +1185,7 @@ impl Player {
             );
         }
         let mut report = Report::default();
-        self.set_merging(o.merge)?;
+        self.set_merging(self.merges(o))?;
         let submits = self.edited(o, &mut report, &[]);
         let mut made = Vec::new();
         let (mut here, mut slot, mut first) = (0u32, 0u64, true);

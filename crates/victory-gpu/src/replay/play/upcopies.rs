@@ -78,7 +78,7 @@ impl Player {
     }
 
     /// Bytes of buffers, as they are now.
-    fn slices(&mut self, all: &[(ID3D12Resource, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+    pub(super) fn slices(&mut self, all: &[(ID3D12Resource, u64, u64)]) -> Result<Vec<Vec<u8>>> {
         let total: u64 = all.iter().map(|a| a.2).sum();
         if total == 0 {
             return Ok(vec![Vec::new(); all.len()]);

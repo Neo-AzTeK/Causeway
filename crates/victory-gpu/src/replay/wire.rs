@@ -646,6 +646,53 @@ impl Sim {
 }
 
 wire_struct! {
+    /// What the card wrote to memory the CPU sees, in `card.bin` beside a
+    /// capture's `frame.bin`: for each submission, the pages that differed
+    /// once its work had run (bytes in `deltas.bin`). A capture that has it
+    /// holds the CPU's changes alone in [`Submit::deltas`], to the word; one
+    /// without it (made before) holds the card's results there too, by page.
+    CardWrites {
+        submits: Vec<Vec<Delta>>,
+        /// Submissions whose work had not run when looked at: what their
+        /// card wrote came with the next one's changes.
+        missed: Vec<u32>,
+    }
+}
+
+/// The first bytes of `card.bin`.
+pub const CARD_MAGIC: [u8; 8] = *b"VICCARD\0";
+
+impl CardWrites {
+    pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = CARD_MAGIC.to_vec();
+        VERSION.put(&mut out);
+        self.put(&mut out);
+        std::fs::write(path, out)
+    }
+
+    /// `None` without the file.
+    pub fn read(path: &std::path::Path) -> anyhow::Result<Option<CardWrites>> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut from = Dec::new(&bytes);
+        if from.take(8)? != CARD_MAGIC {
+            return Err(Bad("it is not what a card wrote").into());
+        }
+        if u32::get(&mut from)? != VERSION {
+            return Err(Bad("it was made by another version of the recorder").into());
+        }
+        let card = CardWrites::get(&mut from)?;
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after its end").into());
+        }
+        Ok(Some(card))
+    }
+}
+
+wire_struct! {
     Frame {
         adapter: String,
         vendor: u32,

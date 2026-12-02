@@ -133,6 +133,11 @@ pub(crate) struct Replay {
     /// shaders wrote that was not declared as written.
     #[arg(long)]
     upcopies: bool,
+    /// Run the frame once and compare, submission by submission, what the
+    /// card wrote to memory the CPU sees with the recorded run (a capture
+    /// with `card.bin`): the first submission that differs.
+    #[arg(long)]
+    check_card: bool,
     /// Name what the heap slots hold that a command's constants name:
     /// `<list>:<command>`.
     #[arg(long)]
@@ -511,6 +516,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if r.upcopies {
         let mut player = play::Player::load(&r.folder, &options)?;
         return player.upcopies(&options, &mut |line| println!("{line}"));
+    }
+    if r.check_card {
+        let mut player = play::Player::load(&r.folder, &options)?;
+        return player.check_card(&options, &mut |line| println!("{line}"));
     }
     let mut watched = Vec::new();
     for text in &r.watch {

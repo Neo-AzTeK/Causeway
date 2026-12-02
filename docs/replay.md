@@ -24,9 +24,10 @@ At the time given, lists are recorded for a few frames, until a frame's lists
 were all recorded; the next frame is captured: everything sent to the drawing
 queue between two presents (the first may be the swap chain's own work for
 the frame before). One capture per process. At the frame's first submission
-the card is drained and its memory copied out; before each later one the card
-is drained again and what the CPU changed is written. The title stands still
-meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
+the card is drained and its memory copied out; before each later one what the
+CPU changed is written, and after each, once its work has run (5 s at most),
+what the card wrote to memory the CPU sees (`card.bin`). The title stands
+still meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
 in the folder mean it is done; `failed.txt` that it failed.
 
 **Read `notes.txt`**: everything that could not be recorded is listed there
@@ -359,9 +360,11 @@ Shaders that give out places with atomics (the title's culling) give other
 ones in every run. The host layer brings such results to title memory and
 sends 64 KiB pieces of it up again, so the recorded copies hold the recorded
 run's results. Put over a replay's own, lists and what points into them are of
-two runs, and things are drawn from other things' lists. So copies of what the
-CPU wrote leave alone words the card has written in this run (`merge.rs`; the
-report counts them). `--no-merge` runs the copies as recorded.
+two runs, and things are drawn from other things' lists. So, in a capture
+without `card.bin`, copies of what the CPU wrote leave alone words the card
+has written in this run (`merge.rs`; the report counts them), and drop a
+CPU's write to such a word; `--no-merge` runs the copies as recorded. A
+capture with `card.bin` has the CPU's changes alone and needs no merge.
 
 | switch | does |
 |---|---|
@@ -372,6 +375,7 @@ report counts them). `--no-merge` runs the copies as recorded.
 | `--watch <id>:<offset>:<bytes>` | which lists (with `--lists`: commands) change those words |
 | `--slots <list>:<command>` | the heap slots its constants name |
 | `--check-written` | that everything the frame changes is put back |
+| `--check-card` | (a capture with `card.bin`) runs the frame once and compares, after each submission, what its card wrote to memory the CPU sees with what the recorded run's card wrote: the first submission that differs is the earliest step that went another way |
 | `--upcopies` | runs the frame twice: which words the copies of the CPU's sides of card buffers bring that the card holds another value of (those the card wrote alike in both runs are the ones to look at), and which pieces shaders wrote that were not declared as written. The live check is `VICTORY_UPCOPY_CHECK=1` (`host/upcheck.rs`) |
 | `--flow <lists>` | what the dispatches (`--flow-draws`: draws too) have bound: pipeline, root arguments, heap slots their constants lead to; no device is made |
 | `--images <folder>` | runs the frame once and saves the textures its shaders write (or `--texture <id>[.<sub>]`, repeatable) as pictures, with least, mean and greatest values; `--raw`: the values too; of a buffer named, its bytes |
@@ -491,15 +495,25 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
   not load), so views in another format family are valid.
 - Upload heaps become custom write-combined ones in the replay, as the card
   writes what the CPU wrote.
-- What the CPU changes in memory both see is taken before each submission, by
-  pages of 4 KiB, of what that submission reads of it (the range of a buffer
-  that a descriptor names). In the title's memory (allocated with the
-  system's write watch) a page is compared again only after the watch saw it
+- What the CPU changes in memory both see is taken before each submission, of
+  what that submission reads or copies to (the range of a buffer that a
+  descriptor names), and what the card wrote there right after it, once its
+  work has run. So the CPU's changes are its own, to the 4-byte word (the
+  first look of a buffer: by pages of 4 KiB), and the card's are kept apart
+  by page in `card.bin`: the replay puts the CPU's as recorded and its own
+  card makes the rest; `--check-card` compares the two cards. A submission
+  whose queue had not run its work within 5 s (it waits for a fence the
+  title signals later) is listed in `card.bin`, and what its card wrote
+  comes with the next look as the CPU's. Captures made before `card.bin`
+  (wrec-10 to 14) hold the card's results in the CPU's changes, by page: the
+  replay merges them ("Runs that differ"), which is right only where the
+  scene does not change (wrec-14, a moving shot at a cut: 25 dB). In the
+  title's memory with the system's write watch (`VICTORY_IN_PLACE_POOLS=1`)
+  a page is compared before a submission only after the watch saw it
   written, unless `VICTORY_WRITE_WATCH=1` has the host reset the watch
-  itself: writes the watch does not see (the card's, a disk's straight into
-  memory) are then not taken. Elsewhere pages the card wrote are part of it:
-  they count as copies, and set the card's own results to the recorded ones.
-  `notes.txt` says what looking cost (`looks at what the CPU changed`).
+  itself: writes the watch does not see (a disk's straight into memory) are
+  then not taken. `notes.txt` says what looking cost (`looks at what the
+  CPU changed`) and how much each side wrote (`kept apart`).
 - The card's clocks are the system's: other programs on the card change the
   times.
 - Under vkd3d-proton (Wine), lists are recorded through method tables of
