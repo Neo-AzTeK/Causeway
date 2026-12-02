@@ -2320,6 +2320,9 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        // `VICTORY_RECORD_WHEN=slow-submission>=<ms>`.
+        #[cfg(feature = "diagnostics")]
+        crate::replay::when::submission(gpu.as_secs_f64() * 1e3);
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -2805,8 +2808,11 @@ impl HostList {
         let by = by.get_or_insert_with(Default::default);
         for (i, ticks) in command_ticks(&read, notes.len()) {
             let sum = by.entry(program_key(&notes[i].0)).or_default();
-            sum.0 += ticks as f64 * 1e3 / frequency.max(1) as f64;
+            let ms = ticks as f64 * 1e3 / frequency.max(1) as f64;
+            sum.0 += ms;
             sum.1 += 1;
+            // `VICTORY_RECORD_WHEN=slow-dispatch:<hash>>=<ms>`.
+            crate::replay::when::timed(&notes[i].0, ms);
         }
     }
 
@@ -4242,6 +4248,9 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
         crate::memory::log_frame();
+        // `VICTORY_RECORD_WHEN=refused>=<n>` counts per frame.
+        #[cfg(feature = "diagnostics")]
+        crate::replay::when::frame();
         #[cfg(feature = "diagnostics")]
         {
             let of = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);

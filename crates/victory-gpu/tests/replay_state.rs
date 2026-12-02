@@ -656,6 +656,7 @@ fn queries_and_state_experiments() {
         at: At::Frame(1),
         frames: 1,
         always: false,
+        when: Vec::new(),
     };
     let folder = record::start(settings, &device).unwrap();
     let mut scene = Scene::new(&device);

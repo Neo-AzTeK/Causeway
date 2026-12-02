@@ -170,7 +170,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                     .is_some_and(|w| crate::queue::presented() >= w + n),
                 At::Trigger => false,
             };
-            if due || r.settings.folder.join("go").exists() {
+            if due || super::when::has_fired() || r.settings.folder.join("go").exists() {
                 tracing::info!(presents, "frame recorder: lists are recorded from now on");
                 r.arm(true);
                 phase.stage = Stage::Armed(presents);
@@ -1272,6 +1272,8 @@ impl Capture {
         }
         let (adapter, vendor, device) = gpu::adapter(&self.worker.device);
         let mut notes = r.problems();
+        // Which condition started the recording (`VICTORY_RECORD_WHEN`).
+        notes.splice(0..0, super::when::fired().map(|f| f.line()));
         let bytes: u64 = self
             .contents
             .iter()

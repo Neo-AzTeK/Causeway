@@ -14,6 +14,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 |---|---|
 | `VICTORY_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside the repository) |
 | `VICTORY_RECORD_AT=<seconds>`, `f<frame>` or `w<n>` | when: seconds after the device was made, a number of presents, or `n` frames after the world's first (the first with 500 draws, as `VICTORY_CAPTURE_WORLD` counts): the same scene whatever the menus and loading took. Unset: only the trigger file |
+| `VICTORY_RECORD_WHEN=<condition>[,<condition>]` | when: the first time a condition holds ([below](#record-when-a-condition-holds)); with `VICTORY_RECORD_AT` too, whichever comes first |
 | `VICTORY_RECORD_DISK=any` | no disk check: by default a capture whose contents would leave less than 2 GiB free on its disk fails (`failed.txt`) before writing them |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
@@ -46,6 +47,47 @@ title ends itself when one of its threads has not moved for 30 s. So the
 capture of the card's memory is given up after `VICTORY_RECORD_LIMIT_S`
 seconds (20 when unset; 0: no limit): `failed.txt` says how far it got, the
 recorder stops, and the title goes on.
+
+## Record when a condition holds
+
+A bug that shows later, in another frame each run, or only with a warm
+cache, is not found by a frame number (`w12` is a different scene every run).
+`VICTORY_RECORD_WHEN` records the frame where the bug shows instead: the
+first time a condition holds, lists are recorded as `VICTORY_RECORD_AT` does,
+and the next whole frame is captured. A condition is judged where the host
+already knows the number, so the title runs as it does without the
+recorder until then. One run gives the capture; what drew the bad pixel or
+wrote the bad word is then answered offline (`--writers`, `--readers`,
+`victory sim`).
+
+| condition | holds when |
+|---|---|
+| `slow-submission>=<ms>` | a host submission took that long (the wait for the GPU, the number of `slow host submission` in the log) |
+| `slow-dispatch:<program hash>>=<ms>` | a command of that program took that long on the GPU: needs `VICTORY_GPU_TIMING=1` (the hash as in the `GPU by program` lines) |
+| `root-word:<program hash>:<where>:<dword>>=<value>` | dword `<dword>` of the buffer a dispatch of that program reads is at least `<value>` (decimal or `0x`), read from the buffer's host copy once the list ran. `<where>`: a number `n`: the address in root constants `n` and `n+1` (all the dispatch's constants roots as one run of words); or `v<n>`: the `n`th root view |
+| `refused>=<n>` | `n` different pipelines were refused in one frame (a draw of each dropped; the `dropped by cause: refused` line) |
+| `flat-picture` | the presented picture showed no spread for 3 frames: of the 16 pixels the host reads of every frame (4x4 grid), black ones are letterbox bars when four or more others are lit; then the lit ones are all equal, or if not, all 16 are |
+
+Several conditions: the first to hold counts, once. `notes.txt` starts with
+`recorded because ... held at frame <n> (value ...)` and the log says it when
+it holds (`frame recorder: ... lists are recorded from now on`). A condition
+that does not parse stops the title at once. The capture is of a frame
+*after* the one the condition saw: use a condition whose cause lasts (the
+same garbage word every frame, a slow program that repeats). A bug that is
+gone in the next frame needs `VICTORY_RECORD_ALWAYS=1`
+to record lists from the start (the captured frame is then a later one all
+the same).
+
+Example, the copy program of `docs/TODO/memory-misses.md` reading a garbage
+size (the size word is dword 1 of the buffer its constants words 16 and 17
+point at):
+
+    --env VICTORY_RECORD=C:/Users/theod/causeway-captures/<name> --env VICTORY_RECORD_WHEN=root-word:c42a31951201f9a0:16:1>=0x100000
+
+then `victory replay <capture> --writers <that buffer>` names the pass that
+wrote it. The code is `replay/when.rs`; diagnostics builds only, like the rest
+of the recorder. Test: `tests/replay_when_submission.rs`,
+`tests/replay_when_word.rs` (one recorder a process, so one file each).
 
 ## Save a scene once, replay it many times
 

@@ -1707,6 +1707,7 @@ fn a_frame_is_recorded_and_replayed() {
         at: At::Frame(1),
         frames: 1,
         always: false,
+        when: Vec::new(),
     };
     let folder = record::start(settings, &device).unwrap();
     assert!(record::on());
@@ -1717,7 +1718,8 @@ fn a_frame_is_recorded_and_replayed() {
                 folder: dir.path().to_owned(),
                 at: At::Trigger,
                 frames: 1,
-                always: false
+                always: false,
+                when: Vec::new()
             },
             &device
         )

@@ -41,6 +41,9 @@ pub struct Settings {
     /// Record lists from the start on, not only once a capture is near: for
     /// a title that submits lists it recorded long before.
     pub always: bool,
+    /// Conditions that arm the recorder as well as `at`
+    /// (`VICTORY_RECORD_WHEN`, [`super::when`]).
+    pub when: Vec<super::when::Cond>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,7 +63,9 @@ pub enum At {
 
 impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, `f<frame>` or `w<frames after the world's first>`),
-    /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
+    /// `VICTORY_RECORD_FRAMES`, `VICTORY_RECORD_ALWAYS=1` and
+    /// `VICTORY_RECORD_WHEN` (conditions, [`super::when::parse`]; one that
+    /// does not parse stops the title: a wrong one would never fire).
     pub fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
         let at = parse_at(&std::env::var("VICTORY_RECORD_AT").unwrap_or_default());
@@ -69,11 +74,16 @@ impl Settings {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1);
         let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_some_and(|v| v == "1");
+        let when = match std::env::var("VICTORY_RECORD_WHEN") {
+            Ok(text) => super::when::parse(&text).unwrap_or_else(|e| panic!("VICTORY_RECORD_WHEN: {e}")),
+            Err(_) => Vec::new(),
+        };
         Some(Settings {
             folder,
             at,
             frames: std::cmp::max(frames, 1),
             always,
+            when,
         })
     }
 }
@@ -926,6 +936,7 @@ pub(crate) fn from_env(device: &ID3D12Device) {
 /// Starts the recorder (once a process) and hooks `device`, which must have
 /// made nothing the frame will use. Where the capture will be.
 pub fn start(settings: Settings, device: &ID3D12Device) -> std::io::Result<PathBuf> {
+    let when = settings.when.clone();
     let r = Recorder::new(settings)?;
     let folder = r.folder.clone();
     if RECORDER.set(r).is_err() {
@@ -934,6 +945,7 @@ pub fn start(settings: Settings, device: &ID3D12Device) -> std::io::Result<PathB
     let r = recorder().ok_or_else(|| std::io::Error::other("no recorder"))?;
     *lock(&r.device) = Some(device.clone());
     r.arm(r.settings.always);
+    super::when::set(when);
     // The newer interfaces may be other pointers (they are the same one
     // without the debug layer).
     let mut all = vec![device.as_raw()];
