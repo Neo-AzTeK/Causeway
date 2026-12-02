@@ -21,6 +21,7 @@ use windows::core::Interface;
 use super::edit::{self, Clamp, RESULTS};
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
+use super::tweak::{self, Tweaks};
 use super::states::{
     self, COMMON, COPY_DEST, COPY_SOURCE, DEPTH_WRITE, RENDER_TARGET, RESOLVE_DEST, States,
     UNORDERED_ACCESS,
@@ -29,10 +30,12 @@ use super::wire::{
     self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
+mod compare;
 pub mod diverge;
 pub mod look;
 mod merge;
 pub mod pixel;
+pub mod query;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -106,6 +109,12 @@ pub struct Options {
     /// The system's breadcrumbs after every command, as
     /// `VICTORY_D3D12_DRED=light` has them.
     pub breadcrumbs: bool,
+    /// Pipeline state, root signatures and sampler descriptors changed where
+    /// they are made (`--pso`, `--root`, `--sampler`).
+    pub tweaks: Tweaks,
+    /// With `compare`: what each texture the frame writes holds after each
+    /// run, as a difference.
+    pub diff_targets: bool,
 }
 
 impl Default for Options {
@@ -135,6 +144,8 @@ impl Default for Options {
             compare: false,
             debug: false,
             breadcrumbs: false,
+            tweaks: Tweaks::default(),
+            diff_targets: false,
         }
     }
 }
@@ -150,6 +161,7 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || !self.tweaks.is_empty()
     }
 
     /// The same without the experiments.
@@ -164,6 +176,7 @@ impl Options {
             wait_lists: false,
             only: None,
             skip_shaders: Vec::new(),
+            tweaks: Tweaks::default(),
             ..self.clone()
         }
     }
@@ -455,24 +468,41 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             image,
             ..options.plain()
         };
-        let mut a = player.prepare(&plain)?;
-        // The lists of the first hold its pipelines by name alone: kept.
-        let _pipelines = match &options.shaders_b {
-            Some(folder) => {
-                let kept = std::mem::take(&mut player.pipelines);
-                player.make_pipelines(Some(folder))?;
-                kept
-            }
-            None => HashMap::new(),
-        };
+        let a = player.prepare(&plain)?;
+        // The lists of the first hold its objects by name alone: kept.
+        let kept = player.again(options)?;
         let mut b = player.prepare(options)?;
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
-            stamps_a.push(player.once(&plain, &mut a)?);
+        let loops = options.loops.max(1);
+        let dir = player.folder.join("diff-a");
+        let (mut a, mut saved, mut lines) = (Some(a), None, Vec::new());
+        let mut first = None;
+        for k in 0..loops {
+            let Some(mut run) = a.take() else { bail!("the first run is gone") };
+            stamps_a.push(player.once(&plain, &mut run)?);
+            if k + 1 == loops {
+                // Its picture is what the memory holds now: reported before the
+                // second run overwrites it.
+                if options.diff_targets {
+                    saved = Some(player.save_targets(&dir)?);
+                }
+                first = Some(player.finish(&plain, run, &stamps_a)?);
+            } else {
+                a = Some(run);
+            }
             stamps_b.push(player.once(options, &mut b)?);
+            if let Some(saved) = saved.as_ref().filter(|_| k + 1 == loops) {
+                lines = player.diff_against(saved, options.top)?;
+            }
         }
-        out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
-        out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
+        if let Some(r) = first.take() {
+            out.push(("unchanged".into(), r));
+        }
+        let mut with = player.finish(options, b, &stamps_b)?;
+        with.notes.extend(lines);
+        let _ = std::fs::remove_dir_all(&dir);
+        out.push(("with the experiments".into(), with));
+        drop(kept);
         return Ok(out);
     }
     let what = if options.edited() {
@@ -540,6 +570,8 @@ pub struct Player {
     fresh: bool,
     /// States as the last run left them (`diverge`).
     at: States,
+    /// The state experiments the objects were made with.
+    tweaks: Tweaks,
     notes: Vec<String>,
 }
 
@@ -610,6 +642,7 @@ impl Player {
             commands,
             fresh: true,
             at: States::default(),
+            tweaks: Tweaks::default(),
             notes: frame
                 .notes
                 .iter()
@@ -626,9 +659,14 @@ impl Player {
         let mut at = Instant::now();
         player.make_resources(options.buffers, &options.only_buffers)?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
+        // (A comparison starts with the objects as recorded.)
+        if !options.compare {
+            player.tweaks = options.tweaks.clone();
+        }
+        let tweaks = player.tweaks.clone();
+        player.make_pipelines(options.shaders.as_deref(), &tweaks)?;
         step("pipelines", &mut at);
-        player.make_descriptors()?;
+        player.make_descriptors(false)?;
         step("descriptors", &mut at);
         if let Err(e) = player.load_contents() {
             // (The report that lists them is never reached.)
@@ -924,14 +962,38 @@ impl Player {
         Ok(())
     }
 
-    fn make_pipelines(&mut self, shaders: Option<&Path>) -> Result<()> {
+    /// Whether a selector names the root signature `id`: by its number, or by
+    /// a pipeline of it.
+    fn root_selected(&self, select: &tweak::Select, id: u32) -> bool {
+        match select {
+            tweak::Select::All => true,
+            tweak::Select::Id(i) => *i == id,
+            tweak::Select::Text(_) => self.frame.pipelines.iter().any(|p| {
+                p.parts.iter().any(|x| matches!(x, wire::Part::Root { root } if *root == id))
+                    && select.matches_pipeline(p.id, &p.name, &self.hashes(p))
+            }),
+        }
+    }
+
+    fn make_pipelines(&mut self, shaders: Option<&Path>, tweaks: &Tweaks) -> Result<()> {
+        let fresh = self.roots.is_empty();
+        let mut root_hits = vec![0u32; tweaks.root.len()];
         for (id, blob) in &self.frame.roots {
             if self.roots.contains_key(id) {
                 // (Made for another set of shaders: the root signatures are the same.)
                 continue;
             }
+            let mut bytes = std::borrow::Cow::Borrowed(&blob.0[..]);
+            for (k, e) in tweaks.root.iter().enumerate() {
+                if self.root_selected(&e.select, *id) {
+                    let edited = tweak::edit_root_blob(&bytes, e)
+                        .map_err(|x| anyhow!("--root {}: root signature {id}: {x}", e.text))?;
+                    bytes = std::borrow::Cow::Owned(edited);
+                    root_hits[k] += 1;
+                }
+            }
             // SAFETY: a blob the host took.
-            let made: windows::core::Result<ID3D12RootSignature> = unsafe { self.device.CreateRootSignature(0, &blob.0) };
+            let made: windows::core::Result<ID3D12RootSignature> = unsafe { self.device.CreateRootSignature(0, &bytes) };
             match made {
                 Ok(root) => {
                     self.roots.insert(*id, root);
@@ -939,6 +1001,14 @@ impl Player {
                 // (Another vendor's card than the one recorded on may refuse one: what
                 // uses it is then not made.)
                 Err(e) => tracing::warn!("root signature {id} not made ({} bytes): {e}", blob.0.len()),
+            }
+        }
+        if fresh {
+            for (e, hits) in tweaks.root.iter().zip(&root_hits) {
+                if *hits == 0 {
+                    bail!("--root {}: no root signature of the capture is named by that", e.text);
+                }
+                self.notes.push(format!("--root {}: {hits} root signatures changed", e.text));
             }
         }
         for s in &self.frame.signatures {
@@ -973,6 +1043,44 @@ impl Player {
             unsafe { self.device.CreateQueryHeap(&desc, &mut made)? };
             self.queries.extend(made.map(|m| (q.id, m)));
         }
+        // Pipeline state changed by `--pso`: the parts the pipelines are made from.
+        let mut edited: HashMap<u32, Vec<wire::Part>> = HashMap::new();
+        for e in &tweaks.pso {
+            let (mut done, mut skipped) = (0u32, 0u32);
+            let mut changes: BTreeMap<String, u32> = BTreeMap::new();
+            let mut why = String::new();
+            for p in &self.frame.pipelines {
+                if !e.select.matches_pipeline(p.id, &p.name, &self.hashes(p)) {
+                    continue;
+                }
+                let base = edited.get(&p.id).map_or(&p.parts[..], |v| &v[..]);
+                match e.apply(base) {
+                    Ok((parts, c)) => {
+                        done += 1;
+                        for c in c {
+                            *changes.entry(c).or_default() += 1;
+                        }
+                        edited.insert(p.id, parts);
+                    }
+                    Err(w) => {
+                        skipped += 1;
+                        why = w;
+                    }
+                }
+            }
+            if done == 0 {
+                let w = if skipped > 0 { format!(" ({skipped} named, none editable: {why})") } else { String::new() };
+                bail!("--pso {}: no pipeline of the capture is edited by that{w}", e.text);
+            }
+            let list: Vec<String> = changes.iter().take(6).map(|(c, n)| format!("{c} x{n}")).collect();
+            self.notes.push(format!(
+                "--pso {}: {done} pipelines edited, {skipped} not ({}); changes: {}",
+                e.text,
+                if skipped > 0 { &why } else { "-" },
+                if list.is_empty() { "none: it was set so already".to_owned() } else { list.join(", ") }
+            ));
+        }
+        let edited = &edited;
         let file = File::open(self.folder.join("shaders.bin"))?;
         let device: ID3D12Device2 = self.device.cast()?;
         let next = AtomicUsize::new(0);
@@ -995,7 +1103,8 @@ impl Player {
                         };
                         let root = |id: u32| roots.get(&id).cloned();
                         let taken = std::cell::Cell::new(false);
-                        let mut m = super::pso::make(&device, &p.parts, root, |i| {
+                        let parts = edited.get(&p.id).map_or(&p.parts[..], |v| &v[..]);
+                        let mut m = super::pso::make(&device, parts, root, |i| {
                             let other = shaders.and_then(|dir| {
                                 let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
                                 let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
@@ -1007,7 +1116,7 @@ impl Player {
                         if taken.get() && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
-                            m = super::pso::make(&device, &p.parts, root, recorded);
+                            m = super::pso::make(&device, parts, root, recorded);
                         } else if taken.get() {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1169,7 +1278,46 @@ impl Player {
         }
     }
 
-    fn make_descriptors(&mut self) -> Result<()> {
+    /// The objects of the second run of a comparison: pipelines and root
+    /// signatures made again with the second shader folder and the state
+    /// experiments, sampler heaps with the sampler experiments. The first
+    /// run's, which its lists name, are given back to keep alive.
+    fn again(&mut self, o: &Options) -> Result<Box<dyn std::any::Any>> {
+        let remake = o.shaders_b.is_some() || !o.tweaks.pso.is_empty() || !o.tweaks.root.is_empty();
+        let mut kept: (HashMap<u32, ID3D12PipelineState>, HashMap<u32, ID3D12RootSignature>, HashMap<u32, ID3D12CommandSignature>, Vec<(Vec<Version>, u64)>) = Default::default();
+        self.tweaks = o.tweaks.clone();
+        if remake {
+            kept.0 = std::mem::take(&mut self.pipelines);
+            kept.1 = std::mem::take(&mut self.roots);
+            kept.2 = std::mem::take(&mut self.signatures);
+            let shaders = o.shaders_b.as_deref().or(o.shaders.as_deref());
+            self.make_pipelines(shaders, &o.tweaks)?;
+        }
+        if !o.tweaks.sampler.is_empty() {
+            kept.3 = self.make_descriptors(true)?;
+            let n: usize = o.tweaks.sampler.iter().map(|e| e.sets.len()).sum();
+            self.notes.push(format!("--sampler: {n} changes to the sampler descriptors"));
+        }
+        Ok(Box::new(kept))
+    }
+
+    /// A sampler slot as the experiments leave it.
+    fn sampled_as(&self, s: &Slot, index: u32) -> Slot {
+        let mut s = *s;
+        if s.kind == slot::SAMPLER && s.described != 0 {
+            self.tweaks.sampler_slot(index, &mut s.desc);
+        }
+        s
+    }
+
+    /// Makes the descriptor heaps (with `only_samplers`: again, the sampler
+    /// ones, with the experiments' changes) and the views of targets. The
+    /// versions of heaps it replaced.
+    fn make_descriptors(&mut self, only_samplers: bool) -> Result<Vec<(Vec<Version>, u64)>> {
+        let mut replaced_heaps = Vec::new();
+        if only_samplers {
+            self.version_of.clear();
+        }
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
         // so a heap cannot be written between them.
@@ -1217,10 +1365,13 @@ impl Player {
             }
             self.version_of.push(versions.len() - 1);
         }
-        let mut made = HashMap::new();
+        let mut made = if only_samplers { std::mem::take(&mut self.descriptors) } else { HashMap::new() };
         let mut full = 0;
         for h in &self.frame.descriptor_heaps {
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
+            if only_samplers && !sampler {
+                continue;
+            }
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE(h.kind);
             let make = |flags| -> windows::core::Result<ID3D12DescriptorHeap> {
                 let d = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1250,6 +1401,13 @@ impl Player {
                     filled += n;
                 }
                 for (first, n, s) in &h.runs {
+                    if sampler && !self.tweaks.sampler.is_empty() {
+                        // Each slot as the experiments leave it.
+                        for i in 0..*n {
+                            self.view(&self.sampled_as(s, first + i), at(first + i), sampler);
+                        }
+                        continue;
+                    }
                     self.view(s, at(*first), sampler);
                     for i in 1..*n {
                         self.device
@@ -1262,7 +1420,7 @@ impl Player {
                         changes.iter().filter(|(id, _, _)| *id == h.id).collect();
                     for (_, i, s) in &mine {
                         if *i < h.count {
-                            self.view(s, at(*i), sampler);
+                            self.view(&self.sampled_as(s, *i), at(*i), sampler);
                         }
                     }
                     if mine.is_empty()
@@ -1308,10 +1466,13 @@ impl Player {
                     let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
                     all.push(Version { heap, gpu });
                 }
-                made.insert(h.id, (all, step as u64));
+                replaced_heaps.extend(made.insert(h.id, (all, step as u64)));
             }
         }
         self.descriptors = made;
+        if only_samplers {
+            return Ok(replaced_heaps);
+        }
         if versions.len() > 1 {
             self.notes.push(format!(
                 "{} versions of the descriptor heaps (views replaced during the frame)",
@@ -1402,7 +1563,7 @@ impl Player {
                 self._target_heaps.push(heap);
             }
         }
-        Ok(())
+        Ok(replaced_heaps)
     }
 
     /// Reads parts of files into upload memory and has `copy` record what

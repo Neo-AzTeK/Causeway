@@ -322,7 +322,7 @@ impl Player {
 
     /// Runs the frame with commands that copy to [`PROBE`], which is of
     /// `len` bytes; its bytes after that.
-    fn probed(&mut self, o: &Options, submits: &[Vec<Vec<Cmd>>], len: u64) -> Result<Vec<u8>> {
+    pub(super) fn probed(&mut self, o: &Options, submits: &[Vec<Vec<Cmd>>], len: u64) -> Result<Vec<u8>> {
         let (back, data) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_READBACK,
