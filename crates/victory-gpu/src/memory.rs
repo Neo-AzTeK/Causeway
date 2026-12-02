@@ -1046,11 +1046,22 @@ impl Shared {
             })
             .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
+        #[cfg(feature = "diagnostics")]
+        let placing = crate::watch::Timed::new(crate::copystat::C::MemPlaceUs);
         let (dwords, blocks, owner, places) = table_and_places(&ranges, &missed, &slots, self.null, &seen, &regions);
+        #[cfg(feature = "diagnostics")]
+        drop(placing);
         SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
         // keeps to; no submission runs.
+        #[cfg(feature = "diagnostics")]
+        let writing = crate::watch::Timed::new(crate::copystat::C::MemTableUs);
         unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
+        #[cfg(feature = "diagnostics")]
+        {
+            drop(writing);
+            crate::copystat::add(crate::copystat::C::MemTableDwords, dwords.len() as u64);
+        }
         tracing::debug!(copies = ranges.len(), blocks = blocks.len() - 1, "title memory page table");
         self.layout = Arc::new(Layout {
             copies: named,
