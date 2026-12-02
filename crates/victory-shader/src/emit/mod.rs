@@ -253,6 +253,7 @@
 //! these types and the binding scheme: say so when changing them.
 
 mod bitcode;
+pub mod spirv;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 mod container;

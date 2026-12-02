@@ -342,7 +342,12 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let caps = crate::caps::Caps::probe(&device, &[]);
         let vmm = crate::vmm::init(&caps);
-        tracing::info!(plan = ?vmm.plan(), "title VMM initialized");
+        tracing::info!(
+            plan = ?vmm.plan(),
+            backend = ?crate::caps::backend_plan(&caps),
+            vulkan_native = ?caps.vulkan_native,
+            "title VMM initialized"
+        );
         crate::vram::init(adapter.clone(), &caps);
         crate::reserved_va::init(&device, &queue, &caps);
         // An adapter that did not describe itself has no name.
