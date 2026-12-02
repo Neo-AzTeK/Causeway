@@ -77,9 +77,8 @@ is left, most damaging first:
         open. Next: dump the per-tile light list that pass reads (see
         `scene-blocker`) at a late world frame and read the corner's tiles.
 13. [ ] Hair is black even brightened, where the reference is brown with
-        highlights. Two pixel programs that read barycentrics do not
-        translate on hosts without them (`untranslated-shaders`): check
-        whether they are the hair.
+        highlights. The barycentric-reading programs once suspected are
+        bloom and grid resampling, not the hair: no lead now.
 14. [ ] Bunk and window frame lack their orange-red paint (the bunk region
         is about 25 times darker than the reference); walls are cool grey
         where the reference is warm rose. Items 3 and 4, re-measured lit.
