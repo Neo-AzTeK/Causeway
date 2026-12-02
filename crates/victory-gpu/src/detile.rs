@@ -256,6 +256,7 @@ impl Plan {
         texture: &ID3D12Resource,
         footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
         bytes: &[u8],
+        kept: u64,
     ) -> bool {
         const COPY_DEST: u32 = 0x400;
         let Some(from) = host().and_then(|host| Pooled::get(host, bytes.len() as u64, true)) else {
@@ -274,7 +275,9 @@ impl Plan {
         list.keep_pooled(from);
         crate::list::ensure_state(list, resource, COPY_DEST);
         for (i, footprint) in footprints.iter().enumerate() {
-            crate::texture::copy_region(list, texture, &buffer, i, footprint);
+            if !crate::texture::is_kept(kept, i) {
+                crate::texture::copy_region(list, texture, &buffer, i, footprint);
+            }
         }
         true
     }
@@ -289,6 +292,7 @@ impl Plan {
         texture: &ID3D12Resource,
         footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
         dirty: Option<&[(usize, usize)]>,
+        kept: u64,
         on: Option<&ID3D12GraphicsCommandList>,
         fill: impl FnOnce(*mut u8, &[(usize, usize)]),
     ) -> bool {
@@ -302,7 +306,8 @@ impl Plan {
         let chosen: Vec<usize> = (0..self.subresources.len())
             .filter(|&i| {
                 let (a, b) = self.subresources[i].span;
-                dirty.is_none_or(|d| d.iter().any(|&(from, to)| from < b && a < to))
+                !crate::texture::is_kept(kept, i)
+                    && dirty.is_none_or(|d| d.iter().any(|&(from, to)| from < b && a < to))
             })
             .collect();
         if chosen.is_empty() {

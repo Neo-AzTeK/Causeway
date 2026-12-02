@@ -23,11 +23,20 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
        movsb` 41 MB/s, streaming loads 973 MB/s. Ours copy with `rep movsb`
        only (`safecopy::copy`), and heap texture fills run at 4-17 MB/s:
        step 3 first among the speed steps.
-1. [ ] Texture levels written by a host copy, per level (their `dbd059f`):
+1. [x] Texture levels written by a host copy, per level (their `dbd059f`):
        (a) the CPU way records the staging copy into a list recorded before
        a copy into the texture and submitted after it, overwriting the
        copy; (b) the whole-texture `host_written` flag stops title-memory
        updates of the other levels for good (`texture.rs` upload shortcut).
+       Done: `texture::HostWritten` (recorded / submitted
+       masks, bit per subresource, set at submission by `defer_host`); GPU
+       way and bindless leave out submitted levels; CPU way leaves out
+       recorded ones (shortcut kept for a copy recorded later, submitted
+       earlier). Test `a_host_copy_into_one_level_keeps_that_level_once_
+       submitted` (list.rs) fails before (level 0 read 0), passes after.
+       victory-gpu: 314 pass with `--skip inplace:: --skip memory:: --skip
+       watch::` (those abort here on a rejected CS, as before); clippy clean.
+       Not run in the title yet.
 2. [ ] No refresh and no watch for memory the GPU uses in place (theirs:
        `shadow.in_place()` skips the refresh step; `Shadow::update` returns
        0). Then the 1.4 GB left: `XMemVirtualAlloc` above 4 GiB and

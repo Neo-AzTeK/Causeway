@@ -866,9 +866,9 @@ pub(crate) struct HostTexture {
     /// for a texture made at once (twins).
     plan: Option<(Plan, Vec<u32>)>,
     pub(crate) state: std::sync::atomic::AtomicU32,
-    /// A host copy or resolve wrote it: its contents are the host's, not
-    /// title memory's (`crate::texture`).
-    pub(crate) host_written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The subresources host copies and resolves wrote: their contents are
+    /// the host's, not title memory's (`crate::texture::HostWritten`).
+    pub(crate) host_written: std::sync::Arc<crate::texture::HostWritten>,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
     /// A depth texture's writable twin (`crate::twin`), made with its first
@@ -1418,7 +1418,7 @@ struct Live {
 struct Reserved {
     texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     tiles: std::sync::Arc<crate::tiles::Tiles>,
-    host_written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    host_written: std::sync::Arc<crate::texture::HostWritten>,
     used: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1587,7 +1587,7 @@ fn reclaim(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue, byt
         .filter(|l| l.key != except && !held.slots.contains_key(&l.key))
         .filter_map(|l| Some((l, l.reserved.as_ref()?, l.last_used.load(Relaxed))))
         .filter(|(_, r, last)| {
-            now.saturating_sub(*last) >= crate::vram::IDLE_MS && !r.host_written.load(Relaxed) && r.tiles.pooled()
+            now.saturating_sub(*last) >= crate::vram::IDLE_MS && !r.host_written.any() && r.tiles.pooled()
         })
         .collect();
     picked.sort_unstable_by_key(|&(_, _, last)| last);
@@ -1830,7 +1830,7 @@ impl HostTexture {
             pages: Pages::default(),
             plan,
             state: state.into(),
-            host_written: std::sync::Arc::new(false.into()),
+            host_written: std::sync::Arc::default(),
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
             bytes: std::sync::Arc::new(bytes.into()),
@@ -3773,6 +3773,16 @@ pub(crate) mod tests {
 
     /// A committed resource.
     #[cfg(windows)]
+    /// The title memory of a committed resource of ours.
+    pub(crate) fn committed_memory(this: This) -> &'static mut [u8] {
+        let Backing::Committed(ref memory) = resource(this).backing else {
+            panic!("not committed");
+        };
+        // SAFETY: the resource's own allocation, alive while the test holds
+        // the resource.
+        unsafe { std::slice::from_raw_parts_mut(memory.ptr.as_ptr(), memory.layout.size()) }
+    }
+
     pub(crate) fn committed(desc: &ResourceDesc, state: u32) -> This {
         let null = std::ptr::null();
         let mut made = null;

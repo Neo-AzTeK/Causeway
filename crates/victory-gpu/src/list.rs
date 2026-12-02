@@ -522,7 +522,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
-            crate::texture::host_written(dst);
+            crate::texture::host_written_by(list, dst, None);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -646,7 +646,7 @@ extern "system" fn copy_texture_region(
             from.resource = texture.as_raw().cast_const().cast();
         }
         ensure_state(list, dst.resource, COPY_DEST);
-        crate::texture::host_written(dst.resource);
+        crate::texture::host_written_by(list, dst.resource, (dst.kind != FOOTPRINT).then(|| dst.subresource()));
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -893,7 +893,7 @@ extern "system" fn resolve(
         const RESOLVE_SOURCE: u32 = 0x2000;
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
-        crate::texture::host_written(dst);
+        crate::texture::host_written_by(list, dst, Some(dst_sub));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
@@ -2146,6 +2146,78 @@ pub(crate) mod tests {
         }
         assert!(bytes(target, 8192) == expected);
         for o in [list, allocator, image, source, target] {
+            slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        }
+    }
+
+    /// What a host copy writes into a texture is kept level by level, from
+    /// when its list is submitted. A 16x8 texture of two levels the title
+    /// fills, a copy of another value into its small level only:
+    /// - a list recorded after the copy's but submitted before it reads the
+    ///   memory in both levels (on the console the copy has not run yet);
+    /// - after the copy's list ran and the memory changed, the large level
+    ///   follows the memory (a texture streamed bigger) and the small one
+    ///   holds the copy.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_copy_into_one_level_keeps_that_level_once_submitted() {
+        use crate::resource::{PlacedFootprint, buffer_bytes, tests as made};
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        const COPIED: u8 = 0xc0;
+        let image = made::committed(&made::texture(16, 8, 28, 2), COPY_DEST);
+        let source = made::committed(&made::buffer(4096), 0);
+        let targets = [made::committed(&made::buffer(8192), 0), made::committed(&made::buffer(8192), 0)];
+        // SAFETY: the buffers hold this many bytes.
+        let bytes = |b: This, n: usize| unsafe { std::slice::from_raw_parts_mut(buffer_bytes(b).unwrap().0, n) };
+        bytes(source, 4096).fill(COPIED);
+        let footprint = |offset, width, height| PlacedFootprint {
+            offset,
+            format: 28,
+            width,
+            height,
+            depth: 1,
+            row_pitch: 256,
+        };
+        // Level 0 at byte 0 of a target, level 1 at byte 4096.
+        let level = |sub: u64| CopyLocation { resource: image, kind: 0, footprint: footprint(sub, 16 >> sub, 8 >> sub) };
+        let at = |resource, offset, sub: u32| CopyLocation { resource, kind: 1, footprint: footprint(offset, 16 >> sub, 8 >> sub) };
+        let null = std::ptr::null();
+        let read_back = |list, target| {
+            copy_texture_region(list, &at(target, 0, 0), 0, 0, 0, &level(0), null);
+            copy_texture_region(list, &at(target, 4096, 1), 0, 0, 0, &level(1), null);
+        };
+        // The bytes of the two levels in a target.
+        let levels = |target| {
+            let b = bytes(target, 8192);
+            let rows = |from: usize, w: usize, h: usize| (0..h).flat_map(|y| b[from + y * 256..][..w * 4].to_vec()).collect::<Vec<u8>>();
+            (rows(0, 16, 8), rows(4096, 8, 4))
+        };
+
+        made::committed_memory(image).fill(0x11);
+        let (copy, copy_allocator) = open_list();
+        copy_texture_region(copy, &level(1), 0, 0, 0, &at(source, 0, 1), null);
+        let (first, first_allocator) = open_list();
+        read_back(first, targets[0]);
+        submit(first);
+        let (large, small) = levels(targets[0]);
+        assert!(large.iter().all(|&b| b == 0x11), "before the copy ran, level 0: {:x?}", &large[..8]);
+        assert!(small.iter().all(|&b| b == 0x11), "before the copy ran, level 1: {:x?}", &small[..8]);
+
+        submit(copy);
+        made::committed_memory(image).fill(0x22);
+        let (second, second_allocator) = open_list();
+        read_back(second, targets[1]);
+        submit(second);
+        let (large, small) = levels(targets[1]);
+        assert!(large.iter().all(|&b| b == 0x22), "after the copy, level 0 from memory: {:x?}", &large[..8]);
+        assert!(small.iter().all(|&b| b == COPIED), "after the copy, level 1 copied: {:x?}", &small[..8]);
+
+        for o in [copy, copy_allocator, first, first_allocator, second, second_allocator, image, source] {
+            slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        }
+        for o in targets {
             slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         }
     }

@@ -198,18 +198,91 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-/// A host copy or resolve writes `resource`: its host texture's contents
-/// are the host's, not title memory's, which stays as it was.
-pub(crate) fn host_written(resource: This) {
-    if let Some(copy) = crate::resource::host_copy(resource) {
-        copy.host_written
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+/// The subresources of a host texture that host copies and resolves wrote:
+/// their contents are the host's, not title memory's, which stays as it
+/// was (on the console the copy writes that memory). Bit `i` is subresource
+/// `i`; a copy into subresource 64 or later, or into the whole texture,
+/// sets every bit.
+///
+/// `recorded` when a list records the copy; `submitted` once that list is
+/// submitted. An upload decided at submission leaves out only the submitted
+/// ones: a list that samples the texture, recorded before a list that
+/// copies into it and submitted after it, gets the copy's levels, not the
+/// memory's; one submitted before the copy's list gets the memory. Levels
+/// the title fills from memory beside them (a texture streamed bigger:
+/// small levels copied on the card, large ones read into memory) are still
+/// uploaded.
+///
+/// shortcut: once written, a subresource is never uploaded again, even if
+/// the title later writes its memory.
+#[derive(Default)]
+pub(crate) struct HostWritten {
+    recorded: std::sync::atomic::AtomicU64,
+    submitted: std::sync::atomic::AtomicU64,
+}
+
+impl HostWritten {
+    /// Whether any recorded copy or resolve wrote a subresource.
+    pub(crate) fn any(&self) -> bool {
+        self.recorded.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
+    fn mark(&self, bits: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.recorded.fetch_or(bits, Relaxed);
+        self.submitted.fetch_or(bits, Relaxed);
     }
 }
 
-fn is_host_written(resource: This) -> bool {
-    crate::resource::host_copy(resource)
-        .is_some_and(|c| c.host_written.load(std::sync::atomic::Ordering::Relaxed))
+/// The bit of subresource `sub` in [`HostWritten`]; every bit for the
+/// whole texture (`None`) or past the 64th.
+fn written_bit(sub: Option<u32>) -> u64 {
+    match sub {
+        Some(s) if s < 64 => 1 << s,
+        _ => u64::MAX,
+    }
+}
+
+/// Whether subresource `i` is among `kept` ([`HostWritten`] bits).
+pub(crate) fn is_kept(kept: u64, i: usize) -> bool {
+    if i < 64 { kept & (1 << i) != 0 } else { kept == u64::MAX }
+}
+
+/// Whether `kept` covers every one of `count` subresources.
+fn all_kept(kept: u64, count: usize) -> bool {
+    (0..count.min(65)).all(|i| is_kept(kept, i))
+}
+
+/// A host texture that is the host's alone from the start (a target whose
+/// host copy lost that use): every subresource, recorded and submitted.
+pub(crate) fn host_written(resource: This) {
+    if let Some(copy) = crate::resource::host_copy(resource) {
+        copy.host_written.mark(u64::MAX);
+    }
+}
+
+/// A copy or resolve `list` records writes subresource `sub` of `resource`
+/// (`None`: all of it): recorded now, submitted when `list` is.
+pub(crate) fn host_written_by(list: &HostList, resource: This, sub: Option<u32>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return;
+    };
+    let bits = written_bit(sub);
+    copy.host_written.recorded.fetch_or(bits, Relaxed);
+    let written = copy.host_written.clone();
+    list.defer_host(move || {
+        written.submitted.fetch_or(bits, Relaxed);
+    });
+}
+
+/// The subresources of `resource` that host copies wrote: those of
+/// submitted lists, or (`recorded`) of every recorded one.
+fn host_kept(resource: This, recorded: bool) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::resource::host_copy(resource).map_or(0, |c| {
+        if recorded { c.host_written.recorded.load(Relaxed) } else { c.host_written.submitted.load(Relaxed) }
+    })
 }
 
 /// Whether `resource`'s host copy takes its contents from title memory:
@@ -548,7 +621,8 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) {
         return;
     };
     list.keep(&buffer);
-    crate::texture::host_written(to);
+    // shortcut: every subresource, though only the first `n` are copied.
+    host_written_by(list, to, None);
     crate::list::ensure_state(list, from, COPY_SOURCE);
     crate::list::ensure_state(list, to, COPY_DEST);
     let place =
@@ -595,19 +669,26 @@ pub(crate) fn alias_copy(list: &HostList, from: This, to: This) {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    // Once per list for each host texture, however many title textures of
-    // its memory the list samples.
-    if is_host_written(resource) || !list.first_use(texture.as_raw() as usize) {
+    // Subresources host copies wrote keep the host's contents
+    // ([`HostWritten`]). Once per list for each host texture, however many
+    // title textures of its memory the list samples.
+    let kept = host_kept(resource, false);
+    if kept == u64::MAX || !list.first_use(texture.as_raw() as usize) {
         return;
     }
     let Some(staging) = staging(resource, texture) else {
         return;
     };
+    if all_kept(kept, staging.footprints.len()) {
+        return;
+    }
     // The CPU way's buffer lives as long as `staging`, which the deferred
-    // step below holds until the list is reset.
-    record(list, resource, texture, &staging);
+    // step below holds until the list is reset. It copies now, in the list:
+    // it leaves out what copies recorded so far wrote.
+    // shortcut: a copy into the texture recorded after this list and
+    // submitted before it is overwritten by this list's copy (the GPU way
+    // decides at submission and keeps it).
+    record(list, resource, texture, &staging, host_kept(resource, true));
     // Once per submission however many of its lists sample the texture.
     list.defer_texture(staging, resource as usize);
 }
@@ -620,7 +701,7 @@ fn convert(list: &HostList, textures: &[(Arc<Staging>, usize)]) -> bool {
     let mut recorded = false;
     for (staging, resource) in textures {
         let resource = *resource as This;
-        if is_host_written(resource) {
+        if all_kept(host_kept(resource, false), staging.footprints.len()) {
             continue;
         }
         let Some(texture) = crate::resource::host_resource(resource) else {
@@ -709,12 +790,16 @@ pub(crate) fn upload_changed(
     resource: This,
     texture: &ID3D12Resource,
 ) -> bool {
-    if is_host_written(resource) {
+    let kept = host_kept(resource, false);
+    if kept == u64::MAX {
         return false;
     }
     let Some(staging) = staging(resource, texture) else {
         return false;
     };
+    if all_kept(kept, staging.footprints.len()) {
+        return false;
+    }
     if crate::switch::kept("a2") && staging.quiet() {
         return false;
     }
@@ -834,12 +919,16 @@ pub(crate) enum UploadWay {
 
 /// The way [`upload_changed`] takes for `resource`, without doing it.
 pub(crate) fn upload_way(resource: This, texture: &ID3D12Resource) -> UploadWay {
-    if is_host_written(resource) {
+    let kept = host_kept(resource, false);
+    if kept == u64::MAX {
         return UploadWay::Nothing;
     }
     let Some(staging) = staging(resource, texture) else {
         return UploadWay::Nothing;
     };
+    if all_kept(kept, staging.footprints.len()) {
+        return UploadWay::Nothing;
+    }
     if crate::switch::kept("a2") && staging.quiet() {
         return UploadWay::Nothing;
     }
@@ -856,7 +945,7 @@ pub(crate) fn record_upload(
     texture: &ID3D12Resource,
     staging: &Staging,
 ) {
-    record(list, resource, texture, staging);
+    record(list, resource, texture, staging, host_kept(resource, false));
     if let Way::Cpu { buffer, .. } = &staging.way {
         list.keep(buffer);
     }
@@ -885,8 +974,11 @@ pub(crate) fn record_copy(
         return false;
     }
     crate::list::ensure_state(list, resource, COMMON);
+    let kept = host_kept(resource, false);
     for (i, footprint) in staging.footprints.iter().enumerate() {
-        copy_region_on(copies.list(), texture, buffer, i, footprint);
+        if !is_kept(kept, i) {
+            copy_region_on(copies.list(), texture, buffer, i, footprint);
+        }
     }
     list.keep(buffer);
     true
@@ -895,13 +987,16 @@ pub(crate) fn record_copy(
 /// Records the copy of every subresource of `staging` into `texture`,
 /// moving it to the copy destination state first. Nothing for the GPU way,
 /// which records at submission ([`convert`]).
-fn record(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Staging) {
+fn record(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Staging, kept: u64) {
     const COPY_DEST: u32 = 0x400;
     let Way::Cpu { buffer, .. } = &staging.way else {
         return;
     };
     crate::list::ensure_state(list, resource, COPY_DEST);
     for (i, footprint) in staging.footprints.iter().enumerate() {
+        if is_kept(kept, i) {
+            continue;
+        }
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
@@ -1089,6 +1184,8 @@ impl Staging {
         // are moved in pairs a compute queue cannot record.
         let twin = crate::resource::host_copy(resource).is_none_or(|c| matches!(c.twin.get(), Some(Some(_))));
         let mut detiles = detiles.filter(|_| !twin);
+        // Decided at submission: what submitted copies wrote stays.
+        let kept = host_kept(resource, false);
         self.timed(|last| {
             self.take(last, |changed, _| {
                 let dirty = match &changed {
@@ -1101,6 +1198,7 @@ impl Staging {
                             texture,
                             &self.footprints,
                             bytes,
+                            kept,
                         );
                     }
                 };
@@ -1110,6 +1208,7 @@ impl Staging {
                     texture,
                     &self.footprints,
                     dirty,
+                    kept,
                     detiles.as_mut().map(|d| d.list()),
                     |to, ranges| {
                         #[cfg(feature = "diagnostics")]
@@ -1640,7 +1739,9 @@ pub(crate) fn needs_look(resource: This) -> bool {
     let held = copy.staging.lock().unwrap_or_else(|e| e.into_inner());
     match held.as_ref() {
         Some(s) => s.tracked.is_none() || !s.quiet(),
-        None => !is_host_written(resource),
+        // No staging yet: its subresources are not counted; a texture
+        // host copies wrote whole is the host's.
+        None => copy.host_written.submitted.load(std::sync::atomic::Ordering::Relaxed) != u64::MAX,
     }
 }
 
