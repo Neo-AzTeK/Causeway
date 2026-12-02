@@ -124,7 +124,7 @@ One title or GPU test at a time on the machine, in a queue. `cargo xtask smoke` 
 cargo xtask queue          # what runs, for how long, what waits and why
 ```
 
-**Gate pass.** `queue gate` checks several branches against ONE baseline run, so N merges cost N+1 runs, not 2N. It takes one gate-priority turn, makes a git worktree per ref under `--out-dir` (outside the repository), runs the same `smoke --gate` in each (baseline first, then each branch; everything after `--` goes to every smoke, so the length is the same), `compare`s each branch with the baseline, and removes the worktrees. It exits non-zero when any step failed, naming it. A worktree has no `victory.toml`: set `VICTORY_CONFIG`.
+**Gate pass.** `queue gate` checks several branches against ONE baseline run, so N merges cost N+1 runs, not 2N. It takes one gate-priority turn, makes a git worktree per ref under `--out-dir` (outside the repository), builds each ref's diagnostics build in its worktree and runs this checkout's `smoke --gate --exe-victory <that build>` on it (so a baseline older than a `smoke` flag still runs; `--env VICTORY_CACHE_DIR=<warm seed>` is copied for each run, so the second does not start from what the first compiled; baseline first, then each branch; everything after `--` goes to every smoke, so the length is the same), `compare`s each branch with the baseline, and removes the worktrees. It exits non-zero when any step failed, naming it. A worktree has no `victory.toml`: set `VICTORY_CONFIG`.
 
 ```powershell
 cargo xtask queue gate fix-a fix-b --baseline main --out-dir E:\Causeway-tools\gate-x --why "merge gate" -- --exe <title exe> --data-from <data> --seconds 300 --quiet

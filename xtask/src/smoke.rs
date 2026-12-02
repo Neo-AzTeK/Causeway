@@ -734,7 +734,7 @@ fn check_terms(keys: &str, data: Option<&Path>, accepted: bool) -> Result<()> {
 }
 
 /// Copies the files and folders under `from` into `to`.
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry.context("reading --data-from")?;
         let target = to.join(entry.path().strip_prefix(from)?);
@@ -779,7 +779,7 @@ pub(crate) const DIAG_BUILD: &[&str] =
     &["build", "--locked", "--profile", "diag", "-p", "victory", "--features", "diagnostics"];
 
 /// Builds the diagnostics build; its path.
-fn build(root: &Path) -> Result<PathBuf> {
+pub(crate) fn build(root: &Path) -> Result<PathBuf> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let built = Command::new(cargo)
         .args(DIAG_BUILD)

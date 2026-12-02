@@ -449,6 +449,24 @@ fn git(args: &[&str], cwd: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Replaces the folder of `VICTORY_CACHE_DIR=<seed>` among `args` by `own`, a
+/// copy of the seed (empty when the seed is missing).
+fn seed_cache(args: &mut [String], own: &Path) -> Result<()> {
+    let Some(at) = args.iter().position(|a| a.starts_with("VICTORY_CACHE_DIR=")) else {
+        return Ok(());
+    };
+    let seed = PathBuf::from(&args[at]["VICTORY_CACHE_DIR=".len()..]);
+    if own.exists() {
+        std::fs::remove_dir_all(own)?;
+    }
+    std::fs::create_dir_all(own)?;
+    if seed.is_dir() {
+        crate::smoke::copy_dir(&seed, own)?;
+    }
+    args[at] = format!("VICTORY_CACHE_DIR={}", own.display());
+    Ok(())
+}
+
 pub fn run(root: &Path, args: &Queue) -> Result<()> {
     let lock = crate::smoke::lock_path();
     let dir = dir_for(&lock);
@@ -499,9 +517,34 @@ fn gate(root: &Path, g: &Gate) -> Result<()> {
             failed.push(format!("{}: no worktree", step.name));
             continue;
         }
+        // A smoke step's `dir` is the tree whose title it runs: that tree's
+        // diagnostics build is made there, and THIS checkout's `smoke` runs it
+        // (a baseline from before a flag existed has no such `smoke`).
+        let mut args = step.args.clone();
+        let cwd = if step.dir.is_some() {
+            println!("queue: gate: build for {}", step.name);
+            match crate::smoke::build(&cwd) {
+                Ok(exe) => args.extend(["--exe-victory".to_owned(), exe.display().to_string()]),
+                Err(e) => {
+                    failed.push(format!("{}: build: {e:#}", step.name));
+                    continue;
+                }
+            }
+            // A warm pipeline cache given as `--env VICTORY_CACHE_DIR=<seed>` is
+            // the seed of a copy for each run: the second run must not start
+            // from what the first one compiled.
+            let own = out.join(format!("cache-{}", run_name(&step.name)));
+            if let Err(e) = seed_cache(&mut args, &own) {
+                failed.push(format!("{}: cache: {e:#}", step.name));
+                continue;
+            }
+            root.to_owned()
+        } else {
+            cwd
+        };
         println!("queue: gate: {}", step.name);
         let status = Command::new("cargo")
-            .args(&step.args)
+            .args(&args)
             .current_dir(&cwd)
             .env(HOLDER_VAR, &holder)
             .status()
@@ -760,6 +803,27 @@ mod tests {
         unsafe { std::env::remove_var(HOLDER_VAR) };
         assert!(ticket.is_ok());
         assert_eq!(read_entries(&dir).len(), 1, "no second request");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_gate_run_gets_a_copy_of_the_cache_seed() {
+        let dir = scratch("cache-seed");
+        let seed = dir.join("seed");
+        std::fs::create_dir_all(seed.join("pipelines")).unwrap();
+        std::fs::write(seed.join("pipelines").join("a.bin"), b"warm").unwrap();
+        let mut args: Vec<String> = ["--exe", "x", "--env", &format!("VICTORY_CACHE_DIR={}", seed.display())]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let own = dir.join("own");
+        seed_cache(&mut args, &own).unwrap();
+        assert_eq!(args[3], format!("VICTORY_CACHE_DIR={}", own.display()));
+        assert_eq!(std::fs::read(own.join("pipelines").join("a.bin")).unwrap(), b"warm");
+        // Nothing to replace: left alone.
+        let mut plain = vec!["--exe".to_owned(), "x".to_owned()];
+        seed_cache(&mut plain, &dir.join("none")).unwrap();
+        assert_eq!(plain, ["--exe", "x"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
