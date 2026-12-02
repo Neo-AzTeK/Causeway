@@ -68,6 +68,16 @@ pub(crate) fn covers(at: usize, n: usize) -> bool {
     }
 }
 
+/// Where the pools' shown ranges that follow one another from `at` end
+/// (`at` itself where none shows it; diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shown_to(at: usize) -> usize {
+    #[cfg(windows)]
+    return title::shown_to(at);
+    #[cfg(not(windows))]
+    at
+}
+
 /// Whether the card driver's pool shows title memory at `at` (never off
 /// Windows).
 pub(crate) fn holds(at: usize) -> bool {

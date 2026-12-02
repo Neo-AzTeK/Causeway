@@ -998,7 +998,22 @@ fn open_here(at: u64, n: u64) -> Option<Opened> {
     // Unified memory, wholly shown by the driver's pools; a range running
     // past them is copied (the mirror reads zeros where nothing is shown).
     if crate::um::holds(at as usize) {
-        return crate::um::covers(at as usize, n as usize).then(|| open_unified(host, at, n)).flatten();
+        let covered = crate::um::covers(at as usize, n as usize);
+        let opened = covered.then(|| open_unified(host, at, n)).flatten();
+        #[cfg(feature = "diagnostics")]
+        if opened.is_none() {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                tracing::info!(
+                    at = format_args!("{at:#x}"),
+                    n,
+                    covered,
+                    shown_to = format_args!("{:#x}", crate::um::shown_to(at as usize)),
+                    "unified memory: a range starting in a pool not opened in place (first 20)"
+                );
+            }
+        }
+        return opened;
     }
     #[cfg(test)]
     let forced = FORM.with(std::cell::Cell::get);

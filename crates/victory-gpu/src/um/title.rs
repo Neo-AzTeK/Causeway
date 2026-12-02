@@ -45,6 +45,22 @@ pub(crate) fn holds(at: usize) -> bool {
     shown.range(..=at).next_back().is_some_and(|(&start, &len)| at < start + len)
 }
 
+/// Where the shown ranges that follow one another from `at` end (`at`
+/// where none shows it).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shown_to(at: usize) -> usize {
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &len)) = shown.range(..=at).next_back() else { return at };
+    let mut reach = start + len;
+    if reach <= at {
+        return at;
+    }
+    while let Some(&len) = shown.get(&reach) {
+        reach += len;
+    }
+    reach
+}
+
 /// Whether pools show all of `[at, at + n)`, through shown ranges that
 /// follow one another.
 pub(crate) fn covers(at: usize, n: usize) -> bool {
