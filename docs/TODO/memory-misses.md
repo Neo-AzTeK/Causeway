@@ -54,10 +54,6 @@ their writes go back.
       208 MB: the BVH data kept is computed from memory with no copy, and
       keeping it grows the BVH work. The real fix is the lists' missed
       memory (above), so that their writes go back as on the console.
-- [ ] Held pages still lose bytes where the title wrote the page before it
-      was held (no bytes saved: copied whole, about half the refreshes of
-      held pages); 363 of 820 c42a headers were all zero. A later list that
-      is not withheld writes a held page back whole, withheld bytes with it.
 - [ ] A pass dropped while its pipeline is made (cold cache, world entry)
       leaves its consumers running on what it did not write: the BVH bounds
       pass was dropped and the refit still ran on zero bounds. With in-place
