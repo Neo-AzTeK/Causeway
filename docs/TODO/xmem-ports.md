@@ -93,6 +93,32 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
        bound of scalar constant loads in records (`245c4a7`; check whether
        ours can read past a record at all).
 
+## Frame time goal (owner, 2026-12-02, replaces the plan below)
+
+Order: 1 `VICTORY_ASYNC=1` A/B; 2 the emulation unneeded under UM (card
+pools for the write-combined block, the 20 MB `XMemAllocDefault` block from
+a pool, view copies in pool memory); 3 detile from in-place memory on the
+GPU; 4 account for all of preparing; 5 per-call recording cost.
+
+- 1: runs async-off-1 / async-on-1 (600 s, same build 4f0f0d6). Result: ...
+- 2c (views off their elements in pool memory): `in_place_on_element`
+  (83b226a) reads them in place from a 64 KiB page a whole number of
+  elements below; test fails before, passes after. umb-elem-1 against
+  umb-alloc-1: pool refreshes 0x2610000 still ~5200-6300 a frame
+  (from ~6100-6800), frame times within noise. Why the rest are not opened:
+  counters in 4f0f0d6, read in async-off-1.
+- 4: umb-alloc-1, preparing 4237 ms a frame = last batch 1228, heaps
+  synced 1106 (11.8 M slots checked, 58 k made), heap texture uploads 740,
+  steps 787, the rest 37; 338 unattributed. 770a6d8 times journal,
+  conversion lists, lending and logs "preparing per frame, adding up";
+  d61d82e tallies heap syncs per heap (pages taken a sync, in pools,
+  take vs slot time). Not run yet.
+  - Lead: `descriptor::sync_heaps` checks ~131 heap pages (64 KiB) a
+    submission, 44 submissions; 0.5% of checked slots changed. Find if
+    those pages are really written each time or stay changed (816-1212
+    pages a frame "not guarded" in the change checks). Concerns every
+    device, not only UM.
+
 ## Series S frame time plan (owner, 2026-12-02)
 
 Steady frame (raw-records-1): preparing 1725-2516 ms of 2170-3172, mostly
