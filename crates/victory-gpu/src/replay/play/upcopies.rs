@@ -195,6 +195,7 @@ impl Player {
                 Vec::new()
             };
             for (i, (delta, lists)) in built.steps.iter().enumerate() {
+                self.views_for(i)?;
                 if let Some(d) = delta {
                     // SAFETY: a closed list, waited for.
                     unsafe {

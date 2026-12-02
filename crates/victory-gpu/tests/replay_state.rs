@@ -774,7 +774,7 @@ fn queries_and_state_experiments() {
         tweaks: experiment(&["no such pipeline:depth.func=always"], &[], &[]),
         ..Default::default()
     };
-    let e = play::replay(&folder, &missing).unwrap_err().to_string();
+    let e = format!("{:#}", play::replay(&folder, &missing).unwrap_err());
     assert!(e.contains("no pipeline"), "{e}");
 
     // --- A comparison: the unchanged run and the one with the experiment,

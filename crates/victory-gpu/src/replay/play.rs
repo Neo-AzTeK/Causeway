@@ -310,6 +310,21 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
     })
 }
 
+/// A heap's flags for the replay: one only buffers are placed in says so,
+/// whatever it was made with. A heap opened over existing memory names no
+/// kind, and on resource heap tier 1 a heap that may hold all kinds is
+/// refused; holding only buffers is allowed on every tier.
+fn heap_flags(flags: i32, buffers_only: bool) -> i32 {
+    let kinds = D3D12_HEAP_FLAG_DENY_BUFFERS.0
+        | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0
+        | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+    if buffers_only && flags & kinds == 0 {
+        flags | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0
+    } else {
+        flags
+    }
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -528,6 +543,31 @@ struct Version {
     gpu: u64,
 }
 
+/// A heap whose versions would not fit as heaps of their own (a card has
+/// room for about a million views in shader-visible heaps, and one that is
+/// out of room may be lost rather than fail the creation): one heap, the
+/// changes of each version written into it between submissions once the
+/// card is idle, as the title's host did.
+struct Rewrite {
+    visible: ID3D12DescriptorHeap,
+    /// The slots as at the frame's start.
+    base: ID3D12DescriptorHeap,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    step: usize,
+    count: u32,
+    /// For each version with changes: the version, its views, their slots.
+    changes: Vec<(usize, ID3D12DescriptorHeap, Vec<u32>)>,
+}
+
+/// The pipeline library a capture's pipelines are kept in after a load.
+const PIPELINE_CACHE: &str = "pipelines.cache";
+
+/// Slots of a heap's versions, all together, that are made as heaps of
+/// their own; past it the heap is rewritten (`Rewrite`).
+const VIEW_ROOM: u64 = 1 << 20;
+/// The same for sampler heaps (2048 samplers in shader-visible heaps).
+const SAMPLER_ROOM: u64 = 2048;
+
 pub struct Player {
     pub folder: PathBuf,
     frame: Frame,
@@ -543,6 +583,9 @@ pub struct Player {
     queries: HashMap<u32, ID3D12QueryHeap>,
     /// Descriptor heaps by id, in their versions; each submission's version.
     descriptors: HashMap<u32, (Vec<Version>, u64)>,
+    rewrites: Vec<Rewrite>,
+    /// The version the rewritten heaps hold.
+    applied: usize,
     version_of: Vec<usize>,
     /// Render target and depth views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
@@ -626,6 +669,8 @@ impl Player {
             signatures: HashMap::new(),
             queries: HashMap::new(),
             descriptors: HashMap::new(),
+            rewrites: Vec::new(),
+            applied: 0,
             version_of: Vec::new(),
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
@@ -657,26 +702,30 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
+        let r = player.make_resources(options.buffers, &options.only_buffers);
+        player.loading(r, "making the resources")?;
         step("resources", &mut at);
         // (A comparison starts with the objects as recorded.)
         if !options.compare {
             player.tweaks = options.tweaks.clone();
         }
         let tweaks = player.tweaks.clone();
-        player.make_pipelines(options.shaders.as_deref(), &tweaks)?;
+        let r = player.make_pipelines(options.shaders.as_deref(), &tweaks);
+        player.loading(r, "making the pipelines")?;
         step("pipelines", &mut at);
-        player.make_descriptors(false)?;
+        let r = player.make_descriptors(false);
+        player.loading(r, "making the descriptors")?;
         step("descriptors", &mut at);
         if let Err(e) = player.load_contents() {
             // (The report that lists them is never reached.)
             if let Some(q) = &player.info {
                 debug_messages(q).iter().for_each(|m| eprintln!("{m}"));
             }
-            return Err(e);
+            return player.loading(Err(e), "loading the contents");
         }
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
+        let r = player.make_masters(options.buffers, options.restore);
+        player.loading(r, "making the copies to restore from")?;
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -698,6 +747,19 @@ impl Player {
             steps.join(", ")
         ));
         Ok(player)
+    }
+
+    /// A loading step's outcome, with what the card reports if it was lost.
+    fn loading<T>(&self, r: Result<T>, what: &str) -> Result<T> {
+        r.map_err(|e| {
+            // SAFETY: a plain query of a live device.
+            let lost = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+            let report = if lost { self.lost_report() } else { String::new() };
+            if let Some(q) = &self.info {
+                debug_messages(q).iter().for_each(|m| eprintln!("{m}"));
+            }
+            e.context(format!("{what}{report}"))
+        })
     }
 
     fn note(&mut self, n: String) {
@@ -793,10 +855,12 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed; and not resident (0x800), which
-        // the host layer makes its bigger resources with and then makes resident: here nothing would,
-        // and the first copy into one hung the card (a timeout, device removed).
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; shader atomics (0x400), which
+        // only heaps shared across adapters take (one opened over existing memory has it, and a
+        // custom heap made with it is refused); and not resident (0x800), which the host layer makes
+        // its bigger resources with and then makes resident: here nothing would, and the first copy
+        // into one hung the card (a timeout, device removed).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x400 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -843,12 +907,23 @@ impl Player {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: D3D12_HEAP_FLAGS(heap_flags(h.flags & !DROP, used_by_buffers_only.contains(&h.id))),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }
-                .with_context(|| format!("heap {}", h.id))?;
+                .with_context(|| {
+                    format!(
+                        "heap {}: {} bytes, alignment {}, flags {:#x} (recorded {:#x}), properties {:?} (recorded {:?})",
+                        h.id,
+                        desc.SizeInBytes,
+                        desc.Alignment,
+                        desc.Flags.0,
+                        h.flags,
+                        desc.Properties,
+                        h.props
+                    )
+                })?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
         let mut failed = 0;
@@ -873,6 +948,9 @@ impl Player {
             let clear = clear.as_ref().map(|c| c as *const _);
             // A reserved texture's tiled layout is made with the driver's own.
             let mut desc = desc;
+            // Heaps are made without sharing across adapters (`DROP`), so
+            // what lay in such a heap is made without it too.
+            desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             if !matches!(r.place, Place::Placed { .. }) && desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
                 desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             }
@@ -890,6 +968,37 @@ impl Player {
                         ),
                         None => Err(windows::core::Error::empty()),
                     },
+                    Place::Committed { props: p, flags } if !r.castable.is_empty() => {
+                        // Views in formats of other families need the list.
+                        let formats: Vec<DXGI_FORMAT> =
+                            r.castable.iter().map(|&f| DXGI_FORMAT(f)).collect();
+                        let desc1 = D3D12_RESOURCE_DESC1 {
+                            Dimension: desc.Dimension,
+                            Alignment: desc.Alignment,
+                            Width: desc.Width,
+                            Height: desc.Height,
+                            DepthOrArraySize: desc.DepthOrArraySize,
+                            MipLevels: desc.MipLevels,
+                            Format: desc.Format,
+                            SampleDesc: desc.SampleDesc,
+                            Layout: desc.Layout,
+                            Flags: desc.Flags,
+                            ..Default::default()
+                        };
+                        match self.device.cast::<ID3D12Device10>() {
+                            Ok(device) => device.CreateCommittedResource3(
+                                &props(p, moved),
+                                D3D12_HEAP_FLAGS(flags & !DROP),
+                                &desc1,
+                                D3D12_BARRIER_LAYOUT_COMMON,
+                                clear,
+                                None,
+                                Some(&formats),
+                                &mut made,
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Place::Committed { props: p, flags } => {
                         let p = props(p, moved);
                         let state = if p.Type == D3D12_HEAP_TYPE_READBACK {
@@ -1083,6 +1192,31 @@ impl Player {
         let edited = &edited;
         let file = File::open(self.folder.join("shaders.bin"))?;
         let device: ID3D12Device2 = self.device.cast()?;
+        // The pipelines as the driver made them, kept beside the capture:
+        // made from it in seconds the next time (on the same driver; with
+        // the recorded shaders only).
+        let cache = self.folder.join(PIPELINE_CACHE);
+        let blob: Vec<u8> = if shaders.is_none() {
+            std::fs::read(&cache).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let library: Option<ID3D12PipelineLibrary1> = if shaders.is_none() {
+            let device1: ID3D12Device1 = self.device.cast()?;
+            // SAFETY: `blob` outlives the library (dropped at the end of
+            // this function); an empty one makes an empty library.
+            unsafe {
+                device1
+                    .CreatePipelineLibrary(&blob)
+                    .or_else(|_| device1.CreatePipelineLibrary(&[]))
+                    .ok()
+            }
+        } else {
+            None
+        };
+        let stored = std::sync::Mutex::new(false);
+        let library_ref = library.as_ref();
+        let (stored_ref, had) = (&stored, !blob.is_empty());
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
         let made: std::sync::Mutex<Vec<(u32, Made)>> = std::sync::Mutex::default();
@@ -1104,6 +1238,8 @@ impl Player {
                         let root = |id: u32| roots.get(&id).cloned();
                         let taken = std::cell::Cell::new(false);
                         let parts = edited.get(&p.id).map_or(&p.parts[..], |v| &v[..]);
+                        let name = windows::core::HSTRING::from(format!("pipeline {}", p.id));
+                        let library = library_ref.map(|l| (l, &name, stored_ref));
                         let mut m = super::pso::make(&device, parts, root, |i| {
                             let other = shaders.and_then(|dir| {
                                 let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
@@ -1112,11 +1248,11 @@ impl Player {
                             });
                             taken.set(taken.get() || other.is_some());
                             other.or_else(|| recorded(i))
-                        });
+                        }, library);
                         if taken.get() && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
-                            m = super::pso::make(&device, parts, root, recorded);
+                            m = super::pso::make(&device, parts, root, recorded, None);
                         } else if taken.get() {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1127,6 +1263,30 @@ impl Player {
                 });
             }
         });
+        if let Some(library) = &library
+            && *stored.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            // SAFETY: a buffer of the size the library asks for.
+            let bytes = unsafe {
+                let mut bytes = vec![0u8; library.GetSerializedSize()];
+                library
+                    .Serialize(&mut bytes)
+                    .map(|()| bytes)
+            };
+            let saved = bytes.map_err(anyhow::Error::from).and_then(|bytes| {
+                let part = cache.with_extension("part");
+                std::fs::write(&part, bytes)?;
+                std::fs::rename(&part, &cache)?;
+                Ok(())
+            });
+            match saved {
+                Ok(()) if had => self.notes.push("pipelines not in the pipeline cache were added to it".into()),
+                Ok(()) => self.notes.push(format!("pipelines kept in {PIPELINE_CACHE} for the next load")),
+                Err(e) => tracing::warn!("the pipeline cache was not saved: {e}"),
+            }
+        }
+        drop(library);
+        drop(blob);
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {
@@ -1366,6 +1526,7 @@ impl Player {
             self.version_of.push(versions.len() - 1);
         }
         let mut made = if only_samplers { std::mem::take(&mut self.descriptors) } else { HashMap::new() };
+        let mut rewrites = Vec::new();
         let mut full = 0;
         for h in &self.frame.descriptor_heaps {
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
@@ -1413,6 +1574,70 @@ impl Player {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
+                }
+                let later = versions
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.iter().any(|x| x.0 == h.id))
+                    .count() as u64;
+                let room = if sampler { SAMPLER_ROOM } else { VIEW_ROOM };
+                if later > 0 && u64::from(h.count) * (later + 1) > room {
+                    let changes_of = |c: &Vec<(u32, u32, Slot)>| -> Vec<(u32, Slot)> {
+                        c.iter()
+                            .filter(|x| x.0 == h.id && x.1 < h.count)
+                            .map(|x| (x.1, x.2))
+                            .collect()
+                    };
+                    if let Some(first) = versions.first() {
+                        for (i, s) in changes_of(first) {
+                            self.view(&s, at(i), sampler);
+                        }
+                    }
+                    let visible = make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+                    self.device.CopyDescriptorsSimple(
+                        h.count,
+                        visible.GetCPUDescriptorHandleForHeapStart(),
+                        start,
+                        kind,
+                    );
+                    let gpu = visible.GetGPUDescriptorHandleForHeapStart().ptr;
+                    let mut changes = Vec::new();
+                    for (k, c) in versions.iter().enumerate().skip(1) {
+                        let mine = changes_of(c);
+                        if mine.is_empty() {
+                            continue;
+                        }
+                        let staged: ID3D12DescriptorHeap =
+                            self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                Type: kind,
+                                NumDescriptors: mine.len() as u32,
+                                ..Default::default()
+                            })?;
+                        let from = staged.GetCPUDescriptorHandleForHeapStart();
+                        for (j, (_, s)) in mine.iter().enumerate() {
+                            let to = D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: from.ptr + j * step,
+                            };
+                            self.view(s, to, sampler);
+                        }
+                        changes.push((k, staged, mine.iter().map(|m| m.0).collect()));
+                    }
+                    let all = (0..versions.len())
+                        .map(|_| Version {
+                            heap: visible.clone(),
+                            gpu,
+                        })
+                        .collect();
+                    replaced_heaps.extend(made.insert(h.id, (all, step as u64)));
+                    rewrites.push(Rewrite {
+                        visible,
+                        base: cpu,
+                        kind,
+                        step,
+                        count: h.count,
+                        changes,
+                    });
+                    continue;
                 }
                 let mut all = Vec::new();
                 for changes in &versions {
@@ -1471,8 +1696,24 @@ impl Player {
         }
         self.descriptors = made;
         if only_samplers {
+            // The sampler heaps were made again: their rewrites are the new
+            // ones; the other kinds keep theirs. Every rewritten heap is put
+            // back to the frame's start before the next send (the version
+            // applied is unknown).
+            self.rewrites.retain(|r| r.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            self.rewrites.extend(rewrites);
+            self.applied = usize::MAX;
             return Ok(replaced_heaps);
         }
+        if !rewrites.is_empty() {
+            self.notes.push(format!(
+                "{} descriptor heaps are rewritten between submissions (their versions would not \
+                 fit): the card is idle before each change",
+                rewrites.len()
+            ));
+        }
+        self.rewrites = rewrites;
+        self.applied = 0;
         if versions.len() > 1 {
             self.notes.push(format!(
                 "{} versions of the descriptor heaps (views replaced during the frame)",
@@ -1495,6 +1736,36 @@ impl Player {
                 Cmd::ClearTarget { view, .. } => _ = views[0].insert(*view),
                 Cmd::ClearDepth { view, .. } => _ = views[1].insert(*view),
                 _ => {}
+            }
+        }
+        // The views unordered access clears take at a CPU handle.
+        let clears: HashSet<Slot> = self
+            .commands
+            .iter()
+            .flatten()
+            .filter_map(|c| match c {
+                Cmd::ClearUav { view, .. } => Some(*view),
+                _ => None,
+            })
+            .collect();
+        if !clears.is_empty() {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain creation; slots of the heap just made.
+            unsafe {
+                let heap: ID3D12DescriptorHeap =
+                    self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: clears.len() as u32,
+                        ..Default::default()
+                    })?;
+                let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
+                let mut at = heap.GetCPUDescriptorHandleForHeapStart();
+                for s in &clears {
+                    self.view(s, at, false);
+                    self.targets.insert(*s, at);
+                    at.ptr += step;
+                }
+                self._target_heaps.push(heap);
             }
         }
         for (i, all) in views.iter().enumerate() {
@@ -2514,6 +2785,23 @@ impl Player {
                 joints.push(open);
             }
         }
+        // Named for the breadcrumbs of a lost card (`lost_report`).
+        if o.breadcrumbs {
+            let mut n = 0;
+            for (i, (delta, lists)) in steps.iter().enumerate() {
+                let name = |l: &Built, text: String| {
+                    // SAFETY: a plain call on a live list.
+                    let _ = unsafe { l.list.SetName(&windows::core::HSTRING::from(text)) };
+                };
+                if let Some(d) = delta {
+                    name(d, format!("what the CPU wrote before submission {i}"));
+                }
+                for l in lists {
+                    name(l, format!("list {n}"));
+                    n += 1;
+                }
+            }
+        }
         let resolve = {
             let open = self.plain_list()?;
             // SAFETY: an open list; `next` queries were written.
@@ -3054,6 +3342,32 @@ impl Player {
                         l.ClearRenderTargetView(view(v), color, rects);
                     }
                 }
+                Cmd::ClearUav {
+                    heap,
+                    slot,
+                    view: v,
+                    res: id,
+                    values,
+                    float,
+                    rects,
+                } => {
+                    let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
+                    let gpu = self
+                        .descriptors
+                        .get(heap)
+                        .and_then(|(versions, step)| Some((versions.get(version)?, step)))
+                        .map(|(v, step)| D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: v.gpu + u64::from(*slot) * step,
+                        });
+                    if let (Some(gpu), Some(r)) = (gpu, res(*id)) {
+                        if *float {
+                            let values = values.map(f32::from_bits);
+                            l.ClearUnorderedAccessViewFloat(gpu, view(v), r, &values, &rects);
+                        } else {
+                            l.ClearUnorderedAccessViewUint(gpu, view(v), r, values, &rects);
+                        }
+                    }
+                }
                 Cmd::Discard {
                     res: id,
                     rects,
@@ -3185,13 +3499,121 @@ impl Player {
         })
     }
 
+    /// With `--breadcrumbs`, after the card was lost: the faulting address
+    /// and the resource it lies in, and each list that did not finish
+    /// (numbered as `--listing` numbers them) with the command it stopped
+    /// at. Empty without breadcrumbs.
+    fn lost_report(&self) -> String {
+        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+            return String::new();
+        };
+        let mut text = String::new();
+        // SAFETY: the outputs are the runtime's, valid while the device
+        // lives; nodes are walked as linked, histories have their counts.
+        unsafe {
+            match dred.GetPageFaultAllocationOutput1() {
+                Ok(fault) if fault.PageFaultVA != 0 => {
+                    let va = fault.PageFaultVA;
+                    let within = self
+                        .objects
+                        .iter()
+                        .filter(|(_, o)| o.va != 0 && o.va <= va)
+                        .max_by_key(|(_, o)| o.va)
+                        .map(|(id, o)| {
+                            let size = self.frame.resources[o.index].desc.width;
+                            let inside = if va - o.va < size { "in" } else { "past the end of" };
+                            format!("{inside} resource {id} at {:#x} ({size} bytes)", va - o.va)
+                        })
+                        .unwrap_or_else(|| "below every buffer".into());
+                    text.push_str(&format!("\n  page fault at {va:#x}: {within}"));
+                }
+                Ok(_) => text.push_str("\n  no page fault reported"),
+                Err(e) => text.push_str(&format!("\n  no page fault data ({e})")),
+            }
+            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+                Ok(crumbs) => crumbs,
+                Err(e) => {
+                    text.push_str(&format!("\n  no breadcrumbs ({e}): run with --breadcrumbs"));
+                    return text;
+                }
+            };
+            let mut node = crumbs.pHeadAutoBreadcrumbNode;
+            while let Some(p) = node.as_ref() {
+                node = p.pNext;
+                let count = p.BreadcrumbCount;
+                let done = if p.pLastBreadcrumbValue.is_null() { 0 } else { *p.pLastBreadcrumbValue };
+                if done >= count {
+                    continue;
+                }
+                let list = if p.pCommandListDebugNameW.is_null() {
+                    "a list of the replay's own".to_string()
+                } else {
+                    p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                };
+                let ops = std::slice::from_raw_parts(p.pCommandHistory, count as usize);
+                let at = ops.get(done as usize).map_or("?".into(), |op| format!("{op:?}"));
+                // Which draw or dispatch it is, counted as `--listing` counts commands of a kind.
+                let same = ops[..done as usize].iter().filter(|op| Some(*op) == ops.get(done as usize)).count();
+                text.push_str(&format!(
+                    "\n  {list}: stopped at breadcrumb {done} of {count}: {at} (the {}th of its kind)",
+                    same + 1
+                ));
+            }
+        }
+        text
+    }
+
     /// Sends the frame, waits for it, and reads the timestamps.
+    /// The rewritten heaps (`Rewrite`) made as submission `submit` reads
+    /// them. The card must not be running what reads them.
+    fn views_for(&mut self, submit: usize) -> Result<()> {
+        if self.rewrites.is_empty() {
+            return Ok(());
+        }
+        let v = self.version_of.get(submit).copied().unwrap_or(0);
+        if v == self.applied {
+            return Ok(());
+        }
+        let back = v < self.applied;
+        let since = if back { 0 } else { self.applied };
+        // SAFETY: slots of live heaps the card is not reading.
+        unsafe {
+            for r in &self.rewrites {
+                let to = r.visible.GetCPUDescriptorHandleForHeapStart();
+                if back {
+                    let from = r.base.GetCPUDescriptorHandleForHeapStart();
+                    self.device.CopyDescriptorsSimple(r.count, to, from, r.kind);
+                }
+                for (_, staged, slots) in r.changes.iter().filter(|c| c.0 > since && c.0 <= v) {
+                    let from = staged.GetCPUDescriptorHandleForHeapStart();
+                    for (j, &i) in slots.iter().enumerate() {
+                        self.device.CopyDescriptorsSimple(
+                            1,
+                            D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: to.ptr + i as usize * r.step,
+                            },
+                            D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: from.ptr + j * r.step,
+                            },
+                            r.kind,
+                        );
+                    }
+                }
+            }
+        }
+        self.applied = v;
+        Ok(())
+    }
+
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
-        for (delta, lists) in &s.steps {
+        // The frame's submission each is part of.
+        let mut of: Vec<usize> = Vec::new();
+        for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
+                of.push(i);
             }
             let mut all = Vec::new();
             for l in lists {
@@ -3199,9 +3621,12 @@ impl Player {
             }
             if !all.is_empty() {
                 submissions.push(all);
+                of.push(i);
             }
         }
         if o.one_submit {
+            // One submission sees the rewritten heaps as at its start.
+            of = vec![0];
             let mut all = Vec::new();
             for (i, lists) in submissions.into_iter().enumerate() {
                 if i > 0
@@ -3215,7 +3640,13 @@ impl Player {
         }
         // SAFETY: closed lists whose last run has finished.
         unsafe {
-            for all in &submissions {
+            for (all, &i) in submissions.iter().zip(&of) {
+                if !self.rewrites.is_empty()
+                    && self.version_of.get(i).copied().unwrap_or(0) != self.applied
+                {
+                    self.worker.idle()?;
+                    self.views_for(i)?;
+                }
                 if !o.wait_lists {
                     self.worker.queue.ExecuteCommandLists(all);
                     if o.pace > 0.0 {
@@ -3235,9 +3666,10 @@ impl Player {
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            let report = self.lost_report();
+            return Err(anyhow::Error::new(e).context(format!("the card was lost running the frame{report}")));
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3708,6 +4140,18 @@ mod tests {
             find(&dir.path().join("capture-2")).unwrap(),
             dir.path().join("capture-2")
         );
+    }
+
+    #[test]
+    fn heaps_of_buffers_say_so() {
+        let textures =
+            D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+        assert_eq!(heap_flags(0, true), textures);
+        assert_eq!(heap_flags(0, false), 0);
+        // A kind already named stays as it was.
+        let rt = D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+        assert_eq!(heap_flags(rt, true), rt);
+        assert_eq!(heap_flags(textures, true), textures);
     }
 
     #[test]
