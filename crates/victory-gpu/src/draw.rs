@@ -1278,6 +1278,7 @@ impl State {
             self.probe_small(list, true);
             self.probe_window(list);
             self.probe_count(list, [x, y, z], None, None, true);
+            self.probe_when(list, true);
             self.probe_writers(list, true);
         }
         // SAFETY: an open list with everything set.
@@ -2053,6 +2054,38 @@ impl State {
         });
     }
 
+    /// With `VICTORY_RECORD_WHEN=root-word:<hash>:<where>:<dword>>=<value>`: once
+    /// the list has run, the dword of the buffer this dispatch's roots name
+    /// (a root view, or an address in two root constants), read from its host
+    /// copy, is judged (`replay::when`).
+    #[cfg(feature = "diagnostics")]
+    fn probe_when(&self, list: &HostList, compute: bool) {
+        use crate::replay::when;
+        if !when::on() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let hashes: Vec<String> = p.stages.iter().map(|s| s.shader.hash.clone()).collect();
+        if !when::wants_root_word(&hashes.iter().map(String::as_str).collect::<Vec<_>>()) {
+            return;
+        }
+        let (mut constants, mut views) = (Vec::new(), Vec::new());
+        for root in self.roots_ref(compute) {
+            match root {
+                Root::Constants(c) => constants.extend_from_slice(c),
+                Root::View(address) => views.push(*address),
+                _ => {}
+            }
+        }
+        list.defer_after(move || {
+            let read = |at: u64| -> Option<u32> {
+                let b = crate::shadow::find(at, 4).and_then(|s| s.peek_bytes(at, 4))?;
+                Some(u32::from_le_bytes([*b.first()?, *b.get(1)?, *b.get(2)?, *b.get(3)?]))
+            };
+            when::root_word(&hashes.iter().map(String::as_str).collect::<Vec<_>>(), &constants, &views, &read);
+        });
+    }
+
     /// With `VICTORY_PROBE_WRITERS=<start>:<len>` (hex): notes this
     /// dispatch's or draw's program for [`probe_writers_flush`], with every
     /// pointer near the range in what its shaders use (root views, root
@@ -2621,6 +2654,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if kind == DISPATCH || kind == MESH {
             self.probe_count(list, [0; 3], Some((arguments, len)), count, kind == DISPATCH);
+        }
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            self.probe_when(list, true);
         }
         #[cfg(feature = "diagnostics")]
         self.probe_small(list, kind == DISPATCH);
