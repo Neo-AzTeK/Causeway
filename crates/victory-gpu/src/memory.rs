@@ -1300,6 +1300,10 @@ fn cover_missed() {
 /// brought up to date (`add` takes a copy's range, once per submission
 /// until a step writes title memory).
 pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::C;
+    #[cfg(feature = "diagnostics")]
+    let eager = crate::watch::Timed::new(C::MemEagerUs);
     if shows_sections() {
         let (buffers, bytes) = crate::shadow::copy_every_buffer();
         stats(|s| {
@@ -1307,13 +1311,23 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
             s.eager_bytes += bytes;
         });
     }
+    #[cfg(feature = "diagnostics")]
+    drop(eager);
+    #[cfg(feature = "diagnostics")]
+    let covering = crate::watch::Timed::new(C::MemCoverUs);
     cover_missed();
+    #[cfg(feature = "diagnostics")]
+    drop(covering);
     let layout = with_heap(key, |heap| {
         let mut shared = shared();
         let host = std::ptr::from_ref(heap) as usize;
         let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
         let now = crate::shadow::generation();
         if s.generation != now {
+            #[cfg(feature = "diagnostics")]
+            let _rewriting = crate::watch::Timed::new(C::MemRewriteUs);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(C::MemRewrites, 1);
             s.rewrite(heap, now);
         }
         Some(s.layout.clone())
@@ -1323,9 +1337,13 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
     if let Some(l) = &layout {
         miss_probe::snapshot(l);
     }
+    #[cfg(feature = "diagnostics")]
+    let _adding = crate::watch::Timed::new(C::MemAddUs);
     for c in layout.iter().flat_map(|l| &l.copies) {
         let (start, len) = c.range();
         add(c, start as usize, len as usize);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(C::MemAdded, 1);
     }
 }
 

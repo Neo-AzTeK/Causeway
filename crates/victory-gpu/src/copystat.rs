@@ -136,6 +136,15 @@ pub(crate) enum C {
     JournalUs,
     ConvertUs,
     LendUs,
+    /// Of title-memory steps (`memory::prepare`): every buffer copied for
+    /// shown sections, missed ranges covered, page tables rewritten (calls,
+    /// time), copies added to the batch (copies, time).
+    MemEagerUs,
+    MemCoverUs,
+    MemRewrites,
+    MemRewriteUs,
+    MemAdded,
+    MemAddUs,
     PrepareUs,
     /// Title heap slots synced (their page written), and of all mirrored
     /// slots those made again.
@@ -637,6 +646,15 @@ pub(crate) fn log(frames: f64) {
             ("journal", c[C::JournalUs as usize]),
         ];
         crate::descriptor::log_syncs(frames);
+        tracing::info!(
+            "title-memory steps per frame: every buffer {:.1} ms, missed covered {:.1} ms, {:.0} page-table rewrites in {:.1} ms, {:.0} copies added in {:.1} ms",
+            ms(c[C::MemEagerUs as usize]),
+            ms(c[C::MemCoverUs as usize]),
+            c[C::MemRewrites as usize],
+            ms(c[C::MemRewriteUs as usize]),
+            c[C::MemAdded as usize],
+            ms(c[C::MemAddUs as usize]),
+        );
         let all = c[C::PrepareUs as usize];
         let named: f64 = parts.iter().map(|(_, v)| v).sum();
         let list: Vec<String> = parts.iter().map(|(n, v)| format!("{n} {:.1}", ms(*v))).collect();

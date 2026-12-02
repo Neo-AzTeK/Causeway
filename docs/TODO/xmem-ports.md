@@ -139,7 +139,22 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   + ~500 of timing). Compare only runs on the same side of 7aa8534.
 - 3: 3853f5c detiles textures in pool memory where they lie (second
   shader, tables apart; test fails with wrong table offsets).
-  `VICTORY_OFF=detile_in_place` for the A/B. Not run yet.
+  `VICTORY_OFF=detile_in_place` for the A/B: detile-on-1 / detile-off-1
+  (300 s, build 45ffed0, `VICTORY_TRACKED_DEFAULT=1`): ~55% of GPU detiles
+  (25-30% of bytes) read in place; heap texture uploads 303 -> 279 ms;
+  frame 2181 -> 2064 within scene noise. Small: the rest is memory not
+  in pools.
+- After 7aa8534 the diag build measures for real (detile-on-1 medians):
+  frame 2064 = preparing 1444 + GPU 282 + copy-back 152. Preparing: heap
+  texture uploads 279, title-memory steps 251, heaps synced 222, last
+  batch 183, heap steps 162, copy steps 93, GPU writes 52; unattributed
+  4 ms (goal 4 done). Watches 32 ms, moves 104 ms. Refreshes copy only
+  ~135-160 MB a frame (70 MB from three host `XMemVirtualAlloc` blocks,
+  ~50 MB pool memory), 60-80 ms; ~300 k unchanged copies checked a
+  frame. So goal 2a (blocks into card pools) would save little now: the
+  cost is per-copy bookkeeping (title-memory steps add every copy, ~7000,
+  each submission), not bytes. Not done; GTT risk for little.
+- `VICTORY_TRACKED_DEFAULT` on by default since the next commit.
 - Heap syncs (tracked-off-1): one heap of 1.2 M slots, 40 syncs a frame,
   ~5700 pages of 64 KiB taken a frame, all in pools; 0.5% of checked
   slots changed. Next: skip slots whose bytes match a saved copy of the

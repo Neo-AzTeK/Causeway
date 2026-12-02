@@ -345,11 +345,12 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     {
         return at;
     }
-    // With VICTORY_TRACKED_DEFAULT=1, blocks of a page or more are title
-    // virtual memory, write-watched like `XMemVirtualAlloc`'s: the GPU side
-    // copies the pages the title wrote, not the whole block for each
-    // submission that reads it (a 20 MB block, 147 MB a frame in run
-    // umb-alloc-1). Off by default until a run shows it.
+    // Blocks of a page or more are title virtual memory, write-watched
+    // like `XMemVirtualAlloc`'s: the GPU side copies the pages the title
+    // wrote, not the whole block for each submission that reads it (a 20
+    // MB block, 147 MB a frame in run umb-alloc-1; preparing 4435 -> 4257
+    // ms, runs tracked-off-1 / tracked-on-1). VICTORY_TRACKED_DEFAULT=0:
+    // the host heap, as before.
     if tracked_default(size, layout.align(), *TRACKED_DEFAULT) {
         let at = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
         if !at.is_null() {
@@ -381,9 +382,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
-/// `VICTORY_TRACKED_DEFAULT=1` (see [`XMemAllocDefault`]).
+/// Page blocks as title virtual memory (see [`XMemAllocDefault`]); off
+/// with `VICTORY_TRACKED_DEFAULT=0`.
 static TRACKED_DEFAULT: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("VICTORY_TRACKED_DEFAULT").is_ok_and(|v| v != "0" && !v.is_empty()));
+    LazyLock::new(|| std::env::var("VICTORY_TRACKED_DEFAULT").map_or(true, |v| v != "0"));
 
 /// [`XMemAllocDefault`] blocks that are title virtual memory, by address.
 static TRACKED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
@@ -1390,7 +1392,7 @@ mod tests {
     fn only_page_blocks_are_tracked_and_only_when_asked() {
         assert!(tracked_default(PAGE, 16, true));
         assert!(tracked_default(20 * MIB, PAGE, true));
-        assert!(!tracked_default(20 * MIB, PAGE, false), "off by default");
+        assert!(!tracked_default(20 * MIB, PAGE, false), "off when switched off");
         assert!(!tracked_default(PAGE - 1, 16, true));
         assert!(!tracked_default(PAGE, 2 * PAGE, true));
     }
