@@ -7176,6 +7176,20 @@ impl<'a> Lower<'a> {
                 let a = self.i32_of(self.x.st.restored[&inst.writes[0].1])?;
                 int(self, a)
             }
+            // A lane read, after a whole-wave section, of what the section
+            // left in that lane: what the simulation found it to be.
+            "v_readlane_b32"
+                if let Some(sh) = inst.writes.first().and_then(|w| {
+                    self.sections
+                        .values()
+                        .flat_map(|m| m.values())
+                        .find_map(|s| s.reads.get(&w.1))
+                        .copied()
+                }) =>
+            {
+                let a = self.shape(sh)?;
+                int(self, a)
+            }
             "v_writelane_b32"
                 if !self.console_lanes
                     && v.src
@@ -9133,9 +9147,12 @@ impl<'a> Lower<'a> {
                 return Err("an image store to a mip level");
             }
             // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            if *dmask != 0xF {
-                return Err("an image store of some channels");
+            // float format (the console converts by the view's format). A
+            // store writes the whole texel: the dmask's channels from
+            // consecutive data VGPRs (d16: two to a VGPR, low half first),
+            // the others 0, alpha included (RDNA2 ISA, MIMG DMASK).
+            if *dmask == 0 {
+                return Err("an image store of no channel");
             }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
@@ -9147,12 +9164,17 @@ impl<'a> Lower<'a> {
             };
             let mut vals = Vec::new();
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                if dmask >> k & 1 == 0 {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
+                // The channel's place among the dmask's.
+                let at = (dmask & ((1 << k) - 1)).count_ones() as u8;
+                let r = if *d16 { at / 2 } else { at };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if at % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
