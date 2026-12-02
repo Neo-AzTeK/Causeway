@@ -14,12 +14,31 @@ in seconds, then make sessions use them. Most useful first.
        picture equals the presented one. Blocked on memory while the capture
        is written (`laptop-memory`): stream it to disk, or record fewer
        resources (only those the frame reads).
-2. [ ] Replay queries: for a buffer or target, which draw or dispatch last
-       wrote it and which programs read it, with the range written. A mask
-       that nothing writes cost several runs to find.
-3. [ ] Replay with a pipeline-state or root-signature change, not only a
-       retranslated shader (the sampler and depth fixes were both of that
-       kind), and A/B two builds on one recording.
+2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
+       `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
+       <list>:<command>` for the last one before a command, from the capture
+       alone (copies, clears, resolves, CPU deltas exactly; draws and
+       dispatches by root views, table ranges, targets, index/vertex/indirect
+       buffers, with the view's range and a certainty tag), and `--measured`
+       (a copy of the range around each candidate, says which changed bytes).
+       "Nothing writes it" is answered with the views of it in the heaps.
+       Tested on a small program (`tests/replay_state.rs`). Left: an answer
+       on a real world frame (no capture of one existed yet); what a shader
+       really touches inside a view's range is only known by `--measured`
+       (reading the DXIL's handle indices would narrow bindless access);
+       measured mode is of buffers (textures: `--pixel`, `--images`).
+3. [x] Replay with state changed (`docs/replay.md`, "Experiments with state"):
+       `--pso <pipeline>:<field>=<value>` (depth/stencil, blend, rasterizer,
+       sample mask, DSV format), `--root` (flags, static samplers),
+       `--sampler` (sampler descriptors by slot), applied where the replay
+       makes the object; `--compare --diff-targets` reports each written
+       target as a difference, also for two shader folders (`--shaders`,
+       `--shaders-b`, i.e. two builds' `--retranslate` output). `--compare`
+       now reports the first run's own picture (it used the second's).
+       Left: root signature parameters (tables, root views) are not editable;
+       an edit applies to every draw of a pipeline (not one draw); the
+       newer depth/rasterizer forms are only partly editable; command
+       translation differences still need a new recording.
 4. [ ] A scene library: one recording per scene we judge (window shot,
        intake, yard), each paired with its reference frames outside the
        repository; one command replays all of them and reports per scene.
