@@ -79,6 +79,41 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The body of the shaders for elements of 1 or 2 bytes (R8, R8G8, R16):
+/// each thread writes one dword of the row, from the elements it holds,
+/// each taken out of the tiled dword it lies in. `ElementInfo` is the row's
+/// width in elements << 2 | the element's bytes; `TABLES` the buffer of
+/// the tables (`Tiled` or `Tables`).
+const SMALL_BODY: &str = r#"
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= RowDwords) return;
+    uint bytes = ElementInfo & 3u;
+    uint width = ElementInfo >> 2;
+    uint per = 4u / bytes;
+    uint mask = bytes == 1u ? 0xFFu : 0xFFFFu;
+    uint row = TABLES.Load(Rows + (id.z * Height + id.y) * 4);
+    uint value = 0;
+    for (uint j = 0; j < per; j++) {
+        uint k = id.x * per + j;
+        if (k < width) {
+            uint at = row + TABLES.Load(Columns + k * 4);
+            value |= ((Tiled.Load(at & ~3u) >> ((at & 3u) * 8u)) & mask) << (j * bytes * 8u);
+        }
+    }
+    Linear.Store(Out + id.z * SlicePitch + id.y * Pitch + id.x * 4, value);
+}
+"#;
+
+/// [`SOURCE`] or [`SOURCE_APART`] for elements of 1 or 2 bytes
+/// ([`SMALL_BODY`]): the same signature and constants, the third one
+/// `ElementInfo`.
+fn small_source(apart: bool) -> String {
+    let base = if apart { SOURCE_APART } else { SOURCE };
+    let head = &base[..base.find("void main").expect("a main")];
+    head.replace("uint ElementDwords;", "uint ElementInfo;")
+        + &SMALL_BODY.replace("TABLES", if apart { "Tables" } else { "Tiled" })
+}
+
 /// Of [`Plan::record`] (diagnostics): conversions that read the tiled
 /// bytes in place, and their bytes; those filled from title memory.
 #[cfg(feature = "diagnostics")]
@@ -212,6 +247,8 @@ impl Drop for Pooled {
 pub(crate) struct Plan {
     /// Bytes of tiled memory; the tables follow them.
     tiled: usize,
+    /// Elements of 1 or 2 bytes: the converters of [`small_source`].
+    small: bool,
     tables: Vec<u32>,
     subresources: Vec<Subresource>,
     /// Bytes of the linear buffer.
@@ -233,18 +270,26 @@ impl Plan {
         linear: u64,
     ) -> Option<Plan> {
         let element = layout.desc.element_bytes;
-        if element < 4 || !element.is_multiple_of(4) {
+        let small = matches!(element, 1 | 2) && small_on();
+        if !small && (element < 4 || !element.is_multiple_of(4)) {
             return None;
         }
         converter()?;
+        if small {
+            converter_small(false)?;
+        }
         let tiled = usize::try_from(layout.size).ok()?.next_multiple_of(4);
+        // The last row of the last subresource may end without its padding
+        // (`texture::subresource_len`): whole dwords written past it.
+        let linear = linear.next_multiple_of(4);
         let mut tables = Vec::new();
         let mut subresources = Vec::with_capacity(footprints.len());
         for (i, (footprint, &host_rows)) in footprints.iter().zip(rows).enumerate() {
             let (mip, slice) = (i as u32 % mips, i as u32 / mips);
             let t = layout.tables(mip, slice).ok()?;
             let f = footprint.Footprint;
-            let row_bytes = u64::from(t.width) * u64::from(element);
+            // Whole dwords written: a small element's row to its next one.
+            let row_bytes = (u64::from(t.width) * u64::from(element)).next_multiple_of(4);
             let slice_pitch = u64::from(f.RowPitch) * u64::from(host_rows);
             let end = footprint.Offset
                 + u64::from(t.depth - 1) * slice_pitch
@@ -257,18 +302,22 @@ impl Plan {
             let high = |v: &[u32]| v.iter().copied().max().unwrap_or(0) as usize;
             let span = (
                 low(&t.rows) + low(&t.columns),
-                (high(&t.rows) + high(&t.columns) + element as usize).min(layout.size as usize),
+                // A small element is read in its whole dword.
+                (high(&t.rows) + high(&t.columns) + element.max(4) as usize).min(layout.size.next_multiple_of(4) as usize),
             );
             let columns = u32::try_from(tiled + tables.len() * 4).ok()?;
             tables.extend_from_slice(&t.columns);
             let row_table = u32::try_from(tiled + tables.len() * 4).ok()?;
             tables.extend_from_slice(&t.rows);
-            let dwords = t.width * (element / 4);
+            let dwords = if small { (t.width * element).div_ceil(4) } else { t.width * (element / 4) };
+            if small && t.width >= 1 << 30 {
+                return None;
+            }
             subresources.push(Subresource {
                 constants: [
                     dwords,
                     t.height,
-                    element / 4,
+                    if small { t.width << 2 | element } else { element / 4 },
                     u32::try_from(footprint.Offset).ok()?,
                     f.RowPitch,
                     u32::try_from(slice_pitch).ok()?,
@@ -281,6 +330,7 @@ impl Plan {
         }
         Some(Plan {
             tiled,
+            small,
             tables,
             subresources,
             linear,
@@ -348,7 +398,8 @@ impl Plan {
         const COPY_DEST: u32 = 0x400;
         #[cfg(feature = "diagnostics")]
         let _recording = Recording(std::time::Instant::now());
-        let (Some(host), Some(converter)) = (host(), converter()) else {
+        let converter = if self.small { converter_small(false) } else { converter() };
+        let (Some(host), Some(converter)) = (host(), converter) else {
             return false;
         };
         let chosen: Vec<usize> = (0..self.subresources.len())
@@ -375,7 +426,7 @@ impl Plan {
         });
         // The tiled bytes where they lie, with the tables apart; else both
         // in one upload buffer, the bytes filled from title memory.
-        let apart = source.zip(converter_apart());
+        let apart = source.zip(if self.small { converter_small(true) } else { converter_apart() });
         let tables_at = if apart.is_some() { 0 } else { self.tiled };
         let size = (tables_at + self.tables.len() * 4) as u64;
         #[cfg(feature = "diagnostics")]
@@ -540,6 +591,33 @@ fn converter_apart() -> Option<&'static Converter> {
     .as_ref()
 }
 
+/// Whether elements of 1 or 2 bytes are detiled on the GPU
+/// (`VICTORY_SMALL_DETILE=1`; the CPU detiles them otherwise, as before).
+/// Always in tests, which compare both ways.
+fn small_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| crate::switch::on("VICTORY_SMALL_DETILE"))
+}
+
+/// The converters of [`small_source`] (`apart`: tables in their own
+/// buffer), made on first use.
+fn converter_small(apart: bool) -> Option<&'static Converter> {
+    static MADE: [std::sync::OnceLock<Option<Converter>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    MADE[usize::from(apart)]
+        .get_or_init(|| {
+            let device = &host()?.device;
+            let source = small_source(apart);
+            match crate::rootsig::compute_pipeline(device, &source, s!("detile small"), 0, "detiling shader, small elements") {
+                Ok((root, pso)) => Some(Converter { root, pso }),
+                Err(e) => {
+                    tracing::warn!(error = %e, apart, "textures of 1- and 2-byte elements are detiled on the CPU: no shader for them");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 fn compile() -> windows::core::Result<Converter> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let (root, pso) = crate::rootsig::compute_pipeline(device, SOURCE, s!("detile"), 0, "detiling shader")?;
@@ -563,9 +641,23 @@ mod tests {
     /// as the CPU detiles them.
     #[test]
     fn tiled_bytes_read_where_they_lie_detile_as_filled_ones_do() {
+        gpu_detile_as_the_cpu(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT, 4, 64, 64);
+    }
+
+    /// The same for elements of 1 and 2 bytes, rows not a whole number of
+    /// dwords long (the CPU detiled these before).
+    #[test]
+    fn small_elements_detile_on_the_gpu_as_the_cpu_does() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R16_UINT};
+        gpu_detile_as_the_cpu(DXGI_FORMAT_R8_UINT, 1, 62, 40);
+        gpu_detile_as_the_cpu(DXGI_FORMAT_R16_UINT, 2, 61, 33);
+        gpu_detile_as_the_cpu(DXGI_FORMAT_R8_UINT, 1, 256, 128);
+    }
+
+    fn gpu_detile_as_the_cpu(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, element: u32, w: u32, h: u32) {
         use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
         use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         let Some(host) = super::host() else {
             println!("skipped: no host GPU");
             return;
@@ -574,14 +666,13 @@ mod tests {
             println!("skipped: no detiling shader");
             return;
         }
-        let (w, h) = (64u32, 64u32);
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d,
             width: w,
             height: h,
             depth: 1,
             mips: 1,
-            element_bytes: 4,
+            element_bytes: element,
             block: 1,
             samples: 1,
             swizzle: Swizzle::SW_64KB_D,
@@ -594,7 +685,7 @@ mod tests {
             Height: h,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_R32_UINT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
@@ -667,10 +758,10 @@ mod tests {
         };
         let mut expected = vec![0u8; total as usize];
         layout.detile(&tiled, 0, 0, &mut expected, pitch, pitch * h as usize).unwrap();
-        let row = w as usize * 4;
+        let row = w as usize * element as usize;
         let rows_of = |b: &[u8]| (0..h as usize).flat_map(|y| b[y * pitch..][..row].to_vec()).collect::<Vec<u8>>();
         let (filled, apart) = (run(false), run(true));
-        assert_eq!(rows_of(&filled), rows_of(&expected), "filled: as the CPU detiles");
-        assert_eq!(rows_of(&apart), rows_of(&expected), "read where they lie: as the CPU detiles");
+        assert_eq!(rows_of(&filled), rows_of(&expected), "{format:?} {w}x{h}, filled: as the CPU detiles");
+        assert_eq!(rows_of(&apart), rows_of(&expected), "{format:?} {w}x{h}, read where they lie: as the CPU detiles");
     }
 }

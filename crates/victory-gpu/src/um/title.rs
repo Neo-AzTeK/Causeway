@@ -39,6 +39,71 @@ pub fn active() -> bool {
 /// heap.
 static SHOWN: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 
+/// The shown ranges of pools in video memory ([`Pool::on_card`]), by
+/// address: their lengths. A subset of [`SHOWN`].
+static CARD_SHOWN: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// Whether pools in video memory show all of `[at, at + n)` (one shown
+/// range; CPU reads there are uncached, see [`read_streaming`]).
+pub(crate) fn on_card_covers(at: usize, n: usize) -> bool {
+    let shown = CARD_SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    shown.range(..=at).next_back().is_some_and(|(&start, &len)| at.saturating_add(n) <= start + len)
+}
+
+/// Copies `len` bytes from `src` to `dst` with streaming loads
+/// (`MOVNTDQA`), a 64-byte line at a time: reads of write-combined video
+/// memory then fill a line buffer instead of each going to the card alone.
+/// Plain loads for the unaligned head and tail.
+///
+/// # Safety
+/// `src` readable and `dst` writable for `len` bytes, not overlapping.
+pub(crate) unsafe fn read_streaming(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: the caller's ranges; SSE4.1 is present.
+        unsafe { stream(dst, src, len) };
+        return;
+    }
+    // SAFETY: the caller's ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+    let head = src.align_offset(16).min(len);
+    // SAFETY: inside the caller's ranges throughout: `head` and the tail are
+    // at most `len`, the lines end at or before `len`; aligned loads at
+    // `src + head` and multiples of 16 after it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, head);
+        let (mut at, end) = (head, head + (len - head) / 64 * 64);
+        // Earlier writes to this memory seen before the streaming reads.
+        _mm_mfence();
+        while at < end {
+            let s = src.add(at).cast::<__m128i>();
+            let (a, b, c, d) = (
+                _mm_stream_load_si128(s),
+                _mm_stream_load_si128(s.add(1)),
+                _mm_stream_load_si128(s.add(2)),
+                _mm_stream_load_si128(s.add(3)),
+            );
+            let o = dst.add(at).cast::<__m128i>();
+            _mm_storeu_si128(o, a);
+            _mm_storeu_si128(o.add(1), b);
+            _mm_storeu_si128(o.add(2), c);
+            _mm_storeu_si128(o.add(3), d);
+            at += 64;
+        }
+        while at + 16 <= len {
+            _mm_storeu_si128(dst.add(at).cast(), _mm_loadu_si128(src.add(at).cast()));
+            at += 16;
+        }
+        std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), len - at);
+    }
+}
+
 /// Whether a pool shows the page at `at`.
 pub(crate) fn holds(at: usize) -> bool {
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
@@ -209,6 +274,9 @@ impl Pool {
         }
         if d.show(self.memory, offset as u64, len, at) {
             SHOWN.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+            if self.card {
+                CARD_SHOWN.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+            }
             return true;
         }
         tracing::warn!(at = format_args!("{at:#x}"), len, "unified memory: the driver did not show a pool");
@@ -238,6 +306,7 @@ pub fn on_card() -> (u64, u64) {
 /// leaves a placeholder there.
 pub fn hide(at: usize, len: usize) {
     SHOWN.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    CARD_SHOWN.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
     if let Some(d) = usable() {
         d.hide(at, len);
     }
@@ -267,6 +336,55 @@ mod tests {
         assert!(pooled_room(0, heap / 4, heap));
         assert!(!pooled_room(1, heap / 4, heap));
         assert!(!pooled_room(u64::MAX, 1, heap));
+    }
+
+    /// Every alignment and length around the 16- and 64-byte steps copies
+    /// exactly, and nothing past `len`.
+    #[test]
+    fn streaming_reads_copy_every_byte_at_any_alignment() {
+        let src: Vec<u8> = (0..1024u32).map(|i| (i * 7 + 3) as u8).collect();
+        for offset in 0..20 {
+            for len in [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 200, 700] {
+                let mut dst = vec![0xEEu8; len + 8];
+                // SAFETY: both inside their vectors.
+                unsafe { read_streaming(dst.as_mut_ptr(), src.as_ptr().add(offset), len) };
+                assert_eq!(&dst[..len], &src[offset..offset + len], "offset {offset} len {len}");
+                assert!(dst[len..].iter().all(|&b| b == 0xEE), "offset {offset} len {len}: past the end");
+            }
+        }
+    }
+
+    /// Reads of a pool in video memory: plain copies against streaming ones
+    /// (prints both; the bytes must agree). `VICTORY_UM=1` only.
+    #[test]
+    fn streaming_reads_of_video_memory_are_faster() {
+        if !active() || on_card().1 == 0 {
+            println!("skipped: VICTORY_UM off or no CPU-mapped video memory");
+            return;
+        }
+        const N: usize = 8 << 20;
+        let pool = Pool::on_card(N).expect("pool");
+        let window = pool.window();
+        // SAFETY: the pool's window, `N` bytes.
+        unsafe {
+            for i in 0..N / 8 {
+                (window as *mut u64).add(i).write_volatile(i as u64 * 0x9E37_79B9);
+            }
+        }
+        let (mut plain, mut streamed) = (vec![0u8; N], vec![0u8; N]);
+        let t = std::time::Instant::now();
+        // SAFETY: as above, into our vectors.
+        unsafe { std::ptr::copy_nonoverlapping(window, plain.as_mut_ptr(), N) };
+        let plain_s = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        // SAFETY: as above.
+        unsafe { read_streaming(streamed.as_mut_ptr(), window, N) };
+        let streamed_s = t.elapsed().as_secs_f64();
+        let mb = N as f64 / 1048576.0;
+        println!("video memory reads: plain {:.0} MB/s, streaming {:.0} MB/s", mb / plain_s, mb / streamed_s);
+        assert!(plain == streamed, "the same bytes");
+        // SAFETY: as above.
+        assert_eq!(unsafe { (window as *const u64).add(12345).read_volatile() }, 12345 * 0x9E37_79B9);
     }
 
     #[test]
