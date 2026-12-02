@@ -78,6 +78,12 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
      pools (`driver pool true`, e.g. 0xb1ff384+0x3037c0, 20 MB a frame):
      their host copies are not opened in place. Find why first: no GTT
      cost.
+   - Fixed one cause (`shadow::let_go`: host copies over a range the
+     pools now show give way; test `a_buffer_copied_before_pool_pages_
+     are_mapped_under_it_goes_in_place`, `VICTORY_UM=1` only). umb-off-2
+     against umb-off-1: refreshes 1.19-1.66 GB a frame (1.27-1.82 before),
+     frame times within noise; pool memory still 24% of the top copies'
+     bytes: another cause left (next: which buffers, made how).
 4. [ ] Submissions pipelined by default (theirs: a lane thread, 64 in
        flight, present sent ahead): measure our `VICTORY_ASYNC=1` first.
 5. [ ] Recording off the title's threads (theirs: the title thread appends
