@@ -54,10 +54,14 @@ in seconds, then make sessions use them. Most useful first.
        default (world+N), so a run cannot miss its frame: smoke sets
        `VICTORY_CAPTURE_WORLD` (one in 10 for 2000 frames), the digest names
        the world's first frame. File names stay absolute.
-7. [ ] A GPU queue (`cargo xtask queue`) in place of the lock folder:
-       priorities, a quiet-machine check (other programs holding the GPU),
-       and one gate pass that checks several branches against one main
-       baseline.
+7. [x] A GPU queue (`cargo xtask queue`, `docs/debugging.md`): smoke and
+       alone queue by priority (gate, owner, experiment; FIFO within), the
+       reason a request waits is shown by `queue`, dead requests are taken
+       over, `queue gate` runs one baseline for several branches. Not yet:
+       the outside runner does not pass priorities per request (it can set
+       `CAUSEWAY_QUEUE_PRIORITY`); an older xtask can still take the lock
+       between queued runs; the memory check only applies with `--quiet`;
+       `queue gate` is unit-tested for its plan, not yet run end to end.
 8. [ ] An offline shader simulator kept in the repository: run one
        translated program on saved inputs (WARP or the GPU) and compare its
        output with the recorded one.

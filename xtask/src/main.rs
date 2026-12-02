@@ -7,6 +7,7 @@ mod compare;
 mod dumps;
 mod load;
 mod policy;
+mod queue;
 mod refcmp;
 mod report;
 mod setup;
@@ -47,9 +48,15 @@ enum Cmd {
     /// Run a command that uses the GPU (tests) while no smoke run is on or can
     /// start: `cargo xtask alone -- cargo test -q -p victory-gpu`.
     Alone {
+        /// Where it waits in the GPU queue (default `owner`).
+        #[arg(long, value_enum)]
+        priority: Option<queue::Priority>,
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
+    /// The GPU queue: what runs and what waits and why (default), and
+    /// `queue gate`: several branches against one baseline run.
+    Queue(queue::Queue),
     /// Judge one smoke run against earlier runs, per world line: speed against
     /// the spread, fidelity counters; exits with an error on a regression.
     Compare(compare::Compare),
@@ -70,7 +77,8 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::Smoke(args) => smoke::run(&root, &args),
-        Cmd::Alone { command } => smoke::alone(&command),
+        Cmd::Alone { command, priority } => smoke::alone(&command, priority),
+        Cmd::Queue(args) => queue::run(&root, &args),
         Cmd::Compare(args) => compare::run(&args),
         Cmd::Dumps(args) => dumps::run(&args),
         Cmd::Stacks(args) => stacks::run(&args),

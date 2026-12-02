@@ -118,7 +118,19 @@ Runs a title unattended (`--seconds`, default `300`; `--console`, default `serie
 
 ### Sharing the GPU, and judging a run: `compare`
 
-One title or GPU test at a time on the machine. `cargo xtask smoke` and `cargo xtask alone -- <command>` take the same machine-wide lock, and neither starts while another `victory.exe`, the testbed or a cargo test binary runs (`victory census`, and `victory translate` without `--pipelines`, apart). They wait instead of failing, logging `waiting (N s so far): <holder>` every 60 s, and give up after 60 minutes. Run every test that may use the GPU through `alone` (`victory-gpu`, `victory-shader`, `victory-hle`, the whole workspace, testbed `--hardware`):
+One title or GPU test at a time on the machine, in a queue. `cargo xtask smoke` and `cargo xtask alone -- <command>` ask the GPU queue for their turn (`cargo xtask queue`) and take the machine-wide lock when it comes; neither starts while another `victory.exe`, the testbed or a cargo test binary runs (`victory census`, and `victory translate` without `--pipelines`, apart). They wait instead of failing, logging `waiting (N s so far): <reason>` every 60 s, and give up after 60 minutes. Turns go by priority (`gate`, then `owner`, then `experiment`), first come first served within one. Default: `smoke --gate` is `gate`, `smoke` without it `experiment`, `alone` `owner`; `--priority <p>` or `CAUSEWAY_QUEUE_PRIORITY=<p>` overrides. A command started by a ticket holder (`alone -- cargo xtask smoke`, the gate pass) runs under its ticket, not behind it. A request of a process that died is dropped and its place taken over. The lock file stays the exclusion itself, so an `xtask` from before the queue still waits for it, but it can take it between two queued runs. The request runner outside the repository (`E:\Causeway-tools`) is unchanged: it calls `cargo xtask smoke`, so its runs queue like any other.
+
+```powershell
+cargo xtask queue          # what runs, for how long, what waits and why
+```
+
+**Gate pass.** `queue gate` checks several branches against ONE baseline run, so N merges cost N+1 runs, not 2N. It takes one gate-priority turn, makes a git worktree per ref under `--out-dir` (outside the repository), runs the same `smoke --gate` in each (baseline first, then each branch; everything after `--` goes to every smoke, so the length is the same), `compare`s each branch with the baseline, and removes the worktrees. It exits non-zero when any step failed, naming it. A worktree has no `victory.toml`: set `VICTORY_CONFIG`.
+
+```powershell
+cargo xtask queue gate fix-a fix-b --baseline main --out-dir E:\Causeway-tools\gate-x --why "merge gate" -- --exe <title exe> --data-from <data> --seconds 300 --quiet
+```
+
+Run every test that may use the GPU through `alone` (`victory-gpu`, `victory-shader`, `victory-hle`, the whole workspace, testbed `--hardware`):
 
 ```powershell
 cargo xtask alone -- cargo test -q -p victory-gpu --locked

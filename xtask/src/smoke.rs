@@ -15,6 +15,7 @@ use clap::Args;
 
 use crate::machine::{self, Others};
 use crate::load;
+use crate::queue;
 use crate::report::sheet;
 use crate::report::{Baseline, Context as Inputs, End, Log, Status, flat_png, read_baseline};
 
@@ -96,6 +97,11 @@ pub struct Smoke {
     /// A run whose timings count: refused while builds or tests run.
     #[arg(long, conflicts_with = "log")]
     quiet: bool,
+    /// Where this run waits in the GPU queue (`cargo xtask queue`): `gate`
+    /// and `owner` before `experiment`. Default: `gate` with --gate, else
+    /// `experiment`; `CAUSEWAY_QUEUE_PRIORITY` sets it for a whole session.
+    #[arg(long, value_enum, conflicts_with = "log")]
+    priority: Option<queue::Priority>,
     /// An earlier run's report.json: the digest shows each metric against it.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -364,7 +370,16 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     let config = title_config(root, &std::env::current_dir()?, &args.envs)?;
     // Held until the title ends: two runs can reset the display driver. Waits
     // for the lock and for GPU processes to end, see `take_gpu`.
-    let _only = take_gpu(&lock_path(), &|| others(&[]), PATIENCE)?;
+    let priority = queue::Priority::choose(
+        args.priority,
+        if args.gate { queue::Priority::Gate } else { queue::Priority::Experiment },
+    );
+    let ask = queue::Ask {
+        priority,
+        label: format!("smoke: {}", args.why.as_deref().unwrap_or("?")),
+        quiet: args.quiet.then(|| load::Need::gb(args.quiet_commit_gb, args.quiet_ram_gb)),
+    };
+    let _only = take_gpu_as(&ask)?;
     // Before the build, which is long; again after it.
     may_start(&others(&[])?, args.quiet)?;
     create(&args.out)?;
@@ -549,7 +564,7 @@ fn may_start(others: &Others, quiet: bool) -> Result<()> {
 }
 
 // shortcut: one per user's temp folder; older branches' smoke takes it too.
-fn lock_path() -> PathBuf {
+pub(crate) fn lock_path() -> PathBuf {
     std::env::temp_dir().join("causeway-smoke.lock")
 }
 
@@ -590,40 +605,43 @@ pub(crate) fn wait_for_gpu(
     }
 }
 
-/// Takes the lock once no GPU process runs. A GPU process that starts as the
-/// lock is taken lets go and waits again, so no run holds the lock while
-/// waiting on a process that may need it. Keeps the request: refuses only
-/// once `patience.cap` has passed, naming what it waited for. The lock is
-/// never broken.
+/// Takes the GPU's turn in the queue (`queue::take`): the lock once it is
+/// this request's turn and no GPU process runs. A GPU process that starts as
+/// the lock is taken lets go and waits again, so no run holds the lock while
+/// waiting on a process that may need it. Refuses only once `patience.cap`
+/// has passed, naming what it waited for. The lock is never broken.
+fn take_gpu_with(
+    lock: &Path,
+    snapshot: &dyn Fn() -> Result<Others>,
+    patience: Patience,
+    ask: &queue::Ask,
+) -> Result<queue::Ticket> {
+    let grab = || one_run(lock);
+    let machine = queue::Machine {
+        me: std::process::id(),
+        alive: &queue::process_alive,
+        grab: &grab,
+        snapshot,
+    };
+    queue::take(&queue::dir_for(lock), &machine, ask, patience)
+}
+
+/// `take_gpu_with` on this machine's lock, with the usual patience.
+pub(crate) fn take_gpu_as(ask: &queue::Ask) -> Result<queue::Ticket> {
+    take_gpu_with(&lock_path(), &|| others(&[]), PATIENCE, ask)
+}
+
+#[cfg(test)]
 fn take_gpu(
     lock: &Path,
     snapshot: &dyn Fn() -> Result<Others>,
     patience: Patience,
-) -> Result<File> {
-    let start = Instant::now();
-    let mut said = None;
-    loop {
-        let found = snapshot()?;
-        let why = if !found.gpu.is_empty() {
-            format!("the GPU is in use: {}", listed(&found.gpu))
-        } else {
-            match one_run(lock) {
-                Ok(file) => {
-                    if snapshot()?.gpu.is_empty() {
-                        return Ok(file);
-                    }
-                    drop(file);
-                    "the GPU came into use as the lock was taken".to_owned()
-                }
-                Err(_) => "a smoke run or `xtask alone` holds the lock".to_owned(),
-            }
-        };
-        wait_turn(start, &mut said, &why, patience)?;
-    }
+) -> Result<queue::Ticket> {
+    take_gpu_with(lock, snapshot, patience, &queue::Ask::plain("test"))
 }
 
 /// One turn of a wait: refuses past the cap, says why when due, then looks again later.
-fn wait_turn(
+pub(crate) fn wait_turn(
     start: Instant,
     said: &mut Option<Instant>,
     why: &str,
@@ -643,24 +661,32 @@ fn wait_turn(
 
 /// `cargo xtask alone`: runs a command that uses the GPU (tests) while no
 /// smoke run is on, and none can start. Waits for both, see `take_gpu`.
-pub fn alone(command: &[OsString]) -> Result<()> {
-    run_alone(&lock_path(), &|| others(&[]), PATIENCE, command)
+pub fn alone(command: &[OsString], priority: Option<queue::Priority>) -> Result<()> {
+    let priority = queue::Priority::choose(priority, queue::Priority::Owner);
+    run_alone(&lock_path(), &|| others(&[]), PATIENCE, priority, command)
 }
 
 fn run_alone(
     lock: &Path,
     snapshot: &dyn Fn() -> Result<Others>,
     patience: Patience,
+    priority: queue::Priority,
     command: &[OsString],
 ) -> Result<()> {
     // invariant(a_command_run_alone_and_a_smoke_run_exclude_each_other): the
     // lock a smoke run takes, held until the command ends.
-    let _only = take_gpu(lock, snapshot, patience)?;
     let (program, args) = command.split_first().context("no command")?;
+    let label = format!(
+        "alone: {}",
+        command.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join(" ")
+    );
+    let ask = queue::Ask { priority, label, quiet: None };
+    let _only = take_gpu_with(lock, snapshot, patience, &ask)?;
     // Ended with this process, so that nothing runs on without the lock.
     let group = Group::new()?;
     let mut child = Command::new(program)
         .args(args)
+        .env(queue::HOLDER_VAR, std::process::id().to_string())
         .spawn()
         .with_context(|| format!("running {}", program.to_string_lossy()))?;
     if let Err(e) = group.add(&child) {
@@ -676,7 +702,7 @@ fn run_alone(
 /// The lock one smoke run (or `alone`) at a time holds on this machine: free once dropped
 /// or once the process is gone.
 // shortcut: a title started by hand (`victory run`) does not take it.
-fn one_run(path: &Path) -> Result<File> {
+pub(crate) fn one_run(path: &Path) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     // invariant(one_smoke_run_at_a_time): no sharing, so a second open fails
@@ -1226,10 +1252,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("causeway-alone-test-{}", std::process::id()));
         let shell = |script: &str| ["cmd", "/d", "/c", script].map(OsString::from);
         let smoke = one_run(&path).unwrap();
-        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, &shell("exit 0")).is_err());
+        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &shell("exit 0")).is_err());
         drop(smoke);
-        run_alone(&path, &no_gpu, REFUSE_NOW, &shell("exit 0")).unwrap();
-        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, &shell("exit 3")).is_err());
+        run_alone(&path, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &shell("exit 0")).unwrap();
+        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &shell("exit 3")).is_err());
 
         // While the command runs, the lock a smoke run takes is not free. The
         // command says it runs, so that trying the lock cannot take it first.
@@ -1240,7 +1266,7 @@ mod tests {
         // answer loopback, so the script says its own exit code.
         let script = format!("echo x>{}& ping -n 4 127.0.0.1 >nul & exit 0", started.display());
         let command = ["cmd", "/d", "/c", &script].map(OsString::from);
-        let running = std::thread::spawn(move || run_alone(&busy, &no_gpu, REFUSE_NOW, &command));
+        let running = std::thread::spawn(move || run_alone(&busy, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &command));
         let start = Instant::now();
         while !started.exists() {
             assert!(start.elapsed() < Duration::from_secs(30), "the command never ran");
@@ -1295,7 +1321,7 @@ mod tests {
             cap: Duration::from_millis(50),
         };
         let err = take_gpu(&path, &no_gpu, short).err().unwrap().to_string();
-        assert!(err.contains("holds the lock") && err.contains("refused"), "{err}");
+        assert!(err.contains("outside the queue") && err.contains("refused"), "{err}");
         drop(held);
         std::fs::remove_file(path).unwrap();
     }
@@ -1394,6 +1420,7 @@ mod tests {
             data_from: None,
             accept_terms: false,
             quiet: false,
+            priority: None,
             keys: None,
             exe_victory: None,
             console: "series-x".into(),
