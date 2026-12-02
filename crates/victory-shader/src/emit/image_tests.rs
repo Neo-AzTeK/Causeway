@@ -373,9 +373,47 @@ fn an_image_store_of_the_first_channel_writes_it() {
     ];
     let shader = build(&body, ResourceType::Uav, true);
     for (label, out) in run(&shader, &[View::TextureUav(4, 4), View::RawUav(32)]) {
-        let red: Vec<f32> = out[0].chunks(4).map(|t| f32::from_bits(t[0])).collect();
-        let want: Vec<f32> = (0..16).map(|n| n as f32).collect();
-        assert_eq!(red, want, "{label}");
+        // The whole texel is written: green, blue and alpha 0.
+        let texels: Vec<[f32; 4]> = out[0]
+            .chunks(4)
+            .map(|t| [0, 1, 2, 3].map(|c| f32::from_bits(t[c])))
+            .collect();
+        let want: Vec<[f32; 4]> = (0..16).map(|n| [n as f32, 0.0, 0.0, 0.0]).collect();
+        assert_eq!(texels, want, "{label}");
+    }
+}
+
+#[test]
+fn an_image_store_of_red_and_alpha_zeroes_green_and_blue() {
+    // Each lane fills its texel with 4.0, then stores dmask 1001: red from
+    // v4, alpha from v5 (consecutive VGPRs). The texel is written whole:
+    // green and blue become 0.
+    let body = [
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3604_0083, // v_and_b32 v2, 3, v0
+        0x2C06_0082, // v_lshrrev_b32 v3, 2, v0
+        0x7E08_0D00, // v_cvt_f32_u32 v4, v0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F6, // v_mov_b32 v6, 4.0
+        0x7E0E_02F6, // v_mov_b32 v7, 4.0
+        0x7E10_02F6, // v_mov_b32 v8, 4.0
+        0x7E12_02F6, // v_mov_b32 v9, 4.0
+        0x7DA8_0090, // v_cmpx_gt_u32 exec_lo, 16, v0
+        0xF020_1F08,
+        0x0003_0602, // image_store v[6:9], v[2:3], s[12:19] dmask:0xf dim:2D unorm
+        0xF020_1908,
+        0x0003_0402, // image_store v[4:5], v[2:3], s[12:19] dmask:0x9 dim:2D unorm
+    ];
+    let shader = build(&body, ResourceType::Uav, true);
+    for (label, out) in run(&shader, &[View::TextureUav(4, 4), View::RawUav(32)]) {
+        let texels: Vec<[f32; 4]> = out[0]
+            .chunks(4)
+            .map(|t| [0, 1, 2, 3].map(|c| f32::from_bits(t[c])))
+            .collect();
+        let want: Vec<[f32; 4]> = (0..16).map(|n| [n as f32, 0.0, 0.0, 1.0]).collect();
+        assert_eq!(texels, want, "{label}");
     }
 }
 
