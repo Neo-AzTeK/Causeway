@@ -127,8 +127,24 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   d61d82e tallies heap syncs per heap (pages taken a sync, in pools,
   take vs slot time). Not run yet.
 - 2b: `VICTORY_TRACKED_DEFAULT=1` (140e156, off by default): page blocks
-  of `XMemAllocDefault` as watched virtual memory, not the host heap. Not
-  run yet.
+  of `XMemAllocDefault` as watched virtual memory, not the host heap.
+  tracked-off-1 / tracked-on-1 (300 s, build e40f5c3, medians of 32 / 35
+  world windows): the 20 MB block's whole copies (126-147 MB a frame)
+  gone; last batch 1150 -> 973 ms, preparing 4435 -> 4257, frame 5184 ->
+  5037. Both reached the world, no device loss.
+- Measuring the measurer: `copystat::page_faults` (K32GetProcessMemoryInfo)
+  costs 36.5 us under Wine and returns 0; each `watch::Timed` asked twice,
+  ~11,500 Timed a frame in heap syncs alone. Diag-build preparing times
+  before 7aa8534 are inflated (heap syncs: 1143 ms = scan 380 + make 260
+  + ~500 of timing). Compare only runs on the same side of 7aa8534.
+- 3: 3853f5c detiles textures in pool memory where they lie (second
+  shader, tables apart; test fails with wrong table offsets).
+  `VICTORY_OFF=detile_in_place` for the A/B. Not run yet.
+- Heap syncs (tracked-off-1): one heap of 1.2 M slots, 40 syncs a frame,
+  ~5700 pages of 64 KiB taken a frame, all in pools; 0.5% of checked
+  slots changed. Next: skip slots whose bytes match a saved copy of the
+  page before any record lookup (stale views: `descriptor::forget`
+  bumps generations; today an unwritten page is not looked at either).
   - Lead: `descriptor::sync_heaps` checks ~131 heap pages (64 KiB) a
     submission, 44 submissions; 0.5% of checked slots changed. Find if
     those pages are really written each time or stay changed (816-1212

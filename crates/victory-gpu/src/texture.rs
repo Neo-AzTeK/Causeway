@@ -1211,7 +1211,7 @@ impl Staging {
                 // Memory the card driver's pools show: read where it lies,
                 // not filled into an upload buffer (`VICTORY_UM`).
                 let source = match &changed {
-                    Changed::Mapped(memory, _) => {
+                    Changed::Mapped(memory, _) if crate::switch::kept("detile_in_place") => {
                         let (at, n) = (*memory as u64, plan.tiled() as u64);
                         crate::shadow::in_place_pooled(at, n).map(|shadow| {
                             shadow.refresh(list, at, n);
