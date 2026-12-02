@@ -1207,6 +1207,22 @@ pub(crate) mod tests {
     /// writes stay watched.
     #[test]
     fn unified_title_memory_is_used_through_its_chunk_mirror() {
+        used_through_its_chunk_mirror(false);
+    }
+
+    /// The same with the pool in video memory (`Pool::on_card`, the
+    /// console's write-combined memory): the GPU copies there, the CPU
+    /// reads its result through the same addresses.
+    #[test]
+    fn unified_title_memory_in_video_memory_is_used_through_its_chunk_mirror() {
+        if crate::um::title::on_card().1 == 0 {
+            eprintln!("skipped: no CPU-mapped video memory for title pools");
+            return;
+        }
+        used_through_its_chunk_mirror(true);
+    }
+
+    fn used_through_its_chunk_mirror(card: bool) {
         use windows_sys::Win32::System::Memory as mem;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         if !crate::um::title::active() {
@@ -1231,7 +1247,8 @@ pub(crate) mod tests {
             mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), len, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, &mut p, 1)
         } as usize;
         assert_ne!(at, 0);
-        let pool = crate::um::title::Pool::new(len).expect("pool");
+        let pool = if card { crate::um::title::Pool::on_card(len) } else { crate::um::title::Pool::new(len) }.expect("pool");
+        assert_eq!(pool.is_on_card(), card);
         assert!(pool.show(0, len, at));
         let words = at as *mut u32;
         for i in 0..(64 << 10) / 4 {

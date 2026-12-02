@@ -218,7 +218,6 @@ pub(crate) struct Driver {
     pub(crate) ram_heap: u64,
     /// The memory type of video memory the CPU maps, and the bytes of it
     /// title pools may take; `None` without a resizable BAR.
-    #[cfg_attr(not(test), expect(dead_code, reason = "pools on the card, docs/TODO/radv-unified-memory.md step 4"))]
     pub(crate) vram: Option<(u32, u64)>,
     /// 64 KiB of ours every pool operation names as its memory (the patched
     /// driver keys pools by address, not by this handle).

@@ -106,12 +106,22 @@ fn pooled_room(pooled: u64, len: u64, heap: u64) -> bool {
     pooled.saturating_add(len) <= heap / 4
 }
 
+/// Bytes of title pools in video memory alive.
+static ON_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether pools in video memory may grow by `len` bytes more: within
+/// `room` (`um::card_room`, from the CPU-mapped video heap).
+fn card_room_for(on_card: u64, len: u64, room: u64) -> bool {
+    on_card.saturating_add(len) <= room
+}
+
 /// Driver memory for title pages, freed when dropped (after every range
 /// showing it is hidden: the caller keeps it alive while shown).
 pub struct Pool {
     memory: u64,
     window: usize,
     len: usize,
+    card: bool,
 }
 
 impl Pool {
@@ -122,7 +132,38 @@ impl Pool {
         let (memory, window) = d.memory_of(len as u64, d.ram)?;
         let total = POOLED.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
         tracing::debug!(mb = len >> 20, total_mb = total >> 20, "unified memory: title pool");
-        Some(Pool { memory, window, len })
+        Some(Pool { memory, window, len, card: false })
+    }
+
+    /// `len` bytes of video memory the CPU maps (resizable BAR), as the
+    /// console's write-combined memory: no room taken in the system memory
+    /// heap the card maps (whose limit loses the device), but CPU reads of
+    /// it are slow (uncached). `None` when unified memory is off, the card
+    /// has no such memory, or pools there would pass `um::card_room`.
+    pub fn on_card(len: usize) -> Option<Pool> {
+        let d = usable()?;
+        let (kind, room) = d.vram?;
+        let mut on = ON_CARD.load(Ordering::Relaxed);
+        loop {
+            if !card_room_for(on, len as u64, room) {
+                return None;
+            }
+            match ON_CARD.compare_exchange(on, on + len as u64, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => on = now,
+            }
+        }
+        let Some((memory, window)) = d.memory_of(len as u64, kind) else {
+            ON_CARD.fetch_sub(len as u64, Ordering::Relaxed);
+            return None;
+        };
+        tracing::debug!(mb = len >> 20, card_mb = (on + len as u64) >> 20, "unified memory: title pool in video memory");
+        Some(Pool { memory, window, len, card: true })
+    }
+
+    /// Whether the pool is video memory ([`Pool::on_card`]).
+    pub fn is_on_card(&self) -> bool {
+        self.card
     }
 
     pub fn len(&self) -> usize {
@@ -182,8 +223,15 @@ impl Drop for Pool {
         if let Some(d) = usable() {
             d.free_memory(self.memory);
         }
-        POOLED.fetch_sub(self.len as u64, Ordering::Relaxed);
+        let counter = if self.card { &ON_CARD } else { &POOLED };
+        counter.fetch_sub(self.len as u64, Ordering::Relaxed);
     }
+}
+
+/// Bytes of title pools in video memory alive, and the room they have
+/// (0 when unified memory is off or the card has no CPU-mapped memory).
+pub fn on_card() -> (u64, u64) {
+    (ON_CARD.load(Ordering::Relaxed), usable().and_then(|d| d.vram).map_or(0, |(_, room)| room))
 }
 
 /// Takes back `[at, at + len)`, which one `Pool::show` showed whole, and
@@ -219,6 +267,17 @@ mod tests {
         assert!(pooled_room(0, heap / 4, heap));
         assert!(!pooled_room(1, heap / 4, heap));
         assert!(!pooled_room(u64::MAX, 1, heap));
+    }
+
+    #[test]
+    fn pools_on_the_card_stay_within_its_room() {
+        const MB: u64 = 1 << 20;
+        let room = 2048 * MB;
+        assert!(card_room_for(0, 1277 * MB, room), "the write-combined block");
+        assert!(!card_room_for(1277 * MB, 1162 * MB, room));
+        assert!(card_room_for(1277 * MB, 771 * MB, room));
+        assert!(!card_room_for(u64::MAX, 1, room));
+        assert!(!card_room_for(0, 1, 0), "no CPU-mapped video memory");
     }
 
     /// A pool shown at two placeholders: both addresses and the window

@@ -443,16 +443,19 @@ fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: us
     use victory_gpu::um::{SPACE, title};
     static WANTED: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").ok());
     static ASKED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let card = on_card(source, asked.2, *CARD_WRITE_COMBINED);
     let (sources, mask) = match WANTED.as_deref().map(|w| w.split_once('@').unwrap_or((w, ""))) {
         Some((sources, mask)) => (sources, u64::from_str_radix(mask.trim_start_matches("0x"), 16).unwrap_or(u64::MAX)),
+        None if card => ("", u64::MAX),
         None => return None,
     };
-    let wanted = match sources {
-        "1" => true,
-        "virtual" => source == Source::Virtual,
-        "default" => source == Source::Default,
-        _ => false,
-    };
+    let wanted = card
+        || match sources {
+            "1" => true,
+            "virtual" => source == Source::Virtual,
+            "default" => source == Source::Default,
+            _ => false,
+        };
     if !wanted || !title::active() || size < PAGE {
         return None;
     }
@@ -462,11 +465,14 @@ fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: us
         return None;
     }
     let (pooled, heap) = title::pooled();
-    if !title::room_for(size.next_multiple_of(PAGE), heap) {
+    let len = size.next_multiple_of(PAGE);
+    // In video memory if asked write-combined and the card has room;
+    // otherwise system memory, within its share of the heap.
+    let card_pool = if card { title::Pool::on_card(len) } else { None };
+    if card_pool.is_none() && !title::room_for(len, heap) {
         tracing::info!(?source, number, kb = size >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block left to the host, no room");
         return None;
     }
-    let len = size.next_multiple_of(PAGE);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest.max(SPACE.0) as *mut c_void,
         HighestEndingAddress: highest.min(title::highest()) as *mut c_void,
@@ -490,16 +496,35 @@ fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: us
     if at == 0 {
         return None;
     }
-    let Some(pool) = title::Pool::new(len).filter(|pool| pool.show(0, len, at)) else {
+    let Some(pool) = card_pool.or_else(|| title::Pool::new(len)).filter(|pool| pool.show(0, len, at)) else {
         // SAFETY: the placeholder just reserved, still one.
         unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
         return None;
     };
+    let pool_on_card = pool.is_on_card();
     victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
     UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
     let (pooled, heap) = title::pooled();
-    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block");
+    let (on_card_now, card_room) = title::on_card();
+    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, card = pool_on_card, card_mb = on_card_now >> 20, card_room_mb = card_room >> 20, "unified memory: title block");
     Some(at as *mut c_void)
+}
+
+/// `PAGE_WRITECOMBINE`: memory the title writes for the GPU and does not
+/// read back.
+const PAGE_WRITECOMBINE: u32 = 0x400;
+
+/// `VICTORY_UM_CARD=1`: see [`on_card`].
+static CARD_WRITE_COMBINED: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UM_CARD").is_ok_and(|v| v == "1"));
+
+/// Whether a block goes to video memory (`Pool::on_card`), when `on`
+/// (`VICTORY_UM_CARD=1`): an `XMemVirtualAlloc` commit asked write-combined
+/// (`protect`), as on the console, where the CPU writes it and the GPU
+/// reads it. It takes no room in the system memory heap the card maps
+/// (full at 7.6 GB on the 16 GB laptop: the 1.28 GB write-combined block
+/// lost the device there). The CPU reads it uncached: off until measured.
+fn on_card(source: Source, protect: u32, on: bool) -> bool {
+    on && source == Source::Virtual && protect & PAGE_WRITECOMBINE != 0
 }
 
 /// Where a block of [`unified_block`] is asked for.
@@ -1386,6 +1411,15 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    #[test]
+    fn only_write_combined_commits_go_to_video_memory_and_only_when_asked() {
+        // The laptop's block 1 asked 0x2404, block 0 0x22004.
+        assert!(on_card(Source::Virtual, 0x2404, true));
+        assert!(!on_card(Source::Virtual, 0x2404, false), "off unless switched on");
+        assert!(!on_card(Source::Virtual, 0x22004, true));
+        assert!(!on_card(Source::Default, 0x2404, true));
     }
 
     #[test]
