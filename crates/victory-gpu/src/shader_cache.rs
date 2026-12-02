@@ -249,7 +249,8 @@ fn cached(
         | u8::from(options.thread_totals) << 5
         // shortcut: not where the records go (`memory::mark_bytes`): a
         // diagnostics build that moves it needs a fresh cache.
-        | u8::from(options.store_probe.is_some()) << 6;
+        | u8::from(options.store_probe.is_some()) << 6
+        | u8::from(options.store_probe.is_some_and(|p| p.loops)) << 7;
     // The places probed are part of the key too, after the container (none:
     // no bytes).
     let places: Vec<u8> = options

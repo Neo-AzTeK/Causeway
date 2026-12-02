@@ -22,7 +22,11 @@ in seconds, then make sessions use them. Most useful first.
        Replay noise depends on the scene (wrec-13 loops 42-71 dB).
        Left: the stable window shot (w95) and the intake scene are past what
        a 300 s run reaches here; a capture takes ~52 s and 2 of 5 had the
-       title end itself.
+       title end itself. A 300 s run on a warm cache now reaches 31 to 42
+       world lines at 0.3 to 0.6 fps (no device removed): the compute loop
+       limit of 512 took the 3 s dispatches that ended main's runs in a driver
+       timeout (`memory-misses.md`); main's frame took 4.1 s on the card, the
+       branch's 1.0 s.
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture

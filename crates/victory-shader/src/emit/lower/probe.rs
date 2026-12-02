@@ -1,7 +1,9 @@
 //! Diagnostics written into translated programs.
 
 use super::super::bitcode::{Attr, Bin, V, pred};
-use super::super::{PLACE_RECORD, STORE_PROBE_BYTES, STORE_PROBE_FAR, STORE_PROBE_RECORD};
+use super::super::{
+    LOOP_PROBE_CUT, LOOP_PROBE_FROM, LOOP_PROBE_MAX, PLACE_RECORD, STORE_PROBE_BYTES, STORE_PROBE_FAR, STORE_PROBE_RECORD,
+};
 #[cfg(doc)]
 use super::super::Options;
 use super::{Lower, Val, Why};
@@ -55,6 +57,35 @@ impl Lower<'_> {
         self.end_guarded(inner, &[]);
         self.end_guarded(outer, &[]);
         Ok(())
+    }
+
+    /// Notes a lane's count of a loop that went `next` times round, of a
+    /// loop stopped at `limit` ([`super::super::StoreProbe::loops`]). The
+    /// current block changes: callers read it afterwards.
+    pub(super) fn probe_loop(&mut self, next: V, limit: u32, at: u32) {
+        if self.s.threads.is_none() {
+            return;
+        }
+        let records = self.s.memory_dirty_handle();
+        let (iu, i32t) = (self.s.m.undef(self.s.t.i32), self.s.t.i32);
+        let from = self.s.m.i32(LOOP_PROBE_FROM);
+        let past = self.s.m.cmp(self.cur, pred::IUGT, next, from);
+        // A nested loop's limit may be under `from`: the limit counts too.
+        let stopped = self.s.m.i32(limit);
+        let stopped = self.s.m.cmp(self.cur, pred::EQ, next, stopped);
+        let either = self.s.m.bin(self.cur, Bin::Or, past, stopped);
+        let outer = self.begin_guarded(Some(either));
+        // DXIL atomic op codes: 0 add, 7 unsigned max.
+        let (umax, add) = (self.s.m.i32(7), self.s.m.i32(0));
+        let to = self.s.m.i32(at + 4 * LOOP_PROBE_MAX);
+        let args = [records, umax, to, iu, iu, next];
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        let inner = self.begin_guarded(Some(stopped));
+        let (one, to) = (self.s.m.i32(1), self.s.m.i32(at + 4 * LOOP_PROBE_CUT));
+        let args = [records, add, to, iu, iu, one];
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        self.end_guarded(inner, &[]);
+        self.end_guarded(outer, &[]);
     }
 
     /// Records that the group's first host thread runs the instruction at
