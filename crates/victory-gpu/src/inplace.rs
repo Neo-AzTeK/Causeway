@@ -1239,6 +1239,54 @@ pub(crate) mod tests {
         crate::um::title::hide(at, len);
     }
 
+    /// A title buffer first used before driver pages are mapped under it
+    /// gets a host copy; once the runtime maps a pool's pages there (as
+    /// `XMemMapPhysicalPages` does), its next use is in place, not that
+    /// copy refreshed every frame.
+    #[test]
+    fn a_buffer_copied_before_pool_pages_are_mapped_under_it_goes_in_place() {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !crate::um::title::active() {
+            eprintln!("skipped: VICTORY_UM off or no driver alias");
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 4 * MIB;
+        let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut core::ffi::c_void,
+            HighestEndingAddress: crate::um::title::highest() as *mut core::ffi::c_void,
+            Alignment: len,
+        };
+        let mut p = mem::MEM_EXTENDED_PARAMETER::default();
+        p.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        p.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: a fresh placeholder of ours.
+        let at = unsafe {
+            mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), len, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, &mut p, 1)
+        } as usize;
+        assert_ne!(at, 0);
+        let (resource, start, n) = (0x5eed_0001usize, at as u64 + 0x340, 0x2_0000u64);
+        crate::shadow::register(resource, start, n);
+        let before = crate::shadow::find(start, n).expect("a copy before the mapping");
+        assert!(!before.is_in_place(), "nothing shown yet: a host copy");
+
+        let pool = crate::um::title::Pool::new(len).expect("pool");
+        assert!(pool.show(0, len, at));
+        crate::title_memory_remapped(at, len);
+        let after = crate::shadow::find(start, n).expect("a copy after the mapping");
+        let in_place = after.is_in_place();
+
+        drop((before, after));
+        crate::shadow::unregister(resource, start);
+        crate::title_memory_remapped(at, len);
+        crate::um::title::hide(at, len);
+        assert!(in_place, "pool pages under the buffer: used in place");
+    }
+
     #[test]
     fn title_style_memory_is_used_by_the_gpu_in_place() {
         let Some(host) = crate::host::host() else {

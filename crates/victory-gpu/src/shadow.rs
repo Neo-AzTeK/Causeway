@@ -1918,6 +1918,27 @@ pub(crate) fn let_go_count() -> u64 {
 /// copy no later call let go.
 pub(crate) fn let_go(at: u64, len: u64) {
     let end = at.saturating_add(len);
+    // Memory the card driver's pools show now: host copies over it give
+    // way too, and their buffers go in place on their next use instead of
+    // being refreshed for good (a buffer first used before the runtime
+    // mapped pool pages under it). Lists holding a copy keep it.
+    if crate::um::holds(at as usize) {
+        let mut dropped = false;
+        for (&(start, _), entry) in buffers().iter_mut() {
+            if start < end && entry.end > at && entry.shadow.as_ref().is_some_and(|s| !s.is_in_place()) {
+                entry.shadow = None;
+                dropped = true;
+            }
+        }
+        LOOSE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(start, n), _| {
+            let keep = start >= end || start + n <= at;
+            dropped |= !keep;
+            keep
+        });
+        if dropped {
+            changed();
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         let mut map = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         crate::inplace::forget(at, len);
