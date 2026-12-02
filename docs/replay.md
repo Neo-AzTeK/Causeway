@@ -421,9 +421,10 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
 - Lists of a compute or copy queue are recorded as submissions of their own
   and replayed on the drawing queue (the order of the queues' fences is
   kept by their waits; the real overlap is not). `notes.txt` says how many.
-  Lists of other kinds (video) are not in the capture. A copy-kind list on
-  the drawing queue gets no implicit texture state promotion: untested for
-  textures.
+  Lists of other kinds (video) are not in the capture. The capture says each
+  list's queue kind (`--listing`: 0 direct, 2 compute, 3 copy) and `--skip-submission`
+  leaves submissions out. A copy-kind list on the drawing queue promotes a
+  texture from the common state as a buffer (tested).
 - Texture states come from the barriers seen. A resource that overlaps the
   one last used (aliasing) is taken as without contents.
 - Addresses in memory are not rewritten: indirect arguments with addresses
