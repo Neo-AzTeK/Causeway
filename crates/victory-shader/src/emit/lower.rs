@@ -10644,6 +10644,11 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        if let Some(super::StoreProbe { at, loops: true, .. }) = self.x.store_probe {
+            self.probe_loop(next, self.limits[&to], at);
+        }
+        // The probe may have moved on to a new block.
+        let c = self.cur;
         let limit = self.s.m.i32(self.limits[&to]);
         self.counters
             .get_mut(&to)

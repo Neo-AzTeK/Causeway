@@ -157,7 +157,7 @@ fn program(cache: u32, delay: usize, probe: Option<(u32, u32)>) -> HostShader {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
-        store_probe: probe.map(|p| super::StoreProbe { at: p.0, stores: true, places: [u32::MAX; 4] }),
+        store_probe: probe.map(|p| super::StoreProbe { at: p.0, stores: true, places: [u32::MAX; 4], loops: false }),
         view_marks: false,
         view_reads: false,
     })
