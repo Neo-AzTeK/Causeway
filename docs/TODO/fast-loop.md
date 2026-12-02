@@ -91,7 +91,42 @@ in seconds, then make sessions use them. Most useful first.
        the outside runner does not pass priorities per request (it can set
        `CAUSEWAY_QUEUE_PRIORITY`); an older xtask can still take the lock
        between queued runs; the memory check only applies with `--quiet`;
-       `queue gate` is unit-tested for its plan, not yet run end to end.
+       `queue gate` is unit-tested for its plan and has been run end to end
+       (2026-12-02, `fast-loop-tests`) but has **not yet produced a verdict**.
+       The first run found a defect in the command, fixed (499b7c16): the
+       baseline commit's own `xtask smoke` had no `--gate`/`--why`, so the
+       gate now builds each ref's diagnostics build in its worktree and runs
+       the current checkout's `smoke --gate --exe-victory <that build>`; a
+       `VICTORY_CACHE_DIR=<seed>` among the smoke arguments is copied per
+       run. Attempts (main 4305a2e9/499b7c16 against `6a8d7d24`, 300 s, quiet
+       machine each time: 25 GB free of 32 GB RAM, 51 GB virtual at launch):
+       (1) 15:07, 7.5 min: baseline smoke refused (old xtask); main ran to
+       the end (41 world lines, 0.8 fps, cold cache); `compare` had no
+       baseline. (2) 15:20, 18 min (2 builds, 2 cache copies, 2 runs), seed
+       cache `cache-check1`: **both runs ended in "host GPU device removed"
+       0x887a0005**: baseline at 14:29:02Z after submission 4529 (5 warm-up
+       lines), main at 14:38:27Z after submission 5743 (25 world lines, 0.3
+       fps, 2190 ms GPU per frame against ~900 cold); `compare`: "cannot
+       judge: no baseline has 3 steady world lines" (its `detail_pct`
+       "REGRESSION" is the dead baseline). (3) 15:39, 4 min, empty cache per
+       run: baseline again crashed 0x887a0005 at 14:41:48Z, 3 world lines in
+       ("a host command list did not close: a command recorded into it was
+       invalid", host GPU failure); main's smoke was then refused by
+       `--quiet` ("the machine is busy: rustc.exe": another session built
+       meanwhile, and the baseline run's own load line said MACHINE BUSY, 19%
+       other processes). (4) a plain `cargo xtask smoke --gate` of main (no
+       `queue gate`), 15:43: reached the world, 32 world lines, no device
+       removal, ran its 300 s (0.4 fps, 2366 ms/frame, GPU 1715 ms). So main
+       runs on this machine; the device removals were in the baseline
+       `6a8d7d24` (attempts 2 and 3, a command-list fault in 3) and in main
+       with the foreign seed cache (attempt 2), and no regression is shown or
+       excluded by any of it. Known defects left: the digest/`run.txt` of a
+       gate run names the commit of the checkout that ran `smoke`, not of the
+       build it ran (a baseline run says `499b7c16`); other sessions' builds
+       break `--quiet` runs (the queue only orders GPU runs, not builds).
+       To get the verdict: a baseline that does not die (try a commit
+       between `6a8d7d24` and today's merges), a seed cache made by the
+       build under test or none, and no builds from other sessions meanwhile.
 8. [x] An offline shader simulator kept in the repository: run one
        translated program on saved inputs (WARP or the GPU) and compare its
        output with the recorded one. `victory replay --extract <list>:<command>`
