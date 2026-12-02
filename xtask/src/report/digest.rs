@@ -486,6 +486,7 @@ impl Log {
                 ));
             }
         }
+        out.extend(v.reference.iter().cloned());
         out
     }
 
