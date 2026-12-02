@@ -73,6 +73,23 @@ pub fn pooled() -> (u64, u64) {
     (POOLED.load(Ordering::Relaxed), usable().map_or(0, |d| d.ram_heap))
 }
 
+/// Whether title pools may grow by `len` bytes more: the card maps them
+/// whole, beside everything else of the process's in system memory (vkd3d's
+/// upload heaps, textures moved out of video memory), and a submission
+/// whose memory passes the heap is refused by the kernel ("not enough
+/// memory for command submission"): the device is lost.
+/// shortcut: a fixed share, a quarter of the heap. On a 16 GB laptop (7.6
+/// GB heap) the rest peaked at 5.2 GB in the world, so pools of 2.4 GB
+/// lost the device and 1.2 GB did not; another machine may need another
+/// share.
+pub fn room_for(len: usize, heap: u64) -> bool {
+    pooled_room(POOLED.load(Ordering::Relaxed), len as u64, heap)
+}
+
+fn pooled_room(pooled: u64, len: u64, heap: u64) -> bool {
+    pooled.saturating_add(len) <= heap / 4
+}
+
 /// Driver memory for title pages, freed when dropped (after every range
 /// showing it is hidden: the caller keeps it alive while shown).
 pub struct Pool {
@@ -173,6 +190,20 @@ pub fn highest() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The laptop's case: a 7.6 GB heap takes the 1.16 GB block and the
+    /// small ones after it, not the 1.28 GB one that lost the device.
+    #[test]
+    fn pools_stay_within_a_quarter_of_the_heap() {
+        const MB: u64 = 1 << 20;
+        let heap = 7600 * MB;
+        assert!(pooled_room(0, 1162 * MB, heap));
+        assert!(!pooled_room(1162 * MB, 1277 * MB, heap));
+        assert!(pooled_room(1162 * MB, 490 * MB, heap));
+        assert!(pooled_room(0, heap / 4, heap));
+        assert!(!pooled_room(1, heap / 4, heap));
+        assert!(!pooled_room(u64::MAX, 1, heap));
+    }
 
     /// A pool shown at two placeholders: both addresses and the window
     /// share bytes, a guard on one faults writes there only, and hiding

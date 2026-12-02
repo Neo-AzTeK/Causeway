@@ -427,6 +427,11 @@ fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, ali
         tracing::info!(?source, number, kb = size >> 10, "unified memory: title block left to the host");
         return None;
     }
+    let (pooled, heap) = title::pooled();
+    if !title::room_for(size.next_multiple_of(PAGE), heap) {
+        tracing::info!(?source, number, kb = size >> 10, pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block left to the host, no room");
+        return None;
+    }
     let len = size.next_multiple_of(PAGE);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest.max(SPACE.0) as *mut c_void,
