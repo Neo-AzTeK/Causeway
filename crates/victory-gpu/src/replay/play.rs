@@ -529,6 +529,9 @@ struct Rewrite {
     changes: Vec<(usize, ID3D12DescriptorHeap, Vec<u32>)>,
 }
 
+/// The pipeline library a capture's pipelines are kept in after a load.
+const PIPELINE_CACHE: &str = "pipelines.cache";
+
 /// Slots of a heap's versions, all together, that are made as heaps of
 /// their own; past it the heap is rewritten (`Rewrite`).
 const VIEW_ROOM: u64 = 1 << 20;
@@ -1081,6 +1084,31 @@ impl Player {
         }
         let file = File::open(self.folder.join("shaders.bin"))?;
         let device: ID3D12Device2 = self.device.cast()?;
+        // The pipelines as the driver made them, kept beside the capture:
+        // made from it in seconds the next time (on the same driver; with
+        // the recorded shaders only).
+        let cache = self.folder.join(PIPELINE_CACHE);
+        let blob: Vec<u8> = if shaders.is_none() {
+            std::fs::read(&cache).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let library: Option<ID3D12PipelineLibrary1> = if shaders.is_none() {
+            let device1: ID3D12Device1 = self.device.cast()?;
+            // SAFETY: `blob` outlives the library (dropped at the end of
+            // this function); an empty one makes an empty library.
+            unsafe {
+                device1
+                    .CreatePipelineLibrary(&blob)
+                    .or_else(|_| device1.CreatePipelineLibrary(&[]))
+                    .ok()
+            }
+        } else {
+            None
+        };
+        let stored = std::sync::Mutex::new(false);
+        let library_ref = library.as_ref();
+        let (stored_ref, had) = (&stored, !blob.is_empty());
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
         let made: std::sync::Mutex<Vec<(u32, Made)>> = std::sync::Mutex::default();
@@ -1101,6 +1129,8 @@ impl Player {
                         };
                         let root = |id: u32| roots.get(&id).cloned();
                         let taken = std::cell::Cell::new(false);
+                        let name = windows::core::HSTRING::from(format!("pipeline {}", p.id));
+                        let library = library_ref.map(|l| (l, &name, stored_ref));
                         let mut m = super::pso::make(&device, &p.parts, root, |i| {
                             let other = shaders.and_then(|dir| {
                                 let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
@@ -1109,11 +1139,11 @@ impl Player {
                             });
                             taken.set(taken.get() || other.is_some());
                             other.or_else(|| recorded(i))
-                        });
+                        }, library);
                         if taken.get() && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
-                            m = super::pso::make(&device, &p.parts, root, recorded);
+                            m = super::pso::make(&device, &p.parts, root, recorded, None);
                         } else if taken.get() {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1124,6 +1154,30 @@ impl Player {
                 });
             }
         });
+        if let Some(library) = &library
+            && *stored.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            // SAFETY: a buffer of the size the library asks for.
+            let bytes = unsafe {
+                let mut bytes = vec![0u8; library.GetSerializedSize()];
+                library
+                    .Serialize(&mut bytes)
+                    .map(|()| bytes)
+            };
+            let saved = bytes.map_err(anyhow::Error::from).and_then(|bytes| {
+                let part = cache.with_extension("part");
+                std::fs::write(&part, bytes)?;
+                std::fs::rename(&part, &cache)?;
+                Ok(())
+            });
+            match saved {
+                Ok(()) if had => self.notes.push("pipelines not in the pipeline cache were added to it".into()),
+                Ok(()) => self.notes.push(format!("pipelines kept in {PIPELINE_CACHE} for the next load")),
+                Err(e) => tracing::warn!("the pipeline cache was not saved: {e}"),
+            }
+        }
+        drop(library);
+        drop(blob);
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {
@@ -1514,6 +1568,36 @@ impl Player {
                 Cmd::ClearTarget { view, .. } => _ = views[0].insert(*view),
                 Cmd::ClearDepth { view, .. } => _ = views[1].insert(*view),
                 _ => {}
+            }
+        }
+        // The views unordered access clears take at a CPU handle.
+        let clears: HashSet<Slot> = self
+            .commands
+            .iter()
+            .flatten()
+            .filter_map(|c| match c {
+                Cmd::ClearUav { view, .. } => Some(*view),
+                _ => None,
+            })
+            .collect();
+        if !clears.is_empty() {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain creation; slots of the heap just made.
+            unsafe {
+                let heap: ID3D12DescriptorHeap =
+                    self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: clears.len() as u32,
+                        ..Default::default()
+                    })?;
+                let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
+                let mut at = heap.GetCPUDescriptorHandleForHeapStart();
+                for s in &clears {
+                    self.view(s, at, false);
+                    self.targets.insert(*s, at);
+                    at.ptr += step;
+                }
+                self._target_heaps.push(heap);
             }
         }
         for (i, all) in views.iter().enumerate() {
@@ -3088,6 +3172,32 @@ impl Player {
                     let rects = (!rects.is_empty()).then_some(&rects[..]);
                     if self.objects.contains_key(&v.res) {
                         l.ClearRenderTargetView(view(v), color, rects);
+                    }
+                }
+                Cmd::ClearUav {
+                    heap,
+                    slot,
+                    view: v,
+                    res: id,
+                    values,
+                    float,
+                    rects,
+                } => {
+                    let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
+                    let gpu = self
+                        .descriptors
+                        .get(heap)
+                        .and_then(|(versions, step)| Some((versions.get(version)?, step)))
+                        .map(|(v, step)| D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: v.gpu + u64::from(*slot) * step,
+                        });
+                    if let (Some(gpu), Some(r)) = (gpu, res(*id)) {
+                        if *float {
+                            let values = values.map(f32::from_bits);
+                            l.ClearUnorderedAccessViewFloat(gpu, view(v), r, &values, &rects);
+                        } else {
+                            l.ClearUnorderedAccessViewUint(gpu, view(v), r, values, &rects);
+                        }
                     }
                 }
                 Cmd::Discard {

@@ -230,12 +230,18 @@ pub(super) unsafe fn stream(
     parts
 }
 
-/// A pipeline made again.
+/// A pipeline library and the name of a pipeline in it; whether one was
+/// stored is set under the lock (calls on the library are made under it).
+pub(super) type Library<'a> = (&'a ID3D12PipelineLibrary1, &'a windows::core::HSTRING, &'a std::sync::Mutex<bool>);
+
+/// A pipeline made again: from `library` when it has it, else made and
+/// stored there.
 pub(super) fn make(
     device: &ID3D12Device2,
     parts: &[Part],
     root: impl Fn(u32) -> Option<ID3D12RootSignature>,
     code: impl Fn(u32) -> Option<Vec<u8>>,
+    library: Option<Library>,
 ) -> Result<ID3D12PipelineState, String> {
     // Everything the stream points at, kept until the pipeline is made.
     let mut codes: Vec<Vec<u8>> = Vec::new();
@@ -307,9 +313,23 @@ pub(super) fn make(
         SizeInBytes: words.len() * 8,
         pPipelineStateSubobjectStream: words.as_mut_ptr().cast(),
     };
+    if let Some((library, name, lock)) = library {
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as below.
+        if let Ok(p) = unsafe { library.LoadPipeline::<_, ID3D12PipelineState>(name, &desc) } {
+            return Ok(p);
+        }
+    }
     // SAFETY: a stream of whole subobjects; all it points at is alive.
     let made: windows::core::Result<ID3D12PipelineState> =
         unsafe { device.CreatePipelineState(&desc) };
+    if let (Ok(p), Some((library, name, lock))) = (&made, library) {
+        let mut stored = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live pipeline, named once.
+        if unsafe { library.StorePipeline(name, p) }.is_ok() {
+            *stored = true;
+        }
+    }
     made.map_err(|e| e.to_string())
 }
 

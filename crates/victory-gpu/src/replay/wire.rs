@@ -409,12 +409,15 @@ wire_enum! {
         31 Indirect { signature: u32, most: u32, args: u32, at: u64, count: u32, count_at: u64 },
         32 WriteImmediate { all: Vec<(Va, u32, i32)> },
         33 DepthBounds { min: f32, max: f32 },
+        /// `ClearUnorderedAccessViewUint` (`Float`: the values' bits): the
+        /// slot of the GPU handle, the view at the CPU one.
+        34 ClearUav { heap: u32, slot: u32, view: Slot, res: u32, values: [u32; 4], float: bool, rects: Vec<[i32; 4]> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 33;
+const LAST_CMD: u8 = 34;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -439,6 +442,7 @@ impl Cmd {
                     | Cmd::ResolveRegion { .. }
                     | Cmd::ClearDepth { .. }
                     | Cmd::ClearTarget { .. }
+                    | Cmd::ClearUav { .. }
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
@@ -815,6 +819,15 @@ pub(crate) mod tests {
                 view: view(),
                 color: [1.0, 2.0, 3.0, 4.0],
                 rects: Vec::new(),
+            },
+            Cmd::ClearUav {
+                heap: 2,
+                slot: 9,
+                view: view(),
+                res: 1,
+                values: [1, 2, 3, 4],
+                float: true,
+                rects: vec![[0, 0, 8, 8]],
             },
             Cmd::Discard {
                 res: 1,

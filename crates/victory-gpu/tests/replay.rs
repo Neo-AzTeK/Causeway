@@ -433,6 +433,9 @@ fn moved(
     }
 }
 
+/// The slot of a view of `sum` that an unordered access clear names.
+const CLEARED: usize = 4500;
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -510,6 +513,8 @@ struct Scene {
     signature: ID3D12CommandSignature,
     views: ID3D12DescriptorHeap,
     step: usize,
+    /// The CPU side of an unordered access clear of `sum`.
+    clears: ID3D12DescriptorHeap,
     rtvs: ID3D12DescriptorHeap,
     dsvs: ID3D12DescriptorHeap,
     target: ID3D12Resource,
@@ -843,6 +848,11 @@ impl Scene {
                 signature: signature.unwrap(),
                 views,
                 step,
+                clears: heap(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    1,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                ),
                 rtvs,
                 dsvs,
                 target,
@@ -919,6 +929,20 @@ impl Scene {
                 None,
                 scene.cpu(7),
             );
+            let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 256,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            for at in [scene.cpu(CLEARED), scene.clears.GetCPUDescriptorHandleForHeapStart()] {
+                device.CreateUnorderedAccessView(&scene.sum, None::<&ID3D12Resource>, Some(&raw), at);
+            }
             scene
         }
     }
@@ -1385,6 +1409,17 @@ impl Scene {
             let table = self.views.GetGPUDescriptorHandleForHeapStart().ptr + 7 * self.step as u64;
             l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
             l.SetComputeRootUnorderedAccessView(2, self.sum.GetGPUVirtualAddress());
+            // Cleared to a value of the frame first.
+            let cleared = self.views.GetGPUDescriptorHandleForHeapStart().ptr
+                + CLEARED as u64 * self.step as u64;
+            l.ClearUnorderedAccessViewUint(
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: cleared },
+                self.clears.GetCPUDescriptorHandleForHeapStart(),
+                &self.sum,
+                &[5 + n, 0, 0, 0],
+                &[],
+            );
+            l.ResourceBarrier(&[uav_barrier()]);
             for _ in 0..3 {
                 l.Dispatch(2, 2, 1);
                 l.ResourceBarrier(&[uav_barrier()]);
