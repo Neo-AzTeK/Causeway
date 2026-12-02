@@ -25,6 +25,14 @@ their writes go back.
       `VICTORY_PROBE_INPLACE_WRITES=1` and the store probe. Count zero
       vertices in title memory and
       every copy: these vertices live in a host copy only.
+- [x] Guard: warm-cache world runs ended in a driver timeout: a copy program
+      sized by a header the host copy holds as other data ran every lane to
+      the compute loop limit. The limit is 512 (was 4,096); replays differ no
+      more than two replays of one; loops over 512 are cut short, none counted.
+- [ ] The header: in the arena, at the copy program's own source pointer. Next:
+      `VICTORY_PROBE_WRITERS=auto` armed on that pointer (a run armed on
+      another root view of the program); name the pass that writes it and
+      whether it ran before the copy.
 - [ ] A pass dropped while its pipeline is made (cold cache, world entry)
       leaves its consumers running on what it did not write: the BVH bounds
       pass was dropped and the refit still ran on zero bounds. With in-place
