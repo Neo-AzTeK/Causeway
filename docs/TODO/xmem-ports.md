@@ -190,6 +190,9 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   0x100000000 (block 0), 13-22 MB pool memory (0x5510000, the views off
   16 bytes). Next: block 0 in a system memory pool with the card block
   (`VICTORY_UM_BLOCKS=virtual@1`; the mask no longer refuses card blocks).
+- card-b0-1 (that, 300 s): block 0's refreshes gone, but worse: frame
+  1922 (1692 without), heap texture uploads 299 (170), and it hung after
+  22 world lines (card-small-1: 41, no hang). Block 0 stays on the host.
 - UM-only in-place tests failing before and after these commits (same
   six): `a_buffer_in_a_view_is_used_in_place`,
   `a_list_recorded_before_a_remap_sees_the_new_page`,
