@@ -1229,6 +1229,13 @@ impl Shadow {
         for &(i, a, b) in &copies {
             bytes[i] += b - a;
         }
+        #[cfg(feature = "diagnostics")]
+        for (i, &n) in bytes.iter().enumerate() {
+            let shadow = refreshes[i].0;
+            if n != 0 {
+                crate::copystat::range(shadow.start as usize, shadow.len as usize, n as u64, 0, 0);
+            }
+        }
         // Long copies in pieces, so the pool shares them.
         const PIECE: usize = 256 << 10;
         let total: usize = bytes.iter().sum();

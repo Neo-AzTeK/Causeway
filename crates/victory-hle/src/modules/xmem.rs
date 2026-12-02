@@ -97,6 +97,7 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    let original_protect = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -132,7 +133,7 @@ pub extern "system" fn XMemVirtualAlloc(
         && kind & MEM_COMMIT != 0
         && !placeholder
         && protect == PAGE_READWRITE
-        && let Some(at) = unified_block(Source::Virtual, size, lowest, highest, requirements.Alignment)
+        && let Some(at) = unified_block(Source::Virtual, (kind, flags, original_protect), size, lowest, highest, requirements.Alignment)
     {
         return at;
     }
@@ -340,7 +341,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // above and are copied for the GPU.
     if size >= PAGE
         && layout.align() <= PAGE
-        && let Some(at) = unified_block(Source::Default, size, 1 << 32, address_range(0).1, PAGE)
+        && let Some(at) = unified_block(Source::Default, (0, attributes, 0), size, 1 << 32, address_range(0).1, PAGE)
     {
         return at;
     }
@@ -405,7 +406,7 @@ static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = 
 /// `XMemAllocDefault` blocks only. A source followed by `@<mask>` (hex)
 /// serves only the blocks of it whose number (in the order asked, from 0)
 /// is a bit of the mask (diagnostics: which block loses the device).
-fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
+fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
     use victory_gpu::um::{SPACE, title};
     static WANTED: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").ok());
     static ASKED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -424,12 +425,12 @@ fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, ali
     }
     let number = ASKED[source as usize].fetch_add(1, Ordering::Relaxed);
     if number >= 64 || mask & (1 << number) == 0 {
-        tracing::info!(?source, number, kb = size >> 10, "unified memory: title block left to the host");
+        tracing::info!(?source, number, kb = size >> 10, asked = format_args!("{asked:x?}"), "unified memory: title block left to the host");
         return None;
     }
     let (pooled, heap) = title::pooled();
     if !title::room_for(size.next_multiple_of(PAGE), heap) {
-        tracing::info!(?source, number, kb = size >> 10, pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block left to the host, no room");
+        tracing::info!(?source, number, kb = size >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block left to the host, no room");
         return None;
     }
     let len = size.next_multiple_of(PAGE);
@@ -464,7 +465,7 @@ fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, ali
     victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
     UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
     let (pooled, heap) = title::pooled();
-    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block");
+    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block");
     Some(at as *mut c_void)
 }
 

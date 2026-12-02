@@ -371,15 +371,16 @@ pub(crate) fn working_set_probe() -> bool {
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+/// A refresh of the host copy of `[src, src + len)` (memory type `kind`)
+/// copied `bytes` in `us`.
+pub(crate) fn range(src: usize, len: usize, bytes: u64, us: u64, kind: u32) {
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
         .or_insert((0, 0, 0, kind));
     e.0 += 1;
-    e.1 += len as u64;
+    e.1 += bytes;
     e.2 += us;
 }
 
@@ -750,7 +751,8 @@ pub(crate) fn log(frames: f64) {
         unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
         let kind = info.Type;
         tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            "  refreshed copy of {src:#x}+{len:#x} (memory {kind:#x}, driver pool {}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            crate::um::holds(src),
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames

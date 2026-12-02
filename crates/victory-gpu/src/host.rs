@@ -3701,12 +3701,7 @@ impl Batch {
             let took = started.elapsed();
             #[cfg(feature = "diagnostics")]
             {
-                use crate::copystat::{C, add, range};
-                // The step's time, shared out evenly.
-                let us = took.as_micros() as u64 / stale.len() as u64;
-                for &(_, from, len) in &stale {
-                    range(from, len, us, 0);
-                }
+                use crate::copystat::{C, add};
                 add(C::Updates, stale.len() as u64);
                 add(C::UpdateNs, took.as_nanos() as u64);
             }
