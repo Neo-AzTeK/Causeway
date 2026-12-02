@@ -161,6 +161,7 @@ pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Re
         mesh_as_compute,
         wave64_native,
         thread_totals,
+        no_barycentrics: lacks.barycentrics,
         store_probe: crate::memory::store_probe(container),
     };
     let translate = |c: &[u8]| {

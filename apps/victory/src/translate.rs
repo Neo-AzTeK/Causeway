@@ -394,6 +394,16 @@ pub fn run(
     Ok(())
 }
 
+/// What the census assumes the host lacks: nothing, or with
+/// `VICTORY_CENSUS_NO_BARYCENTRICS=1` the `SV_Barycentrics` a GTX 1070 has not
+/// (`caps::barycentrics`), to see which programs it refuses.
+fn assumed_lacks() -> victory_gpu::shader_cache::Lacks {
+    victory_gpu::shader_cache::Lacks {
+        barycentrics: std::env::var_os("VICTORY_CENSUS_NO_BARYCENTRICS").is_some_and(|v| v != "0"),
+        ..Default::default()
+    }
+}
+
 /// The device the warm-up translates for, and whether mesh programs are
 /// also made as compute (the cache keys the two apart). With `pipelines`,
 /// the one the title runs on (`host`), so that a run finds these
@@ -404,7 +414,7 @@ pub fn run(
 // shortcut: not the forms made for dispatches counted in threads: a run
 // makes each on its first use.
 fn warm_device(pipelines: bool, host: impl FnOnce() -> Option<Device>) -> (Device, bool) {
-    let assumed = Device { min_lod_clamp: MIN_LOD_CLAMP, ..Device::default() };
+    let assumed = Device { min_lod_clamp: MIN_LOD_CLAMP, lacks: assumed_lacks(), ..Device::default() };
     match pipelines.then(host).flatten() {
         Some(device) => (device, false),
         None => (assumed, true),
@@ -698,7 +708,7 @@ fn translate(
                     // (`VICTORY_PAIRS`).
                     let label = || format!("{} {:?} {hash}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    let marks = emit::Options { view_marks: true, view_reads: true, min_lod_clamp: MIN_LOD_CLAMP, mesh_as_compute: false, wave64_native: false, thread_totals: false, store_probe: None };
+                    let marks = emit::Options { view_marks: true, view_reads: true, min_lod_clamp: MIN_LOD_CLAMP, mesh_as_compute: false, wave64_native: false, thread_totals: false, no_barycentrics: assumed_lacks().barycentrics, store_probe: None };
                     match emit::emit_with(&container, &p, &program, &s, &i, &r, marks) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;

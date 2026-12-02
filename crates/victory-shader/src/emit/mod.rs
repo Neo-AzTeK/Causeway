@@ -493,6 +493,12 @@ pub struct Options {
     /// A compute program is made for dispatches counted in threads (module
     /// notes, "Dispatches counted in threads"); other stages are unchanged.
     pub thread_totals: bool,
+    /// The host has no `SV_Barycentrics` (`caps::barycentrics`): a barycentric
+    /// register is not loaded from it for code that reads the register as a
+    /// number. Such a read has no host value; the program is made where no
+    /// lane that reads it exists (the proofs that serve other values with no
+    /// DXIL form, `unread.rs`) and refused where one may.
+    pub no_barycentrics: bool,
     /// Diagnostics: stores and atomics through root views that are title
     /// memory, at least [`STORE_PROBE_FAR`] bytes past their view's address,
     /// are recorded in the bitmap of written pages ([`MEMORY_SPACE`] `u0`),
@@ -799,7 +805,7 @@ fn emit_once(
     let l = match lowered(io) {
         // A register that holds barycentrics reaches more than an
         // interpolation: only then is the host asked for them.
-        Err(ShaderError::Unsupported { what: "barycentrics read directly", .. }) => {
+        Err(ShaderError::Unsupported { what: "barycentrics read directly", .. }) if !options.no_barycentrics => {
             let mut io = io.clone();
             io.barycentrics = io::direct_barycentrics(p, &io);
             lowered(&io)?
@@ -1805,6 +1811,17 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
+        emit_pixel_with(words, inputs, input_addr, isg1, osg1, Options::default())
+    }
+
+    fn emit_pixel_with(
+        words: &[u32],
+        inputs: Vec<crate::native::PsInput>,
+        input_addr: u32,
+        isg1: &[u8],
+        osg1: &[u8],
+        options: Options,
+    ) -> Result<HostShader, ShaderError> {
         let native = super::NativeProgram {
             stage: super::HwStage::Ps,
             wave64: false,
@@ -1825,7 +1842,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native)?;
-        let out = emit(&c, &native, &p, &st, &io, &res)?;
+        let out = emit_with(&c, &native, &p, &st, &io, &res, options)?;
         // dxil.dll, where there is one, checks the module.
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
@@ -1929,6 +1946,85 @@ mod tests {
         assert!(super::uses_barycentrics(&direct.dxil));
         let plain = program(0x7E06_0302); // v_mov_b32 v3, v2
         assert!(!super::uses_barycentrics(&plain.dxil));
+    }
+
+    /// On a host without `SV_Barycentrics` ([`Options::no_barycentrics`]) a
+    /// program that reads i or j as a number is refused rather than given a
+    /// host value it has no source for; one that only interpolates, or
+    /// overwrites them before reading, is made as before and asks for none.
+    #[test]
+    fn no_host_barycentrics_refuse_a_number_read_only() {
+        let lacking = Options { no_barycentrics: true, ..Options::default() };
+        let program = |read: u32| {
+            let words = [
+                0xC808_0000u32, // v_interp_p1_f32 v2, v0, attr0.x
+                0xC809_0001,    // v_interp_p2_f32 v2, v1, attr0.x
+                read,
+                0xF800_180F,
+                0x0303_0302, // exp mrt0, v2, v3, v3, v3 done vm
+                0xBF81_0000,
+            ];
+            let isg1 = rows(&[("TEXCOORD", 0, false)], true);
+            let osg1 = rows(&[("SV_Target", 16, false)], false);
+            emit_pixel_with(&words, vec![texcoord(false)], 1 << 1, &isg1, &osg1, lacking)
+        };
+        let direct = program(0x7E06_0301); // v_mov_b32 v3, v1
+        assert!(direct.unwrap_err().to_string().contains("barycentrics read directly"));
+        let plain = program(0x7E06_0302).unwrap(); // v_mov_b32 v3, v2
+        assert!(!super::uses_barycentrics(&plain.dxil));
+    }
+
+    /// Without `SV_Barycentrics`, a join of j with another value (the lanes
+    /// of one path rewrote it, the others keep j) is read after a branch on a
+    /// condition c, inside it, past a write of j under c (EXEC narrowed
+    /// again by the same compare, no branch). Every lane that reaches the
+    /// read met c, so each rewrote j first: the program is made. It stays
+    /// refused where nothing rewrites j (a real read of j) and where the
+    /// rewrite uses the old j (`v_fmac_f32`; the IR lists the destination
+    /// read of every vector write alike).
+    #[test]
+    fn no_host_barycentrics_join_is_pruned_by_the_condition_every_rewriting_lane_met() {
+        let lacking = Options { no_barycentrics: true, ..Options::default() };
+        let program = |inner: u32, rewrite: u32| {
+            let words = [
+                0xC810_0000u32, // v_interp_p1_f32 v4, v0, attr0.x
+                0xC811_0001,    // v_interp_p2_f32 v4, v1, attr0.x
+                0x7E06_0280,    // v_mov_b32 v3, 0
+                0x7D88_0490,    // v_cmp_gt_u32 vcc_lo, 16, v2
+                0xBE97_3C6A,    // s_and_saveexec_b32 s23, vcc_lo
+                0xBF88_0001,    // s_cbranch_execz -> the join
+                0x7E02_0302,    // v_mov_b32 v1, v2: the other path's value
+                0xBEFE_0317,    // s_mov_b32 exec_lo, s23 (v1 joined with j)
+                0x7D82_0494,    // v_cmp_lt_u32 vcc_lo, 20, v2: c
+                0xBE96_3C6A,    // s_and_saveexec_b32 s22, vcc_lo
+                0xBF88_0005,    // s_cbranch_execz -> the end of the c block
+                inner,          // a pause: vcc_lo still holds c
+                0xBE94_3C6A,    // s_and_saveexec_b32 s20, vcc_lo
+                rewrite,        // j rewritten under it
+                0xBEFE_0314,    // s_mov_b32 exec_lo, s20
+                0x0606_0501,    // v_add_f32 v3, v1, v2: j read as a number
+                0xBEFE_0316,    // s_mov_b32 exec_lo, s22
+                0xF800_180F,
+                0x0303_0304, // exp mrt0, v4, v3, v3, v3 done vm
+                0xBF81_0000,
+            ];
+            let isg1 = rows(&[("TEXCOORD", 0, false), ("SV_Position", 3, false)], true);
+            let osg1 = rows(&[("SV_Target", 16, false)], false);
+            emit_pixel_with(&words, vec![texcoord(false)], 1 << 1 | 1 << 8, &isg1, &osg1, lacking)
+        };
+        const C: u32 = 0xBF80_0000; // s_nop 0: vcc_lo still holds c
+        const MOV_J: u32 = 0x7E02_0302; // v_mov_b32 v1, v2
+        const MOV_OTHER: u32 = 0x7E0C_0302; // v_mov_b32 v6, v2
+        const FMAC_J: u32 = 0x5602_0502; // v_fmac_f32 v1, v2, v2
+        let plain = program(C, MOV_J).unwrap();
+        assert!(!super::uses_barycentrics(&plain.dxil));
+        for (what, inner, rewrite) in [
+            ("no rewrite", C, MOV_OTHER),
+            ("the rewrite reads the old j", C, FMAC_J),
+        ] {
+            let Err(e) = program(inner, rewrite) else { panic!("{what}: made") };
+            assert!(e.to_string().contains("barycentrics read directly"), "{what}: {e}");
+        }
     }
 
     /// A vertex shader passing `POSITION` through, with its z in every
