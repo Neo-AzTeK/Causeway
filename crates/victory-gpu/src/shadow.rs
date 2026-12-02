@@ -1943,7 +1943,11 @@ pub(crate) fn let_go(at: u64, len: u64) {
         let mut map = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         crate::inplace::forget(at, len);
         let hit: Vec<u64> = map.range(..end).filter(|(_, s)| s.start + s.len > at).map(|(&k, _)| k).collect();
-        hit.iter().filter_map(|k| map.remove(k)).collect()
+        let mut gone: Vec<Arc<Shadow>> = hit.iter().filter_map(|k| map.remove(k)).collect();
+        let mut on_element = ON_ELEMENT.lock().unwrap_or_else(|e| e.into_inner());
+        let hit: Vec<u64> = on_element.range(..end).filter(|(_, s)| s.start + s.len > at).map(|(&k, _)| k).collect();
+        gone.extend(hit.iter().filter_map(|k| on_element.remove(k)));
+        gone
     };
     if gone.is_empty() {
         return;
@@ -2269,7 +2273,81 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shad
     }
     #[cfg(feature = "diagnostics")]
     VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(shadow) = in_place_on_element(address, len, element) {
+        return Some((shadow, true));
+    }
     exact(address, len).map(|s| (s, true))
+}
+
+#[cfg(test)]
+#[test]
+fn a_page_a_whole_number_of_elements_below_is_found_where_one_is() {
+    const PAGE: u64 = 1 << 16;
+    let at = 0x1234_0000u64;
+    assert_eq!(element_page(at + 0x30010, 24, PAGE), Some(at + 0x10000));
+    assert_eq!(element_page(at + 0x30000 + 48, 24, PAGE), Some(at + 0x30000));
+    // 12 off an 8-byte common divisor: no page lies so.
+    assert_eq!(element_page(at + 0x3000c, 24, PAGE), None);
+    assert_eq!(element_page(at + 0x30004, 0, PAGE), None);
+    // Never below address 0.
+    assert_eq!(element_page(0x10, 24, PAGE), None);
+    for (address, element) in [(at + 0x30010, 24), (at + 0x7_7770, 48), (at + 0x5_0008, 12), (at + 0x5_0040, 456)] {
+        let start = element_page(address, element, PAGE).expect("a page");
+        assert!(start.is_multiple_of(PAGE) && start <= address && (address - start).is_multiple_of(element));
+    }
+}
+
+/// In-place copies that start where a view's elements fall, by start
+/// ([`in_place_on_element`]).
+static ON_ELEMENT: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+
+/// Memory the card driver's pools show, for a view of `len` bytes at
+/// `address` off its copy's elements: an in-place copy from a 64 KiB page
+/// at or below `address` a whole number of `element`s before it, so the
+/// view reads the title's memory where it lies instead of a copy of its
+/// own refreshed every frame. None where no page lies so (an address off
+/// the common divisor of the element and the page) or the pools do not
+/// show the whole range.
+fn in_place_on_element(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
+    const PAGE: u64 = 1 << 16;
+    if !crate::um::holds(address as usize) {
+        return None;
+    }
+    let start = element_page(address, element, PAGE)?;
+    let end = address.checked_add(len.max(1))?;
+    let mut map = ON_ELEMENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = map.get(&start)
+        && end <= start + shadow.len
+    {
+        return Some(shadow.clone());
+    }
+    let shadow = Shadow::opened(crate::inplace::open(start, end - start)?);
+    if shadow.start != start {
+        return None;
+    }
+    map.insert(start, shadow.clone());
+    Some(shadow)
+}
+
+/// The highest multiple of `page` at or below `address` that lies a whole
+/// number of `element`s before it, if any.
+fn element_page(address: u64, element: u64, page: u64) -> Option<u64> {
+    if element == 0 {
+        return None;
+    }
+    let (mut a, mut b) = (element, page);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    if !address.is_multiple_of(a) {
+        return None;
+    }
+    // Pages below `address` step its distance by `page` modulo `element`:
+    // `element / a` steps cover every residue there is.
+    let first = address - address % page;
+    (0..element / a)
+        .map_while(|i| first.checked_sub(i * page))
+        .find(|start| (address - start).is_multiple_of(element))
 }
 
 /// Asks for, and copies made of, views off their copy's elements, the

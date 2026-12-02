@@ -1302,6 +1302,88 @@ pub(crate) mod tests {
         assert!(in_place, "pool pages under the buffer: used in place");
     }
 
+    /// A structured view off its copy's elements, in memory the pools show,
+    /// reads the title's memory in place from a page a whole number of
+    /// elements below it, not a copy of its own; the GPU reads there what
+    /// the CPU wrote.
+    #[test]
+    fn a_view_off_its_copys_elements_in_pool_memory_is_read_in_place() {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !crate::um::title::active() {
+            eprintln!("skipped: VICTORY_UM off or no driver alias");
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let len = 4 * MIB;
+        let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut core::ffi::c_void,
+            HighestEndingAddress: crate::um::title::highest() as *mut core::ffi::c_void,
+            Alignment: len,
+        };
+        let mut p = mem::MEM_EXTENDED_PARAMETER::default();
+        p.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        p.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: a fresh placeholder of ours.
+        let at = unsafe {
+            mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), len, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, &mut p, 1)
+        } as usize;
+        assert_ne!(at, 0);
+        let pool = crate::um::title::Pool::new(len).expect("pool");
+        assert!(pool.show(0, len, at));
+        crate::title_memory_remapped(at, len);
+        // 16 bytes into a page: 24-byte elements fall on the page 128 KiB
+        // below, not on this one.
+        let view = at as u64 + 0x3_0010;
+        let words = view as *mut u32;
+        for i in 0..64 {
+            // SAFETY: inside the shown range.
+            unsafe { words.add(i).write(0xFACE_0000 | i as u32) };
+        }
+        let (shadow, _) = crate::shadow::for_view(view, 24 * 10, 24).expect("a copy");
+        let (in_place, offset) = (shadow.is_in_place(), shadow.offset(view));
+
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut back: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }
+            .expect("a read-back buffer");
+        let back = back.expect("made");
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; both ranges inside their buffers.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &shadow.buffer, offset, 256) };
+        list.close();
+        host.execute(&[&list]);
+        host.settle();
+        let mut got = std::ptr::null_mut();
+        // SAFETY: a read-back buffer the GPU finished writing.
+        unsafe { back.Map(0, None, Some(&mut got)) }.expect("mapped");
+
+        drop(shadow);
+        crate::title_memory_remapped(at, len);
+        crate::um::title::hide(at, len);
+        assert!(in_place, "in place, not a copy of its own");
+        assert_eq!(offset % 24, 0, "the view starts on an element of its copy");
+        for i in [0usize, 1, 63] {
+            // SAFETY: the mapped buffer holds 256 bytes.
+            let word = unsafe { got.cast::<u32>().add(i).read_volatile() };
+            assert_eq!(word, 0xFACE_0000 | i as u32, "dword {i} read by the GPU");
+        }
+    }
+
     #[test]
     fn title_style_memory_is_used_by_the_gpu_in_place() {
         let Some(host) = crate::host::host() else {
