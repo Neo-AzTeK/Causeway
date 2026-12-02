@@ -74,6 +74,35 @@ intro's loading art, before the world; recorded with `VICTORY_RECORD_AT=f900
 VICTORY_RECORD_ALWAYS=1`): 242 MB, loads in 2.4 s, and its replay's picture
 is the presented one byte for byte.
 
+A saved world scene on the Windows machine (GTX 1070, 32 GB):
+`C:\Users\theod\causeway-captures\wrec-10\capture-1`, frame w12 (presents
+1386, an early world shot; 224 submissions, 288 lists, 14,936 resources,
+1098 pipelines), 6 GB. The first load takes 212 s, most of it making
+pipelines; they are then kept in `pipelines.cache` beside the capture, and
+the next load takes 72 s (pipelines 61 s). The replay's picture differs from
+the presented one by one level in 23,684 pixels (PSNR 73.5 dB, none over 8);
+the loops of one replay differ from each other as much (71-73.5 dB): the
+card's own run-to-run variation. A frame takes ~665 ms on the card in the
+replay. A second recording of the same command (`wrec-11`, presents 1442,
+5.7 GB) does not replay equal: PSNR 27.8 dB, the character right but the
+stairs and railing behind it elsewhere and darker (`docs/TODO/frame-replay.md`). Recorded and replayed with (Git Bash):
+
+    # once, ~4 min; the capture stands the title still for ~52 s
+    cargo xtask smoke --why "record a world frame" --exe <title exe> --out E:/Causeway-tools/runs/wrec-10 \
+      --seconds 200 --console series-s --data-from <data folder> --quiet \
+      --exe-victory target/diag/victory.exe --env VICTORY_CACHE_DIR=<warm cache> \
+      --env VICTORY_RECORD=C:/Users/theod/causeway-captures/wrec-10 --env VICTORY_RECORD_AT=w12 \
+      --env VICTORY_RECORD_ALWAYS=1 --env VICTORY_RECORD_LIMIT_S=25
+    # then, as often as wanted:
+    cargo xtask alone -- target/diag/victory.exe replay C:/Users/theod/causeway-captures/wrec-10/capture-1 --loops 3
+
+Record to a fast disk (C: is NVMe there; on E:, a hard disk at 87 MB/s, the
+card-memory part was given up after `VICTORY_RECORD_LIMIT_S`); a capture
+replays from either. The world there reaches only ~w74 within a 300 s run
+(it slows to 7 s a frame from ~120 s in), so later shots cannot be recorded
+yet. 2 of 5 world captures had the title end itself during the capture
+(`docs/TODO/frame-replay.md`).
+
 `VICTORY_REPLAY_WHERE=<res>,...` on a replay prints where those resources'
 bytes lie in the capture and how each was made; `VICTORY_REPLAY_WHERE=all`
 counts resources by how they were made (a texture counted as `BackBuffer`
@@ -182,8 +211,9 @@ The `--diverge` family runs the recorded copies without the merge.
 
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,
   ray tracing, render passes, enhanced barriers, predication, stream output,
-  `ClearUnorderedAccessView`, shading rate, newer creation methods
-  (`CreateCommittedResource1` and on).
+  shading rate, newer creation methods (`CreateCommittedResource1`, `2`,
+  `CreatePlacedResource1`, `2`, `CreateReservedResource1`),
+  the queue's `UpdateTileMappings` (a world frame calls it 19 times).
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB; resources of other queues' work.
 - Texture states come from the barriers seen. A resource that overlaps the
@@ -192,13 +222,24 @@ The `--diverge` family runs the recorded copies without the merge.
   (vertex buffers, root views) are reported, and would be wrong. Descriptors
   and root arguments are.
 - Views replaced during the frame get a heap of their own per submission in
-  the replay (64 MB for two million views).
+  the replay (64 MB for two million views). A heap whose versions add up to
+  more than a million views (2048 samplers) is one heap, rewritten between
+  submissions after a wait: NVIDIA removes the device when there are many
+  big shader-visible heaps instead of failing to make one.
+- Resources made with castable formats (`CreateCommittedResource3`,
+  `CreateReservedResource2`) keep them (capture version 2; older captures do
+  not load), so views in another format family are valid.
 - Upload heaps become custom write-combined ones in the replay, as the card
   writes what the CPU wrote.
 - What the CPU changes in memory both see is taken before each submission, by
-  pages of 4 KiB, of what that submission reads of it (all of a buffer that a
-  descriptor names). Pages the card wrote there are part of it: they count as
-  copies, and set the card's own results to the recorded ones.
+  pages of 4 KiB, of what that submission reads of it (the range of a buffer
+  that a descriptor names). In the title's memory (allocated with the
+  system's write watch) a page is compared again only after the watch saw it
+  written, unless `VICTORY_WRITE_WATCH=1` has the host reset the watch
+  itself: writes the watch does not see (the card's, a disk's straight into
+  memory) are then not taken. Elsewhere pages the card wrote are part of it:
+  they count as copies, and set the card's own results to the recorded ones.
+  `notes.txt` says what looking cost (`looks at what the CPU changed`).
 - The card's clocks are the system's: other programs on the card change the
   times.
 - Under vkd3d-proton (Wine), lists are recorded through method tables of
