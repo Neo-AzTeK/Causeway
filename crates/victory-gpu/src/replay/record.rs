@@ -3048,7 +3048,7 @@ mod tests {
         all.add(heap(1, 0x3, 1024));
         all.add(heap(2, 0x4, 1));
         all.add(heap(3, 0x9, 475_136));
-        all.add(heap(4, 0x2292_d462_e40, 1024));
+        all.add(heap(4, 0x229_2d46_2e40, 1024));
         let at = |all: &Heaps, p| all.cpu(p).map(|(h, i)| (h.id, i));
         assert_eq!(at(&all, 0x3), Some((1, 0)));
         assert_eq!(at(&all, 0x3 + 1023 * 32), Some((1, 1023)));
@@ -3056,7 +3056,7 @@ mod tests {
         assert_eq!(at(&all, 0x4), Some((2, 0)));
         assert_eq!(at(&all, 0x4 + 32), None);
         assert_eq!(at(&all, 0x9 + 400_000 * 32), Some((3, 400_000)));
-        assert_eq!(at(&all, 0x2292_d462_e40 + 64), Some((4, 2)));
+        assert_eq!(at(&all, 0x229_2d46_2e40 + 64), Some((4, 2)));
         assert_eq!(at(&all, 0x5), None);
         // A heap given a dead one's tag takes its place.
         all.add(heap(5, 0x4, 8));

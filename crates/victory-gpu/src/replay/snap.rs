@@ -363,7 +363,7 @@ struct CpuBuffer {
 unsafe fn watch_reset(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::ResetWriteWatch;
     // SAFETY: the caller's.
-    at as usize % PAGE == 0 && len > 0 && unsafe { ResetWriteWatch(at.cast(), len) } == 0
+    (at as usize).is_multiple_of(PAGE) && len > 0 && unsafe { ResetWriteWatch(at.cast(), len) } == 0
 }
 
 /// Sets in `dirty` the pages of `len` bytes at `at` written since the
