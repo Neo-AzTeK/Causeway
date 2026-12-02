@@ -92,6 +92,11 @@ pub(crate) struct Replay {
     /// (may be given several times).
     #[arg(long = "skip-shader")]
     skip_shader: Vec<String>,
+    /// Run this submission's barriers alone, nothing else of it (several
+    /// times, or separated by commas); `--listing` says which lists are of
+    /// which submission and queue kind.
+    #[arg(long = "skip-submission", value_delimiter = ',')]
+    skip_submission: Vec<u32>,
     /// Find the commands that make identical runs differ: each list is run
     /// this often from the same memory.
     #[arg(long, num_args = 0..=1, default_missing_value = "3")]
@@ -405,6 +410,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         only,
         until,
         skip_shaders: r.skip_shader,
+        skip_submissions: r.skip_submission,
         shaders: r.shaders,
         shaders_b: r.shaders_b,
         compare: r.compare,

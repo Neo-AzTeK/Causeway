@@ -98,6 +98,9 @@ pub struct Options {
     /// Skip what runs a pipeline whose name or shader hash has one of
     /// these in it.
     pub skip_shaders: Vec<String>,
+    /// These submissions (by number) run their barriers alone: what they draw,
+    /// dispatch or copy is left out.
+    pub skip_submissions: Vec<u32>,
     /// Shaders taken from this folder where it has them: `<hash>.dxil`, by
     /// the hash the runtime names the title's shader by (ours: by their own).
     pub shaders: Option<PathBuf>,
@@ -142,6 +145,7 @@ impl Default for Options {
             only: None,
             until: None,
             skip_shaders: Vec::new(),
+            skip_submissions: Vec::new(),
             shaders: None,
             shaders_b: None,
             compare: false,
@@ -165,6 +169,7 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || !self.skip_submissions.is_empty()
             || !self.tweaks.is_empty()
     }
 
@@ -180,6 +185,7 @@ impl Options {
             wait_lists: false,
             only: None,
             skip_shaders: Vec::new(),
+            skip_submissions: Vec::new(),
             tweaks: Tweaks::default(),
             ..self.clone()
         }
@@ -461,7 +467,7 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
             if here < lists.0 || here > lists.1 {
                 continue;
             }
-            line(&format!("list {here} of submission {i}"));
+            line(&format!("list {here} of submission {i}, kind {}", frame.lists[l as usize].kind));
             for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
                 match c {
                     Cmd::Pipeline { pso } => {
@@ -2590,12 +2596,19 @@ impl Player {
         // `VICTORY_REPLAY_SKIP=<list>,<list>`: these lists run their barriers alone, so what
         // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
         let skip_lists: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
-        for s in &self.frame.submits {
+        let mut left_out = 0;
+        for (number, s) in self.frame.submits.iter().enumerate() {
             let mut lists = Vec::new();
+            let whole = o.skip_submissions.contains(&(number as u32));
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
+                if whole {
+                    left_out += 1;
+                    lists.push(edit::barriers_only(cmds));
+                    continue;
+                }
                 if skip_lists.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
                     continue;
@@ -2637,6 +2650,12 @@ impl Player {
             report
                 .notes
                 .push(format!("--skip-shader left out {skipped} commands"));
+        }
+        if !o.skip_submissions.is_empty() {
+            report.notes.push(format!(
+                "--skip-submission {:?}: {left_out} lists run their barriers alone",
+                o.skip_submissions
+            ));
         }
         if o.skip_hash_passes {
             report

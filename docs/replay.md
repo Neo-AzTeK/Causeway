@@ -148,6 +148,7 @@ library below does both in one command.
 | `--only 3..7` | runs these lists; of the others only barriers |
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
+| `--skip-submission <n>,<n>` | the lists of these submissions run their barriers alone (`--listing` prints each list's submission and kind: 0 direct, 2 compute, 3 copy); asks what a queue's lists contributed |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
 | `--pso`, `--root`, `--sampler` | change pipeline state, root signatures or sampler descriptors where the replay makes them (below) |
 | `--diff-targets` | with `--compare`: each texture and buffer the frame writes, as a difference between the two runs (below) |

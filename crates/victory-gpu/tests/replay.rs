@@ -485,6 +485,8 @@ struct Outcome {
     still: Vec<Still>,
     picture: Vec<u8>,
     image: Vec<u8>,
+    /// A texture a copy queue's list wrote.
+    queued: Vec<u8>,
     sum: Vec<u8>,
     shared: Vec<u8>,
 }
@@ -524,6 +526,7 @@ struct Scene {
     other: ID3D12Resource,
     _heap: ID3D12Heap,
     image: ID3D12Resource,
+    queued: ID3D12Resource,
     sum: ID3D12Resource,
     arguments: ID3D12Resource,
     scratch: ID3D12Resource,
@@ -710,6 +713,13 @@ impl Scene {
                 &texture_desc(16, rgba, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                 UAV,
             );
+            // Only a copy queue's list ever writes it; it is never moved by a barrier.
+            let (queued, _) = committed(
+                device,
+                In::Card,
+                &texture_desc(16, rgba, D3D12_RESOURCE_FLAG_NONE),
+                COMMON,
+            );
             let mut memory: Option<ID3D12Heap> = None;
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: 4 << 20,
@@ -815,6 +825,7 @@ impl Scene {
             for (r, n) in [
                 (&sum, "sum"),
                 (&image, "image"),
+                (&queued, "queued"),
                 (&target, "target"),
                 (&shared.0, "shared"),
                 (&one, "one"),
@@ -862,6 +873,7 @@ impl Scene {
                 other,
                 _heap: memory,
                 image,
+                queued,
                 sum,
                 arguments,
                 scratch,
@@ -1436,6 +1448,10 @@ impl Scene {
             allocator.Reset().unwrap();
             list.Reset(allocator, None).unwrap();
             list.CopyBufferRegion(&self.back.0, 1 << 18, &self.sum, 0, 1024);
+            // And a texture in the common state: the copy promotes it to a
+            // destination, the end of the submission decays it again.
+            self.fill(32768, [90, 20 + 7 * n as u8, 160, 255]);
+            self.texture_copy(list, &self.queued, 32768);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             self.value += 1;
@@ -1477,6 +1493,8 @@ impl Scene {
             l.CopyTextureRegion(&to(1 << 18, 16), 0, 0, 0, &of(&self.image), None);
             l.ResourceBarrier(&[moved(&self.image, FROM, UAV)]);
             l.CopyBufferRegion(&self.back.0, 1 << 19, &self.sum, 0, 1024);
+            // In the common state (decayed): the copy promotes it to a source.
+            l.CopyTextureRegion(&to(3 << 18, 16), 0, 0, 0, &of(&self.queued), None);
             l.Close().unwrap();
             self.send(&[&l]);
             self.wait();
@@ -1487,6 +1505,7 @@ impl Scene {
                 still,
                 picture: at(0, (SIZE * 512) as usize),
                 image: rows(&at(1 << 18, 4096)),
+                queued: rows(&at(3 << 18, 4096)),
                 sum: at(1 << 19, 1024),
                 shared: std::slice::from_raw_parts(self.shared.1, 70_000).to_vec(),
             }
@@ -1586,6 +1605,8 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
     };
     assert_eq!(get("sum"), expected.sum, "{what}: sum");
     assert_eq!(rows(&get("image")), expected.image, "{what}: image");
+    assert_eq!(rows(&get("queued")), expected.queued, "{what}: texture a copy queue wrote");
+    assert!(expected.queued.iter().any(|&b| b != 0), "{what}: the copy queue wrote nothing");
     assert_eq!(get("target"), expected.picture, "{what}: target");
     assert!(
         get("shared") == expected.shared,
