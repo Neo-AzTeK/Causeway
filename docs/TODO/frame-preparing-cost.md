@@ -9,6 +9,10 @@ status: open
 
 ## Next
 
+- [ ] Indirect calls: um-4 records about 2,800 a frame at about 2 ms each
+      (5.5 s summed over title threads, binding included). The copystat
+      line now splits off records refreshed and clamped (unrun): measure.
+
 - [ ] Build textures from loads, tile by tile, in its order: events first
       (`docs/memory.md`).
 - [ ] Find what holds idle host textures (CPU-only heap slots, retired lists),

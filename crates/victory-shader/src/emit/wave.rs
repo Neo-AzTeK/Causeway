@@ -125,6 +125,12 @@ pub(crate) enum Shape {
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// Lane reads after the restore, in the same block, of a value the
+    /// section leaves (`v_readlane` of a constant lane reads it whatever
+    /// EXEC holds): the shape of the lane read, by the read's result. A
+    /// wave64 reduction leaves its total in the upper half only, read back
+    /// from lane 63 after the restore.
+    pub reads: HashMap<Value, Shape>,
 }
 
 /// Every whole-wave section of `block`, by start index.
@@ -162,8 +168,25 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
-        out.insert(i, Section { end, shapes });
+        let (lanes, uni) = simulate(&insts[i + 1..end], wave, saved);
+        let all = if wave == 64 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let mut reads = HashMap::new();
+        for after in &insts[end + 1..] {
+            if let Some((w, x, l)) = lane_read(after)
+                && let Some(sh) = lanes
+                    .get(&x)
+                    .and_then(|s| s.get(l as usize))
+                    .and_then(|&s| single(s, all))
+            {
+                reads.insert(w, sh);
+            }
+        }
+        let shapes = shapes(lanes, uni, wave);
+        out.insert(i, Section { end, shapes, reads });
         i = end + 1;
     }
     out
@@ -176,6 +199,52 @@ fn saved_code(inst: &Inst) -> u8 {
             ..
         } => *code,
         _ => NULL,
+    }
+}
+
+/// A `v_readlane_b32` of a constant lane: its result, source and lane.
+fn lane_read(inst: &Inst) -> Option<(Value, Value, u32)> {
+    if inst.name() != "v_readlane_b32" {
+        return None;
+    }
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    let (Some(Operand::Scalar { code, .. }), Some(&Operand::Vector { reg, .. }), Some(lane)) =
+        (v.dst, v.src.first(), v.src.get(1))
+    else {
+        return None;
+    };
+    let l = match *lane {
+        Operand::Const(c) => crate::resource::inline(c)?,
+        Operand::Literal(x) => x,
+        _ => return None,
+    };
+    Some((inst.write(Reg::S(code))?, inst.read(Reg::V(reg))?, l))
+}
+
+/// The shape of one lane's value, where it is the same in every lane.
+fn single(s: Sym, all: u64) -> Option<Shape> {
+    match s {
+        Sym::K(k) => Some(Shape::K(k)),
+        Sym::Own(_) => None,
+        Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Red {
+            op: Some(op),
+            src,
+            mask,
+            ident,
+            lanes,
+        } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
+        Sym::Half {
+            op,
+            src,
+            mask,
+            ident,
+            lanes,
+            hi,
+        } if lanes == all => Some(Shape::Half(op, src, mask, ident, hi)),
+        _ => None,
     }
 }
 
@@ -312,7 +381,11 @@ fn half(op: Op, a: Sym, b: Option<Sym>, old: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+type Lanes = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
+
+/// Each value's symbolic lanes (vector) or value (uniform) after the
+/// section's instructions, up to the first step the simulation cannot follow.
+fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Lanes {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -333,7 +406,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = (if name == "s_mov_b64" {
                 k
@@ -348,7 +421,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
@@ -586,7 +659,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             .collect();
         vec.insert(dst, merged);
     }
-    shapes(vec, uni, wave)
+    (vec, uni)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {
@@ -622,28 +695,8 @@ fn shapes(
         u64::from(u32::MAX)
     };
     let mut out = HashMap::new();
-    let single = |s: Sym| match s {
-        Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
-        Sym::Red {
-            op: Some(op),
-            src,
-            mask,
-            ident,
-            lanes,
-        } if lanes == all => Some(Shape::Active(op, src, mask, ident)),
-        Sym::Half {
-            op,
-            src,
-            mask,
-            ident,
-            lanes,
-            hi,
-        } if lanes == all => Some(Shape::Half(op, src, mask, ident, hi)),
-        _ => None,
-    };
     for (v, s) in uni {
-        if let Some(sh) = single(s) {
+        if let Some(sh) = single(s, all) {
             out.insert(v, sh);
         }
     }
@@ -1003,9 +1056,8 @@ mod tests {
                 let (save_op, mov_exec) = if wave64 { (0x25, 0x04) } else { (0x3D, 0x03) };
                 // v_permlanex16_b32 v3, v1, -1, -1
                 let mut permute = vop3(3, 0x378, 257, 193, 193);
-                permute[0] |= u32::from(fi) << 11
-                    | u32::from(bound_ctrl) << 12
-                    | u32::from(dst_bit) << 14;
+                permute[0] |=
+                    u32::from(fi) << 11 | u32::from(bound_ctrl) << 12 | u32::from(dst_bit) << 14;
                 let mut w = vec![
                     sop1(0, save_op, 193),
                     vop1(1, 0x01, 133), // v_mov_b32 v1, 5
@@ -1103,6 +1155,54 @@ mod tests {
                 .collect();
             bad_ident[0] = red(None, v0, m0, 1, 1);
             assert_eq!(per_lane(&bad_ident, all), None);
+        }
+    }
+
+    /// A wave OR the way the console compiler expands it: DPP within rows,
+    /// `v_permlanex16` across them, then (wave64) lane 0's half folded into
+    /// every lane, and the total read from the last lane after the restore.
+    /// Only the last lane holds it; lane 0 holds its half's.
+    #[test]
+    fn a_lane_read_after_the_restore_takes_that_lanes_shape() {
+        for wave64 in [false, true] {
+            let (save_op, mov_exec) = if wave64 { (0x25, 0x04) } else { (0x3D, 0x03) };
+            let last = if wave64 { 63 } else { 31 };
+            let mut w = vec![sop1(8, save_op, 193)]; // s_or_saveexec s8, -1
+            w.extend(vop3(62, 0x101, 128, 256 + 44, 8)); // v_cndmask_b32 v62, 0, v44, s8
+            // v_or_b32 v62, v62, v62 quad_perm:[1,0,3,2], [2,3,0,1], row_half_mirror, row_mirror
+            for ctrl in [0xB1, 0x4E, 0x141, 0x140] {
+                w.push(vop2(62, 0x1C, 0xFA, 62));
+                w.push(dpp16(62, ctrl, 0xF, 0xF, false));
+            }
+            w.extend(vop3(63, 0x378, 256 + 62, 128, 128)); // v_permlanex16_b32 v63, v62, 0, 0
+            w.push(vop2(62, 0x1C, 256 + 63, 62)); // v_or_b32 v62, v63, v62
+            if wave64 {
+                w.extend(vop3(22, 0x360, 256 + 62, 128, 0)); // v_readlane_b32 s22, v62, 0
+                w.push(vop2(62, 0x1C, 22, 62)); // v_or_b32 v62, s22, v62
+            }
+            w.push(sop1(EXEC, mov_exec, 8)); // restore
+            w.extend(vop3(23, 0x360, 256 + 62, 128 + last, 0)); // v_readlane_b32 s23, v62, last
+            w.extend(vop3(24, 0x360, 256 + 62, 128, 0)); // v_readlane_b32 s24, v62, 0
+
+            let p = build(&w, wave64);
+            let insts = &p.blocks[0].insts;
+            let read = |s: u8| {
+                insts
+                    .iter()
+                    .find_map(|i| i.write(Reg::S(s)))
+                    .expect("a lane read")
+            };
+            let input = insts.iter().find_map(|i| i.read(Reg::V(44))).expect("v44");
+            let saved = insts[0].write(Reg::S(8)).expect("saved EXEC");
+            let sec = &sections(&p, 0)[&0];
+            let total = Shape::Active(Op::Or, input, saved, 0);
+            assert_eq!(sec.reads.get(&read(23)), Some(&total), "wave64 {wave64}");
+            if wave64 {
+                // Lane 0 holds only the lower half's OR.
+                assert_eq!(sec.reads.get(&read(24)), None);
+            } else {
+                assert_eq!(sec.reads.get(&read(24)), Some(&total));
+            }
         }
     }
 }
