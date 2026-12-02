@@ -41,5 +41,5 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
 
 ## Found
 
-- Readers' notes on their code are on the developer's machine (scratchpad
-  `xmem-*.md`); file:line there is theirs at d044248.
+- Readers' notes on their code are on the developer's machine
+  (`~/victory-data/xmem-notes/`); file:line there is theirs at d044248.
