@@ -1608,6 +1608,7 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
     // Nothing was left out but what another queue ran.
     let known = [
         "submissions,",
+        "looks at what the CPU changed",
         "waits of the drawing queue",
         "lists sent to a queue other than",
     ];

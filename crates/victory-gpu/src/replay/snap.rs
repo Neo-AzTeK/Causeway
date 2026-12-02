@@ -349,6 +349,79 @@ struct CpuBuffer {
     size: usize,
     /// What it held at the submission before (zeros before the first).
     kept: Vec<u8>,
+    /// Of a mapping the system watches writes to (the title's memory): a
+    /// bit per page that may differ from `kept`. Pages without it are not
+    /// looked at again.
+    dirty: Option<Vec<u64>>,
+}
+
+/// Starts the system's write watch of `len` bytes at `at` over: false if
+/// that memory is not watched (or not by pages from `at`).
+///
+/// # Safety
+/// `at..at + len` is mapped.
+unsafe fn watch_reset(at: *const u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    // SAFETY: the caller's.
+    at as usize % PAGE == 0 && len > 0 && unsafe { ResetWriteWatch(at.cast(), len) } == 0
+}
+
+/// Sets in `dirty` the pages of `len` bytes at `at` written since the
+/// watch was last reset, and resets it: false if it is not watched.
+///
+/// # Safety
+/// As `watch_reset`.
+unsafe fn watch_take(at: *const u8, len: usize, dirty: &mut [u64], found: &mut Vec<usize>) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    found.resize(len.div_ceil(PAGE), 0);
+    let (mut count, mut granularity) = (found.len(), 0u32);
+    // SAFETY: room for an address per page; the caller's range.
+    let read = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            at.cast(),
+            len,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    if read != 0 || granularity as usize != PAGE {
+        return false;
+    }
+    for &page in &found[..count] {
+        let p = (page - at as usize) / PAGE;
+        dirty[p / 64] |= 1 << (p % 64);
+    }
+    true
+}
+
+/// The runs of `from..to` (of a buffer of `size` bytes) to compare: of a
+/// watched one, its pages marked in `dirty`, whole, which are unmarked.
+fn to_compare(
+    dirty: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    size: usize,
+) -> Vec<(usize, usize)> {
+    let Some(dirty) = dirty else {
+        return vec![(from, to)];
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for p in from / PAGE..to.div_ceil(PAGE) {
+        let (word, bit) = (&mut dirty[p / 64], 1u64 << (p % 64));
+        if *word & bit == 0 {
+            continue;
+        }
+        *word &= !bit;
+        let (a, b) = (p * PAGE, ((p + 1) * PAGE).min(size));
+        match runs.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
 }
 
 // SAFETY: the mapping is of a buffer the struct holds.
@@ -382,6 +455,36 @@ struct Capture {
     calls: Vec<(String, u64)>,
     began: Instant,
     took: BTreeMap<&'static str, std::time::Duration>,
+    /// What looking at the CPU's changes cost: bytes copied through the
+    /// card, bytes compared, and the time of each part.
+    looked: Looked,
+    /// Room for the pages a write watch names.
+    found: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Looked {
+    through: u64,
+    compared: u64,
+    /// Of `compared`: of memory without the system's write watch.
+    unwatched: u64,
+    copying: std::time::Duration,
+    comparing: std::time::Duration,
+    times: u32,
+}
+
+impl Looked {
+    fn line(&self) -> String {
+        format!(
+            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s",
+            self.times,
+            self.through >> 20,
+            self.copying.as_secs_f64(),
+            self.compared >> 20,
+            self.unwatched >> 20,
+            self.comparing.as_secs_f64()
+        )
+    }
 }
 
 impl Capture {
@@ -420,6 +523,8 @@ impl Capture {
             calls: not_recorded_calls(),
             began: Instant::now(),
             took: BTreeMap::new(),
+            looked: Looked::default(),
+            found: Vec::new(),
         })
     }
 
@@ -718,11 +823,20 @@ impl Capture {
             }
             let object = res.object();
             let size = res.desc.width as usize;
+            let mut dirty = None;
             let (live, through) = if res.seen == Seen::Cached {
                 let mut data = std::ptr::null_mut();
                 // SAFETY: a live buffer in memory the CPU sees.
                 unsafe { object.Map(0, None, Some(&mut data))? };
-                (data.cast::<u8>().cast_const(), None)
+                let live = data.cast::<u8>().cast_const();
+                // Memory the system watches writes to is looked at again
+                // only where it was written; all of it is unknown at first.
+                // Not while the host's copies reset the watch themselves.
+                // SAFETY: the mapping just made, of `size` bytes.
+                if !crate::watch::write_watch() && unsafe { watch_reset(live, size) } {
+                    dirty = Some(vec![u64::MAX; size.div_ceil(PAGE).div_ceil(64)]);
+                }
+                (live, None)
             } else {
                 let room = self.blocks.iter().position(|b| b.3 + size as u64 <= b.2);
                 let i = match room {
@@ -751,6 +865,7 @@ impl Capture {
                 through,
                 size,
                 kept: vec![0; size],
+                dirty,
             });
         }
         Ok(())
@@ -776,6 +891,13 @@ impl Capture {
                     .map(move |(from, to)| (i, from, to))
             })
             .collect();
+        let began = Instant::now();
+        self.looked.times += 1;
+        for &(i, from, to) in &parts {
+            if self.buffers[i].through.is_some() {
+                self.looked.through += (to - from) as u64;
+            }
+        }
         if parts.iter().any(|p| self.buffers[p.0].through.is_some()) {
             let (buffers, blocks) = (&self.buffers, &self.blocks);
             self.worker.run(|list| {
@@ -796,14 +918,34 @@ impl Capture {
                 }
             })?;
         }
-        let chunks: Vec<(usize, usize, usize)> = parts
-            .iter()
-            .flat_map(|&(i, from, to)| {
-                (from..to)
-                    .step_by(CHUNK)
-                    .map(move |at| (i, at, CHUNK.min(to - at)))
-            })
-            .collect();
+        let copied = Instant::now();
+        self.looked.copying += copied - began;
+        // What the system saw written since the last look (a write after
+        // this is seen by the next).
+        for b in &mut self.buffers {
+            if let Some(dirty) = &mut b.dirty {
+                // SAFETY: the buffer's mapping.
+                if !unsafe { watch_take(b.live, b.size, dirty, &mut self.found) } {
+                    // No longer watched: all of it is compared from now on.
+                    b.dirty = None;
+                }
+            }
+        }
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+        for &(i, from, to) in &parts {
+            let b = &mut self.buffers[i];
+            for (from, to) in to_compare(b.dirty.as_mut(), from, to, b.size) {
+                self.looked.compared += (to - from) as u64;
+                if b.dirty.is_none() {
+                    self.looked.unwatched += (to - from) as u64;
+                }
+                chunks.extend(
+                    (from..to)
+                        .step_by(CHUNK)
+                        .map(|at| (i, at, CHUNK.min(to - at))),
+                );
+            }
+        }
         // Each chunk is one thread's; threads share what is kept by parts.
         struct Kept(*mut u8);
         // SAFETY: parts of it are used by one thread each.
@@ -862,6 +1004,15 @@ impl Capture {
         }
         let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
         out.sort_by_key(|d| (d.res, d.at));
+        self.looked.comparing += copied.elapsed();
+        // As it goes: a capture the title does not outlive still says.
+        if self.looked.times % 25 == 1 {
+            tracing::info!(
+                "frame recorder: {}; {} MB of changes",
+                self.looked.line(),
+                self.delta_at.load(Ordering::Relaxed) >> 20
+            );
+        }
         Ok(out)
     }
 
@@ -1113,6 +1264,7 @@ impl Capture {
             self.began.elapsed().as_secs_f64(),
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
+        notes.push(self.looked.line());
         for n in &notes {
             tracing::info!("frame recorder: {n}");
         }
@@ -1399,6 +1551,68 @@ unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_pages_are_found_by_write_watch() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let len = 70 * PAGE;
+        // SAFETY: a fresh allocation, freed at the end.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!at.is_null());
+        let mut dirty = vec![u64::MAX; 70usize.div_ceil(64)];
+        let mut found = Vec::new();
+        // SAFETY: the allocation above.
+        unsafe {
+            assert!(watch_reset(at, len));
+            assert!(!watch_reset(at.add(1), len - 1), "not by pages");
+            // At first all is unknown: what a part reads is compared once.
+            assert_eq!(
+                to_compare(Some(&mut dirty), 100, 2 * PAGE + 5, len),
+                [(0, 3 * PAGE)]
+            );
+            assert!(to_compare(Some(&mut dirty), 0, 3 * PAGE, len).is_empty());
+            at.add(PAGE + 7).write_volatile(1);
+            at.add(66 * PAGE).write_volatile(2);
+            assert!(watch_take(at, len, &mut dirty, &mut found));
+            assert_eq!(
+                to_compare(Some(&mut dirty), 0, 3 * PAGE, len),
+                [(PAGE, 2 * PAGE)]
+            );
+            // Taken and reset: not seen again until written again.
+            assert!(watch_take(at, len, &mut dirty, &mut found));
+            assert!(to_compare(Some(&mut dirty), 0, 3 * PAGE, len).is_empty());
+            assert_eq!(
+                to_compare(Some(&mut dirty), 60 * PAGE, len, len - 10),
+                [(60 * PAGE, len - 10)],
+                "never compared before; to the end of the buffer"
+            );
+            at.add(66 * PAGE).write_volatile(3);
+            assert!(watch_take(at, len, &mut dirty, &mut found));
+            assert_eq!(
+                to_compare(Some(&mut dirty), 0, len, len),
+                [(3 * PAGE, 60 * PAGE), (66 * PAGE, 67 * PAGE)],
+                "those never compared, and the one written"
+            );
+            let mut plain = vec![0u64; 2];
+            assert!(
+                !watch_take(plain.as_ptr().cast(), PAGE, &mut plain, &mut found),
+                "the heap"
+            );
+            assert_eq!(VirtualFree(at.cast(), 0, MEM_RELEASE), 1);
+        }
+        assert_eq!(to_compare(None, 3, 9, 10), [(3, 9)]);
+    }
 
     #[test]
     fn changes_are_found_by_page() {

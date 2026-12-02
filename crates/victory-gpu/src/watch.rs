@@ -322,7 +322,7 @@ const PART: usize = 4 << 10;
 /// `victory_hle` xmem), not the whole 64 KiB; pages marked by anything but
 /// a title write fault go whole (`Guards::whole`). Off by default until a
 /// run shows it safe (`VICTORY_COUNT_CHANGED` says what it would save).
-fn write_watch() -> bool {
+pub(crate) fn write_watch() -> bool {
     #[cfg(test)]
     if tests::WRITE_WATCH.get() {
         return true;
