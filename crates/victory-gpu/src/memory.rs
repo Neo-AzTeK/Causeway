@@ -1052,10 +1052,10 @@ impl Shared {
         #[cfg(feature = "diagnostics")]
         drop(placing);
         SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
-        // keeps to; no submission runs.
         #[cfg(feature = "diagnostics")]
         let writing = crate::watch::Timed::new(crate::copystat::C::MemTableUs);
+        // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
+        // keeps to; no submission runs.
         unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
         #[cfg(feature = "diagnostics")]
         {

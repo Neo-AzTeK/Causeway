@@ -154,7 +154,18 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   frame. So goal 2a (blocks into card pools) would save little now: the
   cost is per-copy bookkeeping (title-memory steps add every copy, ~7000,
   each submission), not bytes. Not done; GTT risk for little.
-- `VICTORY_TRACKED_DEFAULT` on by default since the next commit.
+- `VICTORY_TRACKED_DEFAULT` on by default since c3f1546.
+- Title-memory steps (mem-split-1/2): almost all page-table rewrites
+  (`memory::Shared::rewrite`), 3-5 a frame at ~68 ms each (200-340 ms a
+  frame): placing (`table_and_places`) ~35 ms, writing the table 0.3 ms
+  (up to 4.3 M dwords), the rest (pairing copies, `entries`, sections)
+  ~33 ms. Adding ~100-140 k copies to batches a frame: ~20 ms. A rewrite
+  follows every `shadow::generation` change (any copy made or let go).
+  Next: rewrite only the blocks of copies that changed, with a test
+  that the result equals a full rewrite (a wrong table reads wrong
+  values).
+- Goal 5 (per-call recording cost): waits, by its own condition, until
+  preparing is small; it is still ~70% of the frame.
 - Heap syncs (tracked-off-1): one heap of 1.2 M slots, 40 syncs a frame,
   ~5700 pages of 64 KiB taken a frame, all in pools; 0.5% of checked
   slots changed. Next: skip slots whose bytes match a saved copy of the
