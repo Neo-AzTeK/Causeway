@@ -100,19 +100,35 @@ pools for the write-combined block, the 20 MB `XMemAllocDefault` block from
 a pool, view copies in pool memory); 3 detile from in-place memory on the
 GPU; 4 account for all of preparing; 5 per-call recording cost.
 
-- 1: runs async-off-1 / async-on-1 (600 s, same build 4f0f0d6). Result: ...
+- 1 [x] measured, no gain: async-off-1 / async-on-1 (same build 4f0f0d6;
+  both ended ~8 min in on the same title breakpoint 0x80000003, so not
+  from the switch). With `VICTORY_ASYNC=1` the frame is still preparing +
+  GPU + copy-back (11:38:48: 2579 + 242 + 228 = 3064 ms): `Host::submit`
+  starts with `wait_landed`, so the next preparing waits for the GPU and
+  copy-back anyway; only title recording overlaps, and it is not the
+  bound. Steady windows within scene noise (off 2164-3312, on 2099-3665
+  ms). Same loading-screen frames; no device loss. A gain needs preparing
+  of N+1 during N on the GPU (xmem's lane; old step 4): copies N reads
+  must not be refreshed under it. Keep off; later.
 - 2c (views off their elements in pool memory): `in_place_on_element`
   (83b226a) reads them in place from a 64 KiB page a whole number of
   elements below; test fails before, passes after. umb-elem-1 against
   umb-alloc-1: pool refreshes 0x2610000 still ~5200-6300 a frame
-  (from ~6100-6800), frame times within noise. Why the rest are not opened:
-  counters in 4f0f0d6, read in async-off-1.
+  (from ~6100-6800), frame times within noise. Why the rest are not opened
+  (async-off-1): all ~1200 a frame are raw views of 16-byte elements at 4,
+  8, 20, 24, 40, 56 mod 64; host raw views start on 16 bytes
+  (`RAW_ALIGNMENT`), so no placed buffer can show them. Needs a per-view
+  byte offset in translated shaders; 38 KB of copies a frame, fixed cost
+  per refresh: after the larger items.
 - 4: umb-alloc-1, preparing 4237 ms a frame = last batch 1228, heaps
   synced 1106 (11.8 M slots checked, 58 k made), heap texture uploads 740,
   steps 787, the rest 37; 338 unattributed. 770a6d8 times journal,
   conversion lists, lending and logs "preparing per frame, adding up";
   d61d82e tallies heap syncs per heap (pages taken a sync, in pools,
   take vs slot time). Not run yet.
+- 2b: `VICTORY_TRACKED_DEFAULT=1` (140e156, off by default): page blocks
+  of `XMemAllocDefault` as watched virtual memory, not the host heap. Not
+  run yet.
   - Lead: `descriptor::sync_heaps` checks ~131 heap pages (64 KiB) a
     submission, 44 submissions; 0.5% of checked slots changed. Find if
     those pages are really written each time or stay changed (816-1212
