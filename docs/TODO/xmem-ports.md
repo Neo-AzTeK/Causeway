@@ -58,8 +58,26 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
    total 2.9 GB, the first two 1.16 + 1.28 GB back to back. Each alone
    reaches the world, blocks 2+3 too; 0+1 hang, 0-3 and all-but-5 lose
    the device. Block 0 alone peaks at 6371 MB GTT used (pools 1162 MB).
-   Next: serve a block only while the GTT has room for it, the rest from
-   the host as before; then measure refreshes against raw-records-1.
+   Bound added (title pools at most a quarter of the GTT heap): umb-on-1
+   (`VICTORY_UM_BLOCKS=1`, 240 s) reaches the world, GTT peak 7215 of
+   7600 MB, but refreshes are unchanged against umb-off-1 (1.3-2.1 GB a
+   frame both): the bound served blocks 0, 2-4 and refused the rest.
+   umb-asked-1 logs what each block asked (`asked=(kind, flags,
+   protect)`) and refreshes per host copy (`refreshed copy of`):
+   - Block 0 (1.16 GB, protect 0x22004) is hardly refreshed; block 1
+     (1.28 GB, 0x2404: `PAGE_WRITECOMBINE`, CPU-written for the GPU)
+     held most refreshed ranges in umb-on-1. Serve by that bit, not by
+     order.
+   - The biggest refresh, ~116-147 MB a frame, is the 20 MB
+     `XMemAllocDefault` block (attributes 0x30808000), asked after the
+     other pools grew from 2.3 to 6.3 GB: refused for room.
+   - Pools without any block reach ~4.7 GB; other GTT users ~1.2 GB.
+     Room left for blocks on this laptop: ~1.4 GB. A share of the heap
+     is the wrong rule: the pools that come later need their room.
+   - 27% of refreshed bytes (top lines) are memory already in driver
+     pools (`driver pool true`, e.g. 0xb1ff384+0x3037c0, 20 MB a frame):
+     their host copies are not opened in place. Find why first: no GTT
+     cost.
 4. [ ] Submissions pipelined by default (theirs: a lane thread, 64 in
        flight, present sent ahead): measure our `VICTORY_ASYNC=1` first.
 5. [ ] Recording off the title's threads (theirs: the title thread appends
