@@ -262,19 +262,18 @@ impl Reads {
 
     /// The whole pages read of a buffer of `size` bytes; `viewed` by a
     /// descriptor, all of it is.
-    fn pages(&self, id: u32, size: usize, viewed: bool) -> Vec<(usize, usize)> {
-        if viewed || self.all.contains(&id) {
+    fn pages(&self, id: u32, size: usize, viewed: &Viewed) -> Vec<(usize, usize)> {
+        if viewed.whole.contains(&id) || self.all.contains(&id) {
             return vec![(0, size)];
         }
-        let Some(parts) = self.parts.get(&id) else {
-            return Vec::new();
-        };
+        let parts = self.parts.get(&id).into_iter().flatten();
+        let views = viewed.parts.get(&id).into_iter().flatten();
         let mut pages: Vec<(usize, usize)> = parts
-            .iter()
+            .chain(views)
             .map(|&(from, to)| {
                 (
-                    from as usize / PAGE * PAGE,
-                    (to as usize).next_multiple_of(PAGE).min(size),
+                    (from.min(size as u64) as usize) / PAGE * PAGE,
+                    (to.min(size as u64) as usize).next_multiple_of(PAGE).min(size),
                 )
             })
             .filter(|(from, to)| from < to)
@@ -288,6 +287,52 @@ impl Reads {
             }
         }
         out
+    }
+}
+
+/// What descriptors name of buffers: all of some, parts of others (merged,
+/// in order).
+#[derive(Default)]
+struct Viewed {
+    whole: HashSet<u32>,
+    parts: HashMap<u32, Vec<(u64, u64)>>,
+}
+
+impl Viewed {
+    fn add(&mut self, s: &Slot) {
+        if s.counter != NONE {
+            self.whole.insert(s.counter);
+        }
+        if s.res == NONE || self.whole.contains(&s.res) {
+            return;
+        }
+        match s.buffer_bytes() {
+            Some((from, to)) => {
+                let all = self.parts.entry(s.res).or_default();
+                // In order of their starts; most views of a buffer repeat
+                // one already in.
+                let k = all.partition_point(|p| p.0 <= from);
+                if k > 0 && all[k - 1].1 >= to {
+                    return;
+                }
+                all.insert(k, (from, to));
+                // Merged with the one before and those after it reaches.
+                let mut j = k;
+                if j > 0 && all[j - 1].1 >= all[j].0 {
+                    all[j - 1].1 = all[j - 1].1.max(all[j].1);
+                    all.remove(j);
+                    j -= 1;
+                }
+                while j + 1 < all.len() && all[j + 1].0 <= all[j].1 {
+                    all[j].1 = all[j].1.max(all[j + 1].1);
+                    all.remove(j + 1);
+                }
+            }
+            None => {
+                self.parts.remove(&s.res);
+                self.whole.insert(s.res);
+            }
+        }
     }
 }
 
@@ -322,8 +367,8 @@ struct Capture {
     contents: Vec<Content>,
     buffers: Vec<CpuBuffer>,
     known: HashSet<u32>,
-    /// Resources descriptors name, or named during the frame.
-    viewed: HashSet<u32>,
+    /// What descriptors name, or named during the frame.
+    viewed: Viewed,
     /// Read-back buffers for the slow ones: the buffer, its mapping, size,
     /// and how much of it is taken.
     blocks: Vec<(ID3D12Resource, usize, u64, u64)>,
@@ -363,7 +408,7 @@ impl Capture {
             contents: Vec::new(),
             buffers: Vec::new(),
             known: HashSet::new(),
-            viewed: HashSet::new(),
+            viewed: Viewed::default(),
             blocks: Vec::new(),
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
@@ -726,7 +771,7 @@ impl Capture {
             .enumerate()
             .flat_map(|(i, b)| {
                 reads
-                    .pages(b.id, b.size, self.viewed.contains(&b.id))
+                    .pages(b.id, b.size, &self.viewed)
                     .into_iter()
                     .map(move |(from, to)| (i, from, to))
             })
@@ -839,8 +884,7 @@ impl Capture {
             let heaps: Vec<Arc<Heap>> = read(&r.descriptors).visible().cloned().collect();
             for h in heaps {
                 let runs = runs_of(r, &h.all());
-                self.viewed
-                    .extend(runs.iter().flat_map(|(_, _, s)| [s.res, s.counter]));
+                runs.iter().for_each(|(_, _, s)| self.viewed.add(s));
                 self.heaps.push((h, runs));
             }
         } else {
@@ -862,7 +906,7 @@ impl Capture {
                 for i in at..at + n {
                     if seen.insert((heap, i)) {
                         let s = resolved(r, h.get(i));
-                        self.viewed.extend([s.res, s.counter]);
+                        self.viewed.add(&s);
                         views.push((heap, i, s));
                     }
                 }
@@ -948,6 +992,7 @@ impl Capture {
         let mut resources: Vec<wire::Resource> = Vec::new();
         {
             let names = lock(&r.names);
+            let castable = lock(&r.castable);
             for res in read(&r.resources).values() {
                 let state = match (res.is_buffer(), res.late) {
                     (true, _) => vec![COMMON],
@@ -964,6 +1009,7 @@ impl Capture {
                     idle: self.idle.contains(&res.id),
                     late: res.late,
                     name: names.get(&res.id).cloned().unwrap_or_default(),
+                    castable: castable.get(&res.id).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -1415,21 +1461,78 @@ mod tests {
                 va: Va::At { res: 4, offset: 5 },
             },
         ]);
-        assert_eq!(reads.pages(1, 1 << 20, false), [(0, 8192), (16384, 20480)]);
+        let none = Viewed::default();
+        assert_eq!(reads.pages(1, 1 << 20, &none), [(0, 8192), (16384, 20480)]);
         assert_eq!(
-            reads.pages(1, 20_100, false),
+            reads.pages(1, 20_100, &none),
             [(0, 8192), (16384, 20_100)],
             "its end"
         );
-        assert_eq!(reads.pages(2, 1 << 20, false), [(4096, 8192)]);
-        assert_eq!(reads.pages(3, 100, false), [(0, 100)]);
-        assert_eq!(reads.pages(4, 100, false), [(0, 100)]);
+        assert_eq!(reads.pages(2, 1 << 20, &none), [(4096, 8192)]);
+        assert_eq!(reads.pages(3, 100, &none), [(0, 100)]);
+        assert_eq!(reads.pages(4, 100, &none), [(0, 100)]);
+        let mut viewed = Viewed::default();
+        viewed.add(&Slot {
+            kind: slot::SRV,
+            res: 5,
+            ..Slot::EMPTY
+        });
         assert_eq!(
-            reads.pages(5, 100, true),
+            reads.pages(5, 100, &viewed),
             [(0, 100)],
-            "a descriptor names it"
+            "a view without a description names all of it"
         );
-        assert!(reads.pages(5, 100, false).is_empty() && reads.pages(9, 100, false).is_empty());
+        assert!(reads.pages(5, 100, &none).is_empty() && reads.pages(9, 100, &none).is_empty());
+        // A view's range: its pages, with what copies read.
+        let mut cbv = Slot {
+            kind: slot::CBV,
+            described: 1,
+            res: 2,
+            ..Slot::EMPTY
+        };
+        cbv.set_address(65536);
+        cbv.desc[8..12].copy_from_slice(&256u32.to_le_bytes());
+        viewed.add(&cbv);
+        assert_eq!(reads.pages(2, 1 << 20, &viewed), [(4096, 8192), (65536, 69632)]);
+    }
+
+    /// A buffer view's description, as D3D12 lays it out.
+    fn buffer_view(kind: u8, first: u64, n: u32, stride: u32, flags: u32) -> Slot {
+        let mut s = Slot {
+            kind,
+            described: 1,
+            res: 7,
+            ..Slot::EMPTY
+        };
+        let at = if kind == slot::SRV { 16 } else { 8 };
+        s.desc[4..8].copy_from_slice(&1u32.to_le_bytes());
+        s.desc[at..at + 8].copy_from_slice(&first.to_le_bytes());
+        s.desc[at + 8..at + 12].copy_from_slice(&n.to_le_bytes());
+        s.desc[at + 12..at + 16].copy_from_slice(&stride.to_le_bytes());
+        s.desc[32..36].copy_from_slice(&flags.to_le_bytes());
+        s
+    }
+
+    #[test]
+    fn what_buffer_views_name() {
+        assert_eq!(buffer_view(slot::SRV, 10, 4, 0, 1).buffer_bytes(), Some((40, 56)), "raw");
+        assert_eq!(buffer_view(slot::SRV, 2, 3, 12, 0).buffer_bytes(), Some((24, 60)), "structured");
+        assert_eq!(buffer_view(slot::SRV, 1, 1, 0, 0).buffer_bytes(), Some((16, 32)), "typed");
+        assert_eq!(buffer_view(slot::UAV, 4, 2, 8, 0).buffer_bytes(), Some((32, 48)));
+        let mut texture = buffer_view(slot::SRV, 0, 1, 0, 0);
+        texture.desc[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(texture.buffer_bytes(), None, "not a buffer view");
+        let mut viewed = Viewed::default();
+        for (first, n) in [(0, 4), (100, 4), (2, 4), (50, 1), (6, 44)] {
+            viewed.add(&buffer_view(slot::SRV, first, n, 0, 1));
+        }
+        assert_eq!(viewed.parts[&7], [(0, 204), (400, 416)], "merged");
+        viewed.add(&Slot {
+            kind: slot::UAV,
+            res: 7,
+            ..Slot::EMPTY
+        });
+        assert!(viewed.whole.contains(&7) && !viewed.parts.contains_key(&7));
     }
 
     #[test]

@@ -402,6 +402,8 @@ pub(super) struct Recorder {
     pub(super) signatures: Mutex<HashMap<u32, wire::Signature>>,
     pub(super) queries: Mutex<HashMap<u32, wire::QueryHeap>>,
     pub(super) names: Mutex<HashMap<u32, String>>,
+    /// The castable formats of the resources made with some.
+    pub(super) castable: Mutex<HashMap<u32, Vec<i32>>>,
     pub(super) codes: Mutex<Codes>,
     pub(super) states: Mutex<States>,
     pub(super) queues: Mutex<Vec<(ID3D12CommandQueue, i32)>>,
@@ -487,6 +489,7 @@ impl Recorder {
             signatures: Mutex::default(),
             queries: Mutex::default(),
             names: Mutex::default(),
+            castable: Mutex::default(),
             codes: Mutex::new(Codes {
                 file: Some(file),
                 at: 0,
@@ -672,6 +675,19 @@ impl Recorder {
         id
     }
 
+    /// Keeps the castable formats a resource was made with.
+    ///
+    /// # Safety
+    /// `formats` holds `n` formats, or `n` is 0.
+    unsafe fn castable_formats(&self, id: u32, n: u32, formats: *const DXGI_FORMAT) {
+        if n == 0 || formats.is_null() {
+            return;
+        }
+        // SAFETY: the caller's.
+        let all = unsafe { std::slice::from_raw_parts(formats, n as usize) };
+        lock(&self.castable).insert(id, all.iter().map(|f| f.0).collect());
+    }
+
     fn gone(&self, what: &Gone) {
         match *what {
             Gone::Resource { id, ptr, va } => {
@@ -693,6 +709,7 @@ impl Recorder {
                 }
                 lock(&self.states).remove(id);
                 lock(&self.names).remove(&id);
+                lock(&self.castable).remove(&id);
             }
             Gone::List { ptr } => {
                 write(&self.lists).remove(&ptr);
@@ -1788,7 +1805,8 @@ unsafe extern "system" fn create_reserved2(
         );
         if let Some((r, p)) = made(hr, out) {
             // A layout starts the texture in the common state for a replay.
-            r.add(p, reserved(), D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            let id = r.add(p, reserved(), D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            r.castable_formats(id, castable, formats);
         }
         hr
     }
@@ -1818,7 +1836,8 @@ unsafe extern "system" fn create_committed3(
                 props: gpu::from_props(&*props),
                 flags: flags.0,
             };
-            r.add(p, place, D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            let id = r.add(p, place, D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            r.castable_formats(id, castable, formats);
         }
         hr
     }

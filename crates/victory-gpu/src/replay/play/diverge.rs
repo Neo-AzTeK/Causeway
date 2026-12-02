@@ -505,6 +505,7 @@ impl Player {
         // SAFETY: an open list.
         unsafe { l.1.Close()? };
         lists.push(l);
+        self.views_for(unit.submit)?;
         for l in &lists {
             // SAFETY: a closed list; waited for before it goes.
             unsafe { self.worker.queue.ExecuteCommandLists(&[Some(l.1.cast()?)]) };
