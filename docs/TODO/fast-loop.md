@@ -50,18 +50,27 @@ in seconds, then make sessions use them. Most useful first.
        an edit applies to every draw of a pipeline (not one draw); the
        newer depth/rasterizer forms are only partly editable; command
        translation differences still need a new recording.
-4. [ ] A scene library: one recording per scene we judge (window shot,
-       intake, yard), each paired with its reference frames outside the
-       repository; one command replays all of them and reports per scene.
+4. [x] A scene library (`cargo xtask scenes`, `docs/replay.md`): a manifest
+       outside the repository lists each scene (capture, presented picture,
+       reference scene, PSNR floor, refcmp stops per region); one command
+       replays them through the GPU queue and prints load time, ms on the
+       card, PSNR, refcmp per region and pass/fail; exits non-zero below a
+       floor; `--shaders` judges one change on all scenes. Scenes: wrec-12
+       and wrec-10 (both paired with the `window` reference, closest picture
+       t072, but they are an early world shot, not the window shot: ~4-5
+       stops brighter than the footage, structure 0.67, so the pairing is the
+       closest available, not proven the same shot). Left: `w95` (window
+       shot) and `intake` are listed as `missing` (not reachable in 300 s
+       here); no regions file or references for the intake or yard scenes;
+       region floors are regression floors, not the footage's values.
 5. [x] Reference compare in xtask (`cargo xtask refcmp`, `docs/debugging.md`):
        pick the closest reference frame, align it, and print brightness and
        colour per named region; the smoke digest gets a line per scene when
        `--refs`/`VICTORY_REF_DIR` names the reference folder. "Fixed" is a
        measured number. `cargo xtask refcmp <folder>/replay.png --refs ...` already
        takes a replay's picture (checked on wrec-12: matched the window scene,
-       regions 4-5 stops brighter than the footage). Not yet: the replay's own
-       report calls it, and
-       scenes other than the window shot have no regions file.
+       regions 4-5 stops brighter than the footage). `cargo xtask scenes` is the
+       replay digest that calls it. Not yet: scenes other than the window shot have no regions file.
 6. [x] Captures and target dumps counted from the world's first frame by
        default (world+N), so a run cannot miss its frame: smoke sets
        `VICTORY_CAPTURE_WORLD` (one in 10 for 2000 frames), the digest names

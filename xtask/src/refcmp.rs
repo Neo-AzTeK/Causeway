@@ -219,6 +219,53 @@ pub fn digest_lines(dir: &Path, frames: &[PathBuf]) -> Vec<String> {
     out
 }
 
+/// What one picture measured against the closest reference of one scene.
+#[derive(Debug)]
+pub struct Judged {
+    pub scene: String,
+    pub reference: String,
+    pub structure: f64,
+    /// The whole frame: log2 of ours over theirs, and the mean byte difference.
+    pub whole_stops: f64,
+    pub whole_diff: f64,
+    /// Per named region: name, stops, tint.
+    pub regions: Vec<(String, f64, f64)>,
+}
+
+/// Measures `picture` against the reference folder `dir`, restricted to the
+/// scene `only` when given. An error says why the picture matches no scene.
+pub fn judge(dir: &Path, picture: &Path, only: Option<&str>) -> Result<Judged> {
+    let scenes: Vec<Scene> = load_scenes(dir)?
+        .into_iter()
+        .filter(|s| only.is_none_or(|n| s.name == n))
+        .collect();
+    ensure!(
+        !scenes.is_empty(),
+        "{} has no scene named {}",
+        dir.join(SCENES_FILE).display(),
+        only.unwrap_or("?")
+    );
+    let ours = read_file(picture)?;
+    match analyse(&scenes, &ours)? {
+        Outcome::Matched(m) => Ok(Judged {
+            scene: scenes[m.scene].name.clone(),
+            reference: m.reference.clone(),
+            structure: m.found.structure,
+            whole_stops: m.whole().stops(),
+            whole_diff: m.whole().diff,
+            regions: m
+                .named()
+                .iter()
+                .map(|r| (r.name.clone(), r.stops(), r.tint()))
+                .collect(),
+        }),
+        Outcome::Unmatched { scene, structure } => anyhow::bail!(
+            "matches no reference of {} (structure {structure:.2}, needs {MATCH_MIN})",
+            scenes[scene].name
+        ),
+    }
+}
+
 // ---- pictures ----
 
 /// Our frames named by `target`: the picture itself, or the `frame-<n>.png`

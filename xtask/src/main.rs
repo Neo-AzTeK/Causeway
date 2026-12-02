@@ -9,6 +9,7 @@ mod load;
 mod policy;
 mod queue;
 mod refcmp;
+mod scenes;
 mod report;
 mod setup;
 mod smoke;
@@ -70,6 +71,10 @@ enum Cmd {
     /// folder outside the repository): brightness and colour per named
     /// region, and a whole-frame score.
     Refcmp(refcmp::Refcmp),
+    /// Replay every scene of a library (a manifest outside the repository)
+    /// through the GPU queue and judge each against its floors: load time,
+    /// ms on the card, PSNR, refcmp per region. Exits non-zero below a floor.
+    Scenes(scenes::Scenes),
 }
 
 fn main() -> Result<()> {
@@ -83,6 +88,7 @@ fn main() -> Result<()> {
         Cmd::Dumps(args) => dumps::run(&args),
         Cmd::Stacks(args) => stacks::run(&args),
         Cmd::Refcmp(args) => refcmp::run(&args),
+        Cmd::Scenes(args) => scenes::run(&args),
         Cmd::Setup { game_dir } => setup::run(&root, game_dir.as_deref()),
     }
 }
