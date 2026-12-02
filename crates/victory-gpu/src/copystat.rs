@@ -624,6 +624,7 @@ pub(crate) fn log(frames: f64) {
             ("mark reads", c[C::MarksUs as usize]),
             ("journal", c[C::JournalUs as usize]),
         ];
+        crate::descriptor::log_syncs(frames);
         let all = c[C::PrepareUs as usize];
         let named: f64 = parts.iter().map(|(_, v)| v).sum();
         let list: Vec<String> = parts.iter().map(|(n, v)| format!("{n} {:.1}", ms(*v))).collect();
