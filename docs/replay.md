@@ -116,6 +116,8 @@ with the presented one.
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
+| `--pso`, `--root`, `--sampler` | change pipeline state, root signatures or sampler descriptors where the replay makes them (below) |
+| `--diff-targets` | with `--compare`: each texture and buffer the frame writes, as a difference between the two runs (below) |
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
@@ -150,6 +152,81 @@ resolves and clears. `--of` is the size of the picture the point was read from
 
 A texture that was changed by what is not looked into is reported as "changed
 unseen". Copies of 3D textures' targets are of the slice drawn to.
+
+## What writes it, what reads it
+
+    victory replay <folder> --writers <res>[.<sub>][:<from>..<to>] [--before <list>:<command>]
+    victory replay <folder> --readers <res> ...
+
+lists every command of the frame that writes (reads) a buffer or a texture,
+from the capture alone (no device; seconds, as `--flow`). `<res>` is a number
+or text in the name (every resource that has it); `.<sub>` a subresource;
+`:<from>..<to>` bytes of a buffer (decimal or `0x`). Repeatable, both together.
+
+Each line is `<list>:<command> <what> pso <id> '<name>' DXIL <hashes>: <how it
+reaches it> <bytes or subresources> <certainty>`, in the frame's order; the CPU's
+writes between submissions are lines too (`before submission <n>`). The head
+line says how the resource starts: all zero, recorded contents, or none. What
+it knows, by certainty:
+
+| tag | meaning |
+|---|---|
+| (none) | the command's own bytes: copies, clears, resolves, discards, query resolves, immediate writes, indirect arguments, the CPU's deltas |
+| `[view's range only]` | what a draw or dispatch's root view, table range or target names: its **view's** range, not what the shader touched (a view with unordered access is also listed as a reader, "may be read as well") |
+| `[only if the shader picks it]` | a view an unbounded table range holds, or a heap slot a root constant (a multiple of 32, as in `--flow`) may lead to within `--reach <n>` slots (16); `--bound-only` leaves these out |
+
+Render and depth targets are written by a draw only if the pipeline's blend
+write mask and depth/stencil write masks allow (and the view is not read-only);
+index and vertex buffers, indirect arguments and counts are reads. "Nothing in
+the frame writes it" is the answer when none does, with the views of it in the
+heaps (a view no command reaches is never used). `--before <list>:<command>`
+prints only the last one before that command, and the last that is not
+`only if the shader picks it`.
+
+    victory replay <folder> --writers <buffer>[:<from>..<to>] --measured [--lists a..b]
+
+runs the frame once with a copy of the range before and after each command that
+may write it (512 MB at most: narrow the range or the lists) and says which
+changed bytes, how many and where (`changed 64 bytes in 0x0..=0xfc`), and bytes
+that changed between commands (changed by something that is not on the list).
+The tracked buffer state is a guess for buffers promoted from the common state;
+under the debug layer a copy may name a state the recorded commands did not.
+
+## Experiments with state
+
+State the experiments change is read where the replay makes the object, so a
+sampler fix or a depth fix is tried in one replay: `<selector>:<field>=<value>[,...]`
+(the selector is what lies before the last `:` before the first `=`).
+
+| switch | selector | fields |
+|---|---|---|
+| `--pso` | `*`, a pipeline's number, or text in its name or DXIL hash | `depth.enable`, `depth.write` (`zero`, `all`), `depth.func` (`never`, `less`, ..., `always`), `stencil.enable`, `stencil.read_mask`, `stencil.write_mask`, `stencil.[front.\|back.]{fail,depth_fail,pass,func}`, `blend[N].{enable,src,dst,op,src_alpha,dst_alpha,op_alpha,logic,logic_op,write_mask}` (no `[N]`: all targets; another target than 0 turns independent blend on), `blend.independent`, `blend.alpha_to_coverage`, `raster.{fill,cull,front_ccw,depth_bias,depth_bias_f,depth_bias_clamp,slope_bias,depth_clip,multisample,line_aa,forced_samples,conservative}`, `sample_mask`, `dsv_format` |
+| `--root` | `*`, a root signature's number, or text as for `--pso` (the root signatures of those pipelines) | `flags` (`flags+`, `flags-`: names such as `sampler_heap_directly_indexed` joined by `\|`, or a number), `sampler[N].<field>` (no `[N]`: all static samplers) |
+| `--sampler` | `*`, a slot of the sampler heap, or `a..b` | `filter` (`point`, `linear`, `anisotropic`, `comparison_*`, or a number), `address`, `address_u`/`v`/`w` (`wrap`, `mirror`, `clamp`, `border`, `mirror_once`), `bias`, `aniso`, `compare`, `border` (`transparent`, `black`, `white`), `min_lod`, `max_lod` |
+
+Numbers are decimal or `0x`. A pipeline whose state a field is not in (another
+form of the structure, or a compute pipeline) is skipped and counted; a
+selector that edits nothing is an error. A pipeline that lacks the structure
+gets D3D12's default first. The report's notes say how many pipelines, root
+signatures or descriptors were edited and the first changes (`depth.func 0x2 ->
+0x8 x9`). A root signature goes through the host's versioned serializer
+(version 1.1) and the pipelines are made with it. The picture is compared with
+the presented one as always (PSNR), so `--pso <name>:depth.func=always` that
+changes it shows the change at once; with `--compare` the unchanged and edited
+runs go turn by turn.
+
+    victory replay <folder> --compare --diff-targets --top 20 [--pso ...] [--shaders A --shaders-b B]
+
+after the last loop prints, per texture (first subresource) and buffer the frame
+writes, what differs between the two runs: percentage of texels (bytes), mean
+and greatest difference of the channels, and the mean value of each side, the
+largest differences first. The first run's contents go to `diff-a` in the
+capture (removed after); the second's are compared as they are read. **Two
+builds on one recording**: each build's `victory replay <capture> --retranslate
+<A>` (and `<B>`, one folder for each build), then, with either exe,
+`replay <capture> --compare --shaders <A> --shaders-b <B> --diff-targets`:
+both runs use this exe's host layer and each build's shaders. Command
+translation differences need a new recording.
 
 ## Runs that differ
 

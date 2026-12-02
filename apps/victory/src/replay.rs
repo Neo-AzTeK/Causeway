@@ -145,6 +145,29 @@ pub(crate) struct Replay {
     /// With --flow: draws too.
     #[arg(long)]
     flow_draws: bool,
+    /// Which commands write a resource: `<resource>[.<subresource>][:<from>..<to>]`
+    /// (the number, or text in the name; bytes of a buffer in decimal or
+    /// `0x`; repeatable). From the capture alone, no device is made.
+    #[arg(long)]
+    writers: Vec<String>,
+    /// Which commands read a resource (as --writers).
+    #[arg(long)]
+    readers: Vec<String>,
+    /// With --writers or --readers: only the last one before `<list>:<command>`.
+    #[arg(long)]
+    before: Option<String>,
+    /// With --writers or --readers: leave out views that only a root constant
+    /// may lead to.
+    #[arg(long)]
+    bound_only: bool,
+    /// With --writers or --readers: how many slots after a root constant that
+    /// is a place in the heap count as reachable by it.
+    #[arg(long, default_value_t = 16)]
+    reach: u32,
+    /// With --writers (one buffer): run the frame with a copy of the range after
+    /// each command that may write it, and say which changed bytes.
+    #[arg(long)]
+    measured: bool,
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
@@ -195,6 +218,24 @@ pub(crate) struct Replay {
     /// With --compare: the folder the second run's shaders are from.
     #[arg(long)]
     shaders_b: Option<PathBuf>,
+    /// Pipeline state changed where the pipelines are made:
+    /// `<pipeline>:<field>=<value>[,...]`, a pipeline by number, `*` or text
+    /// in its name or DXIL hash; fields `depth.func`, `depth.write`,
+    /// `stencil.*`, `blend[N].*`, `raster.*` (see docs/replay.md; repeatable).
+    #[arg(long)]
+    pso: Vec<String>,
+    /// Root signatures changed: `<root>:flags=...` or `sampler[N].<field>=...`;
+    /// the root by number, `*` or text as for --pso (repeatable).
+    #[arg(long)]
+    root: Vec<String>,
+    /// Sampler descriptors changed: `<slot|a..b|*>:filter=point,address=clamp,...`
+    /// (repeatable).
+    #[arg(long)]
+    sampler: Vec<String>,
+    /// With --compare: what each texture and buffer the frame writes holds after
+    /// each run, as a difference per target (the `--top` largest are listed).
+    #[arg(long)]
+    diff_targets: bool,
     /// Only translate the capture's shaders, into this folder (for --shaders),
     /// with the translator's settings of this run. Containers are looked up in
     /// `containers` beside the capture, and first collected there from the
@@ -238,6 +279,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(into) = &r.retranslate {
         return retranslate(&r.folder, into);
     }
+    if !r.writers.is_empty() || !r.readers.is_empty() {
+        return queries(&r);
+    }
     let until = match &r.until {
         Some(text) => Some(
             text.split_once(':')
@@ -253,6 +297,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         ),
         None => None,
     };
+    let tweaks = victory_gpu::replay::tweak::Tweaks::parse(&r.pso, &r.root, &r.sampler).map_err(|e| anyhow::anyhow!(e))?;
     let options = Options {
         loops: r.loops.max(1),
         restore: !r.no_restore,
@@ -282,6 +327,8 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
+        tweaks,
+        diff_targets: r.diff_targets,
     };
     if let Some(text) = &r.slots {
         let (list, command) = text
@@ -414,6 +461,58 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if let [(_, before), (_, after)] = &reports[..] {
         println!("{:+.2} ms", after.median_ms() - before.median_ms());
+    }
+    Ok(())
+}
+
+/// `--writers` and `--readers`.
+fn queries(r: &Replay) -> Result<()> {
+    use play::query::{Query, Target};
+    let before = match &r.before {
+        Some(text) => Some(
+            text.split_once(':')
+                .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
+                .with_context(|| format!("--before {text}: not <list>:<command>"))?,
+        ),
+        None => None,
+    };
+    let lists = match &r.lists {
+        Some(text) => Some(range(text).with_context(|| format!("--lists {text}"))?),
+        None => None,
+    };
+    let targets = |all: &[String], flag: &str| -> Result<Vec<Target>> {
+        all.iter()
+            .map(|t| Target::parse(t).with_context(|| format!("{flag} {t}: not <resource>[.<subresource>][:<from>..<to>]")))
+            .collect()
+    };
+    let query = |writes: bool, targets| Query {
+        targets,
+        writes,
+        before,
+        span: r.reach,
+        bound_only: r.bound_only,
+        lists,
+    };
+    let mut asked = Vec::new();
+    if !r.writers.is_empty() {
+        asked.push(query(true, targets(&r.writers, "--writers")?));
+    }
+    if !r.readers.is_empty() {
+        asked.push(query(false, targets(&r.readers, "--readers")?));
+    }
+    if r.measured {
+        let [q] = &asked[..] else {
+            anyhow::bail!("--measured is of --writers alone");
+        };
+        let [t] = &q.targets[..] else {
+            anyhow::bail!("--measured is of one resource");
+        };
+        let options = Options::default();
+        let mut player = play::Player::load(&r.folder, &options)?;
+        return player.measure(&options, q, t, &mut |line| println!("{line}"));
+    }
+    for q in &asked {
+        play::query::ask(&r.folder, q, &mut |line| println!("{line}"))?;
     }
     Ok(())
 }
