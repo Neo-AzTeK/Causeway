@@ -169,6 +169,27 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   shows the value; fails with the copy-back turned off). Bottom-of-pipe
   writes keep the same order (after copy-back). So `VICTORY_ASYNC=1` is
   safe, but gains nothing until preparing overlaps the GPU.
+- Goal 2a done, behind `VICTORY_UM_CARD=1` (b078b98): `XMemVirtualAlloc`
+  commits asked `PAGE_WRITECOMBINE` come from title pools in video memory
+  (`um::title::Pool::on_card`, `um::card_room`, 2044 MB here). Run
+  card-on-1 (300 s, `VICTORY_UM_BLOCKS` unset): the 1.28 GB block went
+  to the card (1277 MB), no GTT taken, world reached, no device loss.
+  Against mem-split-1 (same build without it), medians: frame 2182 ->
+  1782, preparing 1480 -> 1087, copy-back 147 -> 72, refreshes 3733 ->
+  174 a frame; report's world rate 2071.8 -> 1542.1 ms. Cost: CPU reads
+  of that memory are uncached (11 MB/s plain, 14 MB/s streaming on this
+  laptop): textures of 1- and 2-byte elements (CPU-detiled) cost
+  ~1.4-1.5 s per window in ten windows (4-10 MB each). Fix in 2aa25bb:
+  `VICTORY_SMALL_DETILE=1` detiles them on the GPU (in place in pools);
+  streaming loads for what the CPU still reads there. Next run:
+  card-small-1 with both switches.
+- UM-only in-place tests failing before and after these commits (same
+  six): `a_buffer_in_a_view_is_used_in_place`,
+  `a_list_recorded_before_a_remap_sees_the_new_page`,
+  `a_list_recorded_before_pages_swap_sees_each_new_page`,
+  `a_new_section_is_not_taken_for_a_closed_one`,
+  `a_page_loaded_after_the_list_was_recorded_is_filled_before_it_runs`,
+  `a_physical_page_view_is_opened_or_refused`. Not looked into yet.
 - Goal 5 (per-call recording cost): waits, by its own condition, until
   preparing is small; it is still ~70% of the frame.
 - Heap syncs (tracked-off-1): one heap of 1.2 M slots, 40 syncs a frame,
