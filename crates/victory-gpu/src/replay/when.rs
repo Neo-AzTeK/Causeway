@@ -16,7 +16,10 @@ use std::sync::{Mutex, MutexGuard};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     /// Root constants words `n` and `n + 1` (all constants roots of the
-    /// dispatch counted as one run of words), as a 48-bit address.
+    /// dispatch counted as one run of words), as a 48-bit address: how
+    /// a copy program is handed its source. A title puts other numbers there
+    /// in other dispatches of a program: an address not aligned to a dword is
+    /// skipped.
     Constants(u32),
     /// The `n`th root view.
     View(u32),
@@ -209,6 +212,11 @@ impl Watch {
                     None => continue,
                 },
             };
+            // An address in root constants may be any other number (a count,
+            // an offset): only a dword-aligned one is a buffer.
+            if base % 4 != 0 {
+                continue;
+            }
             let at = base + 4 * u64::from(*dword);
             if let Some(v) = read(at).filter(|v| v >= min) {
                 let value = format!("{v:#x} ({v}) at {at:#x}");
@@ -436,6 +444,11 @@ mod tests {
         let f = w.fired.unwrap();
         assert_eq!(f.frame, 7);
         assert!(f.value.contains("0x3801e07") && f.value.contains("0x9694df804"), "{}", f.value);
+        // An address that is no dword's is not a buffer.
+        constants[16] += 2;
+        let mut odd = watch_of("root-word:c42a31951201f9a0:16:1>=0x100000");
+        odd.root_word(&hashes, &constants, &[], &|_| Some(u32::MAX), 1);
+        assert!(odd.fired.is_none());
         // By view.
         let mut v = watch_of("root-word:c42a31951201f9a0:v1:0>=0x80000000");
         v.root_word(&hashes, &[], &[0x1000, 0x9_694d_f800], &heap, 2);

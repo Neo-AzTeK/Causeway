@@ -64,7 +64,7 @@ wrote the bad word is then answered offline (`--writers`, `--readers`,
 |---|---|
 | `slow-submission>=<ms>` | a host submission took that long (the wait for the GPU, the number of `slow host submission` in the log) |
 | `slow-dispatch:<program hash>>=<ms>` | a command of that program took that long on the GPU: needs `VICTORY_GPU_TIMING=1` (the hash as in the `GPU by program` lines) |
-| `root-word:<program hash>:<where>:<dword>>=<value>` | dword `<dword>` of the buffer a dispatch of that program reads is at least `<value>` (decimal or `0x`), read from the buffer's host copy once the list ran. `<where>`: a number `n`: the address in root constants `n` and `n+1` (all the dispatch's constants roots as one run of words); or `v<n>`: the `n`th root view |
+| `root-word:<program hash>:<where>:<dword>>=<value>` | dword `<dword>` of the buffer a dispatch of that program reads is at least `<value>` (decimal or `0x`), read from the buffer's host copy once the list ran. `<where>`: a number `n`: the address in root constants `n` and `n+1` (all the dispatch's constants roots as one run of words); or `v<n>`: the `n`th root view. Which one a program is handed its buffer by is read off one of its dispatches (`--extract` notes: the `Constants` and `RootView` lines); constants hold other numbers in other dispatches of a program, so an address that is not dword-aligned is skipped |
 | `refused>=<n>` | `n` different pipelines were refused in one frame (a draw of each dropped; the `dropped by cause: refused` line) |
 | `flat-picture` | the presented picture showed no spread for 3 frames: of the 16 pixels the host reads of every frame (4x4 grid), black ones are letterbox bars when four or more others are lit; then the lit ones are all equal, or if not, all 16 are |
 
@@ -79,10 +79,19 @@ to record lists from the start (the captured frame is then a later one all
 the same).
 
 Example, the copy program of `docs/TODO/memory-misses.md` reading a garbage
-size (the size word is dword 1 of the buffer its constants words 16 and 17
-point at):
+size (its source is the address in root constants 16 and 17, the size word is
+dword 1 of it; healthy sizes are far below `0x100000`):
 
     --env VICTORY_RECORD=C:/Users/theod/causeway-captures/<name> --env VICTORY_RECORD_WHEN=root-word:c42a31951201f9a0:16:1>=0x100000
+
+Limits found on the title (`rec-when-1`, `rec-when-2`, 2026-12-02): the
+conditions fire and the capture follows (notes first line, frame 1369 to 1442
+in the two runs), but the captured frame is two to three frames after the one
+that held, so a cause that is gone by then is not in it, and a static
+`--writers` / `--readers` query does not follow an address in root constants
+(a copy program's source reads as "never read by the frame"): name the buffer
+by its address window (`"title memory 0x965000000":<from>..<to>`) and ask
+what writes it, or `--extract` the dispatch.
 
 then `victory replay <capture> --writers <that buffer>` names the pass that
 wrote it. The code is `replay/when.rs`; diagnostics builds only, like the rest
