@@ -177,6 +177,8 @@ pub struct Access {
     pub range: Option<(u64, u64)>,
     /// Of a texture.
     pub parts: Parts,
+    /// The heap and slot of the view that names it, when one does.
+    pub slot: Option<(u32, u32)>,
 }
 
 /// The resource a question is of.
@@ -405,10 +407,12 @@ struct Walk<'a> {
     heap_sizes: HashMap<u32, (u32, i32)>,
     names: Names,
     out: Vec<Access>,
-    seen: HashSet<(At, u32, bool, How, Option<(u64, u64)>, Parts)>,
+    seen: HashSet<(At, u32, bool, How, Option<(u64, u64)>, Parts, Option<(u32, u32)>)>,
     submit: usize,
     /// Only this command's accesses.
     only: Option<(u32, usize)>,
+    /// The slot of the view being walked.
+    at_slot: Option<(u32, u32)>,
 }
 
 /// Every access to the resources in `wanted` that the frame's commands and
@@ -446,6 +450,7 @@ pub fn analyse_at(
         seen: HashSet::new(),
         submit: 0,
         only,
+        at_slot: None,
     };
     // The views of the heaps as the frame starts.
     for h in &frame.descriptor_heaps {
@@ -519,7 +524,7 @@ impl Walk<'_> {
         if self.skipped(at) {
             return;
         }
-        if !self.wanted.contains(&res) || !self.seen.insert((at, res, write, how, range, parts)) {
+        if !self.wanted.contains(&res) || !self.seen.insert((at, res, write, how, range, parts, self.at_slot)) {
             return;
         }
         let submit = self.submit;
@@ -534,6 +539,7 @@ impl Walk<'_> {
             how,
             range,
             parts,
+            slot: self.at_slot,
         });
     }
 
@@ -700,7 +706,9 @@ impl Walk<'_> {
                             .collect();
                         for (i, s) in found {
                             let via = format!("table {param} slot {i} (heap {heap})");
+                            self.at_slot = Some((*heap, i));
                             self.viewed(at, c, pso, &s, via, how);
+                            self.at_slot = None;
                         }
                     }
                 }
@@ -726,7 +734,9 @@ impl Walk<'_> {
                                 .collect();
                             for (i, s) in found {
                                 let via = format!("root constant {param}[{k}] = {v:#x} leads to slot {i} (heap {heap})");
+                                self.at_slot = Some((*heap, i));
                                 self.viewed(at, c, pso, &s, via, How::Reach);
+                                self.at_slot = None;
                             }
                         }
                     }

@@ -255,6 +255,16 @@ pub(crate) struct Replay {
     /// With --extract: the most megabytes of contents a capture may hold.
     #[arg(long, default_value_t = 2048)]
     max_mb: u64,
+    /// With --extract: keep buffers whole, not only what their views name.
+    #[arg(long)]
+    whole: bool,
+    /// With --extract: another resource (by number) to keep whole with all its
+    /// views in the heaps (repeatable).
+    #[arg(long)]
+    also: Vec<u32>,
+    /// With --extract: leave out what the commands before it in its list wrote.
+    #[arg(long)]
+    no_locals: bool,
     /// Use the software adapter (WARP) instead of the card.
     #[arg(long)]
     warp: bool,
@@ -282,6 +292,16 @@ pub(crate) struct Sim {
     /// How many of the first different places are listed for each output.
     #[arg(long, default_value_t = 8)]
     show: usize,
+    /// Also check that every input is in its resource as saved after loading.
+    #[arg(long)]
+    inputs: bool,
+    /// Compare with the outputs the recorded program made on this machine
+    /// (`--make-baseline`) in place of the recorded ones.
+    #[arg(long)]
+    baseline: bool,
+    /// Run the recorded program and save what it makes as the baseline.
+    #[arg(long)]
+    make_baseline: bool,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -298,6 +318,9 @@ pub(crate) fn simulate(s: Sim) -> Result<()> {
     let check = play::sim::Check {
         tolerance: s.tolerance.unwrap_or(if s.warp { 1e-3 } else { 0.0 }),
         show: s.show,
+        inputs: s.inputs,
+        baseline: s.baseline,
+        make_baseline: s.make_baseline,
     };
     let done = play::sim::simulate(&s.folder, &options, &check)?;
     print!("{}", done.text());
@@ -404,7 +427,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let mut player = play::Player::load(&r.folder, &options)?;
         for place in &at {
             let folder = if at.len() == 1 { out.clone() } else { out.join(format!("{}-{}", place.0, place.1)) };
-            let x = play::sim::Extract { at: *place, folder, reach: r.reach, most: r.max_mb << 20 };
+            let x = play::sim::Extract { at: *place, folder, reach: r.reach, most: r.max_mb << 20, whole: r.whole, also: r.also.clone(), locals: !r.no_locals };
             player.extract(&options, &x, &mut |line| println!("{line}"))?;
         }
         return Ok(());

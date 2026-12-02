@@ -833,13 +833,13 @@ fn one_command_alone(folder: &std::path::Path, scratch: &std::path::Path) {
     let mut player = Player::load(folder, &options).unwrap();
     let mut said = Vec::new();
     for (name, at) in [("dispatch", dispatch), ("draw", draw)] {
-        let x = Extract { at, folder: out.join(name), reach: 16, most: 1 << 30 };
+        let x = Extract { at, folder: out.join(name), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true };
         player.extract(&options, &x, &mut |l| said.push(l)).unwrap();
     }
     println!("{}", said.join("\n"));
     assert!(said.iter().any(|l| l.contains("Dispatch") && l.contains("mask writer")), "{said:#?}");
     // A command that is not a draw or dispatch, and a place that is not there.
-    let copy = Extract { at: (dispatch.0, 0), folder: out.join("none"), reach: 16, most: 1 << 30 };
+    let copy = Extract { at: (dispatch.0, 0), folder: out.join("none"), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true };
     assert!(player.extract(&options, &copy, &mut |_| {}).is_err());
     let none = Extract { at: (9999, 0), ..copy };
     assert!(player.extract(&options, &none, &mut |_| {}).unwrap_err().to_string().contains("no list"));
@@ -853,12 +853,18 @@ fn one_command_alone(folder: &std::path::Path, scratch: &std::path::Path) {
         assert!(done.same(), "{name}: {}", done.text());
         // On the software adapter too (the same here: whole numbers, one colour a pixel).
         let warp = Options { warp: true, ..Options::default() };
-        let done = sim::simulate(&out.join(name), &warp, &Check { tolerance: 1e-3, show: 8 }).unwrap();
+        let done = sim::simulate(&out.join(name), &warp, &Check { tolerance: 1e-3, ..Check::default() }).unwrap();
         assert!(done.same(), "{name} on WARP: {}", done.text());
         let size = std::fs::metadata(out.join(name).join("contents.bin")).unwrap().len();
         assert!(size < 1 << 20, "{name}: contents.bin is small, {size}");
     }
     // The dispatch writes the masks; the draw its target and depth.
+    // A baseline made by the recorded program on this machine: the same program matches it, the changed one not.
+    let make = Check { make_baseline: true, ..Check::default() };
+    let base = Check { baseline: true, ..Check::default() };
+    assert!(sim::simulate(&out.join("dispatch"), &Options::default(), &make).unwrap().same());
+    assert!(out.join("dispatch").join("baseline.bin").exists());
+    assert!(sim::simulate(&out.join("dispatch"), &Options::default(), &base).unwrap().same());
     let done = sim::simulate(&out.join("dispatch"), &Options::default(), &check).unwrap();
     assert!(done.outputs.iter().any(|o| o.what.contains("'masks'") && o.total == 256), "{}", done.text());
     let done = sim::simulate(&out.join("draw"), &Options::default(), &check).unwrap();
@@ -876,6 +882,7 @@ fn one_command_alone(folder: &std::path::Path, scratch: &std::path::Path) {
     let done = sim::simulate(&out.join("dispatch"), &options, &check).unwrap();
     println!("{}", done.text());
     assert!(!done.same(), "{}", done.text());
+    assert!(!sim::simulate(&out.join("dispatch"), &options, &base).unwrap().same(), "against the baseline too");
     let masks = done.outputs.iter().find(|o| o.what.contains("'masks'")).unwrap();
     assert_eq!(masks.differ, 64, "one byte of each of 64 words: {}", done.text());
     assert!(masks.first[0].contains("byte 0x0:"), "{:?}", masks.first);

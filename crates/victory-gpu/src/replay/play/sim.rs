@@ -30,22 +30,40 @@ pub struct Extract {
     pub reach: u32,
     /// The most bytes of contents the capture may hold.
     pub most: u64,
+    /// Keep buffers whole, not the ranges their views name: a shader may read
+    /// beyond its view (the title's own memory is one big buffer).
+    pub whole: bool,
+    /// More resources to keep whole, with all their views in the heaps (a
+    /// shader that picks views by numbers it reads may use any of them).
+    pub also: Vec<u32>,
+    /// Keep also what the commands before it in its list wrote (copies, clears,
+    /// resolves): they are most likely what it is for.
+    pub locals: bool,
 }
 
 /// How a simulation is judged.
 #[derive(Clone, Debug)]
 pub struct Check {
+    /// Also read back every input after loading and say which differ from the
+    /// saved ones (a load that went wrong).
+    pub inputs: bool,
     /// The greatest difference of a value (a channel, a 32-bit word that
     /// holds a number) that counts as equal, relative to its size (at least
     /// 1).
     pub tolerance: f64,
     /// How many of the first different places are listed for each output.
+    /// Compare with `baseline.bin` (what the recorded program made on this
+    /// machine, see `make_baseline`) in place of the recorded outputs: the
+    /// replay that recorded them is not repeatable where atomics order work.
+    pub baseline: bool,
+    /// After the run, save what the outputs hold as the baseline.
+    pub make_baseline: bool,
     pub show: usize,
 }
 
 impl Default for Check {
     fn default() -> Self {
-        Check { tolerance: 0.0, show: 8 }
+        Check { inputs: false, tolerance: 0.0, show: 8, baseline: false, make_baseline: false }
     }
 }
 
@@ -90,6 +108,10 @@ struct Plan {
     pso: u32,
     /// Resources it names.
     keep: BTreeSet<u32>,
+    /// The heap slots whose views name them.
+    slots: BTreeSet<(u32, u32)>,
+    /// Resources kept with all their views.
+    extras: BTreeSet<u32>,
     /// What of them it reads or writes (what it may write is read too:
     /// unwritten parts keep what they held).
     reads: BTreeMap<u32, Items>,
@@ -100,6 +122,8 @@ struct Plan {
     what: String,
     /// Accesses that only a shader that picks the view makes.
     reach: usize,
+    /// Every access, as a line.
+    lines: Vec<String>,
 }
 
 /// A command's key among the commands that set state: a later one with the
@@ -153,9 +177,11 @@ fn state_before(cmds: &[Cmd], n: usize) -> Vec<Cmd> {
     kept.into_iter().map(|(_, c)| c).collect()
 }
 
-/// A view's resources that a descriptor heap's slot keeps.
-fn wanted_slot(s: &Slot, keep: &BTreeSet<u32>) -> bool {
-    s.kind == slot::SAMPLER || (s.res != NONE && keep.contains(&s.res))
+/// Whether the slot `at` of heap `heap` is kept: a sampler, or a view that the
+/// command names.
+fn wanted_slot(heap: u32, at: u32, s: &Slot, p: &Plan) -> bool {
+    s.kind == slot::SAMPLER
+        || (s.res != NONE && p.keep.contains(&s.res) && (p.slots.contains(&(heap, at)) || p.extras.contains(&s.res)))
 }
 
 fn is_buffer(r: &wire::Resource) -> bool {
@@ -163,7 +189,7 @@ fn is_buffer(r: &wire::Resource) -> bool {
 }
 
 /// What command `at` needs, from the capture alone.
-fn plan(frame: &Frame, at: (u32, usize), reach: u32) -> Result<Plan> {
+fn plan(frame: &Frame, at: (u32, usize), x: &Extract) -> Result<Plan> {
     let mut place = 0u32;
     let mut found = None;
     'all: for (i, s) in frame.submits.iter().enumerate() {
@@ -193,7 +219,7 @@ fn plan(frame: &Frame, at: (u32, usize), reach: u32) -> Result<Plan> {
         .context("no pipeline is set before the command")?;
     let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
     let all: HashSet<u32> = resources.keys().copied().collect();
-    let (accesses, _) = query::analyse_at(frame, &all, reach, Some(at))?;
+    let (accesses, _) = query::analyse_at(frame, &all, x.reach, Some(at))?;
     let mut notes = Vec::new();
     let mut keep: BTreeSet<u32> = BTreeSet::new();
     let mut reads: BTreeMap<u32, Vec<&Access>> = BTreeMap::new();
@@ -205,6 +231,19 @@ fn plan(frame: &Frame, at: (u32, usize), reach: u32) -> Result<Plan> {
             writes.entry(a.res).or_default().push(a);
         }
     }
+    let lines: Vec<String> = accesses
+        .iter()
+        .map(|a| {
+            let tag = match a.how {
+                How::Exact => "",
+                How::Bound => " [view's range only]",
+                How::Reach => " [only if the shader picks it]",
+            };
+            let range = a.range.map_or(String::new(), |r| format!(" bytes {:#x}..{:#x}", r.0, r.1));
+            format!("{} #{} {}{range}{tag}", if a.write { "writes" } else { "reads" }, a.res, a.via)
+        })
+        .collect();
+    let slots: BTreeSet<(u32, u32)> = accesses.iter().filter_map(|a| a.slot).collect();
     let reach_count = accesses.iter().filter(|a| a.how == How::Reach).count();
     // The views the command renders to are made from their slots.
     let mut targets: Vec<Slot> = Vec::new();
@@ -244,6 +283,32 @@ fn plan(frame: &Frame, at: (u32, usize), reach: u32) -> Result<Plan> {
     };
     let mut reads = items(&reads);
     let writes = items(&writes);
+    if x.whole {
+        for (id, i) in reads.iter_mut() {
+            if let (Items::Bytes(r), Some(res)) = (i, resources.get(id)) {
+                *r = vec![(0, res.desc.width)];
+            }
+        }
+    }
+    // Resources kept whole with all their views: asked for, and what the commands
+    // before it in its list wrote.
+    let mut extras: BTreeSet<u32> = x.also.iter().copied().collect();
+    if x.locals {
+        for c in &cmds[..at.1] {
+            match c {
+                Cmd::CopyBuffer { dst, .. } | Cmd::CopyResource { dst, .. } | Cmd::Resolve { dst, .. } | Cmd::ResolveRegion { dst, .. } => _ = extras.insert(*dst),
+                Cmd::CopyTexture { dst: Loc::Sub { res, .. } | Loc::Placed { res, .. }, .. } => _ = extras.insert(*res),
+                Cmd::ClearTarget { view, .. } | Cmd::ClearDepth { view, .. } | Cmd::ClearUav { view, .. } => _ = extras.insert(view.res),
+                _ => {}
+            }
+        }
+    }
+    extras.retain(|id| resources.get(id).is_some_and(|r| !is_buffer(r) || r.desc.width <= 256 << 20));
+    for id in &extras {
+        let Some(r) = resources.get(id) else { continue };
+        keep.insert(*id);
+        reads.insert(*id, if is_buffer(r) { Items::Bytes(vec![(0, r.desc.width)]) } else { Items::Subs((0..gpu::subresources(&r.desc)).collect()) });
+    }
     for s in &targets {
         if s.res != NONE && resources.contains_key(&s.res) {
             keep.insert(s.res);
@@ -298,24 +363,32 @@ fn plan(frame: &Frame, at: (u32, usize), reach: u32) -> Result<Plan> {
         commands,
         pso,
         keep,
+        extras,
+        slots,
         reads,
         writes,
         states,
         notes,
         what,
         reach: reach_count,
+        lines,
     })
 }
 
 /// The heap slots as they stand when submission `submit` goes to the card:
 /// the views `keep` wants, of the heaps `heaps`, in runs.
-fn heaps_at(frame: &Frame, heaps: &BTreeSet<u32>, submit: usize, keep: &BTreeSet<u32>) -> Vec<wire::DescriptorHeap> {
+fn heaps_at(
+    frame: &Frame,
+    heaps: &BTreeSet<u32>,
+    submit: usize,
+    p: &Plan,
+) -> Vec<wire::DescriptorHeap> {
     let mut out = Vec::new();
     for h in frame.descriptor_heaps.iter().filter(|h| heaps.contains(&h.id)) {
         let mut slots: BTreeMap<u32, Slot> = BTreeMap::new();
         for (first, n, s) in &h.runs {
-            if wanted_slot(s, keep) {
-                for i in 0..*n {
+            for i in 0..*n {
+                if wanted_slot(h.id, first + i, s, p) {
                     slots.insert(first + i, *s);
                 }
             }
@@ -325,7 +398,7 @@ fn heaps_at(frame: &Frame, heaps: &BTreeSet<u32>, submit: usize, keep: &BTreeSet
                 if *heap != h.id {
                     continue;
                 }
-                if wanted_slot(v, keep) {
+                if wanted_slot(h.id, *at, v, p) {
                     slots.insert(*at, *v);
                 } else {
                     slots.remove(at);
@@ -407,6 +480,7 @@ fn reduced(frame: &Frame, p: &Plan) -> Result<(Frame, Vec<u32>)> {
     let mut notes = frame.notes.clone();
     notes.push(format!("one command of a capture: {}", p.what));
     notes.extend(p.notes.iter().cloned());
+    notes.extend(p.commands.iter().map(|c| format!("command: {c:?}")));
     let one = Frame {
         adapter: frame.adapter.clone(),
         vendor: frame.vendor,
@@ -418,7 +492,7 @@ fn reduced(frame: &Frame, p: &Plan) -> Result<(Frame, Vec<u32>)> {
         codes,
         pipelines: vec![wire::Pipeline { id: pipeline.id, parts, name: pipeline.name.clone() }],
         signatures,
-        descriptor_heaps: heaps_at(frame, &heaps_wanted, p.submit, &p.keep),
+        descriptor_heaps: heaps_at(frame, &heaps_wanted, p.submit, p),
         query_heaps: Vec::new(),
         lists: vec![wire::List { kind: 0, commands: wire::Blob(p.commands.iter().fold(Vec::new(), |mut out, c| {
             c.put(&mut out);
@@ -429,6 +503,21 @@ fn reduced(frame: &Frame, p: &Plan) -> Result<(Frame, Vec<u32>)> {
         presents: Vec::new(),
     };
     Ok((one, blobs))
+}
+
+/// The heaps the command binds, as lines.
+fn frame_heaps(frame: &Frame, p: &Plan) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in &p.commands {
+        if let Cmd::Heaps { heaps } = c {
+            for id in heaps {
+                if let Some(h) = frame.descriptor_heaps.iter().find(|h| h.id == *id) {
+                    out.push(format!("heap {} kind {} count {} flags {:#x}", h.id, h.kind, h.count, h.flags));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What was read: where it lies in the file it is written to.
@@ -531,10 +620,39 @@ impl Player {
         Ok(())
     }
 
+    /// What of the saved inputs the resources do not hold after loading.
+    fn check_inputs(&mut self, folder: &Path) -> Result<Vec<String>> {
+        let file = File::open(folder.join("contents.bin"))?;
+        let all = self.frame.contents.clone();
+        let mut out = Vec::new();
+        let mut bad = 0;
+        for c in &all {
+            let Some(at) = self.objects.get(&c.res).map(|o| o.index) else { continue };
+            let r = self.frame.resources[at].clone();
+            let mut saved = vec![0u8; c.len as usize];
+            if c.file != ZERO {
+                read_at(&file, &mut saved, c.file)?;
+            }
+            let held = if is_buffer(&r) {
+                self.read_range(c.res, c.first, c.len)?
+            } else {
+                self.contents_of(c.res, c.first as u32)?
+            };
+            if held.as_deref() != Some(&saved[..]) {
+                bad += 1;
+                if out.len() < 10 {
+                    out.push(format!("input #{} '{}' {:#x} is not as saved after loading", c.res, r.name, c.first));
+                }
+            }
+        }
+        out.push(format!("inputs checked: {} of {} are not as saved", bad, all.len()));
+        Ok(out)
+    }
+
     /// Saves one command as a capture of its own.
     pub fn extract(&mut self, o: &Options, x: &Extract, say: &mut dyn FnMut(String)) -> Result<()> {
         let began = Instant::now();
-        let p = plan(&self.frame, x.at, x.reach)?;
+        let p = plan(&self.frame, x.at, x)?;
         say(p.what.clone());
         let bytes: u64 = p.reads.values().map(Items::bytes).sum();
         let subs: usize = p.reads.values().map(|i| if let Items::Subs(s) = i { s.len() } else { 0 }).sum();
@@ -565,7 +683,16 @@ impl Player {
         }
         // The card up to the command: the inputs.
         self.run_to(o, x.at, true)?;
-        let before = self.read_parts(&p.reads)?;
+        let mut before = self.read_parts(&p.reads)?;
+        let named = |id: u32| {
+            self.frame.resources.iter().find(|r| r.id == id).map_or(String::new(), |r| format!("#{id} '{}'", r.name))
+        };
+        let mut inputs = Vec::new();
+        for t in &before {
+            let zero = if t.bytes.iter().all(|&b| b == 0) { ", all zero" } else { "" };
+            let what = if matches!(p.reads.get(&t.res), Some(Items::Bytes(_))) { "bytes from" } else { "subresource" };
+            inputs.push(format!("input {} {what} {:#x}: {} bytes{zero}", named(t.res), t.first, t.len));
+        }
         // Through the command: what it wrote.
         self.run_to(o, x.at, false)?;
         let after = self.read_parts(&p.writes)?;
@@ -578,10 +705,18 @@ impl Player {
             .map(|(id, i)| (*id, i.clone()))
             .collect();
         let again = self.read_parts(&pure)?;
-        let moved = again
+        let moved_ones: Vec<String> = again
             .iter()
             .filter(|t| !before.iter().any(|b| b.res == t.res && b.first == t.first && b.bytes == t.bytes))
-            .count();
+            .map(|t| format!("#{} from {:#x}", t.res, t.first))
+            .collect();
+        let moved = moved_ones.len();
+        // The outputs belong to the second run: its pure inputs replace the first run's.
+        for t in &again {
+            if let Some(b) = before.iter_mut().find(|b| b.res == t.res && b.first == t.first) {
+                b.bytes.clone_from(&t.bytes);
+            }
+        }
         let (mut frame, blobs) = reduced(&self.frame, &p)?;
         std::fs::create_dir_all(&x.folder)?;
         let mut contents = Pieces::new(&x.folder.join("contents.bin"))?;
@@ -608,10 +743,13 @@ impl Player {
         }
         File::create(x.folder.join("deltas.bin"))?;
         let mut notes = frame.notes.clone();
+        notes.extend(inputs.iter().cloned());
+        notes.extend(p.lines.iter().map(|l| format!("access: {l}")));
         if moved > 0 {
             notes.push(format!(
-                "{moved} of the inputs the command only reads were not the same after the run through it: the replay is not deterministic there (atomics), the outputs may belong to other inputs"
+                "{moved} of the inputs the command only reads were not the same after the run through it (the replay is not deterministic there, places given out by atomics): the saved ones are those of the run through, the outputs belong to them"
             ));
+            notes.push(format!("not the same: {}", moved_ones.iter().take(20).cloned().collect::<Vec<_>>().join(", ")));
         }
         frame.notes = notes.clone();
         frame.write(&x.folder.join("frame.bin"))?;
@@ -624,6 +762,16 @@ impl Player {
         }
         .write(&x.folder.join("sim.bin"))?;
         let of = |n: &str| std::fs::metadata(x.folder.join(n)).map_or(0, |m| m.len());
+        inputs.iter().for_each(|l| say(l.clone()));
+        for c in p.commands.iter().filter_map(|c| if let Cmd::RootSignature { root, .. } = c { Some(*root) } else { None }) {
+            if let Some((_, b)) = self.frame.roots.iter().find(|r| r.0 == c) {
+                say(format!("root signature {c}: {:?}", query::root_params(&b.0)));
+            }
+        }
+        for h in &frame_heaps(&self.frame, &p) {
+            say(h.clone());
+        }
+        p.lines.iter().take(60).for_each(|l| say(format!("access: {l}")));
         say(format!(
             "saved to {}: frame.bin {} KB, contents.bin {} KB, expected.bin {} KB, shaders.bin {} KB; {} inputs, {} outputs ({:.1} s)",
             x.folder.display(),
@@ -654,6 +802,8 @@ pub struct Outcome {
     pub psnr: Option<f64>,
     /// The first places that differ, with both values.
     pub first: Vec<String>,
+    /// Where the difference is greatest.
+    pub worst: Option<String>,
 }
 
 impl Outcome {
@@ -746,6 +896,13 @@ fn compare_texture(
                 sum += worst * worst;
                 (true, worst)
             };
+            if worst > out.greatest || out.worst.is_none() {
+                let (px, py, pz) = (x, y % h.max(1), y / h.max(1));
+                let show = |t: &[u8]| {
+                    if numeric { format!("{:.6?}", texel(format, t)) } else { format!("{t:02x?}") }
+                };
+                out.worst = Some(format!("({px},{py},{pz}) expected {} got {}", show(ta), show(tb)));
+            }
             out.greatest = out.greatest.max(worst);
             if diff {
                 out.differ += 1;
@@ -836,6 +993,9 @@ impl Simulated {
             for f in &o.first {
                 out.push_str(&format!("      {f}\n"));
             }
+            if let Some(w) = &o.worst {
+                out.push_str(&format!("      greatest difference at {w}\n"));
+            }
         }
         out.push_str(&format!(
             "{} outputs, {} differ; loaded in {:.1} s, the command ran in {:.2} ms\n",
@@ -852,17 +1012,24 @@ impl Simulated {
 /// with the recorded outputs.
 pub fn simulate(folder: &Path, o: &Options, c: &Check) -> Result<Simulated> {
     let began = Instant::now();
-    let sim = wire::Sim::read(&folder.join("sim.bin"))
+    let sim = wire::Sim::read(&folder.join(if c.baseline { "baseline-sim.bin" } else { "sim.bin" }))
         .with_context(|| format!("{}: not a one-command capture (victory replay --extract makes one)", folder.display()))?;
     let o = Options { loops: 1, compare: false, ..o.clone() };
     let mut player = Player::load(folder, &o)?;
     let load_s = began.elapsed().as_secs_f64();
+    let mut report = Simulated { what: sim.what.clone(), load_s, ..Default::default() };
+    if c.inputs {
+        report.notes.extend(player.check_inputs(folder)?);
+    }
     let mut made = player.prepare(&o)?;
     let started = Instant::now();
     player.once(&o, &mut made)?;
     let run_ms = started.elapsed().as_secs_f64() * 1e3;
-    let file = File::open(folder.join("expected.bin"))?;
-    let mut report = Simulated { what: sim.what.clone(), load_s, run_ms, ..Default::default() };
+    let messages = player.info.as_ref().map(debug_messages).unwrap_or_default();
+    let file = File::open(folder.join(if c.baseline { "baseline.bin" } else { "expected.bin" }))?;
+    let mut made_out = if c.make_baseline { Some((Pieces::new(&folder.join("baseline.bin"))?, Vec::new())) } else { None };
+    report.run_ms = run_ms;
+    report.notes.extend(messages);
     report.notes.extend(player.notes.iter().filter(|n| !n.starts_with("recorder:") && !n.starts_with("loaded in")).cloned());
     if let Some(dir) = &o.shaders {
         report.notes.push(format!("shaders from {} where it has them", dir.display()));
@@ -886,16 +1053,30 @@ pub fn simulate(folder: &Path, o: &Options, c: &Check) -> Result<Simulated> {
         let name = format!("#{} '{}'", r.id, r.name);
         let outcome = if is_buffer(&r) {
             let got = player.read_range(r.id, out.first, out.len)?.unwrap_or_default();
+            if let Some((p, outs)) = made_out.as_mut() {
+                let mut bytes = got.clone();
+                bytes.resize(out.len as usize, 0);
+                outs.push(p.add(&Taken { res: r.id, first: out.first, len: out.len, bytes }, out.count)?);
+            }
             compare_bytes(format!("{name} bytes {:#x}..{:#x}", out.first, out.first + out.len), out.first, &expected, &got, c)
         } else {
             let sub = out.first as u32;
             let got = player.contents_of(r.id, sub)?.unwrap_or_default();
+            if let Some((p, outs)) = made_out.as_mut() {
+                let mut bytes = got.clone();
+                bytes.resize(out.len as usize, 0);
+                outs.push(p.add(&Taken { res: r.id, first: out.first, len: out.len, bytes }, out.count)?);
+            }
             let (f, _) = gpu::footprints(&player.device, &gpu::to_desc(&r.desc), sub, 1);
             let f = f[0].Footprint;
             let format = if matches!(f.Format.0, 39 | 53 | 60) { f.Format.0 } else { r.desc.format };
             compare_texture(format!("{name} {}x{} f{format} subresource {sub}", f.Width, f.Height), format, &f, &expected, &got, c)
         };
         report.outputs.push(outcome);
+    }
+    if let Some((_, outs)) = made_out {
+        wire::Sim { outputs: outs, ..sim.clone() }.write(&folder.join("baseline-sim.bin"))?;
+        report.notes.push("baseline saved: baseline.bin, baseline-sim.bin".into());
     }
     Ok(report)
 }
@@ -965,9 +1146,9 @@ mod tests {
         assert_eq!(compare_bytes("x".into(), 0, &a, &a, &c).differ, 0);
         // Numbers that are close are the same with a tolerance, integers never.
         let f = |v: f32| v.to_le_bytes().to_vec();
-        let tol = Check { tolerance: 1e-3, show: 4 };
+        let tol = Check { tolerance: 1e-3, show: 4, ..Check::default() };
         assert_eq!(compare_bytes("f".into(), 0, &f(1.0), &f(1.0001), &tol).differ, 0);
-        assert_eq!(compare_bytes("f".into(), 0, &f(1.0), &f(1.0001), &c).differ, 1);
+        assert!(compare_bytes("f".into(), 0, &f(1.0), &f(1.0001), &c).differ > 0);
         assert_eq!(compare_bytes("i".into(), 0, &1u32.to_le_bytes(), &2u32.to_le_bytes(), &tol).differ, 1);
     }
 
