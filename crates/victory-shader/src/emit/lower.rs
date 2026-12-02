@@ -7172,6 +7172,20 @@ impl<'a> Lower<'a> {
                 let a = self.i32_of(self.x.st.restored[&inst.writes[0].1])?;
                 int(self, a)
             }
+            // A lane read, after a whole-wave section, of what the section
+            // left in that lane: what the simulation found it to be.
+            "v_readlane_b32"
+                if let Some(sh) = inst.writes.first().and_then(|w| {
+                    self.sections
+                        .values()
+                        .flat_map(|m| m.values())
+                        .find_map(|s| s.reads.get(&w.1))
+                        .copied()
+                }) =>
+            {
+                let a = self.shape(sh)?;
+                int(self, a)
+            }
             "v_writelane_b32"
                 if !self.console_lanes
                     && v.src
@@ -9129,8 +9143,12 @@ impl<'a> Lower<'a> {
                 return Err("an image store to a mip level");
             }
             // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            if *dmask != 0xF {
+            // float format (the console converts by the view's format). The
+            // data VGPRs hold the dmask's channels, in order; a dmask of the
+            // first channels (one-channel targets cleared, say) has the rest
+            // stored as 0, alpha 1, which a view without them drops.
+            let given = dmask.count_ones() as u8;
+            if *dmask != (1u8 << given) - 1 || given == 0 {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -9143,6 +9161,11 @@ impl<'a> Lower<'a> {
             };
             let mut vals = Vec::new();
             for k in 0..4u8 {
+                if k >= given {
+                    let fill = if k == 3 { 1.0f32 } else { 0.0 };
+                    vals.push(self.s.m.f32(fill.to_bits()));
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;

@@ -357,6 +357,29 @@ fn a_biased_sample_with_16_bit_coordinates_takes_an_f16_bias() {
 }
 
 #[test]
+fn an_image_store_of_the_first_channel_writes_it() {
+    // Lanes below 16 store their number to the red of texel (n & 3, n >> 2)
+    // from one data VGPR (dmask 0x1).
+    let body = [
+        0xF40C_0302,
+        0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3604_0083, // v_and_b32 v2, 3, v0
+        0x2C06_0082, // v_lshrrev_b32 v3, 2, v0
+        0x7E08_0D00, // v_cvt_f32_u32 v4, v0
+        0x7DA8_0090, // v_cmpx_gt_u32 exec_lo, 16, v0
+        0xF020_1108,
+        0x0003_0402, // image_store v4, v[2:3], s[12:19] dmask:0x1 dim:2D unorm
+    ];
+    let shader = build(&body, ResourceType::Uav, true);
+    for (label, out) in run(&shader, &[View::TextureUav(4, 4), View::RawUav(32)]) {
+        let red: Vec<f32> = out[0].chunks(4).map(|t| f32::from_bits(t[0])).collect();
+        let want: Vec<f32> = (0..16).map(|n| n as f32).collect();
+        assert_eq!(red, want, "{label}");
+    }
+}
+
+#[test]
 fn a_64_bit_image_atomic_updates_the_whole_texel() {
     // Lanes below 24 write to texel (n & 3, n >> 3) the maximum of (high
     // dword: 1 if bit 2 of n is clear, low dword: n), which a comparison of
