@@ -33,5 +33,6 @@ The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 - [debugging](docs/debugging.md): debug variables, smoke runs
 - [gpu queue](docs/debugging.md#sharing-the-gpu-and-judging-a-run-compare): `cargo xtask queue` (status), `queue gate`; smoke and alone queue by priority
 - [replay](docs/replay.md): record a frame, replay it, ask what drew a pixel
+- [scenes](docs/replay.md#the-scene-library-cargo-xtask-scenes): `cargo xtask scenes`, every saved scene replayed and judged against floors
 - [architecture](docs/architecture.md): cross-crate flow
 - [gpus](docs/gpus.md): `Caps`, fakes, other GPUs

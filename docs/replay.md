@@ -131,8 +131,8 @@ draws overlap, so it is a share of the list, not a cost alone; the extra
 timestamps cost a little too. The picture goes to `replay.png` and is compared
 with the presented one. Against the real game: `cargo xtask refcmp
 <folder>/replay.png --refs E:/Causeway-tools/reference` (checked 2026-12-02 on
-wrec-12: it matched the window scene and printed the regions; the replay
-command itself does not call it yet).
+wrec-12: it matched the window scene and printed the regions). The scene
+library below does both in one command.
 
 | switch | does |
 |---|---|
@@ -161,6 +161,46 @@ Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
+
+## The scene library: `cargo xtask scenes`
+
+One command replays every saved scene and judges it, so a fix reads as
+"scene X, region Y went from a to b". The library is a **manifest outside the
+repository** (captures are gigabytes, the references are the owner's);
+`CAUSEWAY_SCENES` or `--manifest` names it. Paths in it are absolute or
+relative to the manifest. `xtask/src/scenes.rs` holds the format:
+
+    refs = "<reference folder with regions.toml>"     # default for every scene
+    victory = "<diagnostics victory.exe>"
+    [wrec-12]
+    capture = "<capture folder>"
+    presented = "<the title's picture>"               # for the reader; PSNR is the replay's own
+    ref_scene = "window"                              # the scene of <refs>/regions.toml
+    floor_psnr = 70.0                                 # PSNR against the presented picture, worst loop
+    [wrec-12.regions]                                 # allowed refcmp stops per region, [low, high]
+    wall = [-6.0, -3.0]                               # `whole` is the whole frame
+    [w95]
+    status = "missing"                                # not recorded yet
+    how = "how to record it"
+
+    cargo xtask scenes [names...] [--shaders <retranslate folder>] [--loops 3] [--priority experiment]
+
+Each recorded scene runs `victory replay` under `cargo xtask alone` (the GPU
+queue, one at a time), its log and picture in `runs/<time>` beside the
+manifest (`--out`). The table has load time, ms on the card, PSNR (the worst
+loop; loops of one replay differ by up to 4 dB), the closest reference and
+the whole-frame stops, and ok/FAIL; below it, per scene, the reference
+picture, every region's stops and tint, and each floor missed. The command
+exits non-zero when a scene misses a floor, a replay fails, or a region of a
+floor has no number. `missing` scenes are listed with how to record them and do
+not fail. `--shaders <folder>` is passed to every replay: one shader change
+judged on all scenes. The region floors are regression floors set from a
+measured run (they say what we have, not what the footage shows: the
+reference is the goal, and the stops column shows the distance); tighten them
+as fixes land.
+
+The replay itself (`apps/victory`, another crate) does not call `refcmp`: this
+command is the replay digest that does.
 
 ## What draws a pixel
 
