@@ -39,7 +39,15 @@ pub fn names_in(bytes: &[u8]) -> BTreeSet<String> {
             .iter()
             .position(|b| !(b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'))
             .map_or(bytes.len(), |n| start + n);
-        names.insert(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+        // The linker lays string literals end to end with no separator: a
+        // run of name characters can hold several names, each from its key.
+        let run = &bytes[start..end];
+        let mut cuts: Vec<usize> =
+            run.windows(key.len()).enumerate().filter(|(_, w)| *w == key).map(|(i, _)| i).collect();
+        cuts.push(run.len());
+        for pair in cuts.windows(2) {
+            names.insert(String::from_utf8_lossy(&run[pair[0]..pair[1]]).into_owned());
+        }
         at = end.max(start + key.len());
     }
     names
@@ -179,6 +187,19 @@ mod tests {
         let error = out_is_free(&dir).unwrap_err().to_string();
         assert!(error.contains("is not empty"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_laid_end_to_end_are_each_read() {
+        let known = names_in(b"\0VICTORY_PROBE_COUNTVICTORY_GPU_TIMINGVICTORY_PROBE_COUNT_BYTES\0");
+        assert_eq!(
+            known,
+            BTreeSet::from([
+                "VICTORY_PROBE_COUNT".into(),
+                "VICTORY_GPU_TIMING".into(),
+                "VICTORY_PROBE_COUNT_BYTES".into()
+            ])
+        );
     }
 
     #[test]
