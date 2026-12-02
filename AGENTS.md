@@ -6,6 +6,12 @@ The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 
 - `cargo xtask smoke` runs are pre-approved; `--accept-terms` is not.
 - No subagents unless the owner asks.
+- A question about one frame (which draw wrote a pixel, what a pass had
+  bound, would a shader or state change fix it) starts with a frame replay
+  or a saved scene (`docs/replay.md`). A title run only for what replay
+  cannot show (command translation, timing, memory, merge gates), with its
+  reason in `smoke --why`; `--gate` only for gates, crash proofs and
+  measures.
 - Fix the earliest missing or wrong step first, then speed. Judge a change by
   dumps and counts from a run of the stable scene, not by guesses from logs.
 - Live state and todo only in `docs/TODO/`, one file per problem or task.
@@ -25,5 +31,6 @@ The rules are in `CONTRIBUTING.md`; this file adds only what agents need.
 
 - [todo](docs/TODO/README.md): ranked problems, one file each
 - [debugging](docs/debugging.md): debug variables, smoke runs
+- [replay](docs/replay.md): record a frame, replay it, ask what drew a pixel
 - [architecture](docs/architecture.md): cross-crate flow
 - [gpus](docs/gpus.md): `Caps`, fakes, other GPUs

@@ -27,13 +27,23 @@ pub struct Smoke {
     /// and new or empty unless only judging a log.
     #[arg(long)]
     out: PathBuf,
-    /// How long the title runs.
+    /// How long the title runs. Without --gate the world also ends it, after
+    /// `WORLD_CAP` seconds of world.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
     seconds: u64,
+    /// Why this run is needed, in one line: what a frame replay or a test
+    /// cannot show (command translation, timing, memory, a merge gate). It
+    /// goes into `run.txt` and the digest.
+    #[arg(long, required_unless_present = "log")]
+    why: Option<String>,
+    /// A run whose whole length counts (merge gate, crash proof, steady-line
+    /// measure): no `WORLD_CAP`.
+    #[arg(long, conflicts_with = "log")]
+    gate: bool,
     /// Ends the run once this many world lines are logged after the world's
     /// warm-up. --seconds stays the cap: a run that ends short of them fails
-    /// the "steady world lines" area.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=100000))]
+    /// the "steady world lines" area. A measure: needs --gate.
+    #[arg(long, requires = "gate", value_parser = clap::value_parser!(u64).range(1..=100000))]
     world_lines: Option<u64>,
     /// Before the title starts, waits at most this long for a quiet machine
     /// (no compiler running, under 30% of the CPU and enough free memory, see
@@ -98,13 +108,18 @@ fn parse_env(text: &str) -> Result<(String, String), String> {
 /// A frame is saved this often, at the rate the title presents at most.
 const CAPTURE_EVERY: u64 = 100;
 const CAPTURE_FPS: u64 = 30;
-/// Where the world arrives, frames are slow (about one a second), so one in
+/// In the world frames are slow (about one a second), so one in
 /// `CAPTURE_EVERY` leaves a few world pictures and misses defects that come
-/// and go: from `WORLD_FROM` for `WORLD_SPAN` frames, one in `WORLD_EVERY`
-/// is saved too.
-const WORLD_FROM: u64 = 1000;
+/// and go: for `WORLD_SPAN` frames from the world's first, one in
+/// `WORLD_EVERY` is saved too (`VICTORY_CAPTURE_WORLD`). Counted from the
+/// world, not from the first frame: the world starts at another frame in
+/// every run, and world+N is the same scene in all of them.
 const WORLD_SPAN: u64 = 2000;
 const WORLD_EVERY: u64 = 10;
+/// Seconds of world (from the first world line) a run without --gate gets:
+/// the questions such a run answers are about a few frames, and the frame
+/// replay answers most of those without the title (`docs/replay.md`).
+const WORLD_CAP: f64 = 120.0;
 /// Frames saved at most: an environment variable holds 32,767 characters,
 /// and these numbers have 7 digits.
 const CAPTURES: u64 = 3000;
@@ -205,6 +220,10 @@ fn run_info(root: &Path, log: &Path) -> (String, Vec<(String, String)>) {
             )
         }
     };
+    if let Some(why) = get("why ") {
+        let gate = if get("gate ").as_deref() == Some("yes") { " (gate: whole length)" } else { "" };
+        build += &format!("\nwhy: {why}{gate}");
+    }
     if let Some(config) = get("config ") {
         build += &format!("\nconfig: {config}");
     }
@@ -234,6 +253,7 @@ fn write_run_info(
     console: &str,
     config: &Path,
     env: &[(String, OsString)],
+    (why, gate): (&str, bool),
 ) -> Result<()> {
     let (commit, branch) = git_state(root);
     let dirty = Command::new("git")
@@ -242,14 +262,20 @@ fn write_run_info(
         .output()
         .is_ok_and(|o| !o.stdout.is_empty());
     let mut text = format!(
-        "commit {commit}\nbranch {branch}\ndirty {}\nconsole {console}\nconfig {}\n",
+        "commit {commit}\nbranch {branch}\ndirty {}\nconsole {console}\nconfig {}\nwhy {}\ngate {}\n",
         if dirty { "yes" } else { "no" },
-        config.display()
+        config.display(),
+        one_line(why),
+        if gate { "yes" } else { "no" },
     );
     for (name, value) in env {
-        text += &format!("env {name}={}\n", value.to_string_lossy().replace(['\r', '\n'], " "));
+        text += &format!("env {name}={}\n", one_line(&value.to_string_lossy()));
     }
     std::fs::write(out.join("run.txt"), text).context("writing run.txt")
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
 }
 
 /// The config file the title will read (`victory_core::Config::load`:
@@ -392,13 +418,15 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         ("VICTORY_KEYS".into(), keys.clone().into()),
         ("VICTORY_CAPTURE".into(), frames.clone().into_os_string()),
         ("VICTORY_CAPTURE_FRAMES".into(), capture_frames(args.seconds).into()),
+        ("VICTORY_CAPTURE_WORLD".into(), capture_world().into()),
         ("VICTORY_DATA_DIR".into(), std::path::absolute(&data)?.into_os_string()),
     ];
     for (name, value) in &args.envs {
         set.retain(|(n, _)| n != name);
         set.push((name.clone(), value.into()));
     }
-    write_run_info(root, &out, &args.console, &config, &set)?;
+    let why = args.why.as_deref().context("--why is required")?;
+    write_run_info(root, &out, &args.console, &config, &set, (why, args.gate))?;
     for (name, value) in &set {
         command.env(name, value);
     }
@@ -411,6 +439,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         .stdout(file.try_clone()?)
         .stderr(file);
     let mut watch = Watch::new(&log, args.world_lines.map(|asked| asked as usize));
+    watch.world_cap = (!args.gate).then_some(WORLD_CAP);
     // A run played by hand, or through the first-start screens, may sit in the
     // menus for long: only a run on the default keys is stopped for no world.
     watch.no_world_stop = args.keys.is_none() && !args.accept_terms;
@@ -701,12 +730,14 @@ fn clean(command: &mut Command, names: impl Iterator<Item = OsString>) {
 fn capture_frames(seconds: u64) -> String {
     let frames = seconds * CAPTURE_FPS;
     let every = CAPTURE_EVERY.max(frames.div_ceil(CAPTURES));
-    let world = (WORLD_FROM..WORLD_FROM + WORLD_SPAN).step_by(WORLD_EVERY as usize);
-    let mut listed: Vec<u64> = (1..=frames / every).map(|i| i * every).collect();
-    listed.extend(world.filter(|&f| f <= frames));
-    listed.sort_unstable();
-    listed.dedup();
+    let listed: Vec<u64> = (1..=frames / every).map(|i| i * every).collect();
     listed.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// `VICTORY_CAPTURE_WORLD`: frames counted from the world's first.
+fn capture_world() -> String {
+    let listed = (0..=WORLD_SPAN).step_by(WORLD_EVERY as usize);
+    listed.map(|k| k.to_string()).collect::<Vec<_>>().join(",")
 }
 
 /// The diagnostics build a run makes (`queue run` makes it ahead of one).
@@ -790,45 +821,61 @@ fn no_world_stalled(pack: Option<f64>, world: Option<f64>, now: f64) -> bool {
     world.is_none() && pack.is_some_and(|at| now - at >= NO_WORLD_CAP)
 }
 
-/// Follows the growing log: for `--world-lines`, and for the no-world stop.
+/// Follows the growing log: for `--world-lines`, the world cap and the
+/// no-world stop.
 struct Watch {
     log: Follow,
     asked: Option<usize>,
     reached: bool,
     no_world_stop: bool,
+    /// Seconds of world the run gets (`None`: --gate, all of --seconds).
+    world_cap: Option<f64>,
 }
 
 impl Watch {
     fn new(log_file: &Path, asked: Option<usize>) -> Watch {
-        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true }
+        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true, world_cap: None }
     }
 
-    /// Whether the run is over early: the lines asked for were there at the
-    /// look before this one (the run goes on for one more, so that what a world
-    /// line brings with it, its drops by cause and reason, is in the log), or no
-    /// world line came `NO_WORLD_CAP` seconds after the story pack opened. A log
-    /// that cannot be read is never enough: the run goes to its cap. `now` is
-    /// Unix time.
-    fn enough(&mut self, now: f64) -> bool {
+    /// Whether the run is over early, and why: the lines asked for were there
+    /// at the look before this one (the run goes on for one more, so that what
+    /// a world line brings with it, its drops by cause and reason, is in the
+    /// log), the world cap has passed, or no world line came `NO_WORLD_CAP`
+    /// seconds after the story pack opened. A log that cannot be read is never
+    /// enough: the run goes to its cap. `now` is Unix time.
+    fn enough(&mut self, now: f64) -> Option<End> {
         let (steady, pack, world) = {
             let log = self.log.read();
             (log.steady_lines(), log.pack_opened(), log.world_start())
         };
         let reached = self.asked.is_some_and(|asked| steady >= asked);
         let was = std::mem::replace(&mut self.reached, reached);
-        (self.asked.is_some() && was) || (self.no_world_stop && no_world_stalled(pack, world, now))
+        if self.asked.is_some() && was {
+            Some(End::Enough)
+        } else if world_capped(world, self.world_cap, now) {
+            Some(End::WorldCap)
+        } else if self.no_world_stop && no_world_stalled(pack, world, now) {
+            Some(End::NoWorld)
+        } else {
+            None
+        }
     }
 }
 
-/// Runs a process for at most `time`, or until `enough` says so, then ends it
-/// and what it started. `enough` is asked every `LOOK`, and given the processor
+/// Whether a run has had the seconds of world it gets (all times Unix seconds).
+fn world_capped(world: Option<f64>, cap: Option<f64>, now: f64) -> bool {
+    world.zip(cap).is_some_and(|(at, cap)| now - at >= cap)
+}
+
+/// Runs a process for at most `time`, or until `enough` names why it is over,
+/// then ends it and what it started. `enough` is asked every `LOOK`, and given the processor
 /// time its processes have had (100 ns); `watch` is called with its job
 /// every turn. Also when it ended, or was ended (Unix time).
 fn run_for(
     mut command: Command,
     time: Duration,
     mut watch: impl FnMut(&Group),
-    mut enough: impl FnMut(Option<u64>) -> bool,
+    mut enough: impl FnMut(Option<u64>) -> Option<End>,
 ) -> Result<(End, f64)> {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64());
     let group = Group::new()?;
@@ -851,8 +898,8 @@ fn run_for(
         }
         if looked.elapsed() >= LOOK {
             looked = Instant::now();
-            if enough(group.cpu_time()) {
-                end = End::Enough;
+            if let Some(early) = enough(group.cpu_time()) {
+                end = early;
                 break;
             }
         }
@@ -1140,10 +1187,9 @@ mod tests {
         assert_eq!(capture_frames(10), "100,200,300");
         assert_eq!(capture_frames(1), "");
         assert!((10_000..32_000).contains(&capture_frames(86400).len()));
-        // Where the world arrives, one frame in ten.
-        let long = capture_frames(300);
-        assert!(long.contains(",1000,1010,1020,") && long.contains(",2990,3000,3100,"), "{long}");
-        assert!(!long.contains(",3010,"));
+        // The world's frames are listed apart, counted from the world.
+        assert!(!capture_frames(300).contains(",1010,"));
+        assert!(capture_world().len() < 32_000);
     }
 
     #[test]
@@ -1329,6 +1375,8 @@ mod tests {
             exe: None,
             out: root.join("smoke-out"),
             seconds: 1,
+            why: None,
+            gate: false,
             world_lines: None,
             quiet_wait: 0,
             quiet_commit_gb: 0,
@@ -1349,6 +1397,28 @@ mod tests {
         assert!(!args.out.exists());
     }
 
+    #[test]
+    fn a_run_says_why_and_only_a_gate_measures() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            smoke: Smoke,
+        }
+        let parse = |extra: &[&str]| {
+            let base = ["smoke", "--exe", "t.exe", "--out", "o"];
+            Cli::try_parse_from(base.iter().chain(extra)).map(|c| c.smoke)
+        };
+        assert!(parse(&[]).is_err(), "no --why");
+        let run = parse(&["--why", "what replay cannot show"]).unwrap();
+        assert_eq!(run.why.as_deref(), Some("what replay cannot show"));
+        assert!(!run.gate);
+        assert!(parse(&["--why", "w", "--world-lines", "5"]).is_err(), "a measure needs --gate");
+        assert!(parse(&["--why", "w", "--gate", "--world-lines", "5"]).unwrap().gate);
+        // Judging a log needs no reason.
+        assert!(Cli::try_parse_from(["smoke", "--out", "o", "--log", "l.txt"]).is_ok());
+    }
+
     /// A world line `at` seconds in.
     fn world_line(at: u32) -> String {
         format!(
@@ -1365,7 +1435,7 @@ mod tests {
     fn a_growing_log_is_enough_one_look_after_its_last_line_asked_for() {
         let path = std::env::temp_dir().join(format!("xtask-watch-{}", std::process::id()));
         let mut watch = Watch::new(&path, Some(2));
-        assert!(!watch.enough(0.0), "no log yet");
+        assert_eq!(None, watch.enough(0.0), "no log yet");
         let append = |text: &str| {
             use std::io::Write as _;
             let mut file =
@@ -1375,17 +1445,17 @@ mod tests {
         std::fs::write(&path, world_line(0)).unwrap();
         append(&world_line(50));
         append(&world_line(95)); // The first steady one.
-        assert!(!watch.enough(0.0));
-        assert!(!watch.enough(0.0), "one steady line of two");
+        assert_eq!(None, watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0), "one steady line of two");
         // Half a line counts for nothing.
         let second = world_line(100);
         let (head, tail) = second.split_at(60);
         append(head);
-        assert!(!watch.enough(0.0));
-        assert!(!watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0));
         append(tail);
-        assert!(!watch.enough(0.0), "the look that sees it: what follows it may not be there");
-        assert!(watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0), "the look that sees it: what follows it may not be there");
+        assert_eq!(watch.enough(0.0), Some(End::Enough));
         assert_eq!(watch.log.read().steady_lines(), 2);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1417,11 +1487,40 @@ mod tests {
         let path = std::env::temp_dir().join(format!("xtask-watch-pack-{}", std::process::id()));
         std::fs::write(&path, pack_line(30)).unwrap();
         let mut watch = Watch::new(&path, None);
-        assert!(!watch.enough(JAN_1_2026 + 30.0 + 149.0));
-        assert!(watch.enough(JAN_1_2026 + 30.0 + 150.0));
+        assert_eq!(None, watch.enough(JAN_1_2026 + 30.0 + 149.0));
+        assert_eq!(watch.enough(JAN_1_2026 + 30.0 + 150.0), Some(End::NoWorld));
         watch.no_world_stop = false;
-        assert!(!watch.enough(JAN_1_2026 + 30.0 + 150.0), "a run played by hand goes on");
+        assert_eq!(None, watch.enough(JAN_1_2026 + 30.0 + 150.0), "a run played by hand goes on");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn without_gate_a_run_ends_after_its_seconds_of_world() {
+        let world = JAN_1_2026 + 60.0;
+        assert!(!world_capped(None, Some(WORLD_CAP), world + 1000.0), "no world yet");
+        assert!(!world_capped(Some(world), Some(WORLD_CAP), world + WORLD_CAP - 1.0));
+        assert!(world_capped(Some(world), Some(WORLD_CAP), world + WORLD_CAP));
+        assert!(!world_capped(Some(world), None, world + 10_000.0), "a gate run goes on");
+
+        let path = std::env::temp_dir().join(format!("xtask-watch-cap-{}", std::process::id()));
+        std::fs::write(&path, world_line(0)).unwrap();
+        let mut watch = Watch::new(&path, None);
+        watch.world_cap = Some(WORLD_CAP);
+        assert_eq!(watch.enough(JAN_1_2026 + WORLD_CAP - 1.0), None);
+        assert_eq!(watch.enough(JAN_1_2026 + WORLD_CAP), Some(End::WorldCap));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn world_frames_are_counted_from_the_world() {
+        let world = capture_world();
+        let listed: Vec<u64> = world.split(',').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(listed.first(), Some(&0), "the world's first frame itself");
+        assert_eq!(listed[1] - listed[0], WORLD_EVERY);
+        assert_eq!(listed.last(), Some(&WORLD_SPAN));
+        // Absolute frames stay one in `CAPTURE_EVERY`: menus and loading.
+        let frames = capture_frames(300);
+        assert!(frames.split(',').all(|n| n.parse::<u64>().unwrap() % CAPTURE_EVERY == 0));
     }
 
     #[cfg(windows)]
@@ -1435,7 +1534,7 @@ mod tests {
         let enough = |cpu: Option<u64>| {
             looks += 1;
             times.push(cpu.unwrap());
-            looks == 2
+            (looks == 2).then_some(End::Enough)
         };
         let (end, _) = run_for(command, Duration::from_secs(60), |_| {}, enough).unwrap();
         // The job's processor time only grows.
@@ -1452,7 +1551,7 @@ mod tests {
             c.args(["/d", "/c", script]).stdout(Stdio::null());
             c
         };
-        let exited = run_for(shell("exit 3"), Duration::from_secs(60), |_| {}, |_| false).unwrap();
+        let exited = run_for(shell("exit 3"), Duration::from_secs(60), |_| {}, |_| None).unwrap();
         assert_eq!(exited.0, End::Exited(Some(3)));
 
         // The grandchild holds the pipe: reading ends only when it is gone.
@@ -1463,7 +1562,7 @@ mod tests {
         // The job lists the shell and what it started.
         let mut seen = 0;
         let watch = |job: &Group| seen = seen.max(job.ids().unwrap().len());
-        let ended = run_for(command, Duration::from_secs(1), watch, |_| false).unwrap();
+        let ended = run_for(command, Duration::from_secs(1), watch, |_| None).unwrap();
         assert_eq!(ended.0, End::TimedOut);
         assert!(seen >= 2, "{seen}");
         std::io::Read::read_to_end(&mut read, &mut Vec::new()).unwrap();

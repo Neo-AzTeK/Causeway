@@ -27,8 +27,10 @@ in seconds, then make sessions use them. Most useful first.
        it, and print brightness and colour per named region in the digest of
        every run and replay. "Fixed" becomes a measured number. Today it is a
        script run by hand outside the repository.
-6. [ ] Captures and target dumps counted from the world's first frame by
-       default (world+N), so a run cannot miss its frame.
+6. [x] Captures and target dumps counted from the world's first frame by
+       default (world+N), so a run cannot miss its frame: smoke sets
+       `VICTORY_CAPTURE_WORLD` (one in 10 for 2000 frames), the digest names
+       the world's first frame. File names stay absolute.
 7. [ ] A GPU queue (`cargo xtask queue`) in place of the lock folder:
        priorities, a quiet-machine check (other programs holding the GPU),
        and one gate pass that checks several branches against one main
@@ -39,12 +41,14 @@ in seconds, then make sessions use them. Most useful first.
 
 ## Making sessions use them
 
-- [ ] `AGENTS.md` rule: a question about one frame starts with a replay or a
+- [x] `AGENTS.md` rule: a question about one frame starts with a replay or a
       library scene. A title run only for what replay cannot show (command
       translation, timing, memory, merge gates), with its reason in one line.
-- [ ] `cargo xtask smoke` refuses to start without `--why "<reason>"` and
-      writes the reason into the digest; without `--gate` it refuses runs
-      longer than two minutes.
+- [x] `cargo xtask smoke` refuses to start without `--why "<reason>"` and
+      writes the reason into the digest; without `--gate` it ends the run
+      120 s after the first world line (the world arrives ~70 s after launch
+      and the window shot ~60 world frames later, so a two-minute cap from
+      launch would never show it). `--world-lines` needs `--gate`.
 - [ ] Session briefs name the scene recording, the replay commands and the
       reference-compare target a fix must reach.
 - [ ] Each tool, once built, is documented in `docs/debugging.md` or

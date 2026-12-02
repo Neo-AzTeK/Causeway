@@ -83,6 +83,8 @@ pub enum End {
     Enough,
     /// Ended by us: no world line long after the story pack opened.
     NoWorld,
+    /// Ended by us: a run without --gate had its seconds of world.
+    WorldCap,
     Exited(Option<i32>),
 }
 
@@ -227,6 +229,9 @@ pub struct Log {
     resources: BTreeSet<String>,
     /// Frames saved, and whether the world had been reached.
     captures: Vec<(PathBuf, bool)>,
+    /// The world's first frame as the diagnostics build counts it (the first
+    /// with 500 draws): what world-relative captures count from.
+    world_frame: Option<u64>,
     /// The stand-in pad, and a real one, were connected.
     stand_in: bool,
     pad: bool,
@@ -462,6 +467,12 @@ impl Log {
                 _ => {}
             }
         }
+        if line.contains("victory_gpu::capture: the world's first frame") {
+            if self.world_frame.is_none() {
+                self.world_frame = field(line, "frame").and_then(|f| f.parse().ok());
+            }
+            return;
+        }
         if line.contains("victory_gpu::capture: frame saved") {
             // The line's last field: a path may hold spaces.
             if let Some((_, path)) = line.split_once(" path=")
@@ -617,10 +628,10 @@ impl Log {
 
         add("crash", match (self.crashes.first(), end) {
             (Some(first), _) => (Status::Fail, clip(first)),
-            (None, Some(End::TimedOut | End::Enough | End::NoWorld)) if silence.is_none() => {
+            (None, Some(End::TimedOut | End::Enough | End::NoWorld | End::WorldCap)) if silence.is_none() => {
                 (Status::Unknown, "no crash line, but no frame-rate line either".into())
             }
-            (None, Some(End::TimedOut | End::Enough | End::NoWorld)) if hung => {
+            (None, Some(End::TimedOut | End::Enough | End::NoWorld | End::WorldCap)) if hung => {
                 (Status::Unknown, "no crash line, but it hung".into())
             }
             (None, Some(End::TimedOut)) => {
@@ -628,6 +639,9 @@ impl Log {
             }
             (None, Some(End::Enough)) => {
                 (Status::Pass, "running until it had the world lines asked for".into())
+            }
+            (None, Some(End::WorldCap)) => {
+                (Status::Pass, "running until its seconds of world were up (no --gate)".into())
             }
             (None, Some(End::NoWorld)) => {
                 (Status::Unknown, "no crash line; stopped early, no world after the story pack".into())
@@ -1049,6 +1063,20 @@ mod tests {
 
     /// When every synthetic line was logged.
     const THEN: f64 = 1_767_225_600.0;
+
+    #[test]
+    fn the_worlds_first_frame_is_read_once() {
+        let line = |n: u32| {
+            gpu(
+                "INFO",
+                &format!(
+                    "capture: the world's first frame (VICTORY_CAPTURE_WORLD and                      VICTORY_RECORD_AT=w<n> count from it) frame={n} draws=1995"
+                ),
+            )
+        };
+        assert_eq!(Log::parse(&(line(1519) + &line(1600))).world_frame, Some(1519));
+        assert_eq!(Log::parse("").world_frame, None);
+    }
 
     /// As we run it, up to `end`; or the log of another run.
     fn judge(text: &str, end: Option<End>) -> Vec<Area> {

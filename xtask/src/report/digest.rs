@@ -294,6 +294,11 @@ impl Log {
         let adapter = self.adapter_text.clone().unwrap_or_else(|| self.adapter().to_string());
         let caps = self.caps.as_deref().unwrap_or("not logged (this build predates the caps line)");
         out.push(format!("adapter: {adapter}; caps: {caps}"));
+        if let Some(first) = self.world_frame {
+            out.push(format!(
+                "world's first frame: {first} (world+N is `frame-<{first}+N>.png`, as `VICTORY_CAPTURE_WORLD` and `VICTORY_RECORD_AT=w<N>` count)"
+            ));
+        }
         let mut warnings = Vec::new();
         let (caches, cold) = self.cache_lines();
         out.push(caches);
@@ -595,8 +600,15 @@ impl Log {
 
 /// Switches the runner always sets itself.
 fn is_runner(name: &str) -> bool {
-    ["VICTORY_LOG", "VICTORY_KEYS", "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_DATA_DIR"]
-        .contains(&name)
+    [
+        "VICTORY_LOG",
+        "VICTORY_KEYS",
+        "VICTORY_CAPTURE",
+        "VICTORY_CAPTURE_FRAMES",
+        "VICTORY_CAPTURE_WORLD",
+        "VICTORY_DATA_DIR",
+    ]
+    .contains(&name)
 }
 
 fn cut(text: &str, longest: usize) -> String {

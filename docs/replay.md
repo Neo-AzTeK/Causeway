@@ -54,7 +54,7 @@ diagnostics build `target/x86_64-pc-windows-msvc/diag/victory.exe`
 
     # once: a smoke run that records the frame 300 frames into the world
     WINEPREFIX=$PWD/wineprefix systemd-run --user --scope -p MemoryMax=9G -p MemorySwapMax=3G -- \
-      cargo xtask smoke --exe <title exe> --out ~/Causeway-runs/<name> \
+      cargo xtask smoke --exe <title exe> --out ~/Causeway-runs/<name> --why "record the scene" \
         --exe-victory target/x86_64-pc-windows-msvc/diag/victory.exe --data-from <data folder outside the repository> \
         --env VICTORY_RECORD=$HOME/Causeway-runs/<name>-capture --env VICTORY_RECORD_AT=w300
     # then, as often as wanted, without the title (seconds):
