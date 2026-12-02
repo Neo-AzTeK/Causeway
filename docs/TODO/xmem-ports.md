@@ -255,3 +255,19 @@ switch whose default is the old behaviour until measured; tests skip
 
 - Readers' notes on their code are on the developer's machine
   (`~/victory-data/xmem-notes/`); file:line there is theirs at d044248.
+
+## Why we are behind (2026-12-02, run mem-base-1 with a memory monitor)
+
+- Menu: 33 ms a frame. World: 2.0-2.3 s from its first frames (preparing
+  1.1-1.6 s), 2-4 s later.
+- Memory: VRAM full (8.16 of 8.57 GB) a minute into the world; textures
+  spill to GTT (4.7 -> 6.9 GB), which the run's cgroup does not count; the
+  machine runs out (1.5 GB available), the process is pushed to swap
+  (resident 5.4 -> 2.4 GB, 2.6 GB swapped, swap-out up to 48 MB/s, major
+  faults 2 k -> 49 k in 170 s). The 9 GB cap is never reached.
+- xmem: 44 fps on 32 GB RAM / 16 GB VRAM (README); says the game needs
+  12 GiB of RAM or "it swaps and stutters". All title memory is the
+  driver's, paged between RAM and VRAM by use (`VICTORY_PAGES`); CPU reads
+  of card memory go through GPU copies; submissions in a lane, recording
+  on worker threads. We keep host copies of non-pool memory (buffer
+  copies 2.6 GB, host textures 6.8 GB made), serial submissions.
