@@ -449,6 +449,18 @@ fn hard_faults() -> u64 {
 }
 
 pub(crate) fn page_faults() -> u64 {
+    // Wine leaves the count 0, and the query costs ~36 us there: with two
+    // a `watch::Timed`, tens of thousands a frame, the timing inflated the
+    // preparing it measured. Asked once; never again if the process has
+    // no faults to report.
+    static COUNTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*COUNTED.get_or_init(|| query_page_faults() != 0) {
+        return 0;
+    }
+    query_page_faults()
+}
+
+fn query_page_faults() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
