@@ -43,10 +43,17 @@ their writes go back.
       there, and c42a read a size from that. Capture: when-2 capture-1, 60:347
       (`replay --watch 15541:ca000:1800 --lists 60`: the source holds an
       internal node at frame start, no command of the frame writes it).
-      Fixed: pages withheld lists wrote are held (`Tracked::hold`); a refresh
-      after a title write merges what the title changed. Loop limit 4,096,
-      warm cache: 0 of 820 c42a size words >= 0x100000 (were 3 s dispatches),
-      slowest 154 ms (a healthy 7.4 MB header; main had 34 at 100-200 ms).
+      A fix, NOT merged (branch claude/busy-dirac-70bd65): pages withheld
+      lists wrote are held (`Tracked::hold`); a refresh after a title write
+      merges what the title changed. Loop limit 4,096, warm cache: 0 of 820
+      c42a size words >= 0x100000 (were 3 s dispatches), slowest 154 ms (a
+      healthy 7.4 MB header; main had 34 at 100-200 ms). Gate against main
+      (E:/Causeway-tools/gate-c42a, seed cache-512): REGRESSION, gpu_ms 2014
+      vs 755, fps 0.4 vs 0.9, detail_pct 3.2 vs 5.7; page-table dispatches per
+      frame 653 vs 384 (median), withheld pages 2592 vs 14, views kept 442 vs
+      208 MB: the BVH data kept is computed from memory with no copy, and
+      keeping it grows the BVH work. The real fix is the lists' missed
+      memory (above), so that their writes go back as on the console.
 - [ ] Held pages still lose bytes where the title wrote the page before it
       was held (no bytes saved: copied whole, about half the refreshes of
       held pages); 363 of 820 c42a headers were all zero. A later list that
