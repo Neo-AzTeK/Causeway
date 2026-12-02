@@ -743,6 +743,41 @@ pub(crate) fn log(frames: f64) {
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
+    // Every refreshed copy's bytes by the allocation its start lies in
+    // (pools by their shown run): which allocations the refreshes come
+    // from, not only the largest copies.
+    {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut by: HashMap<(usize, bool), (u64, u64)> = HashMap::new();
+        let mut all = 0u64;
+        for &((src, _), (n, bytes, _, _)) in &ranges {
+            all += bytes;
+            let pool = crate::um::holds(src);
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+            let e = by.entry((info.AllocationBase as usize, pool)).or_default();
+            e.0 += n;
+            e.1 += bytes;
+        }
+        let mut by: Vec<_> = by.into_iter().collect();
+        by.sort_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));
+        let top: Vec<String> = by
+            .iter()
+            .take(8)
+            .map(|((base, pool), (n, bytes))| {
+                format!("{base:#x}{} {:.1} MB in {:.0}", if *pool { " (pool)" } else { "" }, *bytes as f64 / 1e6 / frames, *n as f64 / frames)
+            })
+            .collect();
+        let pooled: u64 = by.iter().filter(|((_, p), _)| *p).map(|(_, (_, b))| b).sum();
+        tracing::info!(
+            "  refreshed per frame by allocation: {:.1} MB in all, {:.1} MB of pool memory; {}",
+            all as f64 / 1e6 / frames,
+            pooled as f64 / 1e6 / frames,
+            top.join(", ")
+        );
+    }
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
