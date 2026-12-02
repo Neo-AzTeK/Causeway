@@ -2297,6 +2297,14 @@ fn a_page_a_whole_number_of_elements_below_is_found_where_one_is() {
     }
 }
 
+/// [`in_place_on_element`] asked over pool memory, found no page, failed to
+/// open (diagnostics); and the (element, address mod 64) of those with no
+/// page.
+#[cfg(feature = "diagnostics")]
+static ON_ELEMENT_ASKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+#[cfg(feature = "diagnostics")]
+static ON_ELEMENT_ELEMENTS: Mutex<BTreeMap<(u64, u64), u64>> = Mutex::new(BTreeMap::new());
+
 /// In-place copies that start where a view's elements fall, by start
 /// ([`in_place_on_element`]).
 static ON_ELEMENT: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
@@ -2313,7 +2321,16 @@ fn in_place_on_element(address: u64, len: u64, element: u64) -> Option<Arc<Shado
     if !crate::um::holds(address as usize) {
         return None;
     }
-    let start = element_page(address, element, PAGE)?;
+    #[cfg(feature = "diagnostics")]
+    ON_ELEMENT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(start) = element_page(address, element, PAGE) else {
+        #[cfg(feature = "diagnostics")]
+        {
+            ON_ELEMENT_ASKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ON_ELEMENT_ELEMENTS.lock().unwrap_or_else(|e| e.into_inner()).entry((element, address % 64)).and_modify(|n| *n += 1).or_insert(1);
+        }
+        return None;
+    };
     let end = address.checked_add(len.max(1))?;
     let mut map = ON_ELEMENT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = map.get(&start)
@@ -2321,7 +2338,12 @@ fn in_place_on_element(address: u64, len: u64, element: u64) -> Option<Arc<Shado
     {
         return Some(shadow.clone());
     }
-    let shadow = Shadow::opened(crate::inplace::open(start, end - start)?);
+    let Some(opened) = crate::inplace::open(start, end - start) else {
+        #[cfg(feature = "diagnostics")]
+        ON_ELEMENT_ASKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
+    let shadow = Shadow::opened(opened);
     if shadow.start != start {
         return None;
     }
@@ -2367,6 +2389,19 @@ pub(crate) fn log_views(frames: f64) {
         .values()
         .filter(|w| w.strong_count() > 0)
         .count();
+    let [pool, no_page, failed] = [0, 1, 2].map(|i| ON_ELEMENT_ASKS[i].swap(0, Relaxed));
+    let mut kinds: Vec<((u64, u64), u64)> = std::mem::take(&mut *ON_ELEMENT_ELEMENTS.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+    kinds.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let kinds: Vec<String> = kinds.iter().take(6).map(|((e, m), n)| format!("{e} at {m} mod 64: {:.0}", *n as f64 / frames)).collect();
+    if pool > 0 {
+        tracing::info!(
+            "  of them in pool memory: {:.0}/frame, {:.0} with no page on an element ({}), {:.0} not opened",
+            pool as f64 / frames,
+            no_page as f64 / frames,
+            kinds.join(", "),
+            failed as f64 / frames
+        );
+    }
     if asks > 0 {
         tracing::info!(
             "buffer views off their copy's elements: {:.0} asked for/frame, {:.0} copies made/frame ({:.1} KB), largest {largest} bytes, {live} live",
