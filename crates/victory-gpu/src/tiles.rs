@@ -190,6 +190,9 @@ pub(crate) struct Tiles {
     packed_tiles: u32,
     /// Every level backed: nothing more to look at.
     done: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `state.seen` for fast `Tiles::due` checks.
+    seen_maps: AtomicU64,
+    seen_ms: AtomicU64,
     state: std::sync::Mutex<State>,
 }
 
@@ -270,6 +273,8 @@ impl Tiles {
             packed_first,
             packed_tiles,
             done: false.into(),
+            seen_maps: AtomicU64::new(u64::MAX),
+            seen_ms: AtomicU64::new(0),
             state: std::sync::Mutex::new(State {
                 mapped: vec![false; packed_first as usize],
                 packed: false,
@@ -286,11 +291,17 @@ impl Tiles {
         if self.done.load(Relaxed) {
             return false;
         }
+        let maps = MAPS.load(Relaxed);
+        if self.seen_maps.load(Relaxed) == maps
+            && now_ms.saturating_sub(self.seen_ms.load(Relaxed)) < LOOK_AGAIN_MS
+        {
+            return false;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if now_ms.saturating_sub(state.seen.1) >= LOOK_AGAIN_MS {
             return true;
         }
-        if state.seen.0 == MAPS.load(Relaxed) {
+        if state.seen.0 == maps {
             return false;
         }
         let start = self.memory;
@@ -299,6 +310,7 @@ impl Tiles {
         // Remaps elsewhere: nothing to look at for them.
         if !touched {
             state.seen.0 = last;
+            self.seen_maps.store(last, Relaxed);
         }
         touched
     }
@@ -331,6 +343,8 @@ impl Tiles {
         }
         // Seen before looking: a remap after this is looked at next time.
         state.seen = (maps, now_ms);
+        self.seen_maps.store(maps, Relaxed);
+        self.seen_ms.store(now_ms, Relaxed);
         let looking = std::time::Instant::now();
         let held = held(self.memory as *const u8, &self.layout);
         LOOKS[0].fetch_add(1, Relaxed);
@@ -457,6 +471,8 @@ impl Tiles {
         state.packed = false;
         // Looked at again at the next grow.
         state.seen = (u64::MAX, 0);
+        self.seen_maps.store(u64::MAX, Relaxed);
+        self.seen_ms.store(0, Relaxed);
         self.done.store(false, Relaxed);
         tiles * TILE
     }

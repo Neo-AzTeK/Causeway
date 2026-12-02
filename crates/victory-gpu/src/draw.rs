@@ -1593,57 +1593,64 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _part = crate::copystat::rec(crate::copystat::Rec::Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
-        let mut fresh: Vec<u8> = Vec::new();
-        // Tables reaching past a host heap smaller than the title's (a
-        // host that caps its view heaps) are made afresh too: the title's
-        // slots there have no host slot of their own.
+        let roots = self.roots_ref(compute);
+        // Group table slots once instead of scanning `used` and locking `HEAPS`
+        // three times per draw.
+        let mut slots: [(u8, u64, u32, bool); 16] = [(0, 0, 0, false); 16];
+        let mut slot_count = 0usize;
+        let mut has_fresh = false;
         for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) {
-                continue;
-            }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            let end = table + u64::from(u.table_offset_dwords) * 4;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-                continue;
-            };
-            if index >= host.count() {
-                #[cfg(feature = "diagnostics")]
-                crate::descriptor::host::census::PAST_TABLES
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                fresh.push(u.slot);
+            let entry_idx = u.table_offset_dwords / 8 + 1;
+            let pos = slots[..slot_count].iter().position(|s| s.0 == u.slot);
+            if let Some(i) = pos {
+                if entry_idx > slots[i].2 {
+                    slots[i].2 = entry_idx;
+                }
+            } else if slot_count < slots.len() {
+                slots[slot_count] = (u.slot, table, entry_idx, false);
+                slot_count += 1;
             }
         }
-        fresh.sort_unstable();
-        fresh.dedup();
+        if slot_count == 0 {
+            return Vec::new();
+        }
+        for s in &mut slots[..slot_count] {
+            let Some(heap) = self.heap_of(s.1) else {
+                continue;
+            };
+            if let Some(host) = heap.host() {
+                let end = s.1 + u64::from(s.2.saturating_sub(1)) * 32;
+                if let Some(index) = heap.index(end)
+                    && index >= host.count()
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::host::census::PAST_TABLES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    s.3 = true;
+                    has_fresh = true;
+                } else if let Some(base) = heap.index(s.1) {
+                    host.read_through_table(base, s.2);
+                }
+            }
+        }
         for u in used.iter().filter(tables) {
-            if !fresh.contains(&u.slot) {
+            let is_fresh = slots[..slot_count].iter().any(|s| s.0 == u.slot && s.3);
+            if !is_fresh {
                 self.table_entry(list, u, compute);
             }
         }
-        // A table read in the heap: its range up to the last entry named,
-        // the entries between too (a shader may index a descriptor array),
-        // counts as a table's, so that give-back leaves those slots
-        // (`descriptor::host`; read marks see only reads by index).
-        let mut in_heap: Vec<u8> = used.iter().filter(tables).map(|u| u.slot).filter(|s| !fresh.contains(s)).collect();
-        in_heap.sort_unstable();
-        in_heap.dedup();
-        for slot in in_heap {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
-            };
-            let n = used.iter().filter(tables).filter(|u| u.slot == slot).map(|u| u.table_offset_dwords / 8 + 1).max().unwrap_or(1);
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            if let (Some(host), Some(base)) = (heap.host(), heap.index(table)) {
-                host.read_through_table(base, n);
-            }
+        if !has_fresh {
+            return Vec::new();
         }
+        let mut fresh: Vec<u8> = slots[..slot_count]
+            .iter()
+            .filter(|s| s.3)
+            .map(|s| s.0)
+            .collect();
+        fresh.sort_unstable();
         let mut made = Vec::new();
         for slot in fresh {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {

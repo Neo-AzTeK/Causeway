@@ -177,6 +177,8 @@ pub extern "system" fn XMemVirtualAlloc(
         if let Some(vmm) = victory_gpu::vmm::global() {
             let class = if original_protect & PAGE_WRITECOMBINE != 0 {
                 victory_gpu::vmm::AllocClass::WriteCombine
+            } else if original_protect & 0x800 != 0 {
+                victory_gpu::vmm::AllocClass::GpuOnly
             } else {
                 victory_gpu::vmm::AllocClass::ReadWrite
             };

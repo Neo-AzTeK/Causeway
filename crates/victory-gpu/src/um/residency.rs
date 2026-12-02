@@ -21,8 +21,8 @@ const PAGES: usize = SPACE.1 >> 16;
 const MOST_POOLS: usize = 255;
 
 const TICK: Duration = Duration::from_millis(200);
-const WAVE_TICKS: u64 = 2; // 400 ms between placement passes
-const MOST_PAGES: usize = 512; // 32 MiB per pass
+const WAVE_TICKS: u64 = 4; // 800 ms between placement passes
+const MOST_PAGES: usize = 256; // 16 MiB per pass
 const RUN_LIMIT: usize = 16; // max contiguous pages per `place` call
 const WHOLE: usize = 64 << 20; // skip whole-heap heat marks >= 64 MiB
 const READ_THRESHOLD: usize = 4096;
