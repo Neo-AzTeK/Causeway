@@ -164,6 +164,11 @@ GPU; 4 account for all of preparing; 5 per-call recording cost.
   Next: rewrite only the blocks of copies that changed, with a test
   that the result equals a full rewrite (a wrong table reads wrong
   values).
+- Goal 1's check: test `title_memory_holds_a_left_submissions_writes_when_its_fence_shows`
+  (a thread spinning on the queue fence reads title memory the moment it
+  shows the value; fails with the copy-back turned off). Bottom-of-pipe
+  writes keep the same order (after copy-back). So `VICTORY_ASYNC=1` is
+  safe, but gains nothing until preparing overlaps the GPU.
 - Goal 5 (per-call recording cost): waits, by its own condition, until
   preparing is small; it is still ~70% of the frame.
 - Heap syncs (tracked-off-1): one heap of 1.2 M slots, 40 syncs a frame,

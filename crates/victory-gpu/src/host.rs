@@ -884,6 +884,77 @@ mod tests {
         );
     }
 
+    /// `VICTORY_ASYNC`: what a submission left running wrote into a host
+    /// copy is in title memory by the time the title sees its queue fence
+    /// reach the value, read by a thread spinning on the fence (the title
+    /// never sees the signal before the copy-back).
+    #[test]
+    fn title_memory_holds_a_left_submissions_writes_when_its_fence_shows() {
+        use crate::object::{This, slot};
+        use std::sync::atomic::AtomicU32;
+        use std::sync::Arc;
+        let Some(host) = host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let page = crate::watch::PAGE;
+        let p = crate::watch::tests::pool(1);
+        // SAFETY: our pool.
+        unsafe { (p as *mut u32).write_volatile(0) };
+        crate::shadow::register(p, p as u64, page as u64);
+        let Some(copy) = crate::shadow::find(p as u64, page as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            println!("skipped: no host copy");
+            return;
+        };
+        if copy.is_in_place() {
+            drop(copy);
+            crate::shadow::unregister(p, p as u64);
+            println!("skipped: read in place (shader writes there are dropped)");
+            return;
+        }
+        // SAFETY: a live buffer.
+        let offset = copy.gpu(p as u64) - unsafe { copy.buffer.GetGPUVirtualAddress() };
+        let mut fence: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            crate::object::S_OK
+        );
+        let value = slot::<extern "system" fn(This) -> u64>(fence, 0x40);
+        let (src, from) = host.shared_buffer(256).unwrap();
+        for round in 1..=3u64 {
+            let written = 0xC0DE_0000 + round as u32;
+            // SAFETY: our mapped buffer, the GPU idle on it.
+            unsafe { from.cast::<u32>().write_volatile(written) };
+            copy.update(p, page);
+            let list = host.new_list().unwrap();
+            list.defer_gpu_write(&copy, p, 4, false);
+            // SAFETY: an open list, live buffers.
+            unsafe { list.list.CopyBufferRegion(&copy.buffer, offset, &src, 0, 4) };
+            list.keep(&src);
+            list.close();
+            // The title: spins until the fence shows the value, then reads.
+            let seen = Arc::new(AtomicU32::new(0));
+            let (at, shown) = (fence as usize, seen.clone());
+            let title = std::thread::spawn(move || {
+                while value(at as This) < round {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: our pool.
+                shown.store(unsafe { (p as *const u32).read_volatile() }, Ordering::SeqCst);
+            });
+            host.submit(&[&list], true);
+            if !host.defer_signal(fence, round) {
+                crate::fence::signal(fence, round);
+            }
+            host.settle();
+            title.join().unwrap();
+            assert_eq!(seen.load(Ordering::SeqCst), written, "round {round}: written back before the signal");
+        }
+        drop(copy);
+        crate::shadow::unregister(p, p as u64);
+    }
+
     #[test]
     fn list_scratch_grows_to_fit_and_reuses_fenced_chunks() {
         let Some(host) = host() else { return };
