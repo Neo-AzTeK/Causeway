@@ -93,6 +93,31 @@ ms a frame (um-4); recording tables 2.4 s, indirect 2.4 s (s-base-on-2).
        bound of scalar constant loads in records (`245c4a7`; check whether
        ours can read past a record at all).
 
+## Series S frame time plan (owner, 2026-12-02)
+
+Steady frame (raw-records-1): preparing 1725-2516 ms of 2170-3172, mostly
+refreshes, watches and moves; GPU ~200 ms. In order:
+
+- [ ] A1. Why copies of driver-pool memory are still refreshed (24% of
+      refreshed bytes after the `let_go` fix, umb-off-2).
+- [ ] A2. Serve `XMemVirtualAlloc` blocks the title marks write-combined
+      (`PAGE_WRITECOMBINE` 0x400, CPU-written for the GPU) and small
+      `XMemAllocDefault` blocks from the driver, ahead of the rest, within
+      GTT room; default on only once a 600 s run shows it holds.
+- [ ] A3. Measure: 600 s runs, refreshes, watches, preparing, GTT peak.
+- [ ] B. `VICTORY_ASYNC=1` measured against off (600 s, same tree).
+- [ ] C. Per-call recording cost (binds 0.43 ms, indirect 0.83 ms).
+- [ ] D. Heap texture uploads.
+- Owner's machine: `ttm.pages_limit` would lift the 7.6 GB GTT ceiling;
+  never changed by us.
+
+**Compatibility rule:** every change keeps other devices as they are.
+Unified-memory paths run only where `um::title::active()` (VICTORY_UM,
+patched RADV, caps checked by `caps::unified_memory`); `um::holds` is
+false elsewhere. New behaviour stays behind the existing caps checks or a
+switch whose default is the old behaviour until measured; tests skip
+(`skipped: ...`) where the device lacks the capability.
+
 ## Found
 
 - Readers' notes on their code are on the developer's machine
