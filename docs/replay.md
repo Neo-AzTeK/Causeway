@@ -129,7 +129,10 @@ costliest pipelines with the names the runtime logs and their DXIL hashes
 (blake3). A command's time is from the end of the one before to its own end:
 draws overlap, so it is a share of the list, not a cost alone; the extra
 timestamps cost a little too. The picture goes to `replay.png` and is compared
-with the presented one.
+with the presented one. Against the real game: `cargo xtask refcmp
+<folder>/replay.png --refs E:/Causeway-tools/reference` (checked 2026-12-02 on
+wrec-12: it matched the window scene and printed the regions; the replay
+command itself does not call it yet).
 
 | switch | does |
 |---|---|

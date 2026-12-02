@@ -57,7 +57,10 @@ in seconds, then make sessions use them. Most useful first.
        pick the closest reference frame, align it, and print brightness and
        colour per named region; the smoke digest gets a line per scene when
        `--refs`/`VICTORY_REF_DIR` names the reference folder. "Fixed" is a
-       measured number. Not yet: the digest of a replay (item 1) calls it, and
+       measured number. `cargo xtask refcmp <folder>/replay.png --refs ...` already
+       takes a replay's picture (checked on wrec-12: matched the window scene,
+       regions 4-5 stops brighter than the footage). Not yet: the replay's own
+       report calls it, and
        scenes other than the window shot have no regions file.
 6. [x] Captures and target dumps counted from the world's first frame by
        default (world+N), so a run cannot miss its frame: smoke sets
