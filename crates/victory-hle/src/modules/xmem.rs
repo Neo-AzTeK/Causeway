@@ -458,7 +458,8 @@ fn unified_block(source: Source, size: usize, lowest: usize, highest: usize, ali
     };
     victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
     UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
-    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, "unified memory: title block");
+    let (pooled, heap) = title::pooled();
+    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block");
     Some(at as *mut c_void)
 }
 

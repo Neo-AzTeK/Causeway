@@ -67,6 +67,12 @@ pub(crate) fn covers(at: usize, n: usize) -> bool {
 /// Bytes of title pools alive, for the log and the ledger.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of title pools alive, and the size of the system memory heap the
+/// card maps them in (0 when unified memory is off).
+pub fn pooled() -> (u64, u64) {
+    (POOLED.load(Ordering::Relaxed), usable().map_or(0, |d| d.ram_heap))
+}
+
 /// Driver memory for title pages, freed when dropped (after every range
 /// showing it is hidden: the caller keeps it alive while shown).
 pub struct Pool {
