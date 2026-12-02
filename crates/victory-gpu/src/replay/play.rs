@@ -297,6 +297,21 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
     })
 }
 
+/// A heap's flags for the replay: one only buffers are placed in says so,
+/// whatever it was made with. A heap opened over existing memory names no
+/// kind, and on resource heap tier 1 a heap that may hold all kinds is
+/// refused; holding only buffers is allowed on every tier.
+fn heap_flags(flags: i32, buffers_only: bool) -> i32 {
+    let kinds = D3D12_HEAP_FLAG_DENY_BUFFERS.0
+        | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0
+        | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+    if buffers_only && flags & kinds == 0 {
+        flags | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0
+    } else {
+        flags
+    }
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -755,10 +770,12 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed; and not resident (0x800), which
-        // the host layer makes its bigger resources with and then makes resident: here nothing would,
-        // and the first copy into one hung the card (a timeout, device removed).
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; shader atomics (0x400), which
+        // only heaps shared across adapters take (one opened over existing memory has it, and a
+        // custom heap made with it is refused); and not resident (0x800), which the host layer makes
+        // its bigger resources with and then makes resident: here nothing would, and the first copy
+        // into one hung the card (a timeout, device removed).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x400 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -805,12 +822,23 @@ impl Player {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: D3D12_HEAP_FLAGS(heap_flags(h.flags & !DROP, used_by_buffers_only.contains(&h.id))),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }
-                .with_context(|| format!("heap {}", h.id))?;
+                .with_context(|| {
+                    format!(
+                        "heap {}: {} bytes, alignment {}, flags {:#x} (recorded {:#x}), properties {:?} (recorded {:?})",
+                        h.id,
+                        desc.SizeInBytes,
+                        desc.Alignment,
+                        desc.Flags.0,
+                        h.flags,
+                        desc.Properties,
+                        h.props
+                    )
+                })?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
         let mut failed = 0;
@@ -835,6 +863,9 @@ impl Player {
             let clear = clear.as_ref().map(|c| c as *const _);
             // A reserved texture's tiled layout is made with the driver's own.
             let mut desc = desc;
+            // Heaps are made without sharing across adapters (`DROP`), so
+            // what lay in such a heap is made without it too.
+            desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             if !matches!(r.place, Place::Placed { .. }) && desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
                 desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             }
@@ -2353,6 +2384,23 @@ impl Player {
                 joints.push(open);
             }
         }
+        // Named for the breadcrumbs of a lost card (`lost_report`).
+        if o.breadcrumbs {
+            let mut n = 0;
+            for (i, (delta, lists)) in steps.iter().enumerate() {
+                let name = |l: &Built, text: String| {
+                    // SAFETY: a plain call on a live list.
+                    let _ = unsafe { l.list.SetName(&windows::core::HSTRING::from(text)) };
+                };
+                if let Some(d) = delta {
+                    name(d, format!("what the CPU wrote before submission {i}"));
+                }
+                for l in lists {
+                    name(l, format!("list {n}"));
+                    n += 1;
+                }
+            }
+        }
         let resolve = {
             let open = self.plain_list()?;
             // SAFETY: an open list; `next` queries were written.
@@ -3024,6 +3072,70 @@ impl Player {
         })
     }
 
+    /// With `--breadcrumbs`, after the card was lost: the faulting address
+    /// and the resource it lies in, and each list that did not finish
+    /// (numbered as `--listing` numbers them) with the command it stopped
+    /// at. Empty without breadcrumbs.
+    fn lost_report(&self) -> String {
+        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+            return String::new();
+        };
+        let mut text = String::new();
+        // SAFETY: the outputs are the runtime's, valid while the device
+        // lives; nodes are walked as linked, histories have their counts.
+        unsafe {
+            match dred.GetPageFaultAllocationOutput1() {
+                Ok(fault) if fault.PageFaultVA != 0 => {
+                    let va = fault.PageFaultVA;
+                    let within = self
+                        .objects
+                        .iter()
+                        .filter(|(_, o)| o.va != 0 && o.va <= va)
+                        .max_by_key(|(_, o)| o.va)
+                        .map(|(id, o)| {
+                            let size = self.frame.resources[o.index].desc.width;
+                            let inside = if va - o.va < size { "in" } else { "past the end of" };
+                            format!("{inside} resource {id} at {:#x} ({size} bytes)", va - o.va)
+                        })
+                        .unwrap_or_else(|| "below every buffer".into());
+                    text.push_str(&format!("\n  page fault at {va:#x}: {within}"));
+                }
+                Ok(_) => text.push_str("\n  no page fault reported"),
+                Err(e) => text.push_str(&format!("\n  no page fault data ({e})")),
+            }
+            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+                Ok(crumbs) => crumbs,
+                Err(e) => {
+                    text.push_str(&format!("\n  no breadcrumbs ({e}): run with --breadcrumbs"));
+                    return text;
+                }
+            };
+            let mut node = crumbs.pHeadAutoBreadcrumbNode;
+            while let Some(p) = node.as_ref() {
+                node = p.pNext;
+                let count = p.BreadcrumbCount;
+                let done = if p.pLastBreadcrumbValue.is_null() { 0 } else { *p.pLastBreadcrumbValue };
+                if done >= count {
+                    continue;
+                }
+                let list = if p.pCommandListDebugNameW.is_null() {
+                    "a list of the replay's own".to_string()
+                } else {
+                    p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                };
+                let ops = std::slice::from_raw_parts(p.pCommandHistory, count as usize);
+                let at = ops.get(done as usize).map_or("?".into(), |op| format!("{op:?}"));
+                // Which draw or dispatch it is, counted as `--listing` counts commands of a kind.
+                let same = ops[..done as usize].iter().filter(|op| Some(*op) == ops.get(done as usize)).count();
+                text.push_str(&format!(
+                    "\n  {list}: stopped at breadcrumb {done} of {count}: {at} (the {}th of its kind)",
+                    same + 1
+                ));
+            }
+        }
+        text
+    }
+
     /// Sends the frame, waits for it, and reads the timestamps.
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
@@ -3074,9 +3186,10 @@ impl Player {
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            let report = self.lost_report();
+            return Err(anyhow::Error::new(e).context(format!("the card was lost running the frame{report}")));
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3547,6 +3660,18 @@ mod tests {
             find(&dir.path().join("capture-2")).unwrap(),
             dir.path().join("capture-2")
         );
+    }
+
+    #[test]
+    fn heaps_of_buffers_say_so() {
+        let textures =
+            D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+        assert_eq!(heap_flags(0, true), textures);
+        assert_eq!(heap_flags(0, false), 0);
+        // A kind already named stays as it was.
+        let rt = D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+        assert_eq!(heap_flags(rt, true), rt);
+        assert_eq!(heap_flags(textures, true), textures);
     }
 
     #[test]

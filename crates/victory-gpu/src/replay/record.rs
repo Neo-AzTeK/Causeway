@@ -9,7 +9,7 @@
 //! captured, since the title records lists before they run.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -218,29 +218,41 @@ impl Drop for Heap {
     }
 }
 
+/// Where a heap's CPU handles lie: its slot step, the start's remainder by
+/// that step, its start. A handle is an address on some hosts and a small
+/// tag plus slot times step on others (CBV/SRV/UAV heaps on NVIDIA: starts
+/// 0x3, 0x4, ...), where the ranges of live heaps interleave; a handle is
+/// in the heap whose start it shares the remainder with.
+type CpuKey = (usize, usize, usize);
+
 #[derive(Default)]
 pub(super) struct Heaps {
-    by_cpu: BTreeMap<usize, Arc<Heap>>,
+    by_cpu: BTreeMap<CpuKey, Arc<Heap>>,
     by_gpu: BTreeMap<u64, Arc<Heap>>,
+    /// The slot steps of the heaps in `by_cpu`.
+    steps: BTreeSet<usize>,
 }
 
 impl Heaps {
     fn add(&mut self, heap: Arc<Heap>) {
+        let (step, rest) = (heap.step, heap.cpu % heap.step);
         let end = heap.cpu + heap.count as usize * heap.step;
-        let gone: Vec<usize> = self
+        let gone: Vec<CpuKey> = self
             .by_cpu
-            .range(..end)
+            .range((step, rest, 0)..(step, rest, end))
             .rev()
             .take_while(|(_, h)| h.cpu + h.count as usize * h.step > heap.cpu)
             .map(|(&k, _)| k)
             .collect();
         for k in gone {
+            // A heap whose end was not seen: its handles are the new one's.
             self.by_cpu.remove(&k);
         }
         if heap.visible() {
             self.by_gpu.insert(heap.gpu, heap.clone());
         }
-        self.by_cpu.insert(heap.cpu, heap);
+        self.steps.insert(step);
+        self.by_cpu.insert((step, rest, heap.cpu), heap);
     }
 
     fn remove(&mut self, id: u32) {
@@ -248,10 +260,52 @@ impl Heaps {
         self.by_gpu.retain(|_, h| h.id != id);
     }
 
+    /// The heaps around handle `at`, for a report of a handle in none.
+    fn around(&self, at: usize) -> String {
+        let text = |h: &Arc<Heap>| {
+            format!(
+                "heap {} kind {} at {:#x}..{:#x} ({} slots of {} bytes{})",
+                h.id,
+                h.kind,
+                h.cpu,
+                h.cpu + h.count as usize * h.step,
+                h.count,
+                h.step,
+                if h.visible() { ", shader-visible" } else { "" }
+            )
+        };
+        let near: Vec<String> = self
+            .steps
+            .iter()
+            .map(|&step| {
+                let rest = at % step;
+                let below = self
+                    .by_cpu
+                    .range((step, rest, 0)..=(step, rest, at))
+                    .next_back()
+                    .map(|(_, h)| text(h));
+                let above = self
+                    .by_cpu
+                    .range((step, rest, at + 1)..(step, rest + 1, 0))
+                    .next()
+                    .map(|(_, h)| text(h));
+                format!(
+                    "step {step}: below {}, above {}",
+                    below.as_deref().unwrap_or("none"),
+                    above.as_deref().unwrap_or("none")
+                )
+            })
+            .collect();
+        format!("{at:#x}: {}; {} heaps known", near.join("; "), self.by_cpu.len())
+    }
+
     fn cpu(&self, at: usize) -> Option<(&Arc<Heap>, u32)> {
-        let (_, h) = self.by_cpu.range(..=at).next_back()?;
-        let i = (at - h.cpu) / h.step;
-        (i < h.count as usize).then_some((h, i as u32))
+        self.steps.iter().find_map(|&step| {
+            let rest = at % step;
+            let (_, h) = self.by_cpu.range((step, rest, 0)..=(step, rest, at)).next_back()?;
+            let i = (at - h.cpu) / h.step;
+            (i < h.count as usize).then_some((h, i as u32))
+        })
     }
 
     fn gpu(&self, at: u64) -> Option<(&Arc<Heap>, u32)> {
@@ -469,6 +523,15 @@ impl Recorder {
         *seen += n;
     }
 
+    /// The first few times of a problem (already counted) told with `detail`.
+    fn problem_detail(&self, what: &str, detail: &str) {
+        const TOLD: u64 = 8;
+        let seen = lock(&self.problems).get(what).copied().unwrap_or(0);
+        if seen <= TOLD {
+            tracing::warn!("frame recorder: {what}: {detail}");
+        }
+    }
+
     /// The problems so far.
     pub(super) fn problems(&self) -> Vec<String> {
         lock(&self.problems)
@@ -676,8 +739,10 @@ impl Recorder {
     fn set_view(&self, at: usize, s: &Slot) {
         let all = read(&self.descriptors);
         let Some((h, i)) = all.cpu(at) else {
+            let around = all.around(at);
             drop(all);
             self.problem("a view was made in no descriptor heap seen made");
+            self.problem_detail("a view was made in no descriptor heap seen made", &around);
             return;
         };
         h.set(i, s);
@@ -694,8 +759,10 @@ impl Recorder {
     fn copy_views(&self, to: usize, from: usize, n: u32) {
         let all = read(&self.descriptors);
         let (Some((a, i)), Some((b, j))) = (all.cpu(to), all.cpu(from)) else {
+            let around = format!("to {}; from {}", all.around(to), all.around(from));
             drop(all);
             self.problem("descriptors were copied in no heap seen made");
+            self.problem_detail("descriptors were copied in no heap seen made", &around);
             return;
         };
         for k in 0..n {
@@ -2869,5 +2936,36 @@ mod tests {
         h.set(2, &s);
         assert_eq!(h.all(), [Slot::EMPTY, s]);
         assert_eq!(h.get(9), Slot::EMPTY);
+    }
+
+    #[test]
+    fn descriptor_heaps_found_by_tagged_handles() {
+        // Handles as NVIDIA gives them for view heaps: a small tag per heap
+        // plus slot times step, so live heaps' ranges interleave.
+        let heap = |id, cpu, count| {
+            let d = D3D12_DESCRIPTOR_HEAP_DESC {
+                NumDescriptors: count,
+                ..Default::default()
+            };
+            Arc::new(Heap::new(id, &d, cpu, 0, 32))
+        };
+        let mut all = Heaps::default();
+        all.add(heap(1, 0x3, 1024));
+        all.add(heap(2, 0x4, 1));
+        all.add(heap(3, 0x9, 475_136));
+        all.add(heap(4, 0x2292_d462_e40, 1024));
+        let at = |all: &Heaps, p| all.cpu(p).map(|(h, i)| (h.id, i));
+        assert_eq!(at(&all, 0x3), Some((1, 0)));
+        assert_eq!(at(&all, 0x3 + 1023 * 32), Some((1, 1023)));
+        assert_eq!(at(&all, 0x3 + 1024 * 32), None, "past its end");
+        assert_eq!(at(&all, 0x4), Some((2, 0)));
+        assert_eq!(at(&all, 0x4 + 32), None);
+        assert_eq!(at(&all, 0x9 + 400_000 * 32), Some((3, 400_000)));
+        assert_eq!(at(&all, 0x2292_d462_e40 + 64), Some((4, 2)));
+        assert_eq!(at(&all, 0x5), None);
+        // A heap given a dead one's tag takes its place.
+        all.add(heap(5, 0x4, 8));
+        assert_eq!(at(&all, 0x4 + 32), Some((5, 1)));
+        assert_eq!(at(&all, 0x3 + 32), Some((1, 1)));
     }
 }
