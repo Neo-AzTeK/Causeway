@@ -27,8 +27,14 @@ their writes go back.
       every copy: these vertices live in a host copy only.
 - [x] Guard: warm-cache world runs ended in a driver timeout: a copy program
       sized by a header the host copy holds as other data ran every lane to
-      the compute loop limit. The limit is 512 (was 4,096); replays differ no
-      more than two replays of one; loops over 512 are cut short, none counted.
+      the compute loop limit. The limit is 512 (was 4,096). Judged by: gate
+      with warm caches on both sides (no regression; fps, ms, gpu_ms better),
+      four scenes replayed with main's shaders and this build's (no more
+      differing targets than two replays of one build), scenes within floors.
+      Loops over 512 are cut short and not counted: `VICTORY_PROBE_LOOPS=all`
+      works (it reports lanes a limit stops) but recompiles every compute
+      pipeline, which this machine refuses for memory, so no world count
+      exists. Count the loops over 255 of a warm probe cache when memory allows.
 - [ ] The header: in the arena, at the copy program's own source pointer. Next:
       `VICTORY_PROBE_WRITERS=auto` armed on that pointer (a run armed on
       another root view of the program); name the pass that writes it and
