@@ -535,7 +535,7 @@ impl Log {
         }
         for a in areas.iter().filter(|a| {
             a.status == Status::Fail
-                && ["crash", "hang", "device removed", "host GPU failure"].contains(&a.name)
+                && ["crash", "hang", "device removed", "host GPU failure", "early stop"].contains(&a.name)
         }) {
             items.push(Item {
                 text: format!("{}: {}", a.name, cut(&a.detail, 70)),

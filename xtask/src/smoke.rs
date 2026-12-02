@@ -1,5 +1,5 @@
 //! Runs a title unattended with the diagnostics build, skips its menus with
-//! scripted keys, and reports what the log says (see `report`). Everything
+//! scripted keys, and reports what the log says (see `report`). EXerything
 //! it writes is derived from the title, so it stays outside the repository.
 
 use std::collections::BTreeSet;
@@ -14,15 +14,17 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 
 use crate::machine::{self, Others};
+use crate::early::{self, Early};
 use crate::load;
+use crate::preflight;
 use crate::queue;
 use crate::report::sheet;
-use crate::report::{Baseline, Context as Inputs, End, Log, Status, flat_png, read_baseline};
+use crate::report::{Baseline, Context as Inputs, End, Log, Status, flat_inside_png, flat_png, read_baseline};
 
 #[derive(Args)]
 pub struct Smoke {
     /// The title executable.
-    #[arg(long, required_unless_present = "log")]
+    #[arg(long, required_unless_present_any = ["log", "check"])]
     exe: Option<PathBuf>,
     /// Where the report, log, frames and saves go: outside the repository,
     /// and new or empty unless only judging a log.
@@ -40,7 +42,7 @@ pub struct Smoke {
     /// Why this run is needed, in one line: what a frame replay or a test
     /// cannot show (command translation, timing, memory, a merge gate). It
     /// goes into `run.txt` and the digest.
-    #[arg(long, required_unless_present = "log")]
+    #[arg(long, required_unless_present_any = ["log", "check"])]
     why: Option<String>,
     /// A run whose whole length counts (merge gate, crash proof, steady-line
     /// measure): no `WORLD_CAP`.
@@ -105,6 +107,19 @@ pub struct Smoke {
     /// An earlier run's report.json: the digest shows each metric against it.
     #[arg(long)]
     baseline: Option<PathBuf>,
+    /// Only the preflight (config, out folder, capture disk, `--env` names,
+    /// build freshness), in seconds, and no queue ticket: what a launch
+    /// checks before it waits for the GPU.
+    #[arg(long, conflicts_with = "log")]
+    check: bool,
+    /// Plays the run out when the early stop would end it: no world picture
+    /// spread, refused pipelines far above their level before the world, a
+    /// removed device (a gate run is failed by such a stop).
+    #[arg(long, conflicts_with = "log")]
+    no_early_stop: bool,
+    /// The early stop for a flat picture: world frames in a row.
+    #[arg(long, default_value_t = early::FLAT_FRAMES, value_parser = clap::value_parser!(u64).range(1..=100000))]
+    flat_frames: u64,
 }
 
 fn parse_env(text: &str) -> Result<(String, String), String> {
@@ -143,6 +158,11 @@ const INHERITED: &[&str] =
 
 pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     victory_core::ensure_outside_repo(&args.out)?;
+    if args.check {
+        preflight(root, args)?;
+        println!("preflight: ok");
+        return Ok(());
+    }
     let (log, end) = match &args.log {
         Some(log) => (log.clone(), None),
         None => {
@@ -292,14 +312,36 @@ fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
+/// Where a run's config came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Source {
+    /// `victory.toml` in the folder `smoke` runs from.
+    Here,
+    /// Named by `VICTORY_CONFIG`.
+    Named,
+    /// This folder (a git worktree) has none: the main checkout's, which the
+    /// title is then told by `VICTORY_CONFIG`.
+    Main,
+}
+
+impl Source {
+    pub(crate) fn says(self) -> &'static str {
+        match self {
+            Source::Here => "in this folder",
+            Source::Named => "named by VICTORY_CONFIG",
+            Source::Main => "the main checkout's: this worktree has none (git ignores it); the title gets VICTORY_CONFIG",
+        }
+    }
+}
+
 /// The config file the title will read (`victory_core::Config::load`:
 /// `VICTORY_CONFIG`, else `victory.toml` in its working folder, which is
 /// ours), refused when it is missing or has no `[paths]`. Without it the
 /// title still runs, on defaults (no PC upscaler among them), and takes
 /// another path, which `compare` then reports as a regression. A git
-/// worktree has no such file: git ignores it, so it stays in the main
-/// checkout.
-fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<PathBuf> {
+/// worktree has no such file (git ignores it): the main checkout's is used
+/// and said so (`Source::Main`).
+fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<(PathBuf, Source)> {
     let named = envs
         .iter()
         .rev()
@@ -309,22 +351,40 @@ fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<Pa
     check_config(cwd, named, main_checkout(root).as_deref())
 }
 
-fn check_config(cwd: &Path, named: Option<OsString>, main: Option<&Path>) -> Result<PathBuf> {
+fn check_config(
+    cwd: &Path,
+    named: Option<OsString>,
+    main: Option<&Path>,
+) -> Result<(PathBuf, Source)> {
     // An empty `VICTORY_CONFIG` is unset, as `Config::load` reads it.
-    let path = cwd.join(named.filter(|v| !v.is_empty()).unwrap_or_else(|| "victory.toml".into()));
-    let fix = match main.map(|m| m.join("victory.toml")).filter(|m| m.is_file() && *m != path) {
-        Some(main) => format!(
-            "copy {} and victory.hardware.toml beside it into {}, or set VICTORY_CONFIG={}",
-            main.display(),
-            cwd.display(),
-            main.display()
+    let named = named.filter(|v| !v.is_empty());
+    let source = if named.is_some() { Source::Named } else { Source::Here };
+    let mut path = cwd.join(named.unwrap_or_else(|| "victory.toml".into()));
+    let main_file = main.map(|m| m.join("victory.toml")).filter(|m| m.is_file() && *m != path);
+    let (mut source, fix) = match &main_file {
+        Some(main) => (
+            source,
+            format!(
+                "copy {} and victory.hardware.toml beside it into {}, or set VICTORY_CONFIG={}",
+                main.display(),
+                cwd.display(),
+                main.display()
+            ),
         ),
-        None => "run `cargo xtask setup --game-dir <folder>`, or set VICTORY_CONFIG".into(),
+        None => (source, "run `cargo xtask setup --game-dir <folder>`, or set VICTORY_CONFIG".into()),
     };
+    // A worktree has none: the main checkout's is the one the owner means.
+    if source == Source::Here
+        && !path.is_file()
+        && let Some(main) = main_file
+    {
+        path = main;
+        source = Source::Main;
+    }
     let text = std::fs::read_to_string(&path).map_err(|_| {
         anyhow::anyhow!(
-            "the title would read no config: {} does not exist (a git worktree has none, \
-             git ignores it); a run on defaults takes another path: {fix}",
+            "the title would read no config: {} does not exist; a run on defaults takes \
+             another path: {fix}",
             path.display()
         )
     })?;
@@ -334,7 +394,7 @@ fn check_config(cwd: &Path, named: Option<OsString>, main: Option<&Path>) -> Res
         "{} has no [paths]: a run on defaults takes another path: {fix}",
         path.display()
     );
-    Ok(std::path::absolute(path)?)
+    Ok((std::path::absolute(path)?, source))
 }
 
 /// The main checkout's folder, which holds the files git ignores.
@@ -352,7 +412,17 @@ fn create(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
-fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
+/// What the preflight found that the launch uses.
+struct Checked {
+    config: PathBuf,
+    source: Source,
+    keys: String,
+}
+
+/// The checks of a launch that need no GPU, made in seconds before the run
+/// asks the queue for its turn (`--check` makes only these): each refusal
+/// is one that would otherwise come after the wait, or after 5 minutes.
+fn preflight(root: &Path, args: &Smoke) -> Result<Checked> {
     let exe = args.exe.as_ref().context("--exe is required")?;
     ensure!(exe.is_file(), "{} is not a file", exe.display());
     let data = args.data_dir.clone().unwrap_or_else(|| args.out.join("data"));
@@ -367,7 +437,74 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     // script never accepts the title's terms unasked.
     let set_up = args.data_from.as_ref().or(args.data_dir.as_ref());
     check_terms(&keys, set_up.map(PathBuf::as_path), args.accept_terms)?;
-    let config = title_config(root, &std::env::current_dir()?, &args.envs)?;
+    let (config, source) = title_config(root, &std::env::current_dir()?, &args.envs)?;
+    println!("preflight: config {} ({})", config.display(), source.says());
+    preflight::out_is_free(&args.out)?;
+    println!("preflight: out {} is new or empty", args.out.display());
+
+    // Every switch must be one this build reads: a typo would run on defaults.
+    let known = match &args.exe_victory {
+        Some(build) => {
+            ensure!(build.is_file(), "{} is not a file", build.display());
+            let bytes = std::fs::read(build).with_context(|| format!("reading {}", build.display()))?;
+            Some((preflight::names_in(&bytes), format!("the strings of {}", build.display())))
+        }
+        None => Some((preflight::names_in_tree(root), "the sources of this tree".to_owned())),
+    };
+    if let Some((known, from)) = known {
+        let unknown = preflight::unknown_switches(&args.envs, &known);
+        ensure!(
+            unknown.is_empty(),
+            "--env names no build reads (looked in {from}): {}",
+            unknown.join(", ")
+        );
+        println!("preflight: {} --env switches, all known ({from})", args.envs.len());
+    }
+
+    // The recorder gives its capture up after VICTORY_RECORD_LIMIT_S: a disk
+    // too slow for that makes a run that cannot answer.
+    let env = |name: &str| args.envs.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    if let Some(folder) = env("VICTORY_RECORD").filter(|v| !v.is_empty())
+        && let Some(need) = preflight::disk_need(env("VICTORY_RECORD_LIMIT_S"))
+    {
+        let speed = preflight::disk_speed(Path::new(folder))?;
+        ensure!(
+            preflight::disk_fast_enough(speed, need),
+            "the capture folder {folder} writes {speed:.0} MB/s; VICTORY_RECORD_LIMIT_S needs \
+             {need:.0} MB/s: use a faster disk or raise the limit"
+        );
+        println!("preflight: capture folder writes {speed:.0} MB/s, the limit needs {need:.0}");
+    }
+
+    // A build made before the last change of its tree tests something else.
+    if let Some(build) = args.exe_victory.as_ref() {
+        match preflight::tree_of(build) {
+            Some(tree) => {
+                if let (Some(newest), Ok(Ok(built))) =
+                    (preflight::newest_source(&tree), build.metadata().map(|m| m.modified()))
+                    && preflight::is_stale(built, newest)
+                {
+                    bail!("{} is older than the sources of {}: build it again", build.display(), tree.display());
+                }
+                if std::path::absolute(&tree)? != std::path::absolute(root)? {
+                    println!("preflight: the build is of {}, not of this tree", tree.display());
+                } else {
+                    println!("preflight: the build is newer than this tree's sources");
+                }
+            }
+            None => println!("preflight: the build is in no tree: not checked for age"),
+        }
+    }
+    if args.quiet && let Ok(now) = others(&[]) && may_start(&now, true).is_err() {
+        println!("preflight: note: a compiler or test runs now; a --quiet run is refused while it does");
+    }
+    Ok(Checked { config, source, keys })
+}
+
+fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
+    let exe = args.exe.as_ref().context("--exe is required")?;
+    let data = args.data_dir.clone().unwrap_or_else(|| args.out.join("data"));
+    let Checked { config, source, keys } = preflight(root, args)?;
     // Held until the title ends: two runs can reset the display driver. Waits
     // for the lock and for GPU processes to end, see `take_gpu`.
     let priority = queue::Priority::choose(
@@ -444,6 +581,10 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         ("VICTORY_CAPTURE_WORLD".into(), capture_world().into()),
         ("VICTORY_DATA_DIR".into(), std::path::absolute(&data)?.into_os_string()),
     ];
+    // A worktree has no config: the title is told the main checkout's.
+    if source == Source::Main {
+        set.push(("VICTORY_CONFIG".into(), config.clone().into_os_string()));
+    }
     for (name, value) in &args.envs {
         set.retain(|(n, _)| n != name);
         set.push((name.clone(), value.into()));
@@ -466,6 +607,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     // A run played by hand, or through the first-start screens, may sit in the
     // menus for long: only a run on the default keys is stopped for no world.
     watch.no_world_stop = args.keys.is_none() && !args.accept_terms;
+    watch.early = (!args.no_early_stop).then(|| Early::new(args.flat_frames));
     let mut meter = load::Meter::default();
     let mut beside = Load::default();
     beside.sample(at_start);
@@ -864,11 +1006,13 @@ struct Watch {
     no_world_stop: bool,
     /// Seconds of world the run gets (`None`: --gate, all of --seconds).
     world_cap: Option<f64>,
+    /// The early stop (`None`: --no-early-stop).
+    early: Option<Early>,
 }
 
 impl Watch {
     fn new(log_file: &Path, asked: Option<usize>) -> Watch {
-        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true, world_cap: None }
+        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true, world_cap: None, early: None }
     }
 
     /// Whether the run is over early, and why: the lines asked for were there
@@ -878,6 +1022,9 @@ impl Watch {
     /// seconds after the story pack opened. A log that cannot be read is never
     /// enough: the run goes to its cap. `now` is Unix time.
     fn enough(&mut self, now: f64) -> Option<End> {
+        let stop = self.early.as_mut().and_then(|early| {
+            early.look(self.log.read(), |png| flat_inside_png(&std::fs::read(png).ok()?))
+        });
         let (steady, pack, world) = {
             let log = self.log.read();
             (log.steady_lines(), log.pack_opened(), log.world_start())
@@ -886,6 +1033,8 @@ impl Watch {
         let was = std::mem::replace(&mut self.reached, reached);
         if self.asked.is_some() && was {
             Some(End::Enough)
+        } else if let Some(stop) = stop {
+            Some(End::Early(stop))
         } else if world_capped(world, self.world_cap, now) {
             Some(End::WorldCap)
         } else if self.no_world_stop && no_world_stalled(pack, world, now) {
@@ -1173,6 +1322,7 @@ fn check_key(entry: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Stop;
 
     #[test]
     fn key_lists_are_checked() {
@@ -1388,8 +1538,12 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(&main).unwrap();
         std::fs::write(main.join("victory.toml"), "[paths]\ngame_dir = 'x'\n").unwrap();
-        let error = check_config(&worktree, None, Some(&main)).unwrap_err().to_string();
-        assert!(error.contains("no config") && error.contains("VICTORY_CONFIG="), "{error}");
+        // A worktree falls back to the main checkout's, and says so.
+        let (path, source) = check_config(&worktree, None, Some(&main)).unwrap();
+        assert_eq!(source, Source::Main);
+        assert!(path.ends_with("victory.toml") && path.starts_with(&main), "{path:?}");
+        let error = check_config(&worktree, None, None).unwrap_err().to_string();
+        assert!(error.contains("no config") && error.contains("VICTORY_CONFIG"), "{error}");
         // Named by the environment, it is read instead.
         let named = Some(main.join("victory.toml").into_os_string());
         assert!(check_config(&worktree, named, Some(&main)).is_ok());
@@ -1398,7 +1552,8 @@ mod tests {
         let error = check_config(&worktree, None, Some(&main)).unwrap_err().to_string();
         assert!(error.contains("no [paths]"), "{error}");
         std::fs::write(worktree.join("victory.toml"), "[paths]\n").unwrap();
-        assert!(check_config(&worktree, None, Some(&main)).unwrap().ends_with("victory.toml"));
+        let (here, source) = check_config(&worktree, None, Some(&main)).unwrap();
+        assert!(here.starts_with(std::path::absolute(&worktree).unwrap()) && source == Source::Here);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1427,6 +1582,9 @@ mod tests {
             log: Some(root.join("README.md")),
             envs: vec![],
             baseline: None,
+            check: false,
+            no_early_stop: false,
+            flat_frames: early::FLAT_FRAMES,
         };
         let error = run(&root, &args).unwrap_err();
         assert!(error.is::<victory_core::PolicyError>(), "{error:#}");
@@ -1465,6 +1623,35 @@ mod tests {
             at / 60,
             at % 60
         )
+    }
+
+    #[test]
+    fn the_watch_ends_a_run_early_unless_asked_not_to() {
+        let path = std::env::temp_dir().join(format!("xtask-early-{}", std::process::id()));
+        let gone = "2026-01-01T00:01:00Z ERROR victory_gpu::host: host: host GPU device removed after a submission\n";
+        std::fs::write(&path, world_line(0) + gone).unwrap();
+        let mut watch = Watch::new(&path, None);
+        assert_eq!(watch.enough(0.0), None, "off unless the run turns it on");
+        watch.early = Some(Early::new(early::FLAT_FRAMES));
+        assert_eq!(watch.enough(0.0), Some(End::Early(Stop::Removed)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_early_stop_fails_the_run_and_check_needs_no_run() {
+        let areas = Log::parse(&world_line(0)).judge(Some(End::Early(Stop::Flat)), |_| None);
+        let a = areas.iter().find(|a| a.name == "early stop").unwrap();
+        assert_eq!(a.status, Status::Fail);
+        assert!(a.detail.contains("letterbox"), "{}", a.detail);
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            smoke: Smoke,
+        }
+        use clap::Parser as _;
+        let check = Cli::try_parse_from(["smoke", "--out", "o", "--check"]).unwrap().smoke;
+        assert!(check.check && !check.no_early_stop && check.flat_frames == early::FLAT_FRAMES);
+        assert!(Cli::try_parse_from(["smoke", "--out", "o"]).is_err(), "a run needs --exe");
     }
 
     #[test]
