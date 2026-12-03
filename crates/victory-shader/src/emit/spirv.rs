@@ -647,7 +647,7 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             .preds
             .iter()
             .copied()
-            .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+            .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h] && dominates(&idom, rpo_pos, h, p))
             .collect();
         if !back_preds.is_empty() {
             let continue_blk = *back_preds.iter().max_by_key(|&&p| rpo_pos[p]).unwrap();
@@ -2824,7 +2824,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
                         | "v_min_f16" | "v_max_f16" | "v_fma_f16" | "v_fmac_f16"
                         | "v_min3_f16" | "v_max3_f16" | "v_rcp_f16" | "v_exp_f16"
-                        | "v_log_f16" | "v_sqrt_f16" | "v_rsq_f16" => {
+                        | "v_log_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_trunc_f16"
+                        | "v_floor_f16" | "v_ceil_f16" | "v_fract_f16" | "v_rndne_f16" => {
                             let u0 = b.alloc_id();
                             let u1 = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u0, glsl_ext, GLSL_UNPACK_HALF_2X16, s0]);
@@ -2849,6 +2850,11 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 "v_log_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_LOG2, a]),
                                 "v_sqrt_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_SQRT, a]),
                                 "v_rsq_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_INVERSE_SQRT, a]),
+                                "v_trunc_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_TRUNC, a]),
+                                "v_floor_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FLOOR, a]),
+                                "v_ceil_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_CEIL, a]),
+                                "v_fract_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FRACT, a]),
+                                "v_rndne_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_ROUND_EVEN, a]),
                                 "v_min3_f16" | "v_max3_f16" => {
                                     let op = if name == "v_min3_f16" { GLSL_FMIN } else { GLSL_FMAX };
                                     let u2 = b.alloc_id();
@@ -4009,12 +4015,25 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 }
             }
         };
+        let merge_escapes_enclosing_loop = |merge: usize| -> bool {
+            let n = program.blocks.len();
+            merges.loops.iter().any(|(&lh, &(lm, _))| {
+                lh != bi
+                    && dominates(&merges.idom, &rpo_pos, lh, bi)
+                    && (lm >= n || !dominates(&merges.idom, &rpo_pos, lm, bi))
+                    && lm < n
+                    && dominates(&merges.idom, &rpo_pos, lm, merge)
+            })
+        };
         let mut emit_loop_merge = |merge: usize, cont: usize, body: &mut Vec<u32>, active_trampolines: &mut Vec<(usize, usize, u32)>| {
             if merge >= program.blocks.len() {
                 let ul = b.alloc_id();
                 unreachable_merges.push(ul);
                 push_inst(body, OP_LOOP_MERGE, &[ul, block_labels[cont], 0]);
-            } else if dominates(&merges.idom, &rpo_pos, bi, merge) && claimed_merges.insert(merge) {
+            } else if dominates(&merges.idom, &rpo_pos, bi, merge)
+                && !merge_escapes_enclosing_loop(merge)
+                && claimed_merges.insert(merge)
+            {
                 push_inst(body, OP_LOOP_MERGE, &[block_labels[merge], block_labels[cont], 0]);
             } else {
                 let tl = b.alloc_id();
@@ -4046,7 +4065,10 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 if let Some(&(merge, cont)) = merges.loops.get(&bi) {
                     emit_loop_merge(merge, cont, &mut body, &mut active_trampolines);
                 } else if let Some(&merge) = merges.selections.get(&bi) {
-                    if dominates(&merges.idom, &rpo_pos, bi, merge) && claimed_merges.insert(merge) {
+                    if dominates(&merges.idom, &rpo_pos, bi, merge)
+                        && !merge_escapes_enclosing_loop(merge)
+                        && claimed_merges.insert(merge)
+                    {
                         push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
                     } else {
                         let tl = b.alloc_id();

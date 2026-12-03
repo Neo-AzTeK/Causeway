@@ -45,6 +45,7 @@ const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: u32 = 20;
 const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: u32 = 22;
 const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: u32 = 23;
 const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: u32 = 24;
+const VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO: u32 = 25;
 const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: u32 = 26;
 const VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO: u32 = 27;
 const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
@@ -94,6 +95,8 @@ const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x2;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x20;
+const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: u32 = 0x40;
+const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: u32 = 0x80;
 const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u32 = 0x0002_0000;
 const VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT: u32 = 0x0040_0000;
 const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
@@ -107,7 +110,10 @@ const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x2;
 const VK_IMAGE_TYPE_2D: u32 = 1;
 const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
 const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
+const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x20;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
+const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x1;
+const VK_IMAGE_ASPECT_DEPTH_BIT: u32 = 0x2;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
@@ -601,6 +607,34 @@ struct VkPipelineMultisampleStateCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct VkStencilOpState {
+    fail_op: u32,
+    pass_op: u32,
+    depth_fail_op: u32,
+    compare_op: u32,
+    compare_mask: u32,
+    write_mask: u32,
+    reference: u32,
+}
+
+#[repr(C)]
+struct VkPipelineDepthStencilStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    depth_test_enable: u32,
+    depth_write_enable: u32,
+    depth_compare_op: u32,
+    depth_bounds_test_enable: u32,
+    stencil_test_enable: u32,
+    front: VkStencilOpState,
+    back: VkStencilOpState,
+    min_depth_bounds: f32,
+    max_depth_bounds: f32,
+}
+
+#[repr(C)]
 struct VkPipelineColorBlendAttachmentState {
     blend_enable: u32,
     src_color_blend_factor: u32,
@@ -789,6 +823,9 @@ type FnCmdEndRendering = unsafe extern "system" fn(*mut c_void);
 type FnCmdSetViewport = unsafe extern "system" fn(*mut c_void, u32, u32, *const VkViewport);
 type FnCmdSetScissor = unsafe extern "system" fn(*mut c_void, u32, u32, *const VkRect2D);
 type FnCmdDraw = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32);
+type FnCmdDrawIndexed = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
+type FnCmdBindIndexBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u32);
+type FnCmdBindVertexBuffers = unsafe extern "system" fn(*mut c_void, u32, u32, *const u64, *const u64);
 type FnDestroyPipeline = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateCmdPool = unsafe extern "system" fn(*mut c_void, *const VkCommandPoolCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyCmdPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
@@ -855,6 +892,10 @@ struct VkLoader {
     cmd_set_viewport: FnCmdSetViewport,
     cmd_set_scissor: FnCmdSetScissor,
     cmd_draw: FnCmdDraw,
+    cmd_draw_indexed: FnCmdDrawIndexed,
+    cmd_bind_index_buffer: FnCmdBindIndexBuffer,
+    #[allow(dead_code)]
+    cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
     destroy_pipeline: FnDestroyPipeline,
     create_cmd_pool: FnCreateCmdPool,
     destroy_cmd_pool: FnDestroyCmdPool,
@@ -925,6 +966,9 @@ impl VkLoader {
                 cmd_set_viewport: sym(lib, c"vkCmdSetViewport")?,
                 cmd_set_scissor: sym(lib, c"vkCmdSetScissor")?,
                 cmd_draw: sym(lib, c"vkCmdDraw")?,
+                cmd_draw_indexed: sym(lib, c"vkCmdDrawIndexed")?,
+                cmd_bind_index_buffer: sym(lib, c"vkCmdBindIndexBuffer")?,
+                cmd_bind_vertex_buffers: sym(lib, c"vkCmdBindVertexBuffers")?,
                 destroy_pipeline: sym(lib, c"vkDestroyPipeline")?,
                 create_cmd_pool: sym(lib, c"vkCreateCommandPool")?,
                 destroy_cmd_pool: sym(lib, c"vkDestroyCommandPool")?,
@@ -1111,8 +1155,9 @@ pub struct VkContext {
     reusable_cmd: Mutex<*mut c_void>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
-    graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32), (u64, u64)>>,
+    graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32), (u64, u64)>>,
     render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
+    depth_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
     descriptor_heap_buf: Mutex<Option<VkBdaBuffer>>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub caps: VulkanCaps,
@@ -1121,6 +1166,17 @@ pub struct VkContext {
 // SAFETY: Vulkan handles are thread-safe when queue submissions are synchronized.
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
+
+/// Index-buffer binding parameters for [`VkContext::execute_graphics_pass_full`].
+#[derive(Copy, Clone, Debug)]
+pub struct VkIndexedDraw {
+    pub buffer: u64,
+    pub offset: u64,
+    pub index_type: u32, // 0 = UINT16, 1 = UINT32
+    pub first_index: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+}
 
 /// A host-visible buffer with a 64-bit Vulkan `PhysicalStorageBuffer` device address.
 pub struct VkBdaBuffer {
@@ -1428,6 +1484,7 @@ impl VkContext {
             pipeline_cache: Mutex::new(HashMap::new()),
             graphics_cache: Mutex::new(HashMap::new()),
             render_targets: Mutex::new(HashMap::new()),
+            depth_targets: Mutex::new(HashMap::new()),
             descriptor_heap_buf: Mutex::new(None),
             mem_props,
             caps,
@@ -1451,6 +1508,8 @@ impl VkContext {
             flags: 0,
             size,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
                 | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1503,6 +1562,34 @@ impl VkContext {
 
     /// Creates a `sparse_residency_image_2d` 2D image backed by sparse tiles.
     pub fn create_sparse_image_2d(&self, width: u32, height: u32, mip_levels: u32, vk_format: u32) -> Option<(u64, VkMemoryRequirements)> {
+        self.create_sparse_image_2d_with_usage(
+            width,
+            height,
+            mip_levels,
+            vk_format,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        )
+    }
+
+    /// Creates a `sparse_residency_image_2d` 2D depth image backed by sparse tiles.
+    pub fn create_sparse_depth_image_2d(&self, width: u32, height: u32, vk_format: u32) -> Option<(u64, VkMemoryRequirements)> {
+        self.create_sparse_image_2d_with_usage(
+            width,
+            height,
+            1,
+            vk_format,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        )
+    }
+
+    fn create_sparse_image_2d_with_usage(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        vk_format: u32,
+        usage: u32,
+    ) -> Option<(u64, VkMemoryRequirements)> {
         if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
             return None;
         }
@@ -1517,7 +1604,7 @@ impl VkContext {
             array_layers: 1,
             samples: 1,
             tiling: 0, // VK_IMAGE_TILING_OPTIMAL
-            usage: VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            usage,
             sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             queue_family_indices: std::ptr::null(),
@@ -1593,6 +1680,14 @@ impl VkContext {
     }
 
     pub fn create_image_view_2d(&self, image: u64, vk_format: u32) -> Option<u64> {
+        self.create_image_view_2d_with_aspect(image, vk_format, VK_IMAGE_ASPECT_COLOR_BIT)
+    }
+
+    pub fn create_depth_image_view_2d(&self, image: u64, vk_format: u32) -> Option<u64> {
+        self.create_image_view_2d_with_aspect(image, vk_format, VK_IMAGE_ASPECT_DEPTH_BIT)
+    }
+
+    fn create_image_view_2d_with_aspect(&self, image: u64, vk_format: u32, aspect_mask: u32) -> Option<u64> {
         let ivci = VkImageViewCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -1601,7 +1696,7 @@ impl VkContext {
             view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
             format: vk_format,
             components: [0, 0, 0, 0],
-            aspect_mask: 1, // VK_IMAGE_ASPECT_COLOR_BIT
+            aspect_mask,
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
@@ -1652,6 +1747,44 @@ impl VkContext {
             return None;
         };
         if let Some((old_img, old_mem, old_view, _, _, _)) = rts.insert(key, (img, mem, view, width, height, vk_format)) {
+            self.destroy_image_view(old_view);
+            self.destroy_image(old_img);
+            self.free_memory(old_mem);
+        }
+        Some((view, width, height))
+    }
+
+    /// Returns or creates a sparse 2D depth-target `VkImageView` + `(width, height)`
+    /// keyed by the title's depth-stencil resource handle.
+    pub fn get_or_create_depth_target(
+        &self,
+        key: usize,
+        width: u32,
+        height: u32,
+        vk_format: u32,
+    ) -> Option<(u64, u32, u32)> {
+        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+            return None;
+        }
+        let mut dts = self.depth_targets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, _, view, w, h, fmt)) = dts.get(&key)
+            && w == width
+            && h == height
+            && fmt == vk_format
+        {
+            return Some((view, w, h));
+        }
+        let (img, reqs) = self.create_sparse_depth_image_2d(width, height, vk_format)?;
+        let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
+            self.destroy_image(img);
+            return None;
+        };
+        let Some(view) = self.create_depth_image_view_2d(img, vk_format) else {
+            self.destroy_image(img);
+            self.free_memory(mem);
+            return None;
+        };
+        if let Some((old_img, old_mem, old_view, _, _, _)) = dts.insert(key, (img, mem, view, width, height, vk_format)) {
             self.destroy_image_view(old_view);
             self.destroy_image(old_img);
             self.free_memory(old_mem);
@@ -1747,6 +1880,34 @@ impl VkContext {
         vertex_count: u32,
         instance_count: u32,
     ) -> bool {
+        self.execute_graphics_pass_full(
+            layout,
+            pipeline,
+            color_view,
+            depth_view,
+            width,
+            height,
+            push_constants,
+            vertex_count,
+            instance_count,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_graphics_pass_full(
+        &self,
+        layout: u64,
+        pipeline: u64,
+        color_view: u64,
+        depth_view: Option<u64>,
+        width: u32,
+        height: u32,
+        push_constants: &[u32],
+        vertex_count: u32,
+        instance_count: u32,
+        indexed: Option<VkIndexedDraw>,
+    ) -> bool {
         let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
         unsafe {
@@ -1828,7 +1989,19 @@ impl VkContext {
                     push_constants.as_ptr().cast(),
                 );
             }
-            (self.vk.cmd_draw)(cmd, vertex_count, instance_count, 0, 0);
+            if let Some(idx) = indexed {
+                (self.vk.cmd_bind_index_buffer)(cmd, idx.buffer, idx.offset, idx.index_type);
+                (self.vk.cmd_draw_indexed)(
+                    cmd,
+                    vertex_count,
+                    instance_count,
+                    idx.first_index,
+                    idx.vertex_offset,
+                    idx.first_instance,
+                );
+            } else {
+                (self.vk.cmd_draw)(cmd, vertex_count, instance_count, 0, 0);
+            }
             (self.vk.cmd_end_rendering)(cmd);
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
@@ -1880,6 +2053,19 @@ impl VkContext {
         ps_words: &[u32],
         push_dwords: u32,
         color_format: u32,
+    ) -> Option<(u64, u64)> {
+        self.compile_graphics_pipeline_with_depth(vs_words, ps_words, push_dwords, color_format, 0)
+    }
+
+    /// Compiles a native Vulkan 1.3 dynamic-rendering graphics pipeline with an
+    /// optional depth attachment format (`0` = no depth attachment).
+    pub fn compile_graphics_pipeline_with_depth(
+        &self,
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+        depth_format: u32,
     ) -> Option<(u64, u64)> {
         let make_mod = |words: &[u32]| -> Option<u64> {
             let smci = VkShaderModuleCreateInfo {
@@ -2025,8 +2211,22 @@ impl VkContext {
             view_mask: 0,
             color_attachment_count: 1,
             color_attachment_formats: &color_format,
-            depth_attachment_format: 0,
+            depth_attachment_format: depth_format,
             stencil_attachment_format: 0,
+        };
+        let depth_stencil = VkPipelineDepthStencilStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            depth_test_enable: u32::from(depth_format != 0),
+            depth_write_enable: u32::from(depth_format != 0),
+            depth_compare_op: 3, // VK_COMPARE_OP_LESS_OR_EQUAL
+            depth_bounds_test_enable: 0,
+            stencil_test_enable: 0,
+            front: VkStencilOpState::default(),
+            back: VkStencilOpState::default(),
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
         };
         let gpci = VkGraphicsPipelineCreateInfo {
             s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -2040,7 +2240,11 @@ impl VkContext {
             viewport_state: &vp,
             rasterization_state: &rs,
             multisample_state: &ms,
-            depth_stencil_state: std::ptr::null(),
+            depth_stencil_state: if depth_format != 0 {
+                (&raw const depth_stencil).cast()
+            } else {
+                std::ptr::null()
+            },
             color_blend_state: &cb,
             dynamic_state: &ds,
             layout,
@@ -2083,14 +2287,44 @@ impl VkContext {
         push_dwords: u32,
         color_format: u32,
     ) -> Option<(u64, u64)> {
-        let key = (vs_key, ps_key, color_format);
+        self.get_or_compile_graphics_pipeline_with_depth(
+            vs_key,
+            ps_key,
+            vs_words,
+            ps_words,
+            push_dwords,
+            color_format,
+            0,
+        )
+    }
+
+    /// Returns a cached native Vulkan graphics `(layout, pipeline)` for
+    /// `(vs_key, ps_key, color_format, depth_format)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compile_graphics_pipeline_with_depth(
+        &self,
+        vs_key: [u8; 32],
+        ps_key: [u8; 32],
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+        depth_format: u32,
+    ) -> Option<(u64, u64)> {
+        let key = (vs_key, ps_key, color_format, depth_format);
         {
             let cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&entry) = cache.get(&key) {
                 return Some(entry);
             }
         }
-        let compiled = self.compile_graphics_pipeline(vs_words, ps_words, push_dwords, color_format)?;
+        let compiled = self.compile_graphics_pipeline_with_depth(
+            vs_words,
+            ps_words,
+            push_dwords,
+            color_format,
+            depth_format,
+        )?;
         let mut cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(key, compiled);
         Some(compiled)
@@ -2230,6 +2464,8 @@ impl VkContext {
             flags: 0,
             size,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
                 | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -2706,6 +2942,13 @@ impl Drop for VkContext {
                 self.free_memory(mem);
             }
         }
+        if let Ok(mut dts) = self.depth_targets.lock() {
+            for (_, (img, mem, view, _, _, _)) in dts.drain() {
+                self.destroy_image_view(view);
+                self.destroy_image(img);
+                self.free_memory(mem);
+            }
+        }
         if let Ok(mut dbuf) = self.descriptor_heap_buf.lock()
             && let Some(buf) = dbuf.take()
         {
@@ -2802,7 +3045,7 @@ impl VkBatch<'_> {
 /// with a single 64-bit BDA base pointer and batched `vkQueueBindSparse`.
 pub struct VkSparseBackend<'a> {
     ctx: &'a VkContext,
-    buffer: u64,
+    pub buffer: u64,
     pub bda_base: u64,
     mem_type: u32,
     host_visible: bool,
@@ -2844,6 +3087,8 @@ impl<'a> VkSparseBackend<'a> {
             flags: VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
             size: ADDRESS_SPAN,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
                 | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -3532,6 +3777,58 @@ mod tests {
         let (layout, pso) = ctx
             .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
             .expect("graphics pipeline with DescriptorSet 0");
+        ctx.destroy_graphics_pipeline(layout, pso);
+    }
+
+    #[test]
+    fn native_vulkan_executes_graphics_pass_with_depth_and_descriptor_image() {
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        if !ctx.caps.sparse_residency_image_2d {
+            return;
+        }
+        let (color_view, cw, ch) = ctx
+            .get_or_create_render_target(1, 64, 64, 37)
+            .expect("sparse color target");
+        let (depth_view, dw, dh) = ctx
+            .get_or_create_depth_target(2, 64, 64, 126)
+            .expect("sparse depth target");
+        assert_eq!((cw, ch), (64, 64));
+        assert_eq!((dw, dh), (64, 64));
+
+        // Also exercise update_descriptor_set_image for binding 0 (sampled image).
+        ctx.update_descriptor_set_image(0, 0, color_view, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+        let vs_words: &[u32] = &[
+            (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,
+            (0b111110 << 26) | (1 << 11) | (12 << 4) | 0xf,
+            (1 << 24) | (1 << 16) | (1 << 8) | 1,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let ps_words: &[u32] = &[
+            (0b0111111 << 25) | (0 << 17) | (0x01 << 9) | 242,
+            (0b111110 << 26) | (1 << 11) | (0 << 4) | 0xf,
+            0,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let to_bytes = |ws: &[u32]| {
+            let mut out = Vec::with_capacity(ws.len() * 4);
+            for &w in ws {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vs_prog = victory_shader::ir::build(&to_bytes(vs_words), true, 8).expect("VS IR");
+        let ps_prog = victory_shader::ir::build(&to_bytes(ps_words), true, 8).expect("PS IR");
+        let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
+        let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
+        let (layout, pso) = ctx
+            .compile_graphics_pipeline_with_depth(&vs_spv.words, &ps_spv.words, 18, 37, 126)
+            .expect("graphics pipeline with D32_SFLOAT depth");
+
+        let push = [0u32; 18];
+        assert!(ctx.execute_graphics_pass_with_depth(layout, pso, color_view, Some(depth_view), 64, 64, &push, 3, 1));
         ctx.destroy_graphics_pipeline(layout, pso);
     }
 }

@@ -638,7 +638,7 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
-        let _ = self.try_prepare_native_vulkan_graphics(p);
+        let _ = self.try_prepare_native_vulkan_graphics(p, if self.depth != 0 { 126 } else { 0 });
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
@@ -1410,7 +1410,7 @@ impl State {
 
     /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
-    fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline) -> Option<(u64, u64)> {
+    fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, depth_format: u32) -> Option<(u64, u64)> {
         let vk = crate::vk::global()?;
         if std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return None;
@@ -1423,22 +1423,26 @@ impl State {
         let vs_spv = vs.spirv()?;
         let ps_spv = ps.spirv()?;
         let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
-        vk.get_or_compile_graphics_pipeline(
+        vk.get_or_compile_graphics_pipeline_with_depth(
             vs.container_hash,
             ps.container_hash,
             &vs_spv.words,
             &ps_spv.words,
             18,
             37, // VK_FORMAT_R8G8B8A8_UNORM
+            depth_format,
         )
     }
 
-    /// Executes a graphics draw natively via `execute_graphics_pass` on a sparse
-    /// 2D `VkImageView` when `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
-    fn try_execute_native_vulkan_graphics(&self, p: &HostPipeline, vertices: u32, instances: u32) -> bool {
-        let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p) else {
-            return false;
-        };
+    /// Executes a graphics draw natively via `execute_graphics_pass_full`
+    /// on sparse 2D color/depth `VkImageView`s when `VICTORY_NATIVE_VK_GRAPHICS=1`.
+    fn try_execute_native_vulkan_graphics(
+        &self,
+        p: &HostPipeline,
+        vertices: u32,
+        instances: u32,
+        indexed_params: Option<(u32, i32, u32)>,
+    ) -> bool {
         let Some(vk) = crate::vk::global() else {
             return false;
         };
@@ -1455,6 +1459,15 @@ impl State {
         let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, 37) else {
             return false;
         };
+        let depth_view = if self.depth != 0 {
+            vk.get_or_create_depth_target(self.depth, vw, vh, 126).map(|(v, _, _)| v)
+        } else {
+            None
+        };
+        let depth_format = if depth_view.is_some() { 126 } else { 0 };
+        let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, depth_format) else {
+            return false;
+        };
         let mut push = [0u32; 18];
         if let Some(t) = p.stages[0].shader.translated() {
             for u in &t.host.user_data {
@@ -1463,11 +1476,30 @@ impl State {
                 }
             }
         }
+        let indexed = if let Some((first_index, vertex_offset, first_instance)) = indexed_params {
+            let Some(sparse) = crate::vk::sparse() else {
+                return false;
+            };
+            if self.index.address == 0 || !sparse.ensure_mapped(self.index.address, self.index.size as usize) {
+                return false;
+            }
+            let index_type = if self.index.format == 42 { 1 } else { 0 }; // R32_UINT=1, R16_UINT=0
+            Some(crate::vk::VkIndexedDraw {
+                buffer: sparse.buffer,
+                offset: self.index.address,
+                index_type,
+                first_index,
+                vertex_offset,
+                first_instance,
+            })
+        } else {
+            None
+        };
         if let Some(sparse) = crate::vk::sparse() {
             push[16] = sparse.bda_base as u32;
             push[17] = (sparse.bda_base >> 32) as u32;
         }
-        vk.execute_graphics_pass(layout, pso, view, vw, vh, &push, vertices, instances)
+        vk.execute_graphics_pass_full(layout, pso, view, depth_view, vw, vh, &push, vertices, instances, indexed)
     }
 
     /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.
@@ -2563,7 +2595,7 @@ impl State {
                 (vertices, first)
             };
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-                && self.try_execute_native_vulkan_graphics(p, count, instances)
+                && self.try_execute_native_vulkan_graphics(p, count, instances, None)
             {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -2672,7 +2704,7 @@ impl State {
         let ran = !rects && self.prepare(list, true);
         if ran {
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-                && self.try_execute_native_vulkan_graphics(p, indices, instances)
+                && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)))
             {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 return;
