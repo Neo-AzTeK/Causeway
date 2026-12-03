@@ -36,6 +36,8 @@ pub mod diverge;
 pub mod look;
 mod merge;
 pub mod missing;
+pub mod picked;
+pub mod values;
 pub mod pixel;
 pub mod query;
 mod rebase;
@@ -111,6 +113,10 @@ pub struct Options {
     pub shaders: Option<PathBuf>,
     /// With `compare`: the folder the shaders of the second are from.
     pub shaders_b: Option<PathBuf>,
+    /// Every root signature gets the read-marks bitmap's root view where it
+    /// lacks one, and the bitmap is bound there as each is set: for shaders
+    /// translated to mark all their heap reads (`--picked`, `--values`).
+    pub marks: bool,
     /// Run the frame unchanged first, and compare.
     pub compare: bool,
     /// The debug layer, if it is installed.
@@ -161,6 +167,7 @@ impl Default for Options {
             skip_submissions: Vec::new(),
             shaders: None,
             shaders_b: None,
+            marks: false,
             compare: false,
             debug: false,
             breadcrumbs: false,
@@ -644,6 +651,12 @@ pub struct Player {
     objects: HashMap<u32, Object>,
     _heaps: HashMap<u32, ID3D12Heap>,
     roots: HashMap<u32, ID3D12RootSignature>,
+    /// With [`Options::marks`]: each root signature's parameter of the
+    /// bitmap's root view (given one where it had none).
+    mark_params: HashMap<u32, u32>,
+    marks: bool,
+    /// With [`Options::marks`]: the read-marks bitmap of the capture.
+    marks_bitmap: Option<u32>,
     pipelines: HashMap<u32, ID3D12PipelineState>,
     signatures: HashMap<u32, ID3D12CommandSignature>,
     queries: HashMap<u32, ID3D12QueryHeap>,
@@ -748,6 +761,9 @@ impl Player {
             objects: HashMap::new(),
             _heaps: HashMap::new(),
             roots: HashMap::new(),
+            mark_params: HashMap::new(),
+            marks: options.marks,
+            marks_bitmap: None,
             pipelines: HashMap::new(),
             signatures: HashMap::new(),
             queries: HashMap::new(),
@@ -810,6 +826,18 @@ impl Player {
             player.tweaks = options.tweaks.clone();
         }
         let tweaks = player.tweaks.clone();
+        if options.marks {
+            player.marks_bitmap = player
+                .frame
+                .resources
+                .iter()
+                .find(|r| r.name == crate::shadow::VIEW_MARKS_NAME)
+                .map(|r| r.id);
+            anyhow::ensure!(
+                player.marks_bitmap.is_some(),
+                "no read-marks bitmap in this capture: its shaders mark no heap reads (VICTORY_READ_MARKS=0?)"
+            );
+        }
         let r = player.make_pipelines(options.shaders.as_deref(), &tweaks);
         player.loading(r, "making the pipelines")?;
         step("pipelines", &mut at);
@@ -1215,6 +1243,18 @@ impl Player {
                     bytes = std::borrow::Cow::Owned(edited);
                     root_hits[k] += 1;
                 }
+            }
+            if self.marks {
+                let added = tweak::add_root_uav(&bytes, victory_shader::emit::VIEW_WRITES, victory_shader::emit::MEMORY_SPACE)
+                    .map_err(|x| anyhow!("root signature {id}, the marks' view: {x}"))?;
+                // (A root signature that has the view already, as the host
+                // makes them, is bound by the title only where its own
+                // shaders mark: the bitmap is bound there too.)
+                let (edited, param) = added;
+                if let Some(edited) = edited {
+                    bytes = std::borrow::Cow::Owned(edited);
+                }
+                self.mark_params.insert(*id, param);
             }
             // SAFETY: a blob the host took.
             let made: windows::core::Result<ID3D12RootSignature> = unsafe { self.device.CreateRootSignature(0, &bytes) };
@@ -3596,12 +3636,24 @@ impl Player {
                         .collect();
                     l.SetDescriptorHeaps(&all);
                 }
-                Cmd::RootSignature { graphics, root } => {
-                    let root = self.roots.get(root);
+                Cmd::RootSignature { graphics, root: id } => {
+                    let root = self.roots.get(id);
                     if *graphics {
                         l.SetGraphicsRootSignature(root)
                     } else {
                         l.SetComputeRootSignature(root)
+                    }
+                    // `Options::marks`: the bitmap, bound as the signature is
+                    // set (no command is added: the numbers hold).
+                    if let Some(&param) = self.mark_params.get(id)
+                        && let Some(bitmap) = self.marks_bitmap
+                    {
+                        let va = self.va(&Va::At { res: bitmap, offset: 0 });
+                        if *graphics {
+                            l.SetGraphicsRootUnorderedAccessView(param, va);
+                        } else {
+                            l.SetComputeRootUnorderedAccessView(param, va);
+                        }
                     }
                 }
                 Cmd::Table {

@@ -478,6 +478,11 @@ pub struct Options {
     /// their host slot as read (module notes, "Read marks"); like write
     /// marks, the host binds the bitmap ([`HostShader::view_marks`]).
     pub view_reads: bool,
+    /// Diagnostics (the replay's `--picked`): every handle made from the
+    /// resource heap marks the host slot it is made from (an atomic each
+    /// time), whatever chose it: tables, control flow, loops, each lane's
+    /// own. The host's own uses of the marks do without.
+    pub view_reads_all: bool,
     /// Sampling with a least-level clamp (D3D12 TiledResources tier 2 or
     /// better). Without it `image_sample_d_cl` is refused.
     pub min_lod_clamp: bool,
@@ -505,7 +510,37 @@ pub struct Options {
     /// from this byte on ([`STORE_PROBE_BYTES`]; the host makes every such
     /// bitmap that long, as a root view has no bounds).
     pub store_probe: Option<StoreProbe>,
+    /// Diagnostics: one lane's trace. Each register value an instruction
+    /// writes, of the lane [`ValueProbe`] names, is recorded in order in
+    /// the views' written-pages bitmap (`u1` in [`MEMORY_SPACE`]) from
+    /// [`VALUE_PROBE_AT`] on: the replay's `--values` binds a buffer of its
+    /// own there.
+    pub value_probe: Option<ValueProbe>,
 }
+
+/// The lane [`Options::value_probe`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueProbe {
+    /// A pixel program's lane at this pixel (whole pixels of `SV_Position`).
+    Pixel { x: u32, y: u32 },
+    /// A compute lane: its group and its host thread's flat index in it.
+    Thread { group: [u32; 3], thread: u32 },
+}
+
+/// Where [`Options::value_probe`] records: past both bit ranges of the
+/// bitmap. Its first record holds the number of records asked for; each
+/// after it, four dwords: the instruction's place in the program, the
+/// register ([`VALUE_PROBE_SCALAR`] set: scalar), its value, and the
+/// write's number in the instruction.
+pub const VALUE_PROBE_AT: u32 = (VIEW_WRITE_BITS + VIEW_READ_BITS) / 8;
+/// Bytes of one record of [`Options::value_probe`].
+pub const VALUE_PROBE_RECORD: u32 = 16;
+/// The most records [`Options::value_probe`] keeps (the count goes on).
+pub const VALUE_PROBE_RECORDS: u32 = 1 << 16;
+/// Bytes of the area [`Options::value_probe`] writes to.
+pub const VALUE_PROBE_BYTES: u32 = VALUE_PROBE_RECORD * (VALUE_PROBE_RECORDS + 1);
+/// In a [`Options::value_probe`] record: the register is a scalar one.
+pub const VALUE_PROBE_SCALAR: u32 = 0x100;
 
 /// Diagnostics written into a translated program ([`Options::store_probe`]):
 /// both kinds of record go to the same area.
@@ -793,12 +828,14 @@ fn emit_once(
                 prims: prims.clone(),
                 mesh_stride,
                 view_marks: options.view_marks,
-                view_reads: options.view_reads,
+                view_reads: options.view_reads || options.view_reads_all,
+                view_reads_all: options.view_reads_all,
                 min_lod_clamp: options.min_lod_clamp,
                 mesh_compute,
                 wave64_native: options.wave64_native,
                 thread_totals: options.thread_totals,
                 store_probe: options.store_probe,
+                value_probe: options.value_probe,
             };
             lower::lower_with(&parts, long_proofs)
         };

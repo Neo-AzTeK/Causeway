@@ -101,6 +101,9 @@ pub(crate) struct Parts<'a> {
     /// Heap descriptors at computed indices mark their slot read (`emit`,
     /// "Read marks").
     pub view_reads: bool,
+    /// Every resource-heap handle marks its slot read (`emit`,
+    /// [`super::Options::view_reads_all`]).
+    pub view_reads_all: bool,
     /// A mesh program is made as compute (`emit`, "Mesh shaders as compute").
     pub mesh_compute: bool,
     /// The host runs waves of 64 (`Options::wave64_native`): a console wave
@@ -111,6 +114,8 @@ pub(crate) struct Parts<'a> {
     pub thread_totals: bool,
     /// Where far stores are recorded ([`super::Options::store_probe`]).
     pub store_probe: Option<super::StoreProbe>,
+    /// One lane's trace ([`super::Options::value_probe`]).
+    pub value_probe: Option<super::ValueProbe>,
 }
 
 /// A block, the registers holding the stale value and the branch conditions
@@ -306,6 +311,9 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     /// [`lower_with`].
     long_proofs: bool,
+    /// Whether this is the lane [`super::Options::value_probe`] follows,
+    /// made in the entry block when first asked.
+    probe_lane: Option<V>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -699,6 +707,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.mark_handles = x.view_reads_all;
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
@@ -914,6 +923,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             long_proofs: false,
+            probe_lane: None,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -4269,6 +4279,9 @@ impl<'a> Lower<'a> {
             }
         }
         self.linear_memory_end(off, inst);
+        if self.x.value_probe.is_some() {
+            self.probe_values((b, i)).map_err(|why| unsupported(offset, why))?;
+        }
         // The console waits for the value an atomic returns before what
         // reads by it: in a program with coherent UAVs, those reads must
         // not come before it (they see what other groups stored before
@@ -6203,8 +6216,9 @@ impl<'a> Lower<'a> {
     /// made: the mark branches, and the access's own code keeps using the
     /// block it started in. Nothing without [`Parts::view_reads`].
     // shortcut: descriptors joined by control flow or each lane's own
-    // (waterfalls) are not marked; their textures wait in the queue's
-    // newest-write order.
+    // (waterfalls) are not marked here; their textures wait in the queue's
+    // newest-write order. [`Parts::view_reads_all`] (diagnostics) marks
+    // every heap handle instead (`Shader::mark_handles`).
     fn mark_reads(&mut self, site: Site) {
         if !self.x.view_reads {
             return;
@@ -6212,7 +6226,8 @@ impl<'a> Lower<'a> {
         let Some(&src) = self.descriptors.get(&(site, false)) else {
             return;
         };
-        if !self.is_heap_direct(src) {
+        // (With every read asked for, the handles mark: `Shader::mark_handles`.)
+        if self.x.view_reads_all || !self.is_heap_direct(src) {
             return;
         }
         let index = match src {
@@ -11319,6 +11334,7 @@ mod tests {
             wave64_native: false,
             thread_totals: false,
             store_probe: None,
+            value_probe: None,
             native: &native,
             p: &p,
             st: &st,
@@ -11331,6 +11347,7 @@ mod tests {
             min_lod_clamp: false,
             view_marks: false,
             view_reads: false,
+            view_reads_all: false,
         })
         .map(|_| ())
     }
@@ -11376,6 +11393,7 @@ mod tests {
             wave64_native: false,
             thread_totals: false,
             store_probe: None,
+            value_probe: None,
             native: &native,
             p: &p,
             st: &st,
@@ -11388,6 +11406,7 @@ mod tests {
             min_lod_clamp: false,
             view_marks: false,
             view_reads: false,
+            view_reads_all: false,
         })
     }
 
@@ -11597,6 +11616,7 @@ mod tests {
             wave64_native: false,
             thread_totals: false,
             store_probe: None,
+            value_probe: None,
             native: &native,
             p: &p,
             st: &st,
@@ -11609,6 +11629,7 @@ mod tests {
             min_lod_clamp: false,
             view_marks: false,
             view_reads: false,
+            view_reads_all: false,
         })
         .unwrap();
 

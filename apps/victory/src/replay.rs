@@ -199,6 +199,14 @@ pub(crate) struct Replay {
     /// each command that may write it, and say which changed bytes.
     #[arg(long)]
     measured: bool,
+    /// With --writers, --readers (of --lists, else the whole frame) or
+    /// --extract: run the frame once and take the heap views each draw and
+    /// dispatch was seen to pick (the shaders' read marks), not those within
+    /// --reach of a root constant. The capture's shaders are translated
+    /// once more to mark every heap view they take (into `picked-shaders`
+    /// beside the capture, kept), not only those at a computed index.
+    #[arg(long)]
+    picked: bool,
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
@@ -270,8 +278,10 @@ pub(crate) struct Replay {
     sampler: Vec<String>,
     /// Root arguments of some draws or dispatches alone:
     /// `<list>:<command>[..<command>]:c<param>[<offset>]=<value>` (a root
-    /// constant) or `t<param>=<slot>` (where a table starts), joined by `,`;
-    /// put back after each (repeatable).
+    /// constant), `t<param>=<slot>` (where a table starts) or
+    /// `v<param>=<resource>[+<offset>]`, `v<param>+=<n>`, `v<param>-=<n>` (a
+    /// root view rebound or moved by bytes), joined by `,`; put back after
+    /// each (repeatable).
     #[arg(long = "arg")]
     args: Vec<String>,
     /// With --compare: what each texture and buffer the frame writes holds after
@@ -290,6 +300,18 @@ pub(crate) struct Replay {
     /// wrote. `victory sim` runs that.
     #[arg(long)]
     extract: Vec<String>,
+    /// One lane's register values at a draw or dispatch, `<list>:<command>`,
+    /// with --lane: its shaders are translated once more to record every
+    /// register an instruction writes, of that lane alone, in order (`victory
+    /// shader-info --disasm` names the places). Into `values-shaders` beside
+    /// the capture, made again each run.
+    #[arg(long)]
+    values: Option<String>,
+    /// With --values: `<x>,<y>`, the pixel shader's lane at that pixel of
+    /// its target, or `<group x>,<group y>,<group z>,<thread>`, a compute
+    /// lane (the host thread's flat index in its group).
+    #[arg(long)]
+    lane: Option<String>,
     /// With --extract: the folder (with several commands, one folder
     /// `<list>-<command>` each inside it).
     #[arg(long)]
@@ -402,7 +424,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into);
+        return retranslate(&r.folder, into, false);
     }
     if !r.writers.is_empty() || !r.readers.is_empty() {
         return queries(&r);
@@ -468,7 +490,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         warp: r.warp,
         keep_outside: r.keep_outside,
         all_resources: r.all_resources,
+        marks: false,
     };
+    if let Some(text) = &r.values {
+        return values(&r.folder, text, r.lane.as_deref(), options);
+    }
     if !r.extract.is_empty() {
         let out = r.out.clone().context("--extract needs --out <folder>")?;
         let mut at = Vec::new();
@@ -479,10 +505,20 @@ pub(crate) fn run(r: Replay) -> Result<()> {
                 .with_context(|| format!("--extract {text}: not <list>:<command>"))?;
             at.push(place);
         }
+        // Measured in a run of its own: the shaders that mark every read
+        // are not the ones the extract keeps, nor the run it is taken from.
+        let picked = if r.picked {
+            let measuring = picking(&r.folder, options.clone())?;
+            let mut player = play::Player::load(&r.folder, &measuring)?;
+            let lists = (at.iter().map(|a| a.0).min().unwrap_or(0), at.iter().map(|a| a.0).max().unwrap_or(0));
+            Some(player.picked(&measuring, lists)?)
+        } else {
+            None
+        };
         let mut player = play::Player::load(&r.folder, &options)?;
         for place in &at {
             let folder = if at.len() == 1 { out.clone() } else { out.join(format!("{}-{}", place.0, place.1)) };
-            let x = play::sim::Extract { at: *place, folder, reach: r.reach, most: r.max_mb << 20, whole: r.whole, also: r.also.clone(), locals: !r.no_locals };
+            let x = play::sim::Extract { at: *place, folder, reach: r.reach, most: r.max_mb << 20, whole: r.whole, also: r.also.clone(), locals: !r.no_locals, picked: picked.clone() };
             player.extract(&options, &x, &mut |line| println!("{line}"))?;
         }
         return Ok(());
@@ -667,6 +703,7 @@ fn queries(r: &Replay) -> Result<()> {
         span: r.reach,
         bound_only: r.bound_only,
         lists,
+        picked: None,
     };
     let mut asked = Vec::new();
     if !r.writers.is_empty() {
@@ -686,16 +723,121 @@ fn queries(r: &Replay) -> Result<()> {
         let mut player = play::Player::load(&r.folder, &options)?;
         return player.measure(&options, q, t, &mut |line| println!("{line}"));
     }
+    if r.picked && !asked.is_empty() {
+        let options = picking(&r.folder, Options::default())?;
+        let mut player = play::Player::load(&r.folder, &options)?;
+        let picked = player.picked(&options, lists.unwrap_or((0, u32::MAX)))?;
+        println!("--picked: {} draws and dispatches measured", picked.len());
+        for q in &mut asked {
+            q.picked = Some(picked.clone());
+        }
+    }
     for q in &asked {
         play::query::ask(&r.folder, q, &mut |line| println!("{line}"))?;
     }
     Ok(())
 }
 
-/// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path) -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// `--values`: one lane's trace.
+fn values(folder: &std::path::Path, text: &str, lane: Option<&str>, options: Options) -> Result<()> {
+    use victory_shader::emit::{VALUE_PROBE_RECORDS, VALUE_PROBE_SCALAR, ValueProbe};
+    let at = text
+        .split_once(':')
+        .and_then(|(l, c)| Some((l.trim().parse().ok()?, c.trim().parse().ok()?)))
+        .with_context(|| format!("--values {text}: not <list>:<command>"))?;
+    let lane = lane.context("--values needs --lane")?;
+    let n: Vec<u32> = lane
+        .split(',')
+        .map(|v| v.trim().parse())
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("--lane {lane}: numbers"))?;
+    let probe = match n[..] {
+        [x, y] => ValueProbe::Pixel { x, y },
+        [gx, gy, gz, thread] => ValueProbe::Thread { group: [gx, gy, gz], thread },
+        _ => anyhow::bail!("--lane {lane}: <x>,<y> or <group x>,<group y>,<group z>,<thread>"),
+    };
+    if options.shaders.is_some() {
+        anyhow::bail!("--values takes its own shaders: not with --shaders");
+    }
+    let wanted = play::values::shaders_at(folder, at)?;
+    let into = play::find(folder)?.with_file_name("values-shaders");
+    if into.exists() {
+        std::fs::remove_dir_all(&into)?;
+    }
+    let shader_options = victory_shader::emit::Options {
+        view_marks: true,
+        view_reads: true,
+        value_probe: Some(probe),
+        ..Default::default()
+    };
+    translate_shaders(folder, &into, &wanted, shader_options)?;
+    let options = Options { shaders: Some(into), marks: true, ..options };
+    let mut player = play::Player::load(folder, &options)?;
+    let (asked, all) = player.values(&options, at)?;
+    let kept = if asked as usize > all.len() { format!(", the first {} kept", all.len()) } else { String::new() };
+    println!("{text} {lane}: {asked} register values written by the lane{kept}");
+    if asked == 0 {
+        println!("  (no instruction ran in that lane: no such pixel or thread in this command, or its stage has none)");
+    }
+    for v in &all {
+        let reg = if v.reg & VALUE_PROBE_SCALAR != 0 { format!("s{}", v.reg & 0xFF) } else { format!("v{}", v.reg) };
+        println!(
+            "  {:#06x}{} {reg} = {:#010x}  {} / {}",
+            v.place,
+            if v.k > 0 { format!(".{}", v.k) } else { String::new() },
+            v.value,
+            f32::from_bits(v.value),
+            v.value as i32
+        );
+    }
+    if asked > VALUE_PROBE_RECORDS {
+        println!("  (the lane wrote more than {VALUE_PROBE_RECORDS}: loops)");
+    }
+    Ok(())
+}
+
+/// `options` for `--picked`: the capture's shaders translated to mark every
+/// view they take from a heap (kept in `picked-shaders` beside the capture),
+/// and the marks' view added to every root signature.
+fn picking(folder: &std::path::Path, options: Options) -> Result<Options> {
+    if options.shaders.is_some() {
+        anyhow::bail!("--picked takes its own shaders: not with --shaders");
+    }
+    let into = play::find(folder)?.with_file_name("picked-shaders");
+    let done = into.join("done");
+    if !done.exists() {
+        retranslate(folder, &into, true)?;
+        std::fs::write(&done, "")?;
+    }
+    Ok(Options { shaders: Some(into), marks: true, ..options })
+}
+
+/// Translates the capture's shaders into `into`; `all`: every view taken
+/// from a heap is marked (`view_reads_all`), not only those at a computed
+/// index.
+fn retranslate(folder: &std::path::Path, into: &std::path::Path, all: bool) -> Result<()> {
     let wanted = play::title_shaders(folder)?;
+    // As the runtime makes them (`shader_cache::host_shader`), with this
+    // host's other choices at their defaults.
+    let options = victory_shader::emit::Options {
+        view_marks: true,
+        view_reads: true,
+        view_reads_all: all,
+        ..Default::default()
+    };
+    translate_shaders(folder, into, &wanted, options)
+}
+
+/// Translates the shaders `wanted` (stage, title hash) of a capture into
+/// `into` with `options`, their containers found in the title's files
+/// (kept in `containers` beside the capture).
+fn translate_shaders(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    wanted: &std::collections::BTreeSet<(String, String)>,
+    options: victory_shader::emit::Options,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let kept = play::find(folder)?.with_file_name("containers");
     std::fs::create_dir_all(&kept)?;
     std::fs::create_dir_all(into)?;
@@ -724,13 +866,6 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path) -> Result<()> {
         }
     }
     println!("{} containers not found", missing.len());
-    // As the runtime makes them (`shader_cache::host_shader`), with this
-    // host's other choices at their defaults.
-    let options = victory_shader::emit::Options {
-        view_marks: true,
-        view_reads: true,
-        ..Default::default()
-    };
     let all: Vec<_> = wanted.iter().collect();
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();

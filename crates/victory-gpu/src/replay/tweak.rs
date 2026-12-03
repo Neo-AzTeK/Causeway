@@ -805,6 +805,67 @@ pub fn edit_root_blob(blob: &[u8], e: &RootEdit) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The parameter of `blob`'s root UAV at `register` of `space`, and `blob`
+/// with one added last where it has none (`None`: as it was).
+pub fn add_root_uav(blob: &[u8], register: u32, space: u32) -> Result<(Option<Vec<u8>>, u32), String> {
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: as in `edit_root_blob`: the deserializer owns what it hands
+    // out, the serializer copies what it is given.
+    unsafe {
+        let de = deserializer(blob).map_err(|x| format!("the root signature is not read: {x}"))?;
+        let desc = de
+            .GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1)
+            .map_err(|x| format!("not as version 1.1: {x}"))?;
+        let mut d = (*desc).Anonymous.Desc_1_1;
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = if d.NumParameters == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(d.pParameters, d.NumParameters as usize).to_vec()
+        };
+        let there = params.iter().position(|p| {
+            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV
+                && p.Anonymous.Descriptor.ShaderRegister == register
+                && p.Anonymous.Descriptor.RegisterSpace == space
+        });
+        if let Some(param) = there {
+            return Ok((None, param as u32));
+        }
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: space,
+                    // As the host's own (`pipeline::host`).
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+        d.NumParameters = params.len() as u32;
+        d.pParameters = params.as_ptr();
+        let versioned = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: d },
+        };
+        let (mut out, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        D3D12SerializeVersionedRootSignature(&versioned, &mut out, Some(&mut error)).map_err(|x| {
+            let text = error.as_ref().map_or(String::new(), |b| {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    b.GetBufferPointer().cast::<u8>(),
+                    b.GetBufferSize(),
+                ))
+                .into_owned()
+            });
+            format!("the root signature is not made again: {x} {text}")
+        })?;
+        let out = out.ok_or("no blob")?;
+        let bytes = std::slice::from_raw_parts(out.GetBufferPointer().cast::<u8>(), out.GetBufferSize()).to_vec();
+        Ok((Some(bytes), params.len() as u32 - 1))
+    }
+}
+
 /// All the experiments of a run.
 #[derive(Clone, Debug, Default)]
 pub struct Tweaks {

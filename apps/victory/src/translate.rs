@@ -708,7 +708,7 @@ fn translate(
                     // (`VICTORY_PAIRS`).
                     let label = || format!("{} {:?} {hash}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    let marks = emit::Options { view_marks: true, view_reads: true, min_lod_clamp: MIN_LOD_CLAMP, mesh_as_compute: false, wave64_native: false, thread_totals: false, no_barycentrics: assumed_lacks().barycentrics, store_probe: None };
+                    let marks = emit::Options { view_marks: true, view_reads: true, view_reads_all: false, min_lod_clamp: MIN_LOD_CLAMP, mesh_as_compute: false, wave64_native: false, thread_totals: false, no_barycentrics: assumed_lacks().barycentrics, store_probe: None, value_probe: None };
                     match emit::emit_with(&container, &p, &program, &s, &i, &r, marks) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;

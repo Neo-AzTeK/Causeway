@@ -834,13 +834,13 @@ fn one_command_alone(folder: &std::path::Path, scratch: &std::path::Path) {
     let mut player = Player::load(folder, &options).unwrap();
     let mut said = Vec::new();
     for (name, at) in [("dispatch", dispatch), ("draw", draw)] {
-        let x = Extract { at, folder: out.join(name), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true };
+        let x = Extract { at, folder: out.join(name), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true, picked: None };
         player.extract(&options, &x, &mut |l| said.push(l)).unwrap();
     }
     println!("{}", said.join("\n"));
     assert!(said.iter().any(|l| l.contains("Dispatch") && l.contains("mask writer")), "{said:#?}");
     // A command that is not a draw or dispatch, and a place that is not there.
-    let copy = Extract { at: (dispatch.0, 0), folder: out.join("none"), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true };
+    let copy = Extract { at: (dispatch.0, 0), folder: out.join("none"), reach: 16, most: 1 << 30, whole: false, also: Vec::new(), locals: true, picked: None };
     assert!(player.extract(&options, &copy, &mut |_| {}).is_err());
     let none = Extract { at: (9999, 0), ..copy };
     assert!(player.extract(&options, &none, &mut |_| {}).unwrap_err().to_string().contains("no list"));

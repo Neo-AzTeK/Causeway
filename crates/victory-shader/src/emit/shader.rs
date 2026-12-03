@@ -147,6 +147,9 @@ pub(crate) struct Shader {
     /// UAVs are globally coherent: what one thread group writes, others
     /// read. Set before any handle is made.
     pub coherent: bool,
+    /// Every resource-heap handle marks the host slot it is made from read
+    /// ([`super::Options::view_reads_all`]). Set before any handle is made.
+    pub mark_handles: bool,
     /// The title-memory page table's handle, once read.
     pub memory: Option<V>,
     /// The written-pages bitmap's handle, once title memory is written.
@@ -241,6 +244,7 @@ impl Shader {
             view_null: None,
             view_marks: None,
             view_writes: None,
+            mark_handles: false,
             view_index: std::collections::HashMap::new(),
             view_remap: None,
             flags: 0,
@@ -728,11 +732,35 @@ impl Shader {
             &[index, s, n],
         );
         let h = self.annotate(block, h, props.0, props.1);
+        if self.mark_handles && !sampler {
+            self.mark_slot(block, index);
+        }
         // Unordered typed, raw and structured buffers (kinds 10-12).
         if !sampler && props.0 & 0x1000 != 0 && (10..=12).contains(&(props.0 & 0xFF)) {
             self.view_index.insert(h, index);
         }
         h
+    }
+
+    /// Sets the read bit of host heap slot `index` (at most the bitmap's
+    /// last) with one atomic: no branch, so the handle's own block goes on
+    /// ([`Self::mark_handles`]). A handle made for lanes that read nothing
+    /// marks too.
+    fn mark_slot(&mut self, block: usize, index: V) {
+        let cap = self.m.i32(VIEW_READ_BITS - 1);
+        let over = self.m.cmp(block, pred::IUGT, index, cap);
+        let n = self.m.select(block, over, cap, index);
+        let base = self.m.i32(VIEW_WRITE_BITS);
+        let n = self.m.bin(block, Bin::Add, n, base);
+        let (k5, k2, k31, one) = (self.m.i32(5), self.m.i32(2), self.m.i32(31), self.m.i32(1));
+        let word = self.m.bin(block, Bin::LShr, n, k5);
+        let word = self.m.bin(block, Bin::Shl, word, k2);
+        let bit = self.m.bin(block, Bin::And, n, k31);
+        let bit = self.m.bin(block, Bin::Shl, one, bit);
+        let bitmap = self.view_writes_handle();
+        let (iu, i32t) = (self.m.undef(self.t.i32), self.t.i32);
+        // Operation 2 is OR.
+        self.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[bitmap, k2, word, iu, iu, bit]);
     }
 
     /// The finished container.

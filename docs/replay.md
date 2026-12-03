@@ -330,6 +330,26 @@ that changed between commands (changed by something that is not on the list).
 The tracked buffer state is a guess for buffers promoted from the common state;
 under the debug layer a copy may name a state the recorded commands did not.
 
+    victory replay <folder> --writers <res> --picked [--lists a..b]
+    victory replay <folder> --extract <list>:<command> --picked
+
+measures which heap slots each draw and dispatch took instead of guessing
+from root constants: the capture's shaders are translated once more so that
+every handle made from the resource heap marks its slot (`Options::
+view_reads_all`: whatever chose it, tables, loops, each lane's own; kept in
+`picked-shaders` beside the capture), every root signature gets the read-marks
+bitmap's root view where it lacks one and the bitmap is bound there as each
+is set (the title binds it only for draws whose own shaders mark), and the
+frame is run once with the bitmap's read bits cleared before each command and
+copied out after (2 GB of copies at most: give `--lists`). Those slots replace
+the `[only if the shader picks it]` lines (`[picked, measured]`). With
+`--extract` that run is one of its own; the extract is then taken from a run
+with the recorded shaders. wrec-12's lighting dispatch 187:39: 16 slots, 26 MB
+kept against 490 MB with `--reach 4096`, `sim` 62.8 dB against 60.5 (the rest
+is the replay's own spread from run to run). Reads of title memory by address
+are not marked. Needs a capture whose bitmap exists (read marks on, the
+default).
+
 ## What the capture lacks: `--missing`
 
     victory replay <folder> --missing [--missing-lines 200]
@@ -577,6 +597,27 @@ null view (reads give zeros, `sim` shows it as a difference). Only the
 command is run: nothing it depends on from a command in another list.
 Descriptors are by value (their heap slots keep their numbers); samplers all
 stay. A later submission's CPU copies no longer run in a `--until` run.
+
+## One lane's values: `--values`
+
+    victory replay <folder> --values <list>:<command> --lane <x>,<y>
+    victory replay <folder> --values <list>:<command> --lane <gx>,<gy>,<gz>,<thread>
+
+prints every register value one lane of that draw or dispatch wrote, in the
+order its instructions ran: `<place> v<n> = <bits> <as f32> / <as i32>`
+(`s<n>` a scalar register; `.<k>` the k-th register of one instruction). The
+place is the instruction's byte offset in the console program, as `victory
+shader-info --disasm <capture>/../containers/<hash>.cdxil` lists it. `<x>,<y>`
+is the pixel shader's lane at that pixel of its target (whole pixels of
+`SV_Position`); four numbers a compute lane: its group and the host thread's
+flat index in it. The command's shaders are translated once more with
+`Options::value_probe` (into `values-shaders` beside the capture, made again
+each run): the lane's writes go to the read-marks bitmap's root view past its
+bit ranges; the replay binds a buffer of its own there for that command and
+another for every other command, and copies the records out after it (65536 at
+most; the count goes on). A value with no DXIL form (`Missing`) is not
+recorded, nor SCC. A pixel shader whose signature has no `SV_Position` traces
+nothing.
 
 ## Limits
 

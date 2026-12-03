@@ -162,7 +162,7 @@ fn entry(kind: ResourceType, dwords: u8, user_data: u8) -> UsedResource {
 }
 
 fn build(words: &[u32], layout: Vec<RootParam>, used: Vec<UsedResource>, threads: u32) -> HostShader {
-    build_marking(words, layout, used, threads, false)
+    build_marking(words, layout, used, threads, (false, false), None)
 }
 
 /// [`build`], with read marks (`reads`) or without.
@@ -171,7 +171,8 @@ fn build_marking(
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
     threads: u32,
-    reads: bool,
+    (reads, all): (bool, bool),
+    value_probe: Option<super::ValueProbe>,
 ) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -194,6 +195,7 @@ fn build_marking(
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe,
         native: &native,
         p: &p,
         st: &st,
@@ -206,6 +208,7 @@ fn build_marking(
         min_lod_clamp: false,
         view_marks: false,
         view_reads: reads,
+        view_reads_all: all,
     })
     .expect("lower");
     let shader = HostShader {
@@ -502,8 +505,19 @@ fn a_heap_index_past_the_host_title_slots_reads_its_remapped_slot() {
 /// read itself is unchanged.
 #[test]
 fn a_heap_index_marks_the_host_slot_it_reads() {
+    read_marks(false, &[super::VIEW_WRITE_BITS + 1]);
+}
+
+/// With every read marked (`Options::view_reads_all`, the replay's
+/// `--picked`): the table's view (host slot 0) too.
+#[test]
+fn every_descriptor_marks_its_slot_when_all_are_asked_for() {
+    read_marks(true, &[super::VIEW_WRITE_BITS, super::VIEW_WRITE_BITS + 1]);
+}
+
+fn read_marks(all: bool, expected: &[u32]) {
     let layout = || vec![param(RootType::Constants, 0), param(RootType::ResourceHeap, 1), param(RootType::Table, 2)];
-    let shader = build_marking(HEAP_CONSTANT_WAVE32, layout(), vec![entry(ResourceType::Uav, 4, 2)], 32, true);
+    let shader = build_marking(HEAP_CONSTANT_WAVE32, layout(), vec![entry(ResourceType::Uav, 4, 2)], 32, (true, all), None);
     assert!(shader.view_marks, "the bitmap is bound");
     let plain = build(HEAP_CONSTANT_WAVE32, layout(), vec![entry(ResourceType::Uav, 4, 2)], 32);
     assert!(!plain.view_marks, "no bitmap without read marks");
@@ -557,7 +571,7 @@ fn a_heap_index_marks_the_host_slot_it_reads() {
         let bitmap = words.last().expect("the bitmap");
         let marked: Vec<u32> =
             (0..bitmap.len() as u32 * 32).filter(|&b| bitmap[(b / 32) as usize] >> (b % 32) & 1 != 0).collect();
-        assert_eq!(marked, [super::VIEW_WRITE_BITS + 1], "{label}: marks");
+        assert_eq!(marked, expected, "{label}: marks");
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
@@ -719,6 +733,74 @@ fn a_sampler_chosen_by_a_uniform_branch_samples_as_chosen() {
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
             assert_eq!(f32::from_bits(words[0][0]), want, "{label}, clamp {clamp}");
         }
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// One lane's trace (`Options::value_probe`): the register values the
+/// thread named wrote, in order, and no other lane's.
+#[test]
+fn the_value_probe_records_what_its_lane_wrote() {
+    let layout = vec![param(RootType::Constants, 0), param(RootType::ResourceHeap, 1), param(RootType::Table, 2)];
+    let probe = super::ValueProbe::Thread { group: [0, 0, 0], thread: 7 };
+    let shader =
+        build_marking(HEAP_CONSTANT_WAVE32, layout, vec![entry(ResourceType::Uav, 4, 2)], 32, (true, false), Some(probe));
+    // As in `read_marks`: title slot 5 reads host slot 1.
+    let (data, last) = (vec![7u32, 8, 9, 10], vec![70u32, 80, 90, 100]);
+    let views = [
+        View::RawUav(32),
+        View::Buffer { data: &data, stride: Stride::Raw },
+        View::Buffer { data: &last, stride: Stride::Raw },
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dwords = (super::VALUE_PROBE_AT + super::VALUE_PROBE_BYTES) / 4;
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                RootType::Constants => 5,
+                RootType::Table => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (1, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE, 0, super::VIEW_MARK_NONE, 0, super::VIEW_MARK_NONE, 0] }),
+                        (2, Root::Uav(dwords)),
+                        (3, Root::View { srv: true, data: vec![2, 2, 3, 3, 4, 4, 4, 2, 2, 1] }),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(words[0], vec![9; 32], "{label}: the read");
+        let area = &words.last().expect("the bitmap")[(super::VALUE_PROBE_AT / 4) as usize..];
+        let n = area[0] as usize;
+        let records: Vec<[u32; 4]> = area[4..][..4 * n].chunks(4).map(|r| [r[0], r[1], r[2], r[3]]).collect();
+        let at = |place: u32, reg: u32| records.iter().filter(|r| r[0] == place && r[1] == reg).map(|r| r[2]).collect::<Vec<_>>();
+        assert_eq!(at(0, super::VALUE_PROBE_SCALAR | 4), vec![5 << 5], "{label}: s_lshl_b32 s4, s0, 5: {records:x?}");
+        assert_eq!(at(0x34, 1), vec![9], "{label}: v_mov_b32 v1, s20");
+        assert_eq!(at(0x38, 2), vec![7 * 4], "{label}: v_lshlrev_b32 v2, 2, v0 of lane 7 alone");
+        let places: Vec<u32> = records.iter().map(|r| r[0]).collect();
+        assert!(places.is_sorted(), "{label}: in the program's order: {places:x?}");
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");

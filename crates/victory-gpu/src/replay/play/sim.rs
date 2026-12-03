@@ -39,6 +39,10 @@ pub struct Extract {
     /// Keep also what the commands before it in its list wrote (copies, clears,
     /// resolves): they are most likely what it is for.
     pub locals: bool,
+    /// The heap views its shaders were measured to pick
+    /// ([`Player::picked`], a run of its own with shaders that mark every
+    /// read), taken instead of those within `reach` of a root constant.
+    pub picked: Option<super::picked::Picked>,
 }
 
 /// How a simulation is judged.
@@ -189,7 +193,7 @@ fn is_buffer(r: &wire::Resource) -> bool {
 }
 
 /// What command `at` needs, from the capture alone.
-fn plan(frame: &Frame, at: (u32, usize), x: &Extract) -> Result<Plan> {
+fn plan(frame: &Frame, at: (u32, usize), x: &Extract, picked: Option<&super::picked::Picked>) -> Result<Plan> {
     let mut place = 0u32;
     let mut found = None;
     'all: for (i, s) in frame.submits.iter().enumerate() {
@@ -219,7 +223,7 @@ fn plan(frame: &Frame, at: (u32, usize), x: &Extract) -> Result<Plan> {
         .context("no pipeline is set before the command")?;
     let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
     let all: HashSet<u32> = resources.keys().copied().collect();
-    let (accesses, _) = query::analyse_at(frame, &all, x.reach, Some(at))?;
+    let (accesses, _) = query::analyse_with(frame, &all, x.reach, Some(at), picked)?;
     let mut notes = Vec::new();
     let mut keep: BTreeSet<u32> = BTreeSet::new();
     let mut reads: BTreeMap<u32, Vec<&Access>> = BTreeMap::new();
@@ -238,6 +242,7 @@ fn plan(frame: &Frame, at: (u32, usize), x: &Extract) -> Result<Plan> {
                 How::Exact => "",
                 How::Bound => " [view's range only]",
                 How::Reach => " [only if the shader picks it]",
+                How::Picked => " [picked, measured]",
             };
             let range = a.range.map_or(String::new(), |r| format!(" bytes {:#x}..{:#x}", r.0, r.1));
             format!("{} #{} {}{range}{tag}", if a.write { "writes" } else { "reads" }, a.res, a.via)
@@ -652,7 +657,10 @@ impl Player {
     /// Saves one command as a capture of its own.
     pub fn extract(&mut self, o: &Options, x: &Extract, say: &mut dyn FnMut(String)) -> Result<()> {
         let began = Instant::now();
-        let p = plan(&self.frame, x.at, x)?;
+        if let Some(slots) = x.picked.as_ref().and_then(|p| p.get(&x.at)) {
+            say(format!("--picked: its shaders took {} heap slots", slots.len()));
+        }
+        let p = plan(&self.frame, x.at, x, x.picked.as_ref())?;
         say(p.what.clone());
         let bytes: u64 = p.reads.values().map(Items::bytes).sum();
         let subs: usize = p.reads.values().map(|i| if let Items::Subs(s) = i { s.len() } else { 0 }).sum();

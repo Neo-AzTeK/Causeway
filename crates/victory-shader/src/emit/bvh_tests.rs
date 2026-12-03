@@ -597,8 +597,10 @@ fn build(wide: bool, memory: bool) -> HostShader {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     let shader = HostShader {

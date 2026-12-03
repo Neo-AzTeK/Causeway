@@ -957,8 +957,10 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     };
     let lowered = super::lower::lower_with(&parts, false)?;
     Ok(HostShader {

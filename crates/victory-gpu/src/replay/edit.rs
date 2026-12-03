@@ -308,8 +308,10 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
 /// Root arguments of some draws or dispatches of one list, changed for them
 /// alone: `--arg <list>:<from>[..<to>]:<field>=<value>[,...]`, the commands
 /// by their recorded numbers. A field is `c<param>[<offset>]` (a root
-/// constant; no `[<offset>]`: 0) or `t<param>` (the heap slot a descriptor
-/// table starts at, in the heap it was bound from).
+/// constant; no `[<offset>]`: 0), `t<param>` (the heap slot a descriptor
+/// table starts at, in the heap it was bound from) or `v<param>` (a root
+/// view: `v<param>=<resource>[+<offset>]` binds that buffer at that byte,
+/// `v<param>+=<bytes>` or `v<param>-=<bytes>` moves the bound address).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArgEdit {
     pub list: u32,
@@ -322,6 +324,16 @@ pub struct ArgEdit {
 pub enum ArgSet {
     Constant { param: u32, offset: u32, value: u32 },
     Table { param: u32, slot: u32 },
+    View { param: u32, to: ViewTo },
+}
+
+/// Where an edited root view points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewTo {
+    /// A buffer of the capture and a byte of it.
+    At { res: u32, offset: u64 },
+    /// The bound address moved by so many bytes.
+    By(i64),
 }
 
 fn number(text: &str) -> Result<u64, String> {
@@ -355,8 +367,23 @@ impl ArgEdit {
         let mut sets = Vec::new();
         for pair in pairs.split(',') {
             let (field, value) = pair.split_once('=').ok_or_else(usage)?;
-            let value = small(value)?;
             let field = field.trim();
+            if let Some(rest) = field.strip_prefix('v') {
+                let by = |sign: i64, param: &str| -> Result<ArgSet, String> {
+                    let n = i64::try_from(number(value)?).map_err(|_| format!("{value}: too large"))?;
+                    Ok(ArgSet::View { param: small(param)?, to: ViewTo::By(sign * n) })
+                };
+                sets.push(match (rest.strip_suffix('+'), rest.strip_suffix('-')) {
+                    (Some(param), _) => by(1, param)?,
+                    (_, Some(param)) => by(-1, param)?,
+                    _ => {
+                        let (res, offset) = value.split_once('+').unwrap_or((value, "0"));
+                        ArgSet::View { param: small(rest)?, to: ViewTo::At { res: small(res)?, offset: number(offset)? } }
+                    }
+                });
+                continue;
+            }
+            let value = small(value)?;
             let set = if let Some(rest) = field.strip_prefix('c') {
                 let (param, offset) = match rest.split_once('[') {
                     Some((p, o)) => (p, o.strip_suffix(']').ok_or_else(usage)?),
@@ -366,7 +393,7 @@ impl ArgEdit {
             } else if let Some(param) = field.strip_prefix('t') {
                 ArgSet::Table { param: small(param)?, slot: value }
             } else {
-                return Err(format!("{field}: not c<param>[<offset>] or t<param>"));
+                return Err(format!("{field}: not c<param>[<offset>], t<param> or v<param>"));
             };
             sets.push(set);
         }
@@ -381,6 +408,7 @@ struct Args {
     signature: [bool; 2],
     constants: [HashMap<(u32, u32), u32>; 2],
     tables: [HashMap<u32, (u32, u32)>; 2],
+    views: [HashMap<u32, (u8, Va)>; 2],
 }
 
 impl Args {
@@ -392,6 +420,10 @@ impl Args {
                 self.signature[s] = true;
                 self.constants[s].clear();
                 self.tables[s].clear();
+                self.views[s].clear();
+            }
+            Cmd::RootView { graphics, kind, param, va } => {
+                self.views[usize::from(*graphics)].insert(*param, (*kind, va.clone()));
             }
             Cmd::Constants { graphics, param, offset, values } => {
                 for (k, v) in values.iter().enumerate() {
@@ -438,6 +470,24 @@ impl Args {
                     .ok_or_else(|| format!("t{param} is set nowhere before it in its list"))?;
                 let put = |slot| Cmd::Table { graphics, param, heap, slot };
                 Ok((put(slot), put(old)))
+            }
+            ArgSet::View { param, to } => {
+                let (kind, old) = self.views[s]
+                    .get(&param)
+                    .cloned()
+                    .ok_or_else(|| format!("v{param} is set nowhere before it in its list"))?;
+                let new = match (to, &old) {
+                    (ViewTo::At { res, offset }, _) => Va::At { res, offset },
+                    (ViewTo::By(n), Va::At { res, offset }) => Va::At {
+                        res: *res,
+                        offset: offset
+                            .checked_add_signed(n)
+                            .ok_or_else(|| format!("v{param}: moved by {n} it is before its buffer"))?,
+                    },
+                    (ViewTo::By(_), other) => return Err(format!("v{param} is {other:?}, not in a buffer of the capture: give v{param}=<resource>+<offset>")),
+                };
+                let put = |va| Cmd::RootView { graphics, kind, param, va };
+                Ok((put(new), put(old)))
             }
         }
     }
@@ -548,6 +598,20 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(out, vec![pso(5), pso(900), go(), pso(5), pso(900), go(), pso(5), pso(6), go()]);
         assert_eq!(map, vec![0, 2, 5, 7, 8]);
+    }
+
+    #[test]
+    fn a_root_view_is_moved_or_rebound_for_the_named_draw_alone() {
+        let view = |offset| Cmd::RootView { graphics: false, kind: 2, param: 3, va: Va::At { res: 40, offset } };
+        let cmds = vec![Cmd::RootSignature { graphics: false, root: 1 }, view(0x100), go()];
+        let e = ArgEdit::parse("0:2:v3+=0x20").unwrap();
+        let (out, ..) = set_args(cmds.clone(), &[&e], &[]).unwrap();
+        assert_eq!(out[2..], [view(0x120), go(), view(0x100)]);
+        let e = ArgEdit::parse("0:2:v3=41+8").unwrap();
+        let (out, ..) = set_args(cmds.clone(), &[&e], &[]).unwrap();
+        assert_eq!(out[2], Cmd::RootView { graphics: false, kind: 2, param: 3, va: Va::At { res: 41, offset: 8 } });
+        let e = ArgEdit::parse("0:2:v3-=0x200").unwrap();
+        assert!(set_args(cmds, &[&e], &[]).unwrap_err().contains("before its buffer"));
     }
 
     #[test]

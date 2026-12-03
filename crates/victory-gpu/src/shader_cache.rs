@@ -157,12 +157,14 @@ pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Re
     let options = victory_shader::emit::Options {
         view_marks: true,
         view_reads: read_marks(),
+        view_reads_all: false,
         min_lod_clamp,
         mesh_as_compute,
         wave64_native,
         thread_totals,
         no_barycentrics: lacks.barycentrics,
         store_probe: crate::memory::store_probe(container),
+        value_probe: None,
     };
     let translate = |c: &[u8]| {
         let shader = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string())?;

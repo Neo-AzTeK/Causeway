@@ -183,8 +183,10 @@ fn program() -> HostShader {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
@@ -436,8 +438,10 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     // (Only the host's own view-stride table, which every heap access reads.)
@@ -590,8 +594,10 @@ fn writes_through_views_mark_their_pages() {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: true,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     assert!(l.view_marks && !l.memory, "marks without the page table");
@@ -741,8 +747,10 @@ fn copy_loop_timing() {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes, "title memory");

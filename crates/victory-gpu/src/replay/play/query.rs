@@ -141,6 +141,9 @@ pub enum How {
     /// A view that a root constant may lead to (a shader picking from the
     /// heap by number): only if the shader does.
     Reach,
+    /// A view the command's shaders took from the heap, measured
+    /// (`--picked`): its range, as `Bound`.
+    Picked,
 }
 
 /// Where an access comes from.
@@ -237,6 +240,9 @@ pub struct Query {
     pub bound_only: bool,
     /// Only these lists.
     pub lists: Option<(u32, u32)>,
+    /// Heap slots measured as taken (`--picked`): those commands' views
+    /// are these, not what root constants may lead to.
+    pub picked: Option<super::picked::Picked>,
 }
 
 impl Default for Query {
@@ -248,6 +254,7 @@ impl Default for Query {
             span: 16,
             bound_only: false,
             lists: None,
+            picked: None,
         }
     }
 }
@@ -413,6 +420,9 @@ struct Walk<'a> {
     only: Option<(u32, usize)>,
     /// The slot of the view being walked.
     at_slot: Option<(u32, u32)>,
+    /// Heap slots measured as taken (`--picked`): these commands' views are
+    /// those, not what root constants may lead to.
+    picked: Option<&'a super::picked::Picked>,
 }
 
 /// Every access to the resources in `wanted` that the frame's commands and
@@ -428,6 +438,18 @@ pub fn analyse_at(
     wanted: &HashSet<u32>,
     span: u32,
     only: Option<(u32, usize)>,
+) -> Result<(Vec<Access>, Vec<u32>)> {
+    analyse_with(frame, wanted, span, only, None)
+}
+
+/// As [`analyse_at`]; the commands in `picked` take the heap slots measured
+/// for them instead of what root constants may lead to.
+pub fn analyse_with(
+    frame: &Frame,
+    wanted: &HashSet<u32>,
+    span: u32,
+    only: Option<(u32, usize)>,
+    picked: Option<&super::picked::Picked>,
 ) -> Result<(Vec<Access>, Vec<u32>)> {
     let mut w = Walk {
         frame,
@@ -451,6 +473,7 @@ pub fn analyse_at(
         submit: 0,
         only,
         at_slot: None,
+        picked,
     };
     // The views of the heaps as the frame starts.
     for h in &frame.descriptor_heaps {
@@ -642,6 +665,14 @@ impl Walk<'_> {
         }
     }
 
+    /// The heap slots `at` was measured to take, if it was.
+    fn measured(&self, at: At) -> Option<Vec<u32>> {
+        match at {
+            At::Command(l, n) => self.picked?.get(&(l, n)).cloned(),
+            At::Cpu(_) => None,
+        }
+    }
+
     /// A draw or dispatch.
     fn work(&mut self, at: At, c: &Cmd, l: &List) {
         if self.skipped(at) {
@@ -712,6 +743,7 @@ impl Walk<'_> {
                         }
                     }
                 }
+                Bind::Constants(_) if self.measured(at).is_some() => {}
                 Bind::Constants(values) => {
                     // A constant that is a place in a heap (32 bytes a slot):
                     // what the shader may pick from there.
@@ -739,6 +771,24 @@ impl Walk<'_> {
                                 self.at_slot = None;
                             }
                         }
+                    }
+                }
+            }
+        }
+        // The heap slots the command was measured to take.
+        if let Some(slots) = self.measured(at) {
+            let heaps: Vec<u32> = l
+                .heaps
+                .iter()
+                .copied()
+                .filter(|h| self.heap_sizes.get(h).is_some_and(|s| s.1 != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0))
+                .collect();
+            for heap in heaps {
+                for &i in &slots {
+                    if let Some(s) = self.names.get(&(heap, i)).copied() {
+                        self.at_slot = Some((heap, i));
+                        self.viewed(at, c, pso, &s, format!("picked slot {i} (heap {heap})"), How::Picked);
+                        self.at_slot = None;
                     }
                 }
             }
@@ -982,7 +1032,7 @@ pub fn ask(folder: &Path, q: &Query, line: &mut dyn FnMut(&str)) -> Result<()> {
     if wanted.is_empty() {
         return Ok(());
     }
-    let (all, firsts) = analyse(&frame, &wanted, q.span)?;
+    let (all, firsts) = analyse_with(&frame, &wanted, q.span, None, q.picked.as_ref())?;
     let pipelines: HashMap<u32, &wire::Pipeline> = frame.pipelines.iter().map(|p| (p.id, p)).collect();
     for (t, r) in found {
         report(&frame, &pipelines, &all, &firsts, q, t, r, line);
@@ -1116,6 +1166,7 @@ pub(super) fn text(frame: &Frame, pipelines: &HashMap<u32, &wire::Pipeline>, fir
         How::Exact => "",
         How::Bound => " [view's range only]",
         How::Reach => " [only if the shader picks it]",
+        How::Picked => " [picked, measured]",
     };
     format!("{place} {}{pso}: {}{range}{how}", a.what, a.via)
 }
