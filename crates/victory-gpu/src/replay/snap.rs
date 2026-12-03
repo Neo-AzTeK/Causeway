@@ -1572,8 +1572,7 @@ fn pageables(pieces: &[Piece]) -> Result<Vec<Option<ID3D12Pageable>>, Fault> {
 fn progress(folder: &std::path::Path, list: usize, written: u64, pieces: &[Piece], states: &States) {
     use std::fmt::Write as _;
     let mut text = format!(
-        "copy list {list} of the card's memory, sent after {} MB written; its pieces (resource,          description, first, count, bytes, how it got its memory, recorded states):
-",
+        "copy list {list} of the card's memory, sent after {} MB written; its pieces (resource, description, first, count, bytes, how it got its memory, recorded states):\n",
         written >> 20
     );
     for p in pieces {
