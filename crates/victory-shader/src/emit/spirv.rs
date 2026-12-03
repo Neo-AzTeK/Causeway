@@ -110,6 +110,7 @@ const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
 const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_I_SUB: u16 = 235;
 const OP_ATOMIC_S_MIN: u16 = 236;
 const OP_ATOMIC_U_MIN: u16 = 237;
 const OP_ATOMIC_S_MAX: u16 = 238;
@@ -489,9 +490,6 @@ fn inline_const(code: u8) -> Option<u32> {
 struct CfgMerges {
     /// Loop headers: block -> `(merge_block, continue_block)`.
     loops: HashMap<usize, (usize, usize)>,
-    /// Loop continue/latch blocks that branch back to their loop header
-    /// (SPIR-V forbids `OpSelectionMerge` on a loop's back-edge branch).
-    loop_continues: HashSet<usize>,
     /// Selection headers: block -> `merge_block`.
     selections: HashMap<usize, usize>,
     /// Immediate dominator per block (`usize::MAX` for unreachable).
@@ -544,7 +542,6 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
     if n <= 1 {
         return CfgMerges {
             loops,
-            loop_continues: HashSet::new(),
             selections,
             idom: vec![0; n],
         };
@@ -725,7 +722,7 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             }
         }
     }
-    CfgMerges { loops, loop_continues, selections, idom }
+    CfgMerges { loops, selections, idom }
 }
 
 /// Shader stage for direct SPIR-V emission over `PhysicalStorageBuffer64`.
@@ -2825,7 +2822,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         | "v_min_f16" | "v_max_f16" | "v_fma_f16" | "v_fmac_f16"
                         | "v_min3_f16" | "v_max3_f16" | "v_rcp_f16" | "v_exp_f16"
                         | "v_log_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_trunc_f16"
-                        | "v_floor_f16" | "v_ceil_f16" | "v_fract_f16" | "v_rndne_f16" => {
+                        | "v_floor_f16" | "v_ceil_f16" | "v_fract_f16" | "v_rndne_f16"
+                        | "v_sin_f16" | "v_cos_f16" => {
                             let u0 = b.alloc_id();
                             let u1 = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u0, glsl_ext, GLSL_UNPACK_HALF_2X16, s0]);
@@ -2855,6 +2853,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 "v_ceil_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_CEIL, a]),
                                 "v_fract_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FRACT, a]),
                                 "v_rndne_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_ROUND_EVEN, a]),
+                                "v_sin_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_SIN, a]),
+                                "v_cos_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_COS, a]),
                                 "v_min3_f16" | "v_max3_f16" => {
                                     let op = if name == "v_min3_f16" { GLSL_FMIN } else { GLSL_FMAX };
                                     let u2 = b.alloc_id();
@@ -3751,29 +3751,40 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                     };
 
                     if name.contains("_atomic_") {
-                        let atomic_op = match name {
-                            "global_atomic_add" | "flat_atomic_add" => OP_ATOMIC_I_ADD,
-                            "global_atomic_swap" | "flat_atomic_swap" => OP_ATOMIC_EXCHANGE,
-                            "global_atomic_umin" | "flat_atomic_umin" => OP_ATOMIC_U_MIN,
-                            "global_atomic_umax" | "flat_atomic_umax" => OP_ATOMIC_U_MAX,
-                            "global_atomic_smin" | "flat_atomic_smin" => OP_ATOMIC_S_MIN,
-                            "global_atomic_smax" | "flat_atomic_smax" => OP_ATOMIC_S_MAX,
-                            "global_atomic_and" | "flat_atomic_and" => OP_ATOMIC_AND,
-                            "global_atomic_or" | "flat_atomic_or" => OP_ATOMIC_OR,
-                            "global_atomic_xor" | "flat_atomic_xor" => OP_ATOMIC_XOR,
-                            _ => {
-                                return Err(ShaderError::Unsupported {
-                                    offset: inst.machine.offset,
-                                    what: "unsupported global/flat atomic opcode in SPIR-V emitter",
-                                });
-                            }
-                        };
-                        let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
                         let phys = resolve_bda(&mut b, &mut body, full_addr);
                         let ptr = b.alloc_id();
                         push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
                         let old = b.alloc_id();
-                        push_inst(&mut body, atomic_op, &[t_u32, old, ptr, c_scope_dev, c_sem_none, val]);
+                        if matches!(name, "global_atomic_cmpswap" | "flat_atomic_cmpswap") {
+                            let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let cmp = data.map(|d| read_op(&mut b, &vals, inst, d, 1)).unwrap_or(c_zero);
+                            push_inst(
+                                &mut body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[t_u32, old, ptr, c_scope_dev, c_sem_none, c_sem_none, val, cmp],
+                            );
+                        } else {
+                            let atomic_op = match name {
+                                "global_atomic_add" | "flat_atomic_add" => OP_ATOMIC_I_ADD,
+                                "global_atomic_sub" | "flat_atomic_sub" => OP_ATOMIC_I_SUB,
+                                "global_atomic_swap" | "flat_atomic_swap" => OP_ATOMIC_EXCHANGE,
+                                "global_atomic_umin" | "flat_atomic_umin" => OP_ATOMIC_U_MIN,
+                                "global_atomic_umax" | "flat_atomic_umax" => OP_ATOMIC_U_MAX,
+                                "global_atomic_smin" | "flat_atomic_smin" => OP_ATOMIC_S_MIN,
+                                "global_atomic_smax" | "flat_atomic_smax" => OP_ATOMIC_S_MAX,
+                                "global_atomic_and" | "flat_atomic_and" => OP_ATOMIC_AND,
+                                "global_atomic_or" | "flat_atomic_or" => OP_ATOMIC_OR,
+                                "global_atomic_xor" | "flat_atomic_xor" => OP_ATOMIC_XOR,
+                                _ => {
+                                    return Err(ShaderError::Unsupported {
+                                        offset: inst.machine.offset,
+                                        what: "unsupported global/flat atomic opcode in SPIR-V emitter",
+                                    });
+                                }
+                            };
+                            let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            push_inst(&mut body, atomic_op, &[t_u32, old, ptr, c_scope_dev, c_sem_none, val]);
+                        }
                         if let Some(Operand::Vector { reg, .. }) = *dst
                             && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
                         {
@@ -4020,9 +4031,9 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             merges.loops.iter().any(|(&lh, &(lm, _))| {
                 lh != bi
                     && dominates(&merges.idom, &rpo_pos, lh, bi)
-                    && (lm >= n || !dominates(&merges.idom, &rpo_pos, lm, bi))
+                    && (lm >= n || (rpo_pos[bi] < rpo_pos[lm] && !dominates(&merges.idom, &rpo_pos, lm, bi)))
                     && lm < n
-                    && dominates(&merges.idom, &rpo_pos, lm, merge)
+                    && (rpo_pos[merge] >= rpo_pos[lm] || dominates(&merges.idom, &rpo_pos, lm, merge))
             })
         };
         let mut emit_loop_merge = |merge: usize, cont: usize, body: &mut Vec<u32>, active_trampolines: &mut Vec<(usize, usize, u32)>| {
@@ -4086,10 +4097,15 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         active_trampolines.push((bi, merge, tl));
                         push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
                     }
-                } else if !merges.loop_continues.contains(&bi) {
-                    let ul = b.alloc_id();
-                    unreachable_merges.push(ul);
-                    push_inst(&mut body, OP_SELECTION_MERGE, &[ul, 0]);
+                } else {
+                    let is_loop_latch = merges.loops.iter().any(|(&lh, &(lm, cont))| {
+                        cont == bi && ((taken == lh && not_taken == lm) || (not_taken == lh && taken == lm))
+                    });
+                    if !is_loop_latch {
+                        let ul = b.alloc_id();
+                        unreachable_merges.push(ul);
+                        push_inst(&mut body, OP_SELECTION_MERGE, &[ul, 0]);
+                    }
                 }
                 let cond = branch_cond.unwrap_or_else(|| {
                     let c = b.alloc_id();
