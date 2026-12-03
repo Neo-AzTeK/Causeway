@@ -507,7 +507,10 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
   comes with the next look as the CPU's. Captures made before `card.bin`
   (wrec-10 to 14) hold the card's results in the CPU's changes, by page: the
   replay merges them ("Runs that differ"), which is right only where the
-  scene does not change (wrec-14, a moving shot at a cut: 25 dB). In the
+  scene does not change (wrec-14, a moving shot at a cut: 25 dB; wrec-15,
+  recorded with `card.bin`, of the shot wrec-13 was: 73.6 to 86.8 dB where
+  wrec-13 gave 42 to 70). The look after a submission compares all it
+  read, without write watch: most of a capture's time (85 of 95 s). In the
   title's memory with the system's write watch (`VICTORY_IN_PLACE_POOLS=1`)
   a page is compared before a submission only after the watch saw it
   written, unless `VICTORY_WRITE_WATCH=1` has the host reset the watch

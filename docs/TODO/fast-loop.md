@@ -9,24 +9,21 @@ in seconds, then make sessions use them. Most useful first.
 
 ## Tools
 
-1. [ ] World-frame replay (`frame-replay`): a world frame (w12, an early
+1. [x] World-frame replay (`frame-replay`): a world frame (w12, an early
        world shot) is saved on the Windows machine and replays equal to the
        presented picture but for rounding (`docs/replay.md`, saved scenes):
-       wrec-10 73.5 dB, wrec-12 75.6 dB. wrec-11 (27.8 dB) was a recording
-       that lacked the compute-queue lists; recorded since. Cause
-       **undecided** (2026-12-02): a replay with those 2 submissions left out
-       (`--skip-submission`, captures now carry each list's queue kind) was
-       tried on wrec-13 and wrec-14, which are not the stairs scene: no change
-       beyond noise, and wrec-14 replays at ~26 dB although it has them, so the
-       lists are not sufficient; see `frame-replay.md` for the numbers.
-       Replay noise depends on the scene (wrec-13 loops 42-71 dB).
-       Left: the stable window shot (w95) and the intake scene are past what
-       a 300 s run reaches here; a capture takes ~52 s and 2 of 5 had the
-       title end itself. A 300 s run on a warm cache now reaches 31 to 42
-       world lines at 0.3 to 0.6 fps (no device removed): the compute loop
-       limit of 512 took the 3 s dispatches that ended main's runs in a driver
-       timeout (`memory-misses.md`); main's frame took 4.1 s on the card, the
-       branch's 1.0 s.
+       wrec-10 73.5 dB, wrec-12 75.6 dB, and since the recorder keeps the
+       card's writes apart (`card.bin`, 2026-12-03) a moving shot too: wrec-15
+       (the "NINE MONTHS AGO" fade, the shot wrec-13 was) 73.6 / 79.4 / 86.8 dB
+       over 3 loops, where wrec-13 gave 42 to 70. Cause of the bad replays
+       (wrec-14 ~26 dB, wrec-13's spread): title memory is the card's too
+       (heaps opened over it), and the recorder compared it before each
+       submission only, so a delta held the CPU's writes and the real card's
+       results by page, and the replay's merge guessed which words were whose
+       (`frame-replay.md`). Older captures (wrec-10 to 14) still merge.
+       Left elsewhere: the window shot (w95) and the intake scene are past a
+       300 s run (`scene-library-gaps.md`); what the card writes still
+       differs from the recorded run in places (`frame-replay.md`).
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture

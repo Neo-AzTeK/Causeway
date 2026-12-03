@@ -29,16 +29,23 @@ pub fn out_is_free(dir: &Path) -> Result<()> {
 }
 
 /// The `VICTORY_*` names in a file's bytes (a build's strings, or a source).
+/// A build keeps its literals side by side without a separator, so a name
+/// ends where the next `VICTORY_` starts, and one may run on into the
+/// literal after it (see [`unknown_switches`]).
 pub fn names_in(bytes: &[u8]) -> BTreeSet<String> {
     let key = b"VICTORY_";
     let mut names = BTreeSet::new();
     let mut at = 0;
     while let Some(i) = bytes[at..].windows(key.len()).position(|w| w == key) {
         let start = at + i;
-        let end = bytes[start..]
+        let run = bytes[start..]
             .iter()
             .position(|b| !(b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'))
             .map_or(bytes.len(), |n| start + n);
+        let end = bytes[start + key.len()..run]
+            .windows(key.len())
+            .position(|w| w == key)
+            .map_or(run, |n| start + key.len() + n);
         names.insert(String::from_utf8_lossy(&bytes[start..end]).into_owned());
         at = end.max(start + key.len());
     }
@@ -64,13 +71,31 @@ pub fn names_in_tree(tree: &Path) -> BTreeSet<String> {
 }
 
 /// The switches in `envs` that the build does not know, each with the
-/// nearest it does (a typo is then a refusal, not a run on defaults).
+/// nearest it does (a typo is then a refusal, not a run on defaults). In a
+/// build, a number literal after a name (`"1"`) may follow it with no
+/// separator: a name found so is known. A name found only run on into other
+/// letters is refused with what was found, which tells a cut name from one
+/// the build keeps next to a literal.
 pub fn unknown_switches(envs: &[(String, String)], known: &BTreeSet<String>) -> Vec<String> {
+    let found = |name: &str| {
+        known.iter().any(|k| {
+            k.strip_prefix(name)
+                .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
     envs.iter()
-        .filter(|(name, _)| !known.contains(name))
+        .filter(|(name, _)| !found(name))
         .map(|(name, _)| {
+            let longer: Vec<&str> = known
+                .iter()
+                .filter(|k| k.starts_with(name.as_str()))
+                .map(String::as_str)
+                .collect();
             let near = known.iter().map(|k| (distance(name, k), k)).min();
             match near {
+                _ if !longer.is_empty() => {
+                    format!("{name} (found only as the start of {})", longer.join(", "))
+                }
                 Some((d, k)) if d <= 3 => format!("{name} (did you mean {k}?)"),
                 _ => name.clone(),
             }
@@ -133,6 +158,8 @@ pub fn disk_fast_enough(speed: f64, need: f64) -> bool {
 
 /// The tree (a folder with `.git` and `Cargo.toml`) a build sits in.
 pub fn tree_of(exe: &Path) -> Option<PathBuf> {
+    // A relative path's last ancestor is "", which names no tree.
+    let exe = std::path::absolute(exe).ok()?;
     exe.ancestors().skip(1).find(|d| d.join(".git").exists() && d.join("Cargo.toml").is_file()).map(Path::to_owned)
 }
 
@@ -192,8 +219,26 @@ mod tests {
         ];
         let bad = unknown_switches(&envs, &known);
         assert_eq!(bad.len(), 2, "{bad:?}");
-        assert!(bad[0].contains("did you mean VICTORY_PROBE_LOOPS"), "{bad:?}");
+        assert!(bad[0].contains("found only as the start of VICTORY_PROBE_LOOPS"), "{bad:?}");
         assert_eq!(bad[1], "VICTORY_ZZZZZZZZZZZZZZZ");
+    }
+
+    #[test]
+    fn names_a_build_keeps_side_by_side_are_found_apart() {
+        let known = names_in(b"\0VICTORY_RECORD_FRAMESVICTORY_RECORD_ALWAYS1VICTORY_RECORD_WHEN\0");
+        assert_eq!(
+            known,
+            BTreeSet::from([
+                "VICTORY_RECORD_FRAMES".into(),
+                "VICTORY_RECORD_ALWAYS1".into(),
+                "VICTORY_RECORD_WHEN".into()
+            ])
+        );
+        let envs = vec![
+            ("VICTORY_RECORD_ALWAYS".to_owned(), "1".to_owned()),
+            ("VICTORY_RECORD_WHEN".to_owned(), "x".to_owned()),
+        ];
+        assert!(unknown_switches(&envs, &known).is_empty());
     }
 
     #[test]

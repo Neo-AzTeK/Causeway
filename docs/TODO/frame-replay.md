@@ -35,7 +35,7 @@ translation.
       drawing queue gets implicit texture promotion: tested 2026-12-02 (a
       texture only a copy-queue list writes, `tests/replay.rs`, also with the
       debug layer): works, no fix needed.
-- [ ] wrec-11's cause, **undecided** (2026-12-02, `fast-loop-tests`). Captures
+- [x] wrec-11's cause, **undecided** (2026-12-02, `fast-loop-tests`). Captures
       did not say which queue a list ran on (`List.kind` was always direct);
       now the recorder stores it (`--listing` prints `kind`, 0 direct, 2
       compute, 3 copy) and `--skip-submission <n>,<n>` runs those submissions'
@@ -58,6 +58,31 @@ translation.
       capture of the stairs scene made with this recorder (w12 hit it 3 times
       of 5; a run that reaches the scene by picture, not by count), then
       `--skip-submission` on it; and what makes wrec-14 replay at 26 dB.
+      What made wrec-14 replay at 26 dB (2026-12-03): title memory is opened
+      in place as heaps, so the CPU and the card share it, and the recorder
+      compared it before each submission only. A delta was the CPU's writes
+      plus the real card's results of the submission before, by page; the
+      replay's merge kept words its own card wrote (dropping CPU writes such
+      as resets) and put the real run's results elsewhere (two runs mixed).
+      Merge against `--no-merge` moved the arm and the background; wrec-14
+      had 3.28M merge conflicts (wrec-12, a static shot, 1.33M at 74.6 dB).
+      Fixed: the recorder looks again once each submission's work has run and
+      keeps the card's writes apart (`card.bin`); CPU deltas are then exact to
+      the word, and the replay puts them without the merge. wrec-15 (same
+      shot as wrec-13) replays at 73.6 to 86.8 dB. wrec-11's own cause stays
+      unproven (no controlled pair); it is closed as superseded.
+- [ ] What the card writes differs from the recorded run in places:
+      `--check-card` on wrec-15 finds 26% of the 2.65M words the card wrote
+      to memory the CPU sees differ, from submission 6 on, in the same
+      submissions and nearly the same counts on two checks (so mostly not
+      order noise), largest in a 174 MB title buffer and in submission 129.
+      The picture is not hurt (>= 73.6 dB). Find whether these are CPU writes
+      made while the submission ran (the look after it takes them as the
+      card's, by page) or inputs the replay lacks.
+- [ ] The look after each submission compares all the parts the submission
+      read, by page, without write watch: wrec-15's capture took 95 s, 85 s
+      of it comparing (1.7 TB over 209 looks). Compare only what a
+      submission can write (its UAV views, copy destinations).
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs
@@ -67,8 +92,6 @@ translation.
       `VICTORY_IN_PLACE_POOLS=1`; not tried); the views opened in place by
       default do not. Next: why the hold did not count in those two, or
       compare only pages the frame's tables can reach.
-- [ ] The intake scene: no frame number written down, and runs here reach
-      only ~w74 within 300 s (the world slows to 7 s a frame).
 - [ ] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a
       world frame; 11 in wrec-12); not seen in the picture (wrec-12 at 75.6 dB).
 - [ ] Lists live across frames here: without `VICTORY_RECORD_ALWAYS=1` no
