@@ -78,7 +78,7 @@ translation.
       `3:63`; `99233c16`), and our mesh record converter's root constants
       kept the live addresses of its buffers (indirect depth prepass drew
       garbage, walls missing, 6.5 dB; `8706b8d4`, `replay/play/rebase.rs`).
-- [ ] What the card writes differs from the recorded run in places:
+- [x] What the card writes differs from the recorded run in places:
       `--check-card` on wrec-15 finds 26% of the 2.65M words the card wrote
       to memory the CPU sees differ, from submission 6 on, in the same
       submissions and nearly the same counts on two checks (so mostly not
@@ -111,6 +111,18 @@ translation.
       submission 6; 2.99M of 14.96M words differ, 115K left as before, none
       that no command may write; 2.19M of them in submission 48 (as 49 in
       wrec-22).
+      Closed (2026-12-03): the rest is the title's appends through atomic
+      counters. Submission 48's shaders (`5279ae36796c31fc`,
+      `f6e47efa50226beb`) reserve output slots with `buffer_atomic_add` /
+      `global_atomic_add` returning the slot; 136's (`aab1b3c7248ee5de`)
+      packs (x, y, z) and appends it the same way (slot 0 holds z=6 in the
+      recorded run, z=8 in the replay). `--diverge --lists 56`: identical
+      runs from the same memory differ from command 294 on, on our card too;
+      two `--check-card` runs give other counts in 26 of 28 submissions.
+      `--check-card` now counts moved words (recorded values the replay wrote
+      elsewhere in the buffer): 2.67M of 2.99M; ~312K of the 315K left are
+      in submission 48 (values computed from the appended entries). Not a
+      replay defect; the picture is equal (inf dB).
 - [ ] The look after each submission compares all the parts the submission
       read, by page, without write watch: wrec-15's capture took 95 s, 85 s
       of it comparing (1.7 TB over 209 looks). Compare only what a
