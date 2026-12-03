@@ -636,18 +636,24 @@ struct Looked {
     copying: std::time::Duration,
     comparing: std::time::Duration,
     times: u32,
+    /// Of `compared` and `comparing`: the looks after a submission, for
+    /// what the card wrote.
+    card_compared: u64,
+    card_comparing: std::time::Duration,
 }
 
 impl Looked {
     fn line(&self) -> String {
         format!(
-            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s",
+            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s ({} MB in {:.1} s after submissions)",
             self.times,
             self.through >> 20,
             self.copying.as_secs_f64(),
             self.compared >> 20,
             self.unwatched >> 20,
-            self.comparing.as_secs_f64()
+            self.comparing.as_secs_f64(),
+            self.card_compared >> 20,
+            self.card_comparing.as_secs_f64()
         )
     }
 }
@@ -1204,6 +1210,9 @@ impl Capture {
             };
             for (from, to) in runs {
                 self.looked.compared += (to - from) as u64;
+                if card {
+                    self.looked.card_compared += (to - from) as u64;
+                }
                 if card || b.dirty.is_none() {
                     self.looked.unwatched += (to - from) as u64;
                 }
@@ -1282,6 +1291,9 @@ impl Capture {
             }
         }
         self.looked.comparing += copied.elapsed();
+        if card {
+            self.looked.card_comparing += copied.elapsed();
+        }
         Ok(out)
     }
 
