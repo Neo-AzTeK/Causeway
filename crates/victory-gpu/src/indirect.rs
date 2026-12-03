@@ -240,12 +240,10 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 /// to their buffer's end).
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn outside(constants: &[u32], args: u64, budget: u64) -> Vec<String> {
-    let [kind, stride, records] = [0, 1, 2].map(|i| u64::from(constants.get(i).copied().unwrap_or(0)));
+    let [stride, records] = [1, 2].map(|i| u64::from(constants.get(i).copied().unwrap_or(0)));
     let mut bad = Vec::new();
     if records > 0 {
-        // Draws clamp two words of a record, dispatches three.
-        let words = if kind <= 1 { 2 } else { 3 };
-        let end = ((records - 1) * (stride / 4) + words) * 4;
+        let end = args_reach(constants);
         if end > args {
             bad.push(format!(
                 "{records} records {stride} bytes apart reach {end:#x}, past the arguments' end ({args:#x})"
@@ -256,6 +254,19 @@ pub(crate) fn outside(constants: &[u32], args: u64, budget: u64) -> Vec<String> 
         bad.push(format!("the budget word is past its buffer's end ({budget:#x} bytes)"));
     }
     bad
+}
+
+/// Of one clamp dispatch (`constants` as dispatched): how many bytes from
+/// its arguments view's address it reads and writes.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn args_reach(constants: &[u32]) -> u64 {
+    let [kind, stride, records] = [0, 1, 2].map(|i| u64::from(constants.get(i).copied().unwrap_or(0)));
+    // Draws clamp two words of a record, dispatches three.
+    let words = if kind <= 1 { 2 } else { 3 };
+    match records {
+        0 => 0,
+        _ => ((records - 1) * (stride / 4) + words) * 4,
+    }
 }
 
 #[cfg(test)]

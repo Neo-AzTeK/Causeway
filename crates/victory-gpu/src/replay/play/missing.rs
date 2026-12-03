@@ -83,13 +83,63 @@ pub struct Miss {
     pub bytes: Vec<(u64, u64)>,
 }
 
+/// How many heap slots after a root constant count as reachable by it
+/// (`--reach`'s default).
+const REACH: u32 = 16;
+
+/// How far into a view a read's first missing byte may lie and still be
+/// counted near its address: one page.
+pub const NEAR: u64 = 0x1000;
+
+impl Miss {
+    /// For a read by a view's range: how far past the view's first byte the
+    /// first byte not held lies. A root view reaches to its buffer's end, so
+    /// a read whose missing bytes all lie far past its address is most
+    /// likely an over-estimate; one missing near the address, most likely
+    /// not.
+    pub fn gap(&self) -> Option<u64> {
+        match (self.access.how, self.access.range, self.bytes.first()) {
+            (How::Bound, Some((first, _)), Some(&(missing, _))) => Some(missing.saturating_sub(first)),
+            _ => None,
+        }
+    }
+
+    /// Exact, a texture, or a view's range missing near its address.
+    pub fn near(&self) -> bool {
+        self.gap().is_none_or(|g| g < NEAR)
+    }
+}
+
 /// The reads of the frame that name memory the capture never recorded, in
 /// the frame's order, and where each submission's first list lies. `Reach`
-/// reads (a heap slot a constant may lead to) are left out.
+/// reads (a heap slot a constant may lead to; its writes count as holding
+/// what they may write), our passes' host words
+/// ([`Pass::host_words`]) and reads of views they only store to
+/// ([`Pass::written_only`]) are left out.
 pub fn misses(frame: &Frame) -> Result<(Vec<Miss>, Vec<u32>)> {
-    let all: HashSet<u32> = frame.resources.iter().map(|r| r.id).collect();
-    // (No reach: a constant leads to no slot.)
-    let (mut accesses, firsts) = query::analyse(frame, &all, 0)?;
+    // Words of the host's own that our passes use are not the title's, and
+    // views they only store to are not read.
+    let (mut host, mut stored, mut reach) = (HashSet::new(), HashSet::new(), HashMap::new());
+    dispatches(frame, &ours(frame), &mut |_, (list, n), pass, b, _| {
+        for &p in pass.host_words() {
+            if let Some((res, _)) = b.views[p as usize - 1] {
+                host.insert(res);
+            }
+        }
+        for &p in pass.written_only() {
+            if let Some((res, _)) = b.views[p as usize - 1] {
+                stored.insert((At::Command(list, n), res));
+            }
+        }
+        // The clamp's constants say how far into its arguments it reaches.
+        if let (Pass::Clamp, Some((res, _))) = (pass, b.views[0]) {
+            reach.insert((At::Command(list, n), res), crate::indirect::args_reach(&b.constants));
+        }
+    })?;
+    let all: HashSet<u32> = frame.resources.iter().map(|r| r.id).filter(|r| !host.contains(r)).collect();
+    // Slots a root constant may lead to, as `--writers` takes them: their
+    // writes count as holding.
+    let (mut accesses, firsts) = query::analyse(frame, &all, REACH)?;
     // Within one command, reads before writes: a view that is written and
     // may be read is not held by its own write.
     accesses.sort_by_key(|a| (a.at.key(&firsts), a.write));
@@ -109,9 +159,14 @@ pub fn misses(frame: &Frame) -> Result<(Vec<Miss>, Vec<u32>)> {
         }
     }
     let mut out = Vec::new();
-    for a in accesses {
-        if a.how == How::Reach {
+    for mut a in accesses {
+        // A view a constant may lead to: a read only if the shader picks it,
+        // but a write there may hold what later reads take.
+        if (a.how == How::Reach && !a.write) || (!a.write && stored.contains(&(a.at, a.res))) {
             continue;
+        }
+        if let (Some(&len), Some((first, end))) = (reach.get(&(a.at, a.res)), a.range) {
+            (a.range, a.how) = (Some((first, end.min(first + len))), How::Exact);
         }
         let buffer = buffers.contains_key(&a.res);
         if a.write {
@@ -220,6 +275,27 @@ pub enum Pass {
 }
 
 impl Pass {
+    /// The root views (parameters) that are words of the host's own, not
+    /// title memory: set by the host before the list runs (the clamp's
+    /// budget, zeroed) or only counted into (the converter's lost groups).
+    /// A capture holds no contents for them, and needs none.
+    pub fn host_words(self) -> &'static [u32] {
+        match self {
+            Pass::Detiling => &[],
+            Pass::Clamp => &[2],
+            Pass::MeshRecords => &[4],
+        }
+    }
+
+    /// The root views (parameters) the pass's shader only stores to: no
+    /// read of them is (detiling's output).
+    pub fn written_only(self) -> &'static [u32] {
+        match self {
+            Pass::Detiling => &[2],
+            Pass::Clamp | Pass::MeshRecords => &[],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Pass::Detiling => "detiling",
@@ -268,6 +344,49 @@ impl Bound {
     const NONE: Bound = Bound { constants: [0; 12], views: [None; 4] };
 }
 
+/// Each dispatch of our passes in the frame, in order: its submission, list
+/// (place in the frame) and command, pass, what it had bound and its groups.
+fn dispatches(
+    frame: &Frame,
+    psos: &HashMap<u32, Pass>,
+    each: &mut dyn FnMut(usize, (u32, usize), Pass, &Bound, [u32; 3]),
+) -> Result<()> {
+    let mut place = 0u32;
+    for (i, s) in frame.submits.iter().enumerate() {
+        for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+            let here = place;
+            place += 1;
+            let (mut pso, mut b) = (NONE, Bound::NONE);
+            for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
+                match c {
+                    Cmd::Pipeline { pso: p } => pso = *p,
+                    Cmd::RootSignature { graphics: false, .. } => b = Bound::NONE,
+                    Cmd::Constants { graphics: false, param: 0, offset, values } => {
+                        for (k, v) in values.iter().enumerate() {
+                            if let Some(w) = b.constants.get_mut(*offset as usize + k) {
+                                *w = *v;
+                            }
+                        }
+                    }
+                    Cmd::RootView { graphics: false, param: p @ 1..=4, va, .. } => {
+                        b.views[*p as usize - 1] = match va {
+                            Va::At { res, offset } => Some((*res, *offset)),
+                            _ => None,
+                        };
+                    }
+                    Cmd::Dispatch { groups } => {
+                        if let Some(pass) = psos.get(&pso) {
+                            each(i, (here, n), *pass, &b, *groups);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every dispatch of our passes in the frame that would read or write
 /// outside its buffers or could not be wholly checked, and how many there
 /// are in all, by pass.
@@ -277,42 +396,7 @@ pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, BTreeMap<P
         return Ok((Vec::new(), BTreeMap::new()));
     }
     let width: HashMap<u32, u64> = frame.resources.iter().map(|r| (r.id, r.desc.width)).collect();
-    let walk = |each: &mut dyn FnMut(usize, (u32, usize), Pass, &Bound, [u32; 3])| -> Result<()> {
-        let mut place = 0u32;
-        for (i, s) in frame.submits.iter().enumerate() {
-            for &l in s.lists.iter().filter(|&&l| l != MISSING) {
-                let here = place;
-                place += 1;
-                let (mut pso, mut b) = (NONE, Bound::NONE);
-                for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
-                    match c {
-                        Cmd::Pipeline { pso: p } => pso = *p,
-                        Cmd::RootSignature { graphics: false, .. } => b = Bound::NONE,
-                        Cmd::Constants { graphics: false, param: 0, offset, values } => {
-                            for (k, v) in values.iter().enumerate() {
-                                if let Some(w) = b.constants.get_mut(*offset as usize + k) {
-                                    *w = *v;
-                                }
-                            }
-                        }
-                        Cmd::RootView { graphics: false, param: p @ 1..=4, va, .. } => {
-                            b.views[*p as usize - 1] = match va {
-                                Va::At { res, offset } => Some((*res, *offset)),
-                                _ => None,
-                            };
-                        }
-                        Cmd::Dispatch { groups } => {
-                            if let Some(pass) = psos.get(&pso) {
-                                each(i, (here, n), *pass, &b, *groups);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
+    let walk = |each: &mut dyn FnMut(usize, (u32, usize), Pass, &Bound, [u32; 3])| dispatches(frame, &psos, each);
     // The detiling inputs first: their table words are read from the capture.
     let mut inputs: HashSet<u32> = HashSet::new();
     walk(&mut |_, _, pass, b, _| {
@@ -567,24 +651,27 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
     let pipelines: HashMap<u32, &wire::Pipeline> = frame.pipelines.iter().map(|p| (p.id, p)).collect();
     let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
     let exact = all.iter().filter(|m| m.access.how == How::Exact).count();
+    let far = all.iter().filter(|m| !m.near()).count();
     line(&format!(
-        "{} reads name memory the capture does not hold (no contents at the start, no CPU write, no earlier write in the frame): {exact} exact, {} by a view's range",
+        "{} reads name memory the capture does not hold (no contents at the start, no CPU write, no earlier write in the frame): {exact} exact, {} by a view's range missing within {NEAR:#x} bytes of its address, {far} only further on (a root view reaches to its buffer's end: most likely over-estimates)",
         all.len(),
-        all.len() - exact
+        all.len() - exact - far
     ));
-    // By resource: how many reads, how many bytes, the first.
-    let mut by: BTreeMap<u32, (usize, Ranges, usize)> = BTreeMap::new();
+    // By resource: how many reads (near its address first), how many bytes,
+    // the first.
+    let mut by: BTreeMap<u32, (usize, usize, Ranges, usize)> = BTreeMap::new();
     for (i, m) in all.iter().enumerate() {
-        let e = by.entry(m.access.res).or_insert((0, Ranges::default(), i));
-        e.0 += 1;
+        let e = by.entry(m.access.res).or_insert((0, 0, Ranges::default(), i));
+        e.0 += usize::from(m.near());
+        e.1 += 1;
         for &r in &m.bytes {
-            e.1.add(r);
+            e.2.add(r);
         }
     }
-    let mut order: Vec<(&u32, &(usize, Ranges, usize))> = by.iter().collect();
-    order.sort_by_key(|(_, (n, _, first))| (std::cmp::Reverse(*n), *first));
-    line(&format!("by resource ({}):", order.len()));
-    for (res, (n, bytes, first)) in &order {
+    let mut order: Vec<(&u32, &(usize, usize, Ranges, usize))> = by.iter().collect();
+    order.sort_by_key(|(_, (near, n, _, first))| (std::cmp::Reverse((*near, *n)), *first));
+    line(&format!("by resource ({}; reads near the address first):", order.len()));
+    for (res, (near, n, bytes, first)) in &order {
         let Some(r) = resources.get(res) else { continue };
         let held = if bytes.0.is_empty() {
             String::new()
@@ -593,20 +680,26 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
             format!(", {total:#x} bytes not held: {}", ranges_text(&bytes.0))
         };
         line(&format!(
-            "  {}: {n} reads, first {}{held}; {}",
+            "  {}: {n} reads ({near} near), first {}{held}; {}",
             query::called(r),
             query::place(&firsts, all[*first].access.at),
             query::at_start(&frame, **res)
         ));
     }
-    line(&format!("reads, in the frame's order{}:", if all.len() > lines { format!(" (the first {lines})") } else { String::new() }));
-    for m in all.iter().take(lines) {
-        let held = if m.bytes.is_empty() { String::new() } else { format!(" (not held: {})", ranges_text(&m.bytes)) };
-        line(&format!(
-            "  {} of #{}{held}",
-            query::text(&frame, &pipelines, &firsts, &m.access),
-            m.access.res
-        ));
+    // Near reads first: the ones most likely real.
+    let (near, further): (Vec<&Miss>, Vec<&Miss>) = all.iter().partition(|m| m.near());
+    for (title, reads) in [("reads, in the frame's order", near), ("reads missing only further than a page past the view's address", further)] {
+        let first = if reads.len() > lines { format!(" (the first {lines})") } else { String::new() };
+        line(&format!("{title} ({}){first}:", reads.len()));
+        for m in reads.iter().take(lines) {
+            let held = if m.bytes.is_empty() { String::new() } else { format!(" (not held: {})", ranges_text(&m.bytes)) };
+            let gap = m.gap().map_or_else(String::new, |g| format!(", +{g:#x} past the view's address"));
+            line(&format!(
+                "  {} of #{}{held}{gap}",
+                query::text(&frame, &pipelines, &firsts, &m.access),
+                m.access.res
+            ));
+        }
     }
     let total: u64 = moved.iter().flat_map(|(_, all)| all).map(|d| d.len).sum();
     line(&format!(
@@ -685,6 +778,32 @@ mod tests {
         // Pages next to each other on one side stay one write.
         let (cpu, card) = by_page(d.clone(), |_, _| false);
         assert_eq!((cpu, card), (vec![d], vec![]));
+    }
+
+    #[test]
+    fn a_read_missing_far_past_its_view_is_not_near() {
+        let read = |how, range, bytes: Vec<(u64, u64)>| Miss {
+            access: Access {
+                at: At::Cpu(0),
+                submit: 0,
+                res: 1,
+                write: false,
+                what: String::new(),
+                pso: 0,
+                via: String::new(),
+                how,
+                range,
+                parts: query::Parts::ALL,
+                slot: None,
+            },
+            bytes,
+        };
+        let root = |missing| read(How::Bound, Some((0x10000, 0x800000)), vec![(missing, 0x800000)]);
+        assert_eq!(root(0x10010).gap(), Some(0x10));
+        assert!(root(0x10010).near());
+        assert!(!root(0x10000 + NEAR).near(), "a page past its address");
+        assert!(read(How::Exact, Some((0, 4)), vec![(0, 4)]).near());
+        assert!(read(How::Bound, None, Vec::new()).near(), "a texture");
     }
 
     #[test]

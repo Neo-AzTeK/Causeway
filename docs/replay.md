@@ -343,9 +343,18 @@ answers that took hours of replays by hand:
   first reader, the bytes not held, how the resource starts), then each read
   in the frame's order as `--readers` prints it. Draws and dispatches read
   what their arguments and tables name (`[view's range only]`): a root view
-  reaches to its buffer's end, so most of those lines are over-estimates;
-  the exact ones (copies, index, vertex and indirect buffers) are counted
-  apart in the head line. A buffer the CPU writes counts as held whole from
+  reaches to its buffer's end, so such a read is counted near (missing
+  bytes within a page of the view's address, listed first) or further on
+  (most likely an over-estimate, listed after with how far past the
+  address); the exact ones (copies, index, vertex and indirect buffers)
+  are counted apart in the head line. A write through a heap slot a root
+  constant may lead to (`--reach` 16) counts as holding what it may write.
+  Our own passes are read as their shaders do: the clamp's budget and the
+  converter's lost-groups word are the host's, not title memory
+  (`Pass::host_words`), detiling's output is only stored to
+  (`Pass::written_only`), and the clamp reaches as far as its constants say
+  (`indirect::args_reach`). Every line wrec-11, 14 and 27 had before that
+  was one of these; seven captures (wrec-10 to 31) now have none. A buffer the CPU writes counts as held whole from
   its first write (the recorder's first look keeps only pages that are not
   zero). Missing memory caused wrec-11, wrec-14 and c42a.
 - **CPU writes `card.bin` took for the card's**: writes the look after a

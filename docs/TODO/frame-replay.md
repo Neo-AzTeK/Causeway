@@ -233,8 +233,13 @@ translation.
       the view's range (`--measured` says which bytes changed; reading the
       DXIL's handle indices would narrow bindless access); `--extract` takes what bindless shaders may pick by slot
       distance (`--reach`; a lighting dispatch needs 490 MB) and one command
-      per folder; `--missing` is
-      dominated by root views reaching to their buffer's end.
+      per folder.
+      Done (2026-12-03): `--missing` was dominated by our own passes' root
+      views (clamp budget, detiling output, converter lost word, clamp
+      arguments written through bindless slots): each is now read as its
+      shader does, and reads of a view's range are split near / further on.
+      wrec-10, 11, 12, 14, 19, 22, 27, 28, 31: 0 reads missing (were 54 on
+      wrec-11, 96 on wrec-14, 89 on wrec-27, all ours).
       Done (2026-12-03): `--pixel ... --primitives <list>:<command>[:<n>]`
       runs a direct draw of a list topology in pieces of n primitives, each
       named. wrec-19 point 640,400 of 1280x720: 244:957 changes it through
