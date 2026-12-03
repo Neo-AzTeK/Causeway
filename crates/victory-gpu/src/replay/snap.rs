@@ -27,6 +27,10 @@ const STAGING: u64 = 256 << 20;
 const STAGINGS: usize = 4;
 /// The most of a buffer in one piece.
 const PIECE: u64 = 32 << 20;
+/// The most one copy list of the card's memory reads (a piece over it goes
+/// alone): short lists, so that one never runs long on a card that is
+/// already busy for seconds a frame.
+const BATCH: u64 = 32 << 20;
 
 /// How long the capture of the card's memory may take before it is given up
 /// (`VICTORY_RECORD_LIMIT_S`, 20 when unset; 0: no limit). The title's
@@ -39,15 +43,53 @@ fn time_limit() -> Option<std::time::Duration> {
     });
     (s > 0).then(|| std::time::Duration::from_secs(s))
 }
+/// Resources whose contents the capture leaves out
+/// (`VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]`): an item is a resource's
+/// number, or its description as `contents-progress.txt` writes it
+/// ([`describe`]), which names it again in another run.
+fn left_out(res: &Res) -> bool {
+    static ITEMS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let items = ITEMS.get_or_init(|| {
+        std::env::var("VICTORY_RECORD_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty())
+            .collect()
+    });
+    !items.is_empty() && {
+        let (id, key) = (res.id.to_string(), describe(res));
+        items.iter().any(|i| *i == id || *i == key)
+    }
+}
+
+/// A resource's description, the same in every run of a title:
+/// `<dimension>:<width>x<height>x<depth>:f<format>:m<levels>`.
+fn describe(res: &Res) -> String {
+    let d = &res.desc;
+    format!("d{}:{}x{}x{}:f{}:m{}", d.dimension, d.width, d.height, d.depth, d.format, d.mips)
+}
+
 /// What the CPU changes is kept in units of.
 const PAGE: usize = 4096;
 /// What one thread compares at a time.
 const CHUNK: usize = 1 << 20;
 /// Frames waited, at the most, for one whose lists are all recorded.
 const PATIENCE: u64 = 100;
-/// How long the look after a submission waits for its work to run: a queue
-/// may wait for a fence the title signals only later.
+/// How long the look after a submission waits for its work to run, at the
+/// least: a queue may wait for a fence the title signals only later.
 const CARD_WAIT_MS: u32 = 5000;
+
+/// How long the look after a submission waits for its work to run: past the
+/// system's GPU timeout, by which a list has either run or the device is
+/// removed (a world list can take seconds), and at least [`CARD_WAIT_MS`].
+fn card_wait_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let timeout_s = crate::tdr::Tdr::read().delay.unwrap_or(2);
+        CARD_WAIT_MS.max(timeout_s.saturating_add(2).saturating_mul(1000))
+    })
+}
 
 #[derive(Default)]
 enum Stage {
@@ -518,7 +560,7 @@ struct Capture {
     card: Vec<Vec<Delta>>,
     /// Bytes of `deltas.bin` that are the card's.
     card_bytes: u64,
-    /// Submissions whose work had not run within [`CARD_WAIT_MS`]: what
+    /// Submissions whose work had not run within [`card_wait_ms`]: what
     /// their card wrote is counted as the CPU's.
     card_missed: Vec<u32>,
     /// The parts the last submission's look compared: buffer (in
@@ -719,6 +761,10 @@ impl Capture {
             if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
                 continue;
             }
+            if left_out(res) {
+                r.problem("contents of resources named by VICTORY_RECORD_LEAVE_OUT are not in the capture");
+                continue;
+            }
             if res.is_buffer() {
                 let mut at = 0;
                 while at < res.desc.width {
@@ -770,12 +816,12 @@ impl Capture {
             }
         }
         room(r, pieces.iter().map(|p| p.len).sum())?;
-        // Into batches, one read-back buffer each.
+        // Into batches, one read-back buffer and one copy list each.
         let mut batches: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut at = 0u64;
         for mut p in pieces {
             at = at.next_multiple_of(512);
-            if at + p.len > STAGING {
+            if at > 0 && at + p.len > BATCH {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -846,6 +892,7 @@ impl Capture {
             }
             // Moved in: the writers end when it goes.
             let todo = todo;
+            let mut sent = 0usize;
             for mut pieces in batches {
                 // The title stands still meanwhile, and its own watchdog ends
                 // it after 30 s (foxhound #18: 1.27 GB in 30 s on an
@@ -870,10 +917,25 @@ impl Capture {
                     continue;
                 }
                 let i = freed.recv()?;
-                let value = self
+                // What each copy list reads, written before it is sent: when
+                // a copy hangs the card, the file names what it read.
+                progress(&r.folder, sent, end.load(Ordering::Relaxed), &pieces, &self.states);
+                sent += 1;
+                // The host makes textures not resident (resident when a draw
+                // first reaches them, evicted when idle), and a copy that
+                // reads one hangs the card: resident for the copy. Residency
+                // is counted per call, so the eviction after gives back only
+                // this one and the host's own count stays as it was.
+                let pageables = pageables(&pieces)?;
+                // SAFETY: live resources (held by `r.held`).
+                unsafe { device.MakeResident(&pageables)? };
+                let ran = self
                     .worker
-                    .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))?;
-                self.worker.wait(value)?;
+                    .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))
+                    .and_then(|value| self.worker.wait(value));
+                // SAFETY: as above; the copy has run (or the device is gone).
+                let _ = unsafe { device.Evict(&pageables) };
+                ran?;
                 todo.send((i, pieces))?;
             }
             Ok(())
@@ -1013,7 +1075,7 @@ impl Capture {
                 None => return Ok(()),
             }
         };
-        let ran = worker.idle_within(CARD_WAIT_MS)?;
+        let ran = worker.idle_within(card_wait_ms())?;
         let parts = std::mem::take(&mut self.parts);
         let card = if ran {
             self.scan(&parts, true)?
@@ -1492,6 +1554,42 @@ struct Piece {
     count: u32,
     len: u64,
     at: u64,
+}
+
+/// The resources `pieces` read, once each, as pageables.
+fn pageables(pieces: &[Piece]) -> Result<Vec<Option<ID3D12Pageable>>, Fault> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in pieces.iter().filter(|p| seen.insert(p.res.id)) {
+        out.push(Some(p.res.object().cast::<ID3D12Pageable>()?));
+    }
+    Ok(out)
+}
+
+/// Writes `contents-progress.txt`: the copy list about to be sent of the
+/// card's memory, one line per piece. Best effort: a capture does not fail
+/// for it.
+fn progress(folder: &std::path::Path, list: usize, written: u64, pieces: &[Piece], states: &States) {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "copy list {list} of the card's memory, sent after {} MB written; its pieces (resource,          description, first, count, bytes, how it got its memory, recorded states):
+",
+        written >> 20
+    );
+    for p in pieces {
+        let _ = writeln!(
+            text,
+            "{} {} {} {} {} {:?} {:?}",
+            p.res.id,
+            describe(&p.res),
+            p.first,
+            p.count,
+            p.len,
+            p.res.place,
+            states.get(p.res.id)
+        );
+    }
+    let _ = std::fs::write(folder.join("contents-progress.txt"), text);
 }
 
 /// Records the copies of `pieces` into `to`. Textures are moved to a state

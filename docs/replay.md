@@ -18,15 +18,22 @@ Off unless `VICTORY_RECORD` is set. Build with
 | `VICTORY_RECORD_DISK=any` | no disk check: by default a capture whose contents would leave less than 2 GiB free on its disk fails (`failed.txt`) before writing them |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
+| `VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]` | contents of these resources are left out of the capture (`notes.txt` says so): an item is a resource's number or its description (`d<dimension>:<w>x<h>x<depth>:f<format>:m<levels>`, the same in every run). Before each copy list of the card's memory the recorder writes `contents-progress.txt` (that list's resources): when a copy hangs the card, it names what to leave out |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
 were all recorded; the next frame is captured: everything sent to the drawing
 queue between two presents (the first may be the swap chain's own work for
 the frame before). One capture per process. At the frame's first submission
-the card is drained and its memory copied out; before each later one what the
-CPU changed is written, and after each, once its work has run (5 s at most),
-what the card wrote to memory the CPU sees (`card.bin`). The title stands
+the card is drained and its memory copied out, in copy lists of at most
+32 MB, each made resident for its copy (the host keeps textures no draw has
+reached not resident, and a copy reading one hangs the card); before each
+later one what the CPU changed is written, and after each, once its work has
+run (waited for past the system's GPU timeout, at least 5 s), what the card
+wrote to memory the CPU sees (`card.bin`). A file named `go` in the
+`VICTORY_RECORD` folder starts the recording at once: a script that watches
+the saved frames can pick a shot by its picture (the window shot:
+`E:/Causeway-tools/window-watch/watch_go.py`). The title stands
 still meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
 in the folder mean it is done; `failed.txt` that it failed.
 
