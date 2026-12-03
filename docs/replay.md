@@ -345,12 +345,18 @@ answers that took hours of replays by hand:
   apart in the head line. A buffer the CPU writes counts as held whole from
   its first write (the recorder's first look keeps only pages that are not
   zero). Missing memory caused wrec-11, wrec-14 and c42a.
-- **CPU writes `card.bin` took for the card's**: writes in memory the card
-  cannot write (an upload heap) that the look after a submission found
-  (the host's own tables, written from other threads while the submission
-  ran). The replay, `--missing` and `--check-card` put them in as the CPU's,
+- **CPU writes `card.bin` took for the card's**: writes the look after a
+  submission found that the card cannot have made: in memory it cannot
+  write (an upload heap), or after a submission none of whose commands
+  writes (barriers alone). They are the CPU's, made from other threads
+  while the submission ran (the host's own tables, the title's memory).
+  The replay, `--missing` and `--check-card` put them in as the CPU's,
   before that submission (wrec-19: `0x25000` bytes of the view-slot remap
-  table and the view marks, in submission 5).
+  table and the view marks, in submission 5; wrec-22: 55 MB over 199 title
+  memory sections after submission 1, two UAV barriers). The recorder no
+  longer looks after a submission that runs no shader, beyond its copies,
+  clears and resolves: what the CPU writes then comes with the next look,
+  to the word.
 - **Our detiling dispatches** (`crate::detile`): the shader checks nothing
   and reads where its tables say, so a bad table word hangs the card. Each
   dispatch is checked against the bytes the capture gives its tables at its
@@ -431,7 +437,7 @@ capture with `card.bin` has the CPU's changes alone and needs no merge.
 | `--watch <id>:<offset>:<bytes>` | which lists (with `--lists`: commands) change those words |
 | `--slots <list>:<command>` | the heap slots its constants name |
 | `--check-written` | that everything the frame changes is put back |
-| `--check-card` | (a capture with `card.bin`) runs the frame once and compares, after each submission, what its card wrote to memory the CPU sees with what the recorded run's card wrote: the first submission that differs is the earliest step that went another way. Of the words that differ it counts those the replay's card left as they were before the submission: the CPU's writes made while the recorded submission ran (taken as the card's) or writes the replay's card did not make; the others it wrote with another value |
+| `--check-card` | (a capture with `card.bin`) runs the frame once and compares, after each submission, what its card wrote to memory the CPU sees with what the recorded run's card wrote: the first submission that differs is the earliest step that went another way. Of the words that differ it counts those the replay's card left as they were before the submission (writes it did not make), and those no command of the submission may write (by heap memory, so placed resources over the same bytes count; work that binds the written-pages marks may write anything: title memory by address, views its data picks): the CPU's, taken as the card's |
 | `--upcopies` | runs the frame twice: which words the copies of the CPU's sides of card buffers bring that the card holds another value of (those the card wrote alike in both runs are the ones to look at), and which pieces shaders wrote that were not declared as written. The live check is `VICTORY_UPCOPY_CHECK=1` (`host/upcheck.rs`) |
 | `--flow <lists>` | what the dispatches (`--flow-draws`: draws too) have bound: pipeline, root arguments, heap slots their constants lead to; no device is made |
 | `--images <folder>` | runs the frame once and saves the textures its shaders write (or `--texture <id>[.<sub>]`, repeatable) as pictures, with least, mean and greatest values; `--raw`: the values too; of a buffer named, its bytes |
