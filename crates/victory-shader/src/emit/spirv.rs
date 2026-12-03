@@ -607,11 +607,20 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
     ipdom[n] = n;
     let intersect_pdom = |mut b1: usize, mut b2: usize, ipdom: &[usize]| -> usize {
         while b1 != b2 {
+            if b1 >= post_pos.len() || b2 >= post_pos.len() {
+                return n;
+            }
             while post_pos[b1] > post_pos[b2] {
                 b1 = ipdom[b1];
+                if b1 >= post_pos.len() {
+                    return n;
+                }
             }
             while post_pos[b2] > post_pos[b1] {
                 b2 = ipdom[b2];
+                if b2 >= post_pos.len() {
+                    return n;
+                }
             }
         }
         b1
