@@ -786,7 +786,7 @@ fn values(folder: &std::path::Path, text: &str, lane: Option<&str>, options: Opt
             v.place,
             if v.k > 0 { format!(".{}", v.k) } else { String::new() },
             v.value,
-            f32::from_bits(v.value),
+            float(f32::from_bits(v.value)),
             v.value as i32
         );
     }
@@ -794,6 +794,13 @@ fn values(folder: &std::path::Path, text: &str, lane: Option<&str>, options: Opt
         println!("  (the lane wrote more than {VALUE_PROBE_RECORDS}: loops)");
     }
     Ok(())
+}
+
+/// A float as people read it: the very small and very large with an
+/// exponent.
+fn float(f: f32) -> String {
+    let a = f.abs();
+    if f == 0.0 || !f.is_finite() || (1e-4..1e7).contains(&a) { format!("{f}") } else { format!("{f:e}") }
 }
 
 /// `options` for `--picked`: the capture's shaders translated to mark every

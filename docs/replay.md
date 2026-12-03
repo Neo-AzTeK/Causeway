@@ -619,9 +619,13 @@ flat index in it. The command's shaders are translated once more with
 each run): the lane's writes go to the read-marks bitmap's root view past its
 bit ranges; the replay binds a buffer of its own there for that command and
 another for every other command, and copies the records out after it (65536 at
-most; the count goes on). A value with no DXIL form (`Missing`) is not
-recorded, nor SCC. A pixel shader whose signature has no `SV_Position` traces
-nothing.
+most; the count goes on). A value with no DXIL form (`Missing`, or a
+descriptor's words, which become a handle) is not recorded, nor SCC: an
+`s_load_dwordx4` of a descriptor may show one register of four. A pixel
+shader whose signature has no `SV_Position` traces nothing. Checked on
+wrec-19 (2026-12-03): `--values 115:23 --lane 400,300` gives 188 values,
+`v_cvt_u32_f32 v6, v2` at 0x34 = 400 and `v7` at 0x38 = 300, the places
+those of `shader-info --disasm`.
 
 ## Limits
 
