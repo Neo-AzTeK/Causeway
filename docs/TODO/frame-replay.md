@@ -89,7 +89,11 @@ translation.
 - [ ] The look after each submission compares all the parts the submission
       read, by page, without write watch: wrec-15's capture took 95 s, 85 s
       of it comparing (1.7 TB over 209 looks). Compare only what a
-      submission can write (its UAV views, copy destinations).
+      submission can write (its UAV views, copy destinations): done in
+      `f5bc3405`, not yet checked on a capture. wrec-20 (w12, 5.4 GB of
+      changes, another shot than wrec-15) compared ~15 GB a look and was cut
+      by the 300 s cap after 151 looks; the look line now gives the looks
+      after submissions apart (`1e8070eb`) to tell which look costs.
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs
@@ -99,19 +103,30 @@ translation.
       `VICTORY_IN_PLACE_POOLS=1`; not tried); the views opened in place by
       default do not. Next: why the hold did not count in those two, or
       compare only pages the frame's tables can reach.
-- [ ] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a
-      world frame; 11 in wrec-12); not seen in the picture (wrec-12 at 75.6 dB).
-- [ ] Lists live across frames here: without `VICTORY_RECORD_ALWAYS=1` no
-      frame had all its lists recorded within 80 frames. Find which lists,
-      or make ALWAYS the default if its cost stays small.
-- [ ] The title-boundary recorder (branch `frame-record`) is lost: no ref or
-      object left in this clone. It reran command translation too; rebuild
-      it only if host-level replay cannot answer a question.
-- [ ] The window shot's replay (wrec-19) needs 8.1 GB of the card's memory
-      for a 7 GB budget: the system moves some to the PC's, so its ms are
-      not the card's alone, and with restore copies 18,365 resources are
-      read from the capture's files each loop. Make it fit (restore only
-      what a loop changes, or smaller copies).
+- [x] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a
+      world frame; 11 in wrec-12). Known limit, not a defect (2026-12-03):
+      the recorder makes every reserved resource again as a committed one
+      and fills it from the capture, so a mapping changed during the frame
+      has nothing to change in the replay; not seen in any picture (wrec-12
+      75.6 dB, wrec-19 73.6 dB). It would matter only for a question about
+      tile mapping itself, or a frame that reads a tile it maps mid-frame
+      before writing it: record it then.
+- [x] Lists live across frames here: without `VICTORY_RECORD_ALWAYS=1` no
+      frame had all its lists recorded within 80 frames. It is the default
+      now (2026-12-03; `VICTORY_RECORD_ALWAYS=0` turns it off): every world
+      capture since wrec-10 used it, and only runs that record pay for it.
+      Its cost on the frame rate before a capture is not measured.
+- [x] The title-boundary recorder (branch `frame-record`) is lost: no ref or
+      object left in this clone. Closed as not needed (2026-12-03): every
+      frame question so far was answered at the host level; rebuild it only
+      if one needs command translation rerun.
+- [x] The window shot's replay (wrec-19) needed 8.1 GB of the card's memory
+      for a 7 GB budget. Fixed (`173f92f6`): committed textures that no
+      command, heap view or present names are not made (6977, ~3.2 GB);
+      6628 MB now, loops 1.12 s, 73.2 to 74.2 dB (`--all-resources` makes
+      them all, as a control). Left: with restore copies 18,365 resources are
+      read from the capture's files each loop (restore only what a loop
+      changes, if loop time matters).
 - [ ] Limits of the replay's tools, each worth fixing when a question hits it:
       `--writers`/`--readers` answer a whole buffer bound as a root view by
       the view's range (`--measured` says which bytes changed; reading the

@@ -19,7 +19,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
 | `VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]` | contents of these resources are left out of the capture (`notes.txt` says so): an item is a resource's number or its description (`d<dimension>:<w>x<h>x<depth>:f<format>:m<levels>`, the same in every run). Before each copy list of the card's memory the recorder writes `contents-progress.txt` (that list's resources): when a copy hangs the card, it names what to leave out |
-| `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
+| `VICTORY_RECORD_ALWAYS=0` | record lists only once a capture is near; by default they are recorded from the start (since 2026-12-03: lists here live across frames, and recorded late no frame had all its lists within 80 frames) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
 were all recorded; the next frame is captured: everything sent to the drawing
@@ -82,9 +82,9 @@ it holds (`frame recorder: ... lists are recorded from now on`). A condition
 that does not parse stops the title at once. The capture is of a frame
 *after* the one the condition saw: use a condition whose cause lasts (the
 same garbage word every frame, a slow program that repeats). A bug that is
-gone in the next frame needs `VICTORY_RECORD_ALWAYS=1`
-to record lists from the start (the captured frame is then a later one all
-the same).
+gone in the next frame is not caught: lists are recorded from the start, so
+those made before the condition held are in the capture, but the captured
+frame is a later one all the same.
 
 Example, the copy program of `docs/TODO/memory-misses.md` reading a garbage
 size (its source is the address in root constants 16 and 17, the size word is
@@ -152,7 +152,7 @@ stairs and railing behind it elsewhere and darker (`docs/TODO/frame-replay.md`).
       --seconds 200 --console series-s --data-from <data folder> --quiet \
       --exe-victory target/diag/victory.exe --env VICTORY_CACHE_DIR=<warm cache> \
       --env VICTORY_RECORD=C:/Users/theod/causeway-captures/wrec-10 --env VICTORY_RECORD_AT=w12 \
-      --env VICTORY_RECORD_ALWAYS=1 --env VICTORY_RECORD_LIMIT_S=25
+      --env VICTORY_RECORD_LIMIT_S=25
     # then, as often as wanted:
     cargo xtask alone -- target/diag/victory.exe replay C:/Users/theod/causeway-captures/wrec-10/capture-1 --loops 3
 
