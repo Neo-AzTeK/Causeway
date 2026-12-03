@@ -791,7 +791,11 @@ fn structurize_selection_tails(input: &Program) -> Program {
                 .copied()
                 .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
                 .collect();
-            if back_preds.len() > 1 || (back_preds.len() == 1 && back_preds[0] == h) {
+            let needs_latch = back_preds.len() > 1
+                || (back_preds.len() == 1
+                    && (back_preds[0] == h
+                        || matches!(prog.blocks[back_preds[0]].exit, Exit::Branch { .. })));
+            if needs_latch {
                 let latch_idx = prog.blocks.len();
                 let mut latch_phis = Vec::new();
                 let back_set: HashSet<usize> = back_preds.iter().copied().collect();
