@@ -648,6 +648,13 @@ struct VkGraphicsPipelineCreateInfo {
 }
 
 #[repr(C)]
+struct VkFenceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+
+#[repr(C)]
 struct VkSubmitInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -682,6 +689,10 @@ type FnUnmapMem = unsafe extern "system" fn(*mut c_void, u64);
 type FnGetBda = unsafe extern "system" fn(*mut c_void, *const VkBufferDeviceAddressInfo) -> u64;
 type FnQueueBindSparse = unsafe extern "system" fn(*mut c_void, u32, *const VkBindSparseInfo, u64) -> i32;
 type FnQueueWaitIdle = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnCreateFence = unsafe extern "system" fn(*mut c_void, *const VkFenceCreateInfo, *const c_void, *mut u64) -> i32;
+type FnDestroyFence = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+type FnWaitForFences = unsafe extern "system" fn(*mut c_void, u32, *const u64, u32, u64) -> i32;
+type FnResetFences = unsafe extern "system" fn(*mut c_void, u32, *const u64) -> i32;
 type FnCreateShaderModule = unsafe extern "system" fn(*mut c_void, *const VkShaderModuleCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyShaderModule = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreatePipelineLayout = unsafe extern "system" fn(*mut c_void, *const VkPipelineLayoutCreateInfo, *const c_void, *mut u64) -> i32;
@@ -737,6 +748,10 @@ struct VkLoader {
     get_bda: FnGetBda,
     queue_bind_sparse: FnQueueBindSparse,
     queue_wait_idle: FnQueueWaitIdle,
+    create_fence: FnCreateFence,
+    destroy_fence: FnDestroyFence,
+    wait_for_fences: FnWaitForFences,
+    reset_fences: FnResetFences,
     create_shader_module: FnCreateShaderModule,
     destroy_shader_module: FnDestroyShaderModule,
     create_pipeline_layout: FnCreatePipelineLayout,
@@ -796,6 +811,10 @@ impl VkLoader {
                 get_bda: sym(lib, c"vkGetBufferDeviceAddress")?,
                 queue_bind_sparse: sym(lib, c"vkQueueBindSparse")?,
                 queue_wait_idle: sym(lib, c"vkQueueWaitIdle")?,
+                create_fence: sym(lib, c"vkCreateFence")?,
+                destroy_fence: sym(lib, c"vkDestroyFence")?,
+                wait_for_fences: sym(lib, c"vkWaitForFences")?,
+                reset_fences: sym(lib, c"vkResetFences")?,
                 create_shader_module: sym(lib, c"vkCreateShaderModule")?,
                 destroy_shader_module: sym(lib, c"vkDestroyShaderModule")?,
                 create_pipeline_layout: sym(lib, c"vkCreatePipelineLayout")?,
@@ -991,6 +1010,7 @@ pub struct VkContext {
     device: *mut c_void,
     queue: *mut c_void,
     cmd_pool: u64,
+    batch_fence: u64,
     reusable_cmd: Mutex<*mut c_void>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
@@ -1178,12 +1198,29 @@ impl VkContext {
             }
             return None;
         }
+        let fci = VkFenceCreateInfo {
+            s_type: 8, // VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
+            p_next: std::ptr::null(),
+            flags: 0,
+        };
+        let mut batch_fence = 0u64;
+        let fence_rc = unsafe { (vk.create_fence)(device, &fci, std::ptr::null(), &mut batch_fence) };
+        if fence_rc != VK_SUCCESS {
+            tracing::warn!(rc = fence_rc, "VkContext::new: vkCreateFence failed");
+            unsafe {
+                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
+                (vk.destroy_device)(device, std::ptr::null());
+                (vk.destroy_instance)(instance, std::ptr::null());
+            }
+            return None;
+        }
         Some(Self {
             vk,
             instance,
             device,
             queue,
             cmd_pool,
+            batch_fence,
             reusable_cmd: Mutex::new(reusable_cmd),
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
@@ -1783,8 +1820,20 @@ impl VkContext {
                     signal_sem_count: 0,
                     signal_sems: std::ptr::null(),
                 };
-                good = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                    && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
+                let reset_ok = (self.vk.reset_fences)(self.device, 1, &self.batch_fence) == VK_SUCCESS;
+                let sub_ok = reset_ok && (self.vk.queue_submit)(self.queue, 1, &si, self.batch_fence) == VK_SUCCESS;
+                let wait_rc = if sub_ok {
+                    (self.vk.wait_for_fences)(self.device, 1, &self.batch_fence, 1, 5_000_000_000)
+                } else {
+                    -1
+                };
+                if sub_ok && wait_rc != VK_SUCCESS {
+                    tracing::warn!(
+                        rc = wait_rc,
+                        "native Vulkan compute wait failed or timed out after 5s"
+                    );
+                }
+                good = sub_ok && wait_rc == VK_SUCCESS;
             }
             good
         };
@@ -2052,8 +2101,20 @@ impl VkContext {
                     signal_sem_count: 0,
                     signal_sems: std::ptr::null(),
                 };
-                good = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                    && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
+                let reset_ok = (self.vk.reset_fences)(self.device, 1, &self.batch_fence) == VK_SUCCESS;
+                let sub_ok = reset_ok && (self.vk.queue_submit)(self.queue, 1, &si, self.batch_fence) == VK_SUCCESS;
+                let wait_rc = if sub_ok {
+                    (self.vk.wait_for_fences)(self.device, 1, &self.batch_fence, 1, 5_000_000_000)
+                } else {
+                    -1
+                };
+                if sub_ok && wait_rc != VK_SUCCESS {
+                    tracing::warn!(
+                        rc = wait_rc,
+                        "native Vulkan compute wait failed or timed out after 5s"
+                    );
+                }
+                good = sub_ok && wait_rc == VK_SUCCESS;
             }
             good
         }
@@ -2265,8 +2326,20 @@ impl VkContext {
                     signal_sem_count: 0,
                     signal_sems: std::ptr::null(),
                 };
-                good = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                    && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
+                let reset_ok = (self.vk.reset_fences)(self.device, 1, &self.batch_fence) == VK_SUCCESS;
+                let sub_ok = reset_ok && (self.vk.queue_submit)(self.queue, 1, &si, self.batch_fence) == VK_SUCCESS;
+                let wait_rc = if sub_ok {
+                    (self.vk.wait_for_fences)(self.device, 1, &self.batch_fence, 1, 5_000_000_000)
+                } else {
+                    -1
+                };
+                if sub_ok && wait_rc != VK_SUCCESS {
+                    tracing::warn!(
+                        rc = wait_rc,
+                        "native Vulkan compute wait failed or timed out after 5s"
+                    );
+                }
+                good = sub_ok && wait_rc == VK_SUCCESS;
             }
             (self.vk.destroy_pipeline)(self.device, pipeline, std::ptr::null());
             (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
@@ -2296,6 +2369,7 @@ impl Drop for VkContext {
             }
         }
         unsafe {
+            (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());
             (self.vk.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
             (self.vk.destroy_device)(self.device, std::ptr::null());
             (self.vk.destroy_instance)(self.instance, std::ptr::null());

@@ -108,6 +108,7 @@ const OP_U_MUL_EXTENDED: u16 = 151;
 const OP_S_MUL_EXTENDED: u16 = 152;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_I_ADD: u16 = 234;
 const OP_ATOMIC_S_MIN: u16 = 236;
 const OP_ATOMIC_U_MIN: u16 = 237;
@@ -124,12 +125,14 @@ const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 
 // Capabilities.
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 // Addressing / Memory models.
@@ -232,6 +235,7 @@ pub struct SpirvBuilder {
     consts_u32: HashMap<u32, u32>,
     consts_u64: HashMap<u64, u32>,
     consts_f32: HashMap<u32, u32>,
+    bool_as_u32: HashMap<u32, u32>,
 }
 
 fn push_inst(buf: &mut Vec<u32>, op: u16, operands: &[u32]) {
@@ -267,6 +271,7 @@ impl SpirvBuilder {
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_INT64]);
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+        push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_SHUFFLE]);
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
         let ext = encode_string("SPV_KHR_physical_storage_buffer");
         push_inst(&mut b.extensions, OP_EXTENSION, &ext);
@@ -487,7 +492,32 @@ struct CfgMerges {
     selections: HashMap<usize, usize>,
 }
 
-fn analyze_cfg_merges(program: &Program) -> CfgMerges {
+fn compute_rpo(program: &Program) -> (Vec<usize>, Vec<usize>) {
+    let n = program.blocks.len();
+    let mut visited = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    fn dfs(program: &Program, b: usize, visited: &mut [bool], post: &mut Vec<usize>) {
+        if visited[b] {
+            return;
+        }
+        visited[b] = true;
+        for succ in program.blocks[b].exit.successors() {
+            dfs(program, succ, visited, post);
+        }
+        post.push(b);
+    }
+    if n > 0 {
+        dfs(program, 0, &mut visited, &mut post);
+    }
+    post.reverse();
+    let mut pos = vec![usize::MAX; n];
+    for (idx, &b) in post.iter().enumerate() {
+        pos[b] = idx;
+    }
+    (post, pos)
+}
+
+fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> CfgMerges {
     let n = program.blocks.len();
     let mut loops = HashMap::new();
     let mut selections = HashMap::new();
@@ -495,41 +525,55 @@ fn analyze_cfg_merges(program: &Program) -> CfgMerges {
         return CfgMerges { loops, selections };
     }
 
-    // Identify natural loop headers: block `h` has a predecessor `p >= h`.
-    for (h, blk) in program.blocks.iter().enumerate() {
-        let back_preds: Vec<usize> = blk.preds.iter().copied().filter(|&p| p >= h).collect();
+    // Identify natural loop headers: block `h` has a reachable predecessor `p` with `rpo_pos[p] >= rpo_pos[h]`.
+    for &h in rpo {
+        let blk = &program.blocks[h];
+        let back_preds: Vec<usize> = blk
+            .preds
+            .iter()
+            .copied()
+            .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+            .collect();
         if !back_preds.is_empty() {
-            // Find the exit block reachable from the loop header's branch.
-            let continue_blk = back_preds[0];
-            if let Exit::Branch { taken, not_taken } = blk.exit {
-                let merge = if taken > continue_blk {
-                    taken
-                } else if not_taken > continue_blk {
-                    not_taken
-                } else {
-                    taken.max(not_taken)
-                };
-                if merge != h {
-                    loops.insert(h, (merge, continue_blk));
+            let continue_blk = *back_preds.iter().max_by_key(|&&p| rpo_pos[p]).unwrap();
+            // Collect all blocks in the loop body (those that can reach `continue_blk`
+            // without leaving `h`'s dominated RPO span).
+            let mut in_loop = HashSet::new();
+            let mut stack = vec![continue_blk];
+            while let Some(cur) = stack.pop() {
+                if in_loop.insert(cur) && cur != h {
+                    for &p in &program.blocks[cur].preds {
+                        if rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h] {
+                            stack.push(p);
+                        }
+                    }
                 }
+            }
+            let merge = in_loop
+                .iter()
+                .flat_map(|&b| program.blocks[b].exit.successors())
+                .filter(|&s| !in_loop.contains(&s) && rpo_pos[s] > rpo_pos[h])
+                .min_by_key(|&s| rpo_pos[s]);
+            if let Some(merge) = merge && merge != h && merge != continue_blk {
+                loops.insert(h, (merge, continue_blk));
             }
         }
     }
 
     // Identify selection headers: conditional branch blocks that are not loop headers.
-    for (bi, blk) in program.blocks.iter().enumerate() {
+    for &bi in rpo {
         if loops.contains_key(&bi) {
             continue;
         }
+        let blk = &program.blocks[bi];
         if let Exit::Branch { taken, not_taken } = blk.exit {
-            // Compute sets reachable from `taken` and `not_taken` without going backwards.
             let reach = |start: usize| -> HashSet<usize> {
                 let mut seen = HashSet::new();
                 let mut stack = vec![start];
                 while let Some(cur) = stack.pop() {
                     if seen.insert(cur) {
                         for succ in program.blocks[cur].exit.successors() {
-                            if succ > cur {
+                            if rpo_pos[succ] > rpo_pos[cur] {
                                 stack.push(succ);
                             }
                         }
@@ -539,7 +583,7 @@ fn analyze_cfg_merges(program: &Program) -> CfgMerges {
             };
             let rt = reach(taken);
             let rf = reach(not_taken);
-            if let Some(merge) = rt.intersection(&rf).copied().min() {
+            if let Some(merge) = rt.intersection(&rf).copied().min_by_key(|&m| rpo_pos[m]) {
                 selections.insert(bi, merge);
             }
         }
@@ -795,10 +839,13 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     // entry block!).
     let prelude_label = b.alloc_id();
     let block_labels: Vec<u32> = (0..program.blocks.len()).map(|_| b.alloc_id()).collect();
-    let merges = analyze_cfg_merges(program);
-    let mut claimed_merges: HashSet<usize> = merges.loops.values().map(|&(m, _)| m).collect();
-    let mut active_trampoline: Option<(usize, u32)> = None;
-    let mut extra_trampolines: Vec<(u32, u32)> = Vec::new();
+    let (rpo, rpo_pos) = compute_rpo(program);
+    let merges = analyze_cfg_merges(program, &rpo, &rpo_pos);
+    let mut claimed_merges: HashSet<usize> = HashSet::new();
+    let mut active_trampolines: Vec<(usize, u32)> = Vec::new();
+    let mut extra_trampolines: Vec<(u32, usize)> = Vec::new();
+    let mut redirected_preds: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut tramp_preds: HashMap<u32, Vec<usize>> = HashMap::new();
 
     // Pre-allocate Phi result IDs and record whether a value is boolean (SCC or VCC compare).
     let mut vals: HashMap<Value, u32> = HashMap::new();
@@ -898,6 +945,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 bool_vals.insert(val);
                 let id = b.alloc_id();
                 push_inst(&mut b.functions, OP_I_NOT_EQUAL, &[t_bool, id, c_zero, c_zero]);
+                b.bool_as_u32.insert(id, c_zero);
                 id
             }
             _ => c_zero,
@@ -917,17 +965,18 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         preds: Vec<usize>,
         args: Vec<Value>,
     }
-    let mut block_bodies: Vec<(u32, Vec<PhiSlot>, Vec<u32>)> = Vec::with_capacity(program.blocks.len());
 
     let read_op = |b: &mut SpirvBuilder, vals: &HashMap<Value, u32>, inst: &crate::ir::Inst, op: Operand, dword: u8| -> u32 {
         match op {
             Operand::Scalar { code, .. } => inst
                 .read(Reg::S(code.saturating_add(dword)))
                 .and_then(|v| vals.get(&v).copied())
+                .map(|id| b.bool_as_u32.get(&id).copied().unwrap_or(id))
                 .unwrap_or_else(|| b.c_u32(0)),
             Operand::Vector { reg, .. } => inst
                 .read(Reg::V(reg.saturating_add(dword)))
                 .and_then(|v| vals.get(&v).copied())
+                .map(|id| b.bool_as_u32.get(&id).copied().unwrap_or(id))
                 .unwrap_or_else(|| b.c_u32(0)),
             Operand::Const(code) => {
                 let bits = inline_const(code).unwrap_or(0);
@@ -995,7 +1044,10 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         i
     };
 
-    for (bi, blk) in program.blocks.iter().enumerate() {
+    let mut block_bodies: Vec<Option<(u32, Vec<PhiSlot>, Vec<u32>)>> = (0..program.blocks.len()).map(|_| None).collect();
+
+    for &bi in &rpo {
+        let blk = &program.blocks[bi];
         let mut phis = Vec::new();
         for phi in &blk.phis {
             let result_ty = if matches!(phi.reg, Reg::Scc) { t_bool } else { t_u32 };
@@ -1010,6 +1062,13 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         }
 
         let mut body = Vec::new();
+        for phi in &phis {
+            if phi.result_ty == t_bool {
+                let u = b.alloc_id();
+                push_inst(&mut body, OP_SELECT, &[t_u32, u, phi.result_id, c_one, c_zero]);
+                b.bool_as_u32.insert(phi.result_id, u);
+            }
+        }
         let mut branch_cond: Option<u32> = None;
 
         for inst in &blk.insts {
@@ -1338,6 +1397,26 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let id = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_u32, id, glsl_ext, glsl_op, s0]);
                             id
+                        }
+                        "s_ff1_i32_b64" => {
+                            let s0_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let lsb_lo = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, lsb_lo, glsl_ext, GLSL_FIND_LSB, s0]);
+                            let lsb_hi = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, lsb_hi, glsl_ext, GLSL_FIND_LSB, s0_hi]);
+                            let c32 = b.c_u32(32);
+                            let c_neg1 = b.c_u32(u32::MAX);
+                            let hi_32 = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, hi_32, lsb_hi, c32]);
+                            let hi_nz = b.alloc_id();
+                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, hi_nz, s0_hi, c_zero]);
+                            let hi_res = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, hi_res, hi_nz, hi_32, c_neg1]);
+                            let lo_nz = b.alloc_id();
+                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, lo_nz, s0, c_zero]);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, out, lo_nz, lsb_lo, hi_res]);
+                            out
                         }
                         "s_mul_hi_u32" => {
                             let pair = b.alloc_id();
@@ -1677,8 +1756,9 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 vals.insert(w, loaded);
                             }
                         }
-                        "ds_read2_b32" => {
-                            for (k, off) in [u32::from(*offset0) * 4, u32::from(*offset1) * 4].into_iter().enumerate() {
+                        "ds_read2_b32" | "ds_read2st64_b32" => {
+                            let stride = if name == "ds_read2st64_b32" { 256 } else { 4 };
+                            for (k, off) in [u32::from(*offset0) * stride, u32::from(*offset1) * stride].into_iter().enumerate() {
                                 let p = lds_ptr(&mut b, &mut body, off);
                                 let loaded = b.alloc_id();
                                 push_inst(&mut body, OP_LOAD, &[t_u32, loaded, p]);
@@ -1773,8 +1853,77 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 vals.insert(w, val);
                             }
                         }
+                        "ds_write2st64_b32" => {
+                            let p0 = lds_ptr(&mut b, &mut body, u32::from(*offset0) * 256);
+                            let p1 = lds_ptr(&mut b, &mut body, u32::from(*offset1) * 256);
+                            let v0 = data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let v1 = data.get(1).map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            push_inst(&mut body, OP_STORE, &[p0, v0]);
+                            push_inst(&mut body, OP_STORE, &[p1, v1]);
+                        }
+                        "ds_swizzle_b32" => {
+                            let x = addr.map(|a| read_op(&mut b, &vals, inst, a, 0)).unwrap_or(c_zero);
+                            let off = (u32::from(*offset1) << 8) | u32::from(*offset0);
+                            let c_sub = b.c_u32(SCOPE_SUBGROUP);
+                            let lane = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_u32, lane, v_lane_var]);
+                            let src_lane = if off & 0x8000 != 0 {
+                                let c3 = b.c_u32(3);
+                                let sel = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sel, lane, c3]);
+                                let sh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, sel, c_one]);
+                                let pat = b.c_u32(off & 0xff);
+                                let p_sh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, p_sh, pat, sh]);
+                                let pick = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, pick, p_sh, c3]);
+                                let c_not3 = b.c_u32(!3u32);
+                                let base = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, base, lane, c_not3]);
+                                let out = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_OR, &[t_u32, out, base, pick]);
+                                out
+                            } else {
+                                let c_and = b.c_u32((off & 0x1f) | !0x1fu32);
+                                let c_or = b.c_u32((off >> 5) & 0x1f);
+                                let c_xor = b.c_u32((off >> 10) & 0x1f);
+                                let t1 = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, t1, lane, c_and]);
+                                let t2 = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_OR, &[t_u32, t2, t1, c_or]);
+                                let out = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_XOR, &[t_u32, out, t2, c_xor]);
+                                out
+                            };
+                            let val = b.alloc_id();
+                            push_inst(&mut body, OP_GROUP_NON_UNIFORM_SHUFFLE, &[t_u32, val, c_sub, x, src_lane]);
+                            if let Some(Operand::Vector { reg, .. }) = *dst
+                                && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                            {
+                                vals.insert(w, val);
+                            }
+                        }
+                        "ds_cmpst_b32" | "ds_cmpst_rtn_b32" => {
+                            let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
+                            let cmp = data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let val = data.get(1).map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let old = b.alloc_id();
+                            push_inst(
+                                &mut body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[t_u32, old, p, c_scope_wg, c_sem_none, c_sem_none, val, cmp],
+                            );
+                            if let Some(Operand::Vector { reg, .. }) = *dst
+                                && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                            {
+                                vals.insert(w, old);
+                            }
+                        }
                         "ds_add_u32" | "ds_add_rtn_u32" | "ds_min_u32" | "ds_max_u32"
-                        | "ds_inc_u32" | "ds_dec_u32" => {
+                        | "ds_inc_u32" | "ds_dec_u32"
+                        | "ds_or_b32" | "ds_or_rtn_b32" | "ds_and_b32" | "ds_and_rtn_b32"
+                        | "ds_xor_b32" | "ds_xor_rtn_b32" => {
                             let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
                             let val = if name == "ds_inc_u32" || name == "ds_dec_u32" {
                                 c_one
@@ -1784,6 +1933,9 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let atomic_op = match name {
                                 "ds_min_u32" => OP_ATOMIC_U_MIN,
                                 "ds_max_u32" => OP_ATOMIC_U_MAX,
+                                "ds_or_b32" | "ds_or_rtn_b32" => OP_ATOMIC_OR,
+                                "ds_and_b32" | "ds_and_rtn_b32" => OP_ATOMIC_AND,
+                                "ds_xor_b32" | "ds_xor_rtn_b32" => OP_ATOMIC_XOR,
                                 _ => OP_ATOMIC_I_ADD,
                             };
                             let old = b.alloc_id();
@@ -1871,6 +2023,9 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(dst_code)).map(|w| w.1) {
                             vals.insert(w, cid);
                             bool_vals.insert(w);
+                            let u = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, u, cid, c_one, c_zero]);
+                            b.bool_as_u32.insert(cid, u);
                         }
                         continue;
                     }
@@ -2150,16 +2305,103 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
                             to_u32(&mut b, &mut body, f)
                         }
-                        "v_fmaak_f32" | "v_fmamk_f32" => {
+                        "v_fmaak_f32" | "v_fmamk_f32" | "v_mad_legacy_f32" => {
                             let (a, c, d) = (
                                 to_f32(&mut b, &mut body, s0),
                                 to_f32(&mut b, &mut body, s1),
                                 to_f32(&mut b, &mut body, s2),
                             );
-                            let (m0, m1, add) = if name == "v_fmaak_f32" { (a, c, d) } else { (a, d, c) };
+                            let (m0, m1, add) = if name == "v_fmamk_f32" { (a, d, c) } else { (a, c, d) };
                             let f = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, m0, m1, add]);
                             to_u32(&mut b, &mut body, f)
+                        }
+                        "v_permlanex16_b32" => {
+                            let c_sub = b.c_u32(SCOPE_SUBGROUP);
+                            let lane = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_u32, lane, v_lane_var]);
+                            let c_not31 = b.c_u32(!31u32);
+                            let c16 = b.c_u32(16);
+                            let c8 = b.c_u32(8);
+                            let c7 = b.c_u32(7);
+                            let c4 = b.c_u32(4);
+                            let c15 = b.c_u32(15);
+                            let row_hi = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, row_hi, lane, c_not31]);
+                            let h_bit = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, h_bit, lane, c16]);
+                            let h_flip = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_XOR, &[t_u32, h_flip, h_bit, c16]);
+                            let half_base = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, half_base, row_hi, h_flip]);
+                            let hi_half_b = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, hi_half_b, lane, c8]);
+                            let use_s2 = b.alloc_id();
+                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, use_s2, hi_half_b, c_zero]);
+                            let sel_word = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, sel_word, use_s2, s2, s1]);
+                            let nib_idx = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, nib_idx, lane, c7]);
+                            let shift = b.alloc_id();
+                            push_inst(&mut body, OP_I_MUL, &[t_u32, shift, nib_idx, c4]);
+                            let shifted = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, shifted, sel_word, shift]);
+                            let nibble = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, nibble, shifted, c15]);
+                            let src_lane = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, src_lane, half_base, nibble]);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_GROUP_NON_UNIFORM_SHUFFLE, &[t_u32, out, c_sub, s0, src_lane]);
+                            out
+                        }
+                        "v_perm_b32" => {
+                            let c3 = b.c_u32(3);
+                            let c4 = b.c_u32(4);
+                            let c12 = b.c_u32(12);
+                            let cff = b.c_u32(0xff);
+                            let mut acc = c_zero;
+                            for bi in 0..4u32 {
+                                let sh = b.c_u32(bi * 8);
+                                let sel_sh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, sel_sh, s2, sh]);
+                                let sel = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sel, sel_sh, cff]);
+                                let hi_b = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, hi_b, sel, c4]);
+                                let is_hi = b.alloc_id();
+                                push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, is_hi, hi_b, c_zero]);
+                                let word = b.alloc_id();
+                                push_inst(&mut body, OP_SELECT, &[t_u32, word, is_hi, s0, s1]);
+                                let bidx = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, bidx, sel, c3]);
+                                let bsh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, bsh, bidx, c3]);
+                                let wsh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, wsh, word, bsh]);
+                                let mut byte = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, byte, wsh, cff]);
+                                let is12 = b.alloc_id();
+                                push_inst(&mut body, OP_I_EQUAL, &[t_bool, is12, sel, c12]);
+                                let b12 = b.alloc_id();
+                                push_inst(&mut body, OP_SELECT, &[t_u32, b12, is12, c_zero, byte]);
+                                byte = b12;
+                                let is_hi12 = b.alloc_id();
+                                push_inst(&mut body, OP_U_GREATER_THAN, &[t_bool, is_hi12, sel, c12]);
+                                let b_hi = b.alloc_id();
+                                push_inst(&mut body, OP_SELECT, &[t_u32, b_hi, is_hi12, cff, byte]);
+                                byte = b_hi;
+                                let placed = if bi == 0 {
+                                    byte
+                                } else {
+                                    let id = b.alloc_id();
+                                    push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, id, byte, sh]);
+                                    id
+                                };
+                                let next_acc = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_OR, &[t_u32, next_acc, acc, placed]);
+                                acc = next_acc;
+                            }
+                            acc
                         }
                         "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                             let shift = match name {
@@ -2384,10 +2626,17 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             push_inst(&mut body, OP_I_ADD, &[t_u32, sum, t, s2]);
                             sum
                         }
-                        "v_readfirstlane_b32" => {
+                        "v_readfirstlane_b32" | "v_readlane_b32" => {
                             let c_sub = b.c_u32(SCOPE_SUBGROUP);
                             let id = b.alloc_id();
-                            push_inst(&mut body, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, &[t_u32, id, c_sub, s0]);
+                            if name == "v_readfirstlane_b32" {
+                                push_inst(&mut body, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, &[t_u32, id, c_sub, s0]);
+                            } else {
+                                let c63 = b.c_u32(63);
+                                let lane = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, lane, s1, c63]);
+                                push_inst(&mut body, OP_GROUP_NON_UNIFORM_SHUFFLE, &[t_u32, id, c_sub, s0, lane]);
+                            }
                             if let Some(Operand::Scalar { code, .. }) = v.dst
                                 && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(code)).map(|w| w.1)
                             {
@@ -2555,29 +2804,42 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         full_addr = sum;
                     }
                     if name.starts_with("buffer_atomic_") {
-                        let atomic_op = match name {
-                            "buffer_atomic_add" => OP_ATOMIC_I_ADD,
-                            "buffer_atomic_swap" => OP_ATOMIC_EXCHANGE,
-                            "buffer_atomic_umin" => OP_ATOMIC_U_MIN,
-                            "buffer_atomic_umax" => OP_ATOMIC_U_MAX,
-                            "buffer_atomic_smin" => OP_ATOMIC_S_MIN,
-                            "buffer_atomic_smax" => OP_ATOMIC_S_MAX,
-                            "buffer_atomic_and" => OP_ATOMIC_AND,
-                            "buffer_atomic_or" => OP_ATOMIC_OR,
-                            "buffer_atomic_xor" => OP_ATOMIC_XOR,
-                            _ => {
-                                return Err(ShaderError::Unsupported {
-                                    offset: inst.machine.offset,
-                                    what: name,
-                                });
-                            }
-                        };
-                        let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
                         let phys = resolve_bda(&mut b, &mut body, full_addr);
                         let ptr = b.alloc_id();
                         push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
-                        let old = b.alloc_id();
-                        push_inst(&mut body, atomic_op, &[t_u32, old, ptr, c_scope_dev, c_sem_none, val]);
+                        let old = if name == "buffer_atomic_cmpswap" {
+                            let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let cmp = data.map(|d| read_op(&mut b, &vals, inst, d, 1)).unwrap_or(c_zero);
+                            let res = b.alloc_id();
+                            push_inst(
+                                &mut body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[t_u32, res, ptr, c_scope_dev, c_sem_none, c_sem_none, val, cmp],
+                            );
+                            res
+                        } else {
+                            let atomic_op = match name {
+                                "buffer_atomic_add" => OP_ATOMIC_I_ADD,
+                                "buffer_atomic_swap" => OP_ATOMIC_EXCHANGE,
+                                "buffer_atomic_umin" => OP_ATOMIC_U_MIN,
+                                "buffer_atomic_umax" => OP_ATOMIC_U_MAX,
+                                "buffer_atomic_smin" => OP_ATOMIC_S_MIN,
+                                "buffer_atomic_smax" => OP_ATOMIC_S_MAX,
+                                "buffer_atomic_and" => OP_ATOMIC_AND,
+                                "buffer_atomic_or" => OP_ATOMIC_OR,
+                                "buffer_atomic_xor" => OP_ATOMIC_XOR,
+                                _ => {
+                                    return Err(ShaderError::Unsupported {
+                                        offset: inst.machine.offset,
+                                        what: name,
+                                    });
+                                }
+                            };
+                            let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let res = b.alloc_id();
+                            push_inst(&mut body, atomic_op, &[t_u32, res, ptr, c_scope_dev, c_sem_none, val]);
+                            res
+                        };
                         if let Some(Operand::Vector { reg, .. }) = *data
                             && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
                         {
@@ -2617,10 +2879,10 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         continue;
                     }
                     let dwords: u8 = match name {
-                        "buffer_load_dword" | "buffer_store_dword" => 1,
-                        "buffer_load_dwordx2" | "buffer_store_dwordx2" => 2,
-                        "buffer_load_dwordx3" | "buffer_store_dwordx3" => 3,
-                        "buffer_load_dwordx4" | "buffer_store_dwordx4" => 4,
+                        "buffer_load_dword" | "buffer_store_dword" | "buffer_load_format_x" | "buffer_store_format_x" => 1,
+                        "buffer_load_dwordx2" | "buffer_store_dwordx2" | "buffer_load_format_xy" | "buffer_store_format_xy" => 2,
+                        "buffer_load_dwordx3" | "buffer_store_dwordx3" | "buffer_load_format_xyz" | "buffer_store_format_xyz" => 3,
+                        "buffer_load_dwordx4" | "buffer_store_dwordx4" | "buffer_load_format_xyzw" | "buffer_store_format_xyzw" => 4,
                         _ => {
                             return Err(ShaderError::Unsupported {
                                 offset: inst.machine.offset,
@@ -2923,32 +3185,43 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         }
 
         // Emit structured merge + block terminator.
-        let target_label = |target: usize, tramp: Option<(usize, u32)>| -> u32 {
-            match tramp {
-                Some((m, tl)) if target == m => tl,
-                _ => block_labels[target],
+        active_trampolines.retain(|&(m, _)| rpo_pos[bi] < rpo_pos[m]);
+        let mut target_label = |target: usize, tramps: &[(usize, u32)]| -> u32 {
+            match tramps.iter().rev().find(|&&(m, _)| target == m) {
+                Some(&(m, tl)) => {
+                    redirected_preds.insert((m, bi), tl);
+                    let list = tramp_preds.entry(tl).or_default();
+                    if !list.contains(&bi) {
+                        list.push(bi);
+                    }
+                    tl
+                }
+                None => block_labels[target],
             }
         };
-        if let Some((m, _)) = active_trampoline && bi >= m {
-            active_trampoline = None;
-        }
         match blk.exit {
             Exit::Jump(target) => {
-                push_inst(&mut body, OP_BRANCH, &[target_label(target, active_trampoline)]);
+                let lbl = target_label(target, &active_trampolines);
+                push_inst(&mut body, OP_BRANCH, &[lbl]);
             }
             Exit::Branch { taken, not_taken } => {
                 if let Some(&(merge, cont)) = merges.loops.get(&bi) {
-                    push_inst(&mut body, OP_LOOP_MERGE, &[block_labels[merge], block_labels[cont], 0]);
+                    if claimed_merges.insert(merge) {
+                        push_inst(&mut body, OP_LOOP_MERGE, &[block_labels[merge], block_labels[cont], 0]);
+                    } else {
+                        let tl = b.alloc_id();
+                        extra_trampolines.push((tl, merge));
+                        active_trampolines.push((merge, tl));
+                        push_inst(&mut body, OP_LOOP_MERGE, &[tl, block_labels[cont], 0]);
+                    }
                 } else if let Some(&merge) = merges.selections.get(&bi) {
                     if claimed_merges.insert(merge) {
                         push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
-                    } else if program.blocks[merge].phis.is_empty() {
-                        let tl = b.alloc_id();
-                        extra_trampolines.push((tl, block_labels[merge]));
-                        active_trampoline = Some((merge, tl));
-                        push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
                     } else {
-                        push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
+                        let tl = b.alloc_id();
+                        extra_trampolines.push((tl, merge));
+                        active_trampolines.push((merge, tl));
+                        push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
                     }
                 }
                 let cond = branch_cond.unwrap_or_else(|| {
@@ -2956,14 +3229,12 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                     push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
                     c
                 });
+                let taken_lbl = target_label(taken, &active_trampolines);
+                let not_taken_lbl = target_label(not_taken, &active_trampolines);
                 push_inst(
                     &mut body,
                     OP_BRANCH_CONDITIONAL,
-                    &[
-                        cond,
-                        target_label(taken, active_trampoline),
-                        target_label(not_taken, active_trampoline),
-                    ],
+                    &[cond, taken_lbl, not_taken_lbl],
                 );
             }
             Exit::End | Exit::Indirect => {
@@ -2971,13 +3242,59 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             }
         }
 
-        block_bodies.push((block_labels[bi], phis, body));
+        block_bodies[bi] = Some((block_labels[bi], phis, body));
     }
 
-    // Assemble blocks with resolved Phi incoming operands.
-    for (bi, (label, phis, body)) in block_bodies.into_iter().enumerate() {
+    let mut tramp_phi_ids: HashMap<(usize, u32, usize), u32> = HashMap::new();
+    let mut tramp_blocks: HashMap<usize, Vec<(u32, Vec<u32>)>> = HashMap::new();
+    for (tl, merge_bi) in extra_trampolines {
+        let mut tinsts = Vec::new();
+        push_inst(&mut tinsts, OP_LABEL, &[tl]);
+        if let Some(preds) = tramp_preds.get(&tl)
+            && !preds.is_empty()
+            && let Some((_, merge_phis, _)) = block_bodies[merge_bi].as_ref()
+        {
+            for (pi, phi) in merge_phis.iter().enumerate() {
+                let tid = b.alloc_id();
+                let mut ops = vec![phi.result_ty, tid];
+                for &p in preds {
+                    let mut arg_val = phi
+                        .preds
+                        .iter()
+                        .zip(&phi.args)
+                        .find(|&(&pp, _)| pp == p)
+                        .and_then(|(_, &a)| vals.get(&a).copied())
+                        .unwrap_or(c_zero);
+                    if phi.result_ty == t_u32 {
+                        arg_val = b.bool_as_u32.get(&arg_val).copied().unwrap_or(arg_val);
+                    }
+                    ops.push(arg_val);
+                    ops.push(block_labels[p]);
+                }
+                push_inst(&mut tinsts, OP_PHI, &ops);
+                tramp_phi_ids.insert((merge_bi, tl, pi), tid);
+            }
+        }
+        push_inst(&mut tinsts, OP_BRANCH, &[block_labels[merge_bi]]);
+        tramp_blocks.entry(merge_bi).or_default().push((tl, tinsts));
+    }
+
+    // Assemble blocks in RPO order with resolved Phi incoming operands.
+    for &bi in &rpo {
+        let mut bi_tramps: Vec<u32> = Vec::new();
+        if let Some(tlist) = tramp_blocks.remove(&bi) {
+            for (tl, tinsts) in tlist {
+                if tramp_preds.get(&tl).is_some_and(|p| !p.is_empty()) {
+                    bi_tramps.push(tl);
+                    b.functions.extend_from_slice(&tinsts);
+                }
+            }
+        }
+        let Some((label, phis, body)) = block_bodies[bi].take() else {
+            continue;
+        };
         push_inst(&mut b.functions, OP_LABEL, &[label]);
-        for phi in phis {
+        for (pi, phi) in phis.into_iter().enumerate() {
             let mut ops = vec![phi.result_ty, phi.result_id];
             // Block 0 also has the synthetic `prelude_label` predecessor for
             // initial inputs if it is a loop header.
@@ -2985,21 +3302,44 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 && let Some(&(_, init_val)) = program.inputs.iter().find(|&&(r, _)| r == phi.reg)
                 && let Some(&spv_in) = vals.get(&init_val)
             {
-                ops.push(spv_in);
+                let in_val = if phi.result_ty == t_u32 {
+                    b.bool_as_u32.get(&spv_in).copied().unwrap_or(spv_in)
+                } else {
+                    spv_in
+                };
+                ops.push(in_val);
                 ops.push(prelude_label);
             }
+            let mut seen_tramps: HashSet<u32> = HashSet::new();
             for (&pred, &arg) in phi.preds.iter().zip(&phi.args) {
-                let spv_val = vals.get(&arg).copied().unwrap_or(c_zero);
-                ops.push(spv_val);
-                ops.push(block_labels[pred]);
+                if rpo_pos[pred] == usize::MAX {
+                    continue;
+                }
+                if let Some(&tl) = redirected_preds.get(&(bi, pred)) {
+                    if seen_tramps.insert(tl) {
+                        let tid = tramp_phi_ids.get(&(bi, tl, pi)).copied().unwrap_or(c_zero);
+                        ops.push(tid);
+                        ops.push(tl);
+                    }
+                } else {
+                    let mut spv_val = vals.get(&arg).copied().unwrap_or(c_zero);
+                    if phi.result_ty == t_u32 {
+                        spv_val = b.bool_as_u32.get(&spv_val).copied().unwrap_or(spv_val);
+                    }
+                    ops.push(spv_val);
+                    ops.push(block_labels[pred]);
+                }
+            }
+            for &tl in &bi_tramps {
+                if seen_tramps.insert(tl) {
+                    let tid = tramp_phi_ids.get(&(bi, tl, pi)).copied().unwrap_or(c_zero);
+                    ops.push(tid);
+                    ops.push(tl);
+                }
             }
             push_inst(&mut b.functions, OP_PHI, &ops);
         }
         b.functions.extend_from_slice(&body);
-    }
-    for (tl, target) in extra_trampolines {
-        push_inst(&mut b.functions, OP_LABEL, &[tl]);
-        push_inst(&mut b.functions, OP_BRANCH, &[target]);
     }
 
     push_inst(&mut b.functions, OP_FUNCTION_END, &[]);
