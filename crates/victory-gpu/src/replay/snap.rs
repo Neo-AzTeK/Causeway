@@ -514,6 +514,10 @@ struct CpuBuffer {
     size: usize,
     /// What it held when last looked at (zeros before the first).
     kept: Vec<u8>,
+    /// Per page of `kept`: its hash ([`page_hash`]), 0 where not known. A
+    /// look reads the live page once and the kept one only where the
+    /// hashes differ: half the memory traffic where nothing changed.
+    sums: Vec<u64>,
     /// A bit per page looked at once: there `kept` is what it held, not
     /// zeros.
     looked: Vec<u64>,
@@ -1080,6 +1084,7 @@ impl Capture {
                 through,
                 size,
                 kept: vec![0; size],
+                sums: vec![0; size.div_ceil(PAGE)],
                 looked: vec![0; size.div_ceil(PAGE).div_ceil(64)],
                 dirty,
             });
@@ -1242,21 +1247,18 @@ impl Capture {
             }
         }
         // Each chunk is one thread's; threads share what is kept by parts.
-        struct Kept(*mut u8);
+        struct Kept(*mut u8, *mut u64);
         // SAFETY: parts of it are used by one thread each.
         unsafe impl Sync for Kept {}
         let kept: Vec<Kept> = self
             .buffers
             .iter_mut()
-            .map(|b| Kept(b.kept.as_mut_ptr()))
+            .map(|b| Kept(b.kept.as_mut_ptr(), b.sums.as_mut_ptr()))
             .collect();
         let next = AtomicUsize::new(0);
         let out: std::sync::Mutex<Vec<Delta>> = std::sync::Mutex::default();
         let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .clamp(1, 16)
-            .min(chunks.len().max(1));
+        let threads = compare_threads().min(chunks.len().max(1));
         let (buffers, file, end) = (&self.buffers, &self.deltas, &self.delta_at);
         std::thread::scope(|scope| {
             for _ in 0..threads {
@@ -1270,11 +1272,15 @@ impl Capture {
                         // Of the CPU's, the changed words of pages looked at
                         // before (read here only: marked after the threads).
                         let exact = (!card).then_some((&buffers[b].looked[..], at / PAGE));
+                        // The sums of the chunk's pages: those of a chunk
+                        // that starts on a page are its own.
+                        let sums = at.is_multiple_of(PAGE).then(|| kept[b].1.wrapping_add(at / PAGE));
                         // SAFETY: a chunk of the buffer's memory (it may
                         // change meanwhile: what is kept is what was read)
-                        // and of what is kept, which no other thread has.
+                        // and of what is kept and its sums, which no other
+                        // thread has.
                         let runs = unsafe {
-                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), len, exact)
+                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), sums, len, exact)
                         };
                         for (from, to) in runs {
                             // SAFETY: as above.
@@ -1886,13 +1892,17 @@ fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
 /// the changed ones in `kept` up to date, and answers their runs: whole
 /// pages, or the changed 4-byte words of those `exact` marks (a bit per page
 /// of the buffer, and the page `live` is in it; `live` and `kept` are
-/// aligned alike).
+/// aligned alike). With `sums` (a hash per whole page of `kept`, from
+/// `live`'s page start, 0 where not known), a whole page whose hash is
+/// unchanged is not compared, and the sums are kept up to date.
 ///
 /// # Safety
-/// Both are `len` bytes; `kept` is the caller's alone.
+/// Both are `len` bytes; `kept`, and `sums` for its pages, are the
+/// caller's alone.
 unsafe fn changed_runs(
     live: *const u8,
     kept: *mut u8,
+    sums: Option<*mut u64>,
     len: usize,
     exact: Option<(&[u64], usize)>,
 ) -> Vec<(usize, usize)> {
@@ -1910,8 +1920,28 @@ unsafe fn changed_runs(
         // SAFETY: the caller's.
         unsafe {
             std::ptr::copy_nonoverlapping(live.add(at), page.as_mut_ptr(), n);
+            // A whole page's hash, when it has a sum to compare with: equal,
+            // the kept page is not read.
+            let sum = sums.filter(|_| n == PAGE).map(|s| s.add(at / PAGE));
+            let hash = sum.map(|_| page_hash(&page));
+            if let (Some(s), Some(h)) = (sum, hash)
+                && *s == h
+            {
+                at += n;
+                continue;
+            }
             let (now, was) = (&page[..n], std::slice::from_raw_parts_mut(kept.add(at), n));
             let p = exact.map(|(bits, first)| (bits, first + at / PAGE));
+            match (sum, hash) {
+                (Some(s), Some(h)) => *s = h,
+                // Part of a page: what is kept changes in part, its hash is
+                // no longer known.
+                _ => {
+                    if let Some(s) = sums {
+                        *s.add(at / PAGE) = 0;
+                    }
+                }
+            }
             if now != was {
                 if p.is_some_and(|(bits, p)| bits[p / 64] & 1 << (p % 64) != 0) {
                     for (w, (a, b)) in now.chunks(4).zip(was.chunks(4)).enumerate() {
@@ -1928,6 +1958,19 @@ unsafe fn changed_runs(
         at += n;
     }
     runs
+}
+
+/// Threads a look compares with: every logical processor (hashing pages
+/// is work for each; 1 GiB, 1% changed: 41 GB/s with 6 threads of 12, 50
+/// with 12, `compare_speed`).
+fn compare_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16)
+}
+
+/// A page's hash for [`CpuBuffer::sums`]: never 0 (not known). xxh3, not a
+/// linear sum, where changes such as two flipped top bits cancel.
+fn page_hash(page: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(page).max(1)
 }
 
 #[cfg(test)]
@@ -2002,7 +2045,7 @@ mod tests {
         let mut kept = live.clone();
         let find = |live: &[u8], kept: &mut [u8]| {
             // SAFETY: two arrays of one length.
-            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), live.len(), None) }
+            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), None, live.len(), None) }
         };
         assert!(find(&live, &mut kept).is_empty());
         live[PAGE + 5] = 1;
@@ -2021,12 +2064,15 @@ mod tests {
         let mut live = vec![0u8; 2 * PAGE + 6];
         let mut kept = live.clone();
         let all = [u64::MAX];
+        let mut sums = vec![0u64; live.len().div_ceil(PAGE)];
+        let sums = sums.as_mut_ptr();
         let find = |live: &[u8], kept: &mut [u8]| {
-            // SAFETY: two arrays of one length.
+            // SAFETY: two arrays of one length, a sum per page.
             unsafe {
                 changed_runs(
                     live.as_ptr(),
                     kept.as_mut_ptr(),
+                    Some(sums),
                     live.len(),
                     Some((&all, 0)),
                 )
@@ -2055,11 +2101,104 @@ mod tests {
             changed_runs(
                 live.as_ptr(),
                 kept.as_mut_ptr(),
+                Some(sums),
                 live.len(),
                 Some((&second, 0)),
             )
         };
         assert_eq!(runs, [(PAGE + 8, PAGE + 12), (2 * PAGE, 2 * PAGE + 6)]);
+    }
+
+    /// A page's hash spares reading what is kept where nothing changed,
+    /// and a look at part of a page forgets it: what is kept changed there.
+    #[test]
+    fn page_hashes_skip_unchanged_pages_and_part_looks_forget_them() {
+        let mut live = vec![7u8; 3 * PAGE];
+        let mut kept = vec![0u8; 3 * PAGE];
+        let mut sums = vec![0u64; 3];
+        let look = |live: &[u8], kept: &mut [u8], sums: &mut [u64], from: usize, len: usize| {
+            // SAFETY: arrays of one length, a sum per page; `from` on a page.
+            unsafe {
+                changed_runs(
+                    live.as_ptr().add(from),
+                    kept.as_mut_ptr().add(from),
+                    Some(sums.as_mut_ptr().add(from / PAGE)),
+                    len,
+                    None,
+                )
+            }
+        };
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE), [(0, 3 * PAGE)]);
+        assert!(sums.iter().all(|&s| s != 0));
+        // What is kept but unread where the hash matches: a stale kept page
+        // is not seen (the hash stands for it).
+        kept[PAGE + 1] = 9;
+        assert!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE).is_empty());
+        kept[PAGE + 1] = 7;
+        live[2 * PAGE + 3] = 1;
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE), [(2 * PAGE, 3 * PAGE)]);
+        // A look at part of the first page changes what is kept there.
+        live[10] = 3;
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 100), [(0, 100)]);
+        assert_eq!(sums[0], 0, "a part look forgets the page's hash");
+        live[10] = 7;
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE), [(0, PAGE)]);
+        assert_eq!(live, kept);
+    }
+
+    /// Compares 1 GiB as the recorder does, with and without page hashes,
+    /// 1% of pages changed between looks (`--ignored --nocapture`).
+    #[test]
+    #[ignore = "a measure, not a check"]
+    fn compare_speed() {
+        let len = 1usize << 30;
+        let threads = compare_threads();
+        let mut live = vec![0u8; len];
+        for (i, b) in live.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(2654435761) >> 13) as u8;
+        }
+        for hashed in [false, true] {
+            let mut kept = live.clone();
+            let mut sums = vec![0u64; len / PAGE];
+            let mut best = f64::MAX;
+            for round in 0..4usize {
+                for p in (round..len / PAGE).step_by(100) {
+                    live[p * PAGE + 8] ^= 1;
+                }
+                struct P(*const u8, *mut u8, *mut u64);
+                // SAFETY: each thread its own chunks.
+                unsafe impl Sync for P {}
+                let ptrs = P(live.as_ptr(), kept.as_mut_ptr(), sums.as_mut_ptr());
+                let next = AtomicUsize::new(0);
+                let began = Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            let ptrs = &ptrs;
+                            loop {
+                                let at = next.fetch_add(1, Ordering::Relaxed) * CHUNK;
+                                if at >= len {
+                                    break;
+                                }
+                                // SAFETY: a chunk of each array, this thread's.
+                                unsafe {
+                                    let sums = hashed.then(|| ptrs.2.add(at / PAGE));
+                                    changed_runs(ptrs.0.add(at), ptrs.1.add(at), sums, CHUNK, None);
+                                }
+                            }
+                        });
+                    }
+                });
+                if round > 0 {
+                    best = best.min(began.elapsed().as_secs_f64());
+                }
+            }
+            println!(
+                "hashed {hashed}: 1 GiB in {:.1} ms, {:.1} GB/s compared ({threads} threads)",
+                best * 1e3,
+                len as f64 / best / 1e9
+            );
+        }
     }
 
     #[test]
