@@ -562,8 +562,52 @@ pub(crate) fn chunks(groups: u32, per_chunk: u32) -> impl Iterator<Item = (u32, 
     (0..groups.div_ceil(step)).map(move |k| (k * step, step.min(groups - k * step)))
 }
 
+/// Of one dispatch of the converter: what it would read or write outside
+/// its buffers (the shader checks nothing). `constants` as dispatched (see
+/// `CONVERT`), and the bytes its root views reach: the records, their
+/// count, the commands it writes and the lost-groups word.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn outside(constants: &[u32], args: u64, count: u64, commands: u64, lost: u64) -> Vec<String> {
+    let word = |i: usize| u64::from(constants.get(i).copied().unwrap_or(0));
+    let (stride, records, counted, draws_at) = (word(0), word(1), word(2), word(11));
+    let mut bad = Vec::new();
+    if records > 0 {
+        let end = ((records - 1) * (stride / 4) + 1) * 4;
+        if end > args {
+            bad.push(format!(
+                "{records} records {stride} bytes apart reach {end:#x}, past the records' end ({args:#x})"
+            ));
+        }
+    }
+    if counted != 0 && count < 4 {
+        bad.push(format!("the count word is past its buffer's end ({count:#x} bytes)"));
+    }
+    for (what, end) in [("dispatch", records * 36), ("draw", draws_at + records * 44)] {
+        if records > 0 && end > commands {
+            bad.push(format!("its {what} commands reach {end:#x}, past the commands' end ({commands:#x})"));
+        }
+    }
+    if lost < 4 {
+        bad.push(format!("the lost-groups word is past its buffer's end ({lost:#x} bytes)"));
+    }
+    bad
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_conversion_past_its_buffers_is_named() {
+        let mut c = [0u32; 12];
+        (c[0], c[1], c[11]) = (12, 4, 4 * 36);
+        let fits = 4 * 36 + 4 * 44;
+        assert!(super::outside(&c, 3 * 12 + 4, 0, fits, 4).is_empty());
+        assert!(super::outside(&c, 3 * 12, 0, fits, 4)[0].contains("records' end"));
+        assert!(super::outside(&c, 40, 0, fits - 4, 4)[0].contains("draw commands"));
+        c[2] = 1;
+        assert!(super::outside(&c, 40, 0, fits, 4)[0].contains("count word"));
+        assert!(super::outside(&c, 40, 4, fits, 0)[0].contains("lost-groups"));
+    }
+
     use super::*;
 
     #[test]

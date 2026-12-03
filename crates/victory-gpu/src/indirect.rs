@@ -233,8 +233,44 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Of one clamp dispatch: what it would read or write outside its two
+/// buffers (the shader checks nothing, so any of these hangs or faults the
+/// card). `constants` as dispatched (kind, stride, records, unbounded),
+/// `args` and `budget` the bytes its root views reach (from their address
+/// to their buffer's end).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn outside(constants: &[u32], args: u64, budget: u64) -> Vec<String> {
+    let [kind, stride, records] = [0, 1, 2].map(|i| u64::from(constants.get(i).copied().unwrap_or(0)));
+    let mut bad = Vec::new();
+    if records > 0 {
+        // Draws clamp two words of a record, dispatches three.
+        let words = if kind <= 1 { 2 } else { 3 };
+        let end = ((records - 1) * (stride / 4) + words) * 4;
+        if end > args {
+            bad.push(format!(
+                "{records} records {stride} bytes apart reach {end:#x}, past the arguments' end ({args:#x})"
+            ));
+        }
+    }
+    if budget < 4 {
+        bad.push(format!("the budget word is past its buffer's end ({budget:#x} bytes)"));
+    }
+    bad
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_clamp_past_its_arguments_is_named() {
+        // 10 dispatch records 12 bytes apart: 120 bytes.
+        assert!(super::outside(&[2, 12, 10, 0], 120, 4).is_empty());
+        assert!(super::outside(&[2, 12, 10, 0], 116, 4)[0].contains("past the arguments' end"));
+        // Draws clamp two words: the last record's third and fourth are not touched.
+        assert!(super::outside(&[0, 16, 10, 0], 9 * 16 + 8, 4).is_empty());
+        assert!(super::outside(&[2, 12, 0, 0], 0, 4).is_empty(), "no records, nothing read");
+        assert!(super::outside(&[2, 12, 1, 0], 12, 0)[0].contains("budget"));
+    }
+
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
     fn argument_clamp_builds() {

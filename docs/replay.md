@@ -215,7 +215,7 @@ library below does both in one command.
 | `--diff-targets` | with `--compare`: each texture and buffer the frame writes, as a difference between the two runs (below) |
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
-| `--keep-outside` | our detiling dispatches that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
+| `--keep-outside` | our passes' dispatches (detiling, argument clamp, mesh records) that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
 | `--all-resources` | also makes the committed textures nothing of the frame names (no command, no view in a descriptor heap, no present): by default a replay leaves them out (`missing::unnamed_textures`; wrec-19: 6977 textures, ~3.2 GB, which brought it from 8.1 GB of the card's memory to 6.6 GB, under the budget) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
@@ -375,6 +375,14 @@ answers that took hours of replays by hand:
   by its name (`detile::NAME`), or in a capture made before it was named by
   its code (the shader compiled again: the same compiler gives the same
   bytes).
+- **Our other passes that read by their constants**: the argument clamp
+  (`indirect::outside`: its records times their stride inside the
+  arguments' view, its budget word) and the mesh record converter
+  (`mesh::outside`: the records, the count word, the commands it writes and
+  the lost-groups word inside their views). Their dispatches are listed and
+  run with no groups the same way when they would reach outside. wrec-19,
+  wrec-27 and wrec-31 (2026-12-03): 4652, 1295 and 1547 clamps and 3376, 502
+  and 603 conversions, none outside.
 
 Found with it on wrec-19 (2026-12-03): the hang at `3:63` is the replay's
 order of CPU writes, not the capture. With the writes of the pooled upload

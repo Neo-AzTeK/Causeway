@@ -234,15 +234,21 @@ translation.
       DXIL's handle indices would narrow bindless access); `--extract` takes what bindless shaders may pick by slot
       distance (`--reach`; a lighting dispatch needs 490 MB) and one command
       per folder; no per-primitive debugging of a draw; `--missing` is
-      dominated by root views reaching to their buffer's end, and only the
-      detiling pass has a bounds check (`detile::outside`): give our other
-      passes one next to their shader.
+      dominated by root views reaching to their buffer's end.
       Done (2026-12-03): experiments for some draws alone. `--arg
       <list>:<from>[..<to>]:c<param>[<offset>]=<v>,t<param>=<slot>` sets root
       constants or a table's slot for those commands and puts the list's back
       after; `--pso <sel>@<list>:<from>[..<to>]:...` binds an edited copy of
       the pipeline for those draws. Checked on wrec-19 (docs/replay.md). Root
       views (addresses) are still not editable.
+      Done (2026-12-03): the argument clamp and the mesh record converter
+      have bounds checks next to their shaders (`indirect::outside`,
+      `mesh::outside`), which `--missing` lists and the replay applies as
+      for detiling; wrec-19, 27, 31: none outside. Found meanwhile:
+      `--skip-clamps` looks for a clamp with a scratch view at root
+      parameter 3, but the clamp now rewrites the arguments in place
+      (parameters 1 and 2), so it likely finds none; not checked on a
+      capture.
       Seen meanwhile: `cargo xtask scenes` failed wrec-19 once on its floor
       (loops 74.6 / 68.3 / 74.1 dB); 5 loops on the build before the change
       gave 71.7 to 74.1, after it 73.5 to 74.4: the loops' spread, which

@@ -11,9 +11,12 @@
 //! and tables name (`query`): a view's range, not what the shader touched, so
 //! those lines say so.
 //!
-//! Our own passes check nothing on the card: the detiling shader reads where
-//! its tables say. Its dispatches are checked against the bytes the capture
-//! gives its tables at their submission ([`crate::detile::outside`]); the
+//! Our own passes check nothing on the card: they read and write where their
+//! root constants (and the detiling shader's tables) say. Each has a check
+//! next to its shader: the detiling dispatches against the bytes the capture
+//! gives their tables at their submission ([`crate::detile::outside`]), the
+//! argument clamp's and the mesh record converter's against their
+//! constants ([`crate::indirect::outside`], [`crate::mesh::outside`]); the
 //! replay dispatches none of a failing one ([`outside`]).
 
 use super::query::{self, Access, At, How};
@@ -142,10 +145,12 @@ pub fn misses(frame: &Frame) -> Result<(Vec<Miss>, Vec<u32>)> {
     Ok((out, firsts))
 }
 
-/// A detiling dispatch that would reach outside its buffers, or whose
-/// tables the capture does not wholly hold.
+/// A dispatch of one of our passes that would reach outside its buffers, or
+/// (detiling) whose tables the capture does not wholly hold.
 #[derive(Debug)]
 pub struct Outside {
+    /// Which of our passes.
+    pub pass: Pass,
     /// Its list (place in the frame) and command.
     pub at: (u32, usize),
     pub submit: usize,
@@ -202,61 +207,103 @@ impl Bytes {
     }
 }
 
-/// The pipelines of the frame that are our detiling shader: by name, or (a
-/// capture made before it was named) by its code.
-fn detiling(frame: &Frame) -> HashSet<u32> {
-    let code = crate::detile::code().map(|c| *blake3::hash(&c).as_bytes());
-    frame
-        .pipelines
-        .iter()
-        .filter(|p| {
-            p.name == crate::detile::NAME
-                || p.parts.iter().any(|part| match part {
-                    wire::Part::Code { blob, .. } => frame
-                        .codes
-                        .get(*blob as usize)
-                        .is_some_and(|c| code.is_some_and(|h| h == c.hash)),
-                    _ => false,
-                })
-        })
-        .map(|p| p.id)
-        .collect()
+/// Our passes that read and write where their root constants or tables
+/// say, each with a check of its own next to its shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Pass {
+    /// `crate::detile`: tables read from its input.
+    Detiling,
+    /// `crate::indirect`: indirect arguments clamped in place.
+    Clamp,
+    /// `crate::mesh`: mesh dispatch records made into commands.
+    MeshRecords,
 }
 
-/// Every detiling dispatch of the frame that would read or write outside
-/// its buffers or could not be wholly checked, and how many there are in all.
-pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, usize)> {
-    let psos = detiling(frame);
+impl Pass {
+    pub fn name(self) -> &'static str {
+        match self {
+            Pass::Detiling => "detiling",
+            Pass::Clamp => "argument clamp",
+            Pass::MeshRecords => "mesh record converter",
+        }
+    }
+}
+
+/// The pipelines of the frame that are our passes: by name, or (a capture
+/// made before they were named) by their code.
+pub fn ours(frame: &Frame) -> HashMap<u32, Pass> {
+    let hash = |c: Option<Vec<u8>>| c.map(|c| *blake3::hash(&c).as_bytes());
+    let known = [
+        (Pass::Detiling, crate::detile::NAME, hash(crate::detile::code())),
+        (Pass::Clamp, super::CLAMP, None),
+        (Pass::MeshRecords, crate::mesh::CONVERTER_NAME, hash(crate::mesh::converter_code())),
+    ];
+    let mut found = HashMap::new();
+    for p in &frame.pipelines {
+        let by_code = |code: &Option<[u8; 32]>| {
+            p.parts.iter().any(|part| match part {
+                wire::Part::Code { blob, .. } => frame
+                    .codes
+                    .get(*blob as usize)
+                    .is_some_and(|c| code.is_some_and(|h| h == c.hash)),
+                _ => false,
+            })
+        };
+        if let Some((pass, _, _)) = known.iter().find(|(_, name, code)| p.name == *name || by_code(code)) {
+            found.insert(p.id, *pass);
+        }
+    }
+    found
+}
+
+/// What one of our dispatches had bound: compute root constants (parameter
+/// 0) and root views (parameters 1 to 4).
+#[derive(Clone, Copy)]
+struct Bound {
+    constants: [u32; 12],
+    views: [Option<(u32, u64)>; 4],
+}
+
+impl Bound {
+    const NONE: Bound = Bound { constants: [0; 12], views: [None; 4] };
+}
+
+/// Every dispatch of our passes in the frame that would read or write
+/// outside its buffers or could not be wholly checked, and how many there
+/// are in all, by pass.
+pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, BTreeMap<Pass, usize>)> {
+    let psos = ours(frame);
     if psos.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), BTreeMap::new()));
     }
     let width: HashMap<u32, u64> = frame.resources.iter().map(|r| (r.id, r.desc.width)).collect();
-    // The input buffers first: their bytes are read from the capture.
-    let mut inputs: HashSet<u32> = HashSet::new();
-    let walk = |each: &mut dyn FnMut(usize, (u32, usize), &[u32; 8], [u32; 3], (u32, u64), (u32, u64))| -> Result<()> {
+    let walk = |each: &mut dyn FnMut(usize, (u32, usize), Pass, &Bound, [u32; 3])| -> Result<()> {
         let mut place = 0u32;
         for (i, s) in frame.submits.iter().enumerate() {
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let here = place;
                 place += 1;
-                let (mut pso, mut constants, mut views) = (NONE, [0u32; 8], [None, None]);
+                let (mut pso, mut b) = (NONE, Bound::NONE);
                 for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
                     match c {
                         Cmd::Pipeline { pso: p } => pso = *p,
-                        Cmd::RootSignature { graphics: false, .. } => (constants, views) = ([0; 8], [None, None]),
+                        Cmd::RootSignature { graphics: false, .. } => b = Bound::NONE,
                         Cmd::Constants { graphics: false, param: 0, offset, values } => {
                             for (k, v) in values.iter().enumerate() {
-                                if let Some(w) = constants.get_mut(*offset as usize + k) {
+                                if let Some(w) = b.constants.get_mut(*offset as usize + k) {
                                     *w = *v;
                                 }
                             }
                         }
-                        Cmd::RootView { graphics: false, param: p @ (1 | 2), va: Va::At { res, offset }, .. } => {
-                            views[*p as usize - 1] = Some((*res, *offset));
+                        Cmd::RootView { graphics: false, param: p @ 1..=4, va, .. } => {
+                            b.views[*p as usize - 1] = match va {
+                                Va::At { res, offset } => Some((*res, *offset)),
+                                _ => None,
+                            };
                         }
-                        Cmd::Dispatch { groups } if psos.contains(&pso) => {
-                            if let [Some(input), Some(output)] = views {
-                                each(i, (here, n), &constants, *groups, input, output);
+                        Cmd::Dispatch { groups } => {
+                            if let Some(pass) = psos.get(&pso) {
+                                each(i, (here, n), *pass, &b, *groups);
                             }
                         }
                         _ => {}
@@ -266,17 +313,48 @@ pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, usize)> {
         }
         Ok(())
     };
-    walk(&mut |_, _, _, _, input, _| _ = inputs.insert(input.0))?;
+    // The detiling inputs first: their table words are read from the capture.
+    let mut inputs: HashSet<u32> = HashSet::new();
+    walk(&mut |_, _, pass, b, _| {
+        if let (Pass::Detiling, Some((res, _))) = (pass, b.views[0]) {
+            inputs.insert(res);
+        }
+    })?;
     let bytes = Bytes::new(&find(folder)?, frame, &inputs)?;
-    let (mut out, mut count) = (Vec::new(), 0);
-    walk(&mut |submit, at, constants, groups, (ir, io), (or, oo)| {
-        count += 1;
-        let reach = |res: u32, offset: u64| width.get(&res).copied().unwrap_or(0).saturating_sub(offset);
-        let r = crate::detile::outside(constants, groups, reach(ir, io), reach(or, oo), |a| {
-            bytes.word(ir, io + a, submit)
-        });
-        if !r.outside.is_empty() || !r.unknown.is_empty() {
-            out.push(Outside { at, submit, why: r.outside, unknown: r.unknown });
+    let (mut out, mut count) = (Vec::new(), BTreeMap::new());
+    walk(&mut |submit, at, pass, b, groups| {
+        *count.entry(pass).or_default() += 1;
+        // The bytes each view reaches, from its address to its buffer's end.
+        let reach: Vec<Option<u64>> = b
+            .views
+            .iter()
+            .map(|v| v.map(|(res, offset)| width.get(&res).copied().unwrap_or(0).saturating_sub(offset)))
+            .collect();
+        let first = |n: usize| reach[..n].iter().copied().collect::<Option<Vec<u64>>>();
+        let unbound = || vec!["a root view it uses is not a buffer of the capture: not checked".to_owned()];
+        let (why, unknown) = match (pass, b.views[0]) {
+            (Pass::Detiling, Some((input, at))) => match first(2) {
+                Some(v) => {
+                    let mut constants = [0u32; 8];
+                    constants.copy_from_slice(&b.constants[..8]);
+                    let r = crate::detile::outside(&constants, groups, v[0], v[1], |x| bytes.word(input, at + x, submit));
+                    (r.outside, r.unknown)
+                }
+                None => (Vec::new(), unbound()),
+            },
+            (Pass::Clamp, _) => match first(2) {
+                Some(v) => (crate::indirect::outside(&b.constants, v[0], v[1]), Vec::new()),
+                None => (Vec::new(), unbound()),
+            },
+            // With no count, the count view is the records'.
+            (Pass::MeshRecords, _) => match first(4) {
+                Some(v) => (crate::mesh::outside(&b.constants, v[0], v[1], v[2], v[3]), Vec::new()),
+                None => (Vec::new(), unbound()),
+            },
+            _ => (Vec::new(), unbound()),
+        };
+        if !why.is_empty() || !unknown.is_empty() {
+            out.push(Outside { pass, at, submit, why, unknown });
         }
     })?;
     Ok((out, count))
@@ -547,21 +625,26 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
         line(&format!("  submission {i}: {}", each.join("; ")));
     }
     let (bad, count) = outside(folder, &frame)?;
-    let mut psos: Vec<u32> = detiling(&frame).into_iter().collect();
+    let mut psos: Vec<(u32, Pass)> = ours(&frame).into_iter().collect();
     psos.sort_unstable();
+    let named: Vec<String> = psos.iter().map(|(id, p)| format!("{id} {}", p.name())).collect();
+    let counts: Vec<String> = count.iter().map(|(p, n)| format!("{} {n}", p.name())).collect();
     let reaching = bad.iter().filter(|o| !o.why.is_empty()).count();
     line(&format!(
-        "our detiling dispatches (pipelines {psos:?}): {count}; {reaching} reach outside their buffers (the replay runs these with no groups; --keep-outside: as recorded), {} have table words the capture lacks (run as recorded)",
+        "our passes' dispatches (pipelines {}): {}; {reaching} reach outside their buffers (the replay runs these with no groups; --keep-outside: as recorded), {} could not be wholly checked (run as recorded)",
+        named.join(", "),
+        if counts.is_empty() { "none".to_owned() } else { counts.join(", ") },
         bad.len() - reaching
     ));
     for o in &bad {
         let all: Vec<&String> = o.why.iter().chain(&o.unknown).collect();
         let tag = if o.why.is_empty() { "unchecked" } else { "OUTSIDE" };
         line(&format!(
-            "  {}:{} (submission {}) {tag}: {}",
+            "  {}:{} (submission {}, {}) {tag}: {}",
             o.at.0,
             o.at.1,
             o.submit,
+            o.pass.name(),
             all.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")
         ));
     }

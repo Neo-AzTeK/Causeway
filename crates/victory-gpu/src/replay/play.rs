@@ -128,7 +128,7 @@ pub struct Options {
     pub args: Vec<edit::ArgEdit>,
     /// The software adapter (WARP) instead of the card.
     pub warp: bool,
-    /// Our detiling dispatches that would reach outside their buffers
+    /// Our passes' dispatches that would reach outside their buffers
     /// ([`missing::outside`]) run as recorded, not with no groups.
     pub keep_outside: bool,
     /// Also the committed textures nothing of the frame names
@@ -2856,12 +2856,12 @@ impl Player {
                     }
                     if !bad.is_empty() {
                         report.notes.push(format!(
-                            "{} detiling dispatches that would reach outside their buffers run with no groups (`--missing` says why; --keep-outside: as recorded)",
+                            "{} dispatches of our passes that would reach outside their buffers run with no groups (`--missing` says why; --keep-outside: as recorded)",
                             bad.len()
                         ));
                     }
                 }
-                Err(e) => report.notes.push(format!("detiling dispatches not checked: {e:#}")),
+                Err(e) => report.notes.push(format!("dispatches of our passes not checked: {e:#}")),
             }
         }
         // Our own buffers' addresses in root constants: the replay's.
