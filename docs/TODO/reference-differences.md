@@ -74,8 +74,10 @@ is left, most damaging first:
         the tiled lighting pass leaves the whole bunk corner, papers
         included, near zero. The blocks come and go per frame: none of the
         three dumped frames had them, so which pass writes the blue is still
-        open. Next: dump the per-tile light list that pass reads (see
-        `scene-blocker`) at a late world frame and read the corner's tiles.
+        open. The per-tile light list is dumped (`scene-blocker`): the
+        corner's tiles are 0 because both point lights' own shadow maps hide
+        it, so the list is right and the loss is an ambient or bounce term
+        that never enters the lighting sum.
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. The barycentric-reading programs once suspected are
         bloom and grid resampling, not the hair: no lead now.

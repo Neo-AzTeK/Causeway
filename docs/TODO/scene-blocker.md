@@ -74,12 +74,33 @@ items are not explained.
       that only reads reads the writer's image): gone with it reverted, so it is
       reverted on main. They are already in the lighting pass that reads
       per-tile light lists, come and go from frame to frame in the interior
-      shot, and the wrong input is not known. Next: dump the light lists and
-      lights of a frame with blocks and compare its tiles with their
-      neighbours'. Restore the alias once that is settled. With the alias
-      reverted the blocks still come in some late frames; in three late frames
-      without them, the same pass leaves the bunk corner near zero while its
-      base colour is bright, so an empty or wrong light list fits both.
+      shot, and the wrong input is not known. With the alias reverted the
+      blocks still come in some late frames.
+      Measured offline (scene `wrec-19`, and capture wrec-38 of the alias
+      branch `claude/placed-alias-ambient`, kept unmerged):
+      - The placed view the lighting draw reads as a shared-exponent colour
+        image (zero on main) is filled, with the alias, from a 32-bit integer
+        image that one tile program writes only for tiles its classifier
+        lists by four material ids (characters). The alias makes that
+        program's tiles the cool-blue blocks at the bunk and changes no room
+        region (wrec-38 against wrec-35: bunk corner -3.5, papers -4.0, whole
+        -2.3 stops, as before). So that image is a character term, its zero
+        on walls is the title's, and it does not explain the dark room.
+      - The per-tile light list (7680x90, 32-bit): light i of 8x8 tile x is
+        at column i*160+x, one row per tile row; only lights 0 and 1 hold
+        data. The bunk corner's tiles hold 0 for both. Its writer for tiles
+        without flag bit 6 multiplies by two compares against the lights'
+        cube shadow maps (768x768x3, 16-bit depth, title sampler
+        less-or-equal); at a bunk tile the stored depth is well in front of
+        the reference (0.51 against 0.71, 0.43 against 0.60), so both lights
+        are shadowed there by the title's own maps: the zero list is right.
+      - At a bunk pixel the lighting draw's whole sum is 0 up to its output
+        (sun shadowed, both point lights shadowed); nothing ambient enters.
+        Its 256x16 four-channel input (16 tiles of 16x16, asset texture)
+        reads red 0 and green/blue ~0.03 there: what it is, not known.
+      Open: which input gives these surfaces their ambient or bounce light
+      in the real game, and why ours gives none. Restore the alias only once
+      its blocks are explained.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
