@@ -9,8 +9,8 @@
 //! holder of the lock from an older `xtask` is respected, and the queue only
 //! orders those that know it.
 // shortcut: an `xtask` from before the queue polls the lock only and can take it
-// between two queued runs; the queue does not see it except as "the lock is held
-// outside the queue".
+// between two queued runs, when its look falls in the first request's
+// `FIRST_POLL`; the queue sees it only as "the lock is held outside the queue".
 // shortcut: a pid is the identity of an entry; a dead process whose id another
 // process now has keeps its entry until that one ends.
 
@@ -66,14 +66,17 @@ pub const HOLDER_VAR: &str = "CAUSEWAY_QUEUE_HOLDER";
 pub struct Ask {
     pub priority: Priority,
     pub label: String,
-    /// `--quiet`: also wait for builds, tests and free memory.
-    pub quiet: Option<Need>,
+    /// `--quiet`: also wait for builds and tests to end.
+    pub quiet: bool,
+    /// The free memory a run needs before it starts (a title run: always;
+    /// tests: none).
+    pub memory: Option<Need>,
 }
 
 impl Ask {
     #[cfg(test)]
     pub fn plain(label: &str) -> Ask {
-        Ask { priority: Priority::Experiment, label: label.to_owned(), quiet: None }
+        Ask { priority: Priority::Experiment, label: label.to_owned(), quiet: false, memory: None }
     }
 }
 
@@ -286,14 +289,14 @@ fn not_ready(m: &Machine, ask: &Ask) -> Result<Option<String>> {
     if !found.gpu.is_empty() {
         return Ok(Some(format!("the GPU is in use: {}", list(&found.gpu))));
     }
-    if let Some(need) = ask.quiet {
-        if !found.busy.is_empty() {
-            return Ok(Some(format!("--quiet: the machine is busy: {}", list(&found.busy))));
-        }
+    if ask.quiet && !found.busy.is_empty() {
+        return Ok(Some(format!("--quiet: the machine is busy: {}", list(&found.busy))));
+    }
+    if let Some(need) = ask.memory {
         let free = load::free_memory();
         if !need.met(free) {
             let free = free.map_or(String::new(), |f| format!(" ({f})"));
-            return Ok(Some(format!("--quiet: not enough free memory{free}")));
+            return Ok(Some(format!("not enough free memory{free}")));
         }
     }
     Ok(None)
@@ -355,9 +358,15 @@ pub fn take(dir: &Path, m: &Machine, ask: &Ask, patience: Patience) -> Result<Ti
             write_entry(dir, &Entry { waiting: why.clone(), ..mine.clone() })?;
             written.clone_from(&why);
         }
-        wait_turn(start, &mut said, &why, patience)?;
+        // First in line: look often, so that the lock freed by the run before
+        // is taken before an `xtask` from before the queue polls for it.
+        let poll = if ahead.is_empty() { patience.poll.min(FIRST_POLL) } else { patience.poll };
+        wait_turn(start, &mut said, &why, Patience { poll, ..patience })?;
     }
 }
+
+/// How often the first request in line looks for its turn.
+const FIRST_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Args)]
 pub struct Queue {
@@ -492,7 +501,7 @@ fn gate(root: &Path, g: &Gate) -> Result<()> {
         smoke: g.smoke.clone(),
     };
     let label = format!("gate pass: {} against {}", g.branches.join(", "), g.baseline);
-    let ask = Ask { priority: Priority::Gate, label, quiet: None };
+    let ask = Ask { priority: Priority::Gate, label, quiet: false, memory: Some(Need::gb(load::QUIET_COMMIT_GB, load::QUIET_RAM_GB)) };
     let ticket = crate::smoke::take_gpu_as(&ask)?;
     println!("queue: gate pass has the GPU: {} runs", gate_plan(&g).iter().filter(|s| s.args[1] == "smoke").count());
     let references: Vec<&String> = std::iter::once(&g.baseline).chain(&g.branches).collect();
@@ -674,7 +683,7 @@ mod tests {
                     Ok(Others { gpu, busy: BTreeSet::new() })
                 };
                 let m = Machine { me: pid, alive: &alive, grab: &grab, snapshot: &snapshot };
-                let ask = Ask { priority, label: label.into(), quiet: None };
+                let ask = Ask { priority, label: label.into(), quiet: false, memory: None };
                 let ticket = take(&dir, &m, &ask, patient()).unwrap();
                 order.lock().unwrap().push(label);
                 std::thread::sleep(Duration::from_millis(50));

@@ -254,6 +254,10 @@ fn run_info(root: &Path, log: &Path) -> (String, Vec<(String, String)>) {
             )
         }
     };
+    if let Some(runner) = get("runner ") {
+        build += &format!("
+prebuilt {}, run by the smoke of {runner}", get("build ").unwrap_or_default());
+    }
     if let Some(why) = get("why ") {
         let gate = if get("gate ").as_deref() == Some("yes") { " (gate: whole length)" } else { "" };
         build += &format!("\nwhy: {why}{gate}");
@@ -275,35 +279,74 @@ fn git_state(root: &Path) -> (String, String) {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
     let commit = git(&["rev-parse", "--short=10", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let branch = git(&["branch", "--show-current"]).unwrap_or_else(|| "unknown".into());
+    let branch = match git(&["branch", "--show-current"]) {
+        Some(b) if b.is_empty() => "detached".to_owned(),
+        Some(b) => b,
+        None => "unknown".into(),
+    };
     (commit, branch)
+}
+
+/// The checkout a prebuilt `victory.exe` was built in: the git work tree
+/// that holds it (`target/` lies inside its checkout), if any.
+fn checkout_of(exe: &Path) -> Option<PathBuf> {
+    let dir = std::path::absolute(exe).ok()?.parent()?.to_owned();
+    let out = Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&dir).output().ok()?;
+    out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
 /// Written beside the log: what the digest needs of the build and of what
 /// the runner set. Switch values are not secrets; they stay out of the repo.
+/// The commit is the one the title was built from: with `--exe-victory`,
+/// the checkout that holds that build (`unknown` outside any), not this one,
+/// which is named on its own line (`runner`).
 fn write_run_info(
     root: &Path,
+    exe_victory: Option<&Path>,
     out: &Path,
     console: &str,
     config: &Path,
     env: &[(String, OsString)],
     (why, gate): (&str, bool),
 ) -> Result<()> {
-    let (commit, branch) = git_state(root);
-    let dirty = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .current_dir(root)
-        .output()
-        .is_ok_and(|o| !o.stdout.is_empty());
+    let built = match exe_victory {
+        Some(exe) => checkout_of(exe),
+        None => Some(root.to_owned()),
+    };
+    let (commit, branch, dirty) = match &built {
+        Some(tree) => {
+            let (commit, branch) = git_state(tree);
+            let dirty = Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=no"])
+                .current_dir(tree)
+                .output()
+                .is_ok_and(|o| !o.stdout.is_empty());
+            (commit, branch, if dirty { "yes" } else { "no" })
+        }
+        None => ("unknown".to_owned(), "unknown".to_owned(), "unknown"),
+    };
     let mut text = format!(
-        "commit {commit}\nbranch {branch}\ndirty {}\nconsole {console}\nconfig {}\nwhy {}\ngate {}\n",
-        if dirty { "yes" } else { "no" },
+        "commit {commit}
+branch {branch}
+dirty {dirty}
+console {console}
+config {}
+why {}
+gate {}
+",
         config.display(),
         one_line(why),
         if gate { "yes" } else { "no" },
     );
+    if let Some(exe) = exe_victory {
+        let (runner, _) = git_state(root);
+        text += &format!("build {}
+runner {runner}
+", one_line(&exe.display().to_string()));
+    }
     for (name, value) in env {
-        text += &format!("env {name}={}\n", one_line(&value.to_string_lossy()));
+        text += &format!("env {name}={}
+", one_line(&value.to_string_lossy()));
     }
     std::fs::write(out.join("run.txt"), text).context("writing run.txt")
 }
@@ -496,7 +539,7 @@ fn preflight(root: &Path, args: &Smoke) -> Result<Checked> {
         }
     }
     if args.quiet && let Ok(now) = others(&[]) && may_start(&now, true).is_err() {
-        println!("preflight: note: a compiler or test runs now; a --quiet run is refused while it does");
+        println!("preflight: note: a compiler or test runs now; a --quiet run waits for it to end");
     }
     Ok(Checked { config, source, keys })
 }
@@ -511,14 +554,17 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         args.priority,
         if args.gate { queue::Priority::Gate } else { queue::Priority::Experiment },
     );
+    // Every title run waits for the memory it needs, `--quiet` or not.
+    let need = load::Need::gb(args.quiet_commit_gb, args.quiet_ram_gb);
     let ask = queue::Ask {
         priority,
         label: format!("smoke: {}", args.why.as_deref().unwrap_or("?")),
-        quiet: args.quiet.then(|| load::Need::gb(args.quiet_commit_gb, args.quiet_ram_gb)),
+        quiet: args.quiet,
+        memory: Some(need),
     };
     let _only = take_gpu_as(&ask)?;
     // Before the build, which is long; again after it.
-    may_start(&others(&[])?, args.quiet)?;
+    wait_for_machine(&|| others(&[]), args.quiet, Some((need, &load::free_memory)), PATIENCE)?;
     create(&args.out)?;
     // An old run's frames and saves would pass for this one's.
     ensure!(
@@ -531,9 +577,8 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         None => build(root)?,
     };
     // Here, so that a refusal leaves --out empty, to be used again. A GPU
-    // process that started during the build is waited for, not refused.
-    let at_start = wait_for_gpu(&|| others(&[]), PATIENCE)?;
-    may_start(&at_start, args.quiet)?;
+    // process (or for --quiet, a build) that started meanwhile is waited for.
+    let at_start = wait_for_machine(&|| others(&[]), args.quiet, Some((need, &load::free_memory)), PATIENCE)?;
     let out = std::path::absolute(&args.out)?;
     let frames = out.join("frames");
     create(&frames)?;
@@ -590,7 +635,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         set.push((name.clone(), value.into()));
     }
     let why = args.why.as_deref().context("--why is required")?;
-    write_run_info(root, &out, &args.console, &config, &set, (why, args.gate))?;
+    write_run_info(root, args.exe_victory.as_deref(), &out, &args.console, &config, &set, (why, args.gate))?;
     for (name, value) in &set {
         command.env(name, value);
     }
@@ -729,20 +774,32 @@ pub(crate) const PATIENCE: Patience = Patience {
     cap: Duration::from_secs(60 * 60),
 };
 
-/// Waits until no GPU process runs, and returns the look that found none. A
-/// test binary or a title is waited for, never ended.
-pub(crate) fn wait_for_gpu(
+/// Waits until no GPU process runs, for a `quiet` run no build or test
+/// either (another session's build ends; the run starts after it, not
+/// refused), and `memory`'s need is free. What it waits for is never
+/// ended. Refuses once `patience.cap` has passed, naming what it waited for.
+pub(crate) fn wait_for_machine(
     snapshot: &dyn Fn() -> Result<Others>,
+    quiet: bool,
+    memory: Option<(load::Need, &dyn Fn() -> Option<load::Free>)>,
     patience: Patience,
 ) -> Result<Others> {
     let start = Instant::now();
     let mut said = None;
     loop {
         let found = snapshot()?;
-        if found.gpu.is_empty() {
+        let free = memory.map(|(need, free)| (need, free()));
+        let why = if !found.gpu.is_empty() {
+            format!("the GPU is in use: {}", listed(&found.gpu))
+        } else if quiet && !found.busy.is_empty() {
+            format!("--quiet: the machine is busy: {}", listed(&found.busy))
+        } else if let Some((need, free)) = free
+            && !need.met(free)
+        {
+            format!("not enough free memory{}", free.map_or(String::new(), |f| format!(" ({f})")))
+        } else {
             return Ok(found);
-        }
-        let why = format!("the GPU is in use: {}", listed(&found.gpu));
+        };
         wait_turn(start, &mut said, &why, patience)?;
     }
 }
@@ -822,7 +879,7 @@ fn run_alone(
         "alone: {}",
         command.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join(" ")
     );
-    let ask = queue::Ask { priority, label, quiet: None };
+    let ask = queue::Ask { priority, label, quiet: false, memory: None };
     let _only = take_gpu_with(lock, snapshot, patience, &ask)?;
     // Ended with this process, so that nothing runs on without the lock.
     let group = Group::new()?;
@@ -1325,6 +1382,50 @@ mod tests {
     use crate::report::Stop;
 
     #[test]
+    fn run_txt_names_the_checkout_a_prebuilt_title_comes_from() {
+        let base = std::env::temp_dir().join(format!("causeway-runinfo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (tree, out) = (base.join("tree"), base.join("out"));
+        std::fs::create_dir_all(tree.join("target/diag")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&tree)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&ok.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(tree.join("a"), "a").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-q", "-m", "a"]);
+        git(&["checkout", "-q", "--detach"]);
+        let built = git(&["rev-parse", "--short=10", "HEAD"]);
+        let exe = tree.join("target/diag/victory.exe");
+        let root = std::path::absolute(".").unwrap();
+        write_run_info(&root, Some(&exe), &out, "series-s", Path::new("c"), &[], ("w", true)).unwrap();
+        let text = std::fs::read_to_string(out.join("run.txt")).unwrap();
+        assert!(text.contains(&format!("commit {built}
+branch detached
+dirty no
+")), "{text}");
+        assert!(text.contains("
+runner "), "{text}");
+        // Outside any checkout: unknown, not this one's.
+        let loose = base.join("loose.exe");
+        write_run_info(&root, Some(&loose), &out, "series-s", Path::new("c"), &[], ("w", true)).unwrap();
+        let text = std::fs::read_to_string(out.join("run.txt")).unwrap();
+        assert!(text.starts_with("commit unknown
+branch unknown
+dirty unknown
+"), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn key_lists_are_checked() {
         for good in ["", "30:x", "12-280/4:Enter,285-300:W", " 1.5-2 : Down"] {
             assert!(check_keys(good).is_ok(), "{good}");
@@ -1493,8 +1594,40 @@ mod tests {
             every: Duration::from_secs(60),
             cap: Duration::from_secs(30),
         };
-        wait_for_gpu(&busy_then_quiet, patient).unwrap();
+        wait_for_machine(&busy_then_quiet, false, None, patient).unwrap();
         assert_eq!(looks.get(), 4);
+    }
+
+    #[test]
+    fn a_quiet_run_waits_for_a_build_to_end() {
+        let looks = std::cell::Cell::new(0);
+        let building_then_quiet = || -> Result<Others> {
+            looks.set(looks.get() + 1);
+            let busy = if looks.get() <= 2 { BTreeSet::from(["rustc.exe".to_owned()]) } else { BTreeSet::new() };
+            Ok(Others { gpu: BTreeSet::new(), busy })
+        };
+        let patient = Patience { poll: Duration::from_millis(1), every: Duration::from_secs(60), cap: Duration::from_secs(30) };
+        wait_for_machine(&building_then_quiet, true, None, patient).unwrap();
+        assert_eq!(looks.get(), 3);
+        // Not quiet: a build is not waited for.
+        looks.set(0);
+        wait_for_machine(&building_then_quiet, false, None, patient).unwrap();
+        assert_eq!(looks.get(), 1);
+        // A build that never ends: refused once the cap has passed, naming it.
+        let never = || -> Result<Others> { Ok(Others { gpu: BTreeSet::new(), busy: BTreeSet::from(["rustc.exe".to_owned()]) }) };
+        let short = Patience { cap: Duration::from_millis(5), ..patient };
+        let e = wait_for_machine(&never, true, None, short).unwrap_err().to_string();
+        assert!(e.contains("rustc.exe"), "{e}");
+        // Memory short, then freed: waited for, quiet or not.
+        let idle = || -> Result<Others> { Ok(Others::default()) };
+        let frees = std::cell::Cell::new(0u64);
+        let free = || {
+            frees.set(frees.get() + 1);
+            let ram = if frees.get() <= 2 { 1 << 30 } else { 8 << 30 };
+            Some(load::Free { commit: 64 << 30, ram })
+        };
+        wait_for_machine(&idle, false, Some((load::Need::gb(0, 4), &free)), patient).unwrap();
+        assert_eq!(frees.get(), 3);
     }
 
     #[test]
