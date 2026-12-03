@@ -438,6 +438,30 @@ impl Loc {
 }
 
 impl Cmd {
+    /// Whether it may write memory: all commands but those that set state
+    /// for later work, and barriers.
+    pub fn may_write(&self) -> bool {
+        !matches!(
+            self,
+            Cmd::Topology { .. }
+                | Cmd::Viewports { .. }
+                | Cmd::Scissors { .. }
+                | Cmd::BlendFactor { .. }
+                | Cmd::StencilRef { .. }
+                | Cmd::Pipeline { .. }
+                | Cmd::Barriers { .. }
+                | Cmd::Heaps { .. }
+                | Cmd::RootSignature { .. }
+                | Cmd::Table { .. }
+                | Cmd::Constants { .. }
+                | Cmd::RootView { .. }
+                | Cmd::IndexBuffer { .. }
+                | Cmd::VertexBuffers { .. }
+                | Cmd::Targets { .. }
+                | Cmd::DepthBounds { .. }
+        )
+    }
+
     /// Every resource it names itself (views by the resources they hold;
     /// not what a table or a root constant leads to).
     pub fn resources(&self, each: &mut dyn FnMut(u32)) {

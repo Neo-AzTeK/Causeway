@@ -285,12 +285,17 @@ struct Reads {
     parts: HashMap<u32, Vec<(u64, u64)>>,
     wrote_all: HashSet<u32>,
     wrote_parts: HashMap<u32, Vec<(u64, u64)>>,
+    /// Bound as UAV root views: written only if shaders run.
+    views_wrote: HashSet<u32>,
+    /// Whether the submission runs shaders (draws or dispatches).
+    works: bool,
 }
 
 impl Reads {
     fn note(&mut self, cmds: &[Cmd]) {
         let (all, parts) = (&mut self.all, &mut self.parts);
         let (wrote_all, wrote_parts) = (&mut self.wrote_all, &mut self.wrote_parts);
+        let (views_wrote, works) = (&mut self.views_wrote, &mut self.works);
         let mut whole = |va: &Va| {
             if let Va::At { res, .. } = va {
                 all.insert(*res);
@@ -305,10 +310,16 @@ impl Reads {
             match c {
                 Cmd::RootView { va, kind, .. } => {
                     whole(va);
-                    if *kind == slot::UAV {
-                        wrote(va);
+                    if *kind == slot::UAV
+                        && let Va::At { res, .. } = va
+                    {
+                        views_wrote.insert(*res);
                     }
                 }
+                Cmd::Draw { .. }
+                | Cmd::DrawIndexed { .. }
+                | Cmd::Dispatch { .. }
+                | Cmd::DispatchMesh { .. } => *works = true,
                 Cmd::IndexBuffer {
                     view: Some((va, _, _)),
                 } => whole(va),
@@ -316,6 +327,7 @@ impl Reads {
                     views: Some(views), ..
                 } => views.iter().for_each(|(va, _, _)| whole(va)),
                 Cmd::Indirect { args, count, .. } => {
+                    *works = true;
                     for res in [*args, *count] {
                         whole(&Va::At { res, offset: 0 });
                     }
@@ -397,9 +409,15 @@ impl Reads {
     }
 
     /// Of [`Reads::pages`], those the submission may write: `writable` is
-    /// what UAV descriptors name.
+    /// what UAV descriptors name. Views are written only by shaders: a
+    /// submission that runs none writes only its copies, clears, resolves
+    /// and immediate writes (what the CPU writes meanwhile is the CPU's).
     fn written_pages(&self, id: u32, size: usize, writable: &Viewed) -> Vec<(usize, usize)> {
-        pages_of((&self.wrote_all, &self.wrote_parts), id, size, writable)
+        if !self.works {
+            return pages_of((&self.wrote_all, &self.wrote_parts), id, size, &Viewed::default());
+        }
+        let all: HashSet<u32> = self.wrote_all.union(&self.views_wrote).copied().collect();
+        pages_of((&all, &self.wrote_parts), id, size, writable)
     }
 }
 
@@ -2053,12 +2071,17 @@ mod tests {
             Cmd::CopyBuffer { dst: 9, dst_at: 8192, src: 4, src_at: 0, len: 16 },
         ]);
         let none = Viewed::default();
+        let mut writable = Viewed::default();
+        writable.add(&Slot { kind: slot::UAV, res: 5, ..Slot::EMPTY });
+        // No shader runs yet: views are not written, the copy is.
+        assert!(reads.written_pages(3, 100, &none).is_empty(), "a UAV root view, no work");
+        assert!(reads.written_pages(5, 100, &writable).is_empty(), "a UAV descriptor, no work");
+        assert_eq!(reads.written_pages(9, 1 << 20, &none), [(8192, 12288)]);
+        reads.note(&[Cmd::Dispatch { groups: [1, 1, 1] }]);
         assert_eq!(reads.written_pages(3, 100, &none), [(0, 100)], "a UAV root view");
         assert!(reads.written_pages(4, 1 << 20, &none).is_empty(), "read only");
         assert_eq!(reads.pages(4, 1 << 20, &none), [(0, 1 << 20)]);
         assert_eq!(reads.written_pages(9, 1 << 20, &none), [(8192, 12288)], "a copy's destination");
-        let mut writable = Viewed::default();
-        writable.add(&Slot { kind: slot::UAV, res: 5, ..Slot::EMPTY });
         assert_eq!(reads.written_pages(5, 100, &writable), [(0, 100)], "a UAV descriptor");
     }
 

@@ -775,10 +775,10 @@ impl Player {
                 "the CPU's changes are kept apart from the card's (card.bin): put as recorded, without the merge"
                     .into(),
             );
-            let moved = missing::take_cpu_writes(&mut player.frame, card);
+            let moved = missing::take_cpu_writes(&mut player.frame, card)?;
             if moved > 0 {
                 player.notes.push(format!(
-                    "{moved:#x} bytes card.bin put down to the card are in memory it cannot write: CPU writes made while a submission ran, put in before that submission"
+                    "{moved:#x} bytes card.bin put down to the card it cannot have written (memory it cannot write, or a submission of barriers alone): CPU writes made while a submission ran, put in before that submission"
                 ));
             }
         }

@@ -94,9 +94,23 @@ translation.
       long look (5.8 s), kept as the card's; the replay then lacks them as
       CPU input. The other 1.87M (submissions 49, 135, 141; the same 229K
       words in three buffers in 49, a copy) the replay's card wrote with
-      other values. Next: what in submission 1 the recorded run wrote (are
-      those pages ones it may write at all, `Reads::written_pages`), and the
-      first input of submission 49 that differs.
+      other values. Submission 1 (2026-12-03, `02ac892f`): two UAV
+      barriers, no work: its 2.66M words were the CPU's, written while it
+      ran. The replay now moves the card writes of a submission that writes
+      nothing to the CPU's (55 MB; 102.5 dB), and the recorder no longer
+      counts UAV views as written by a submission that runs no shader.
+      After: 1.92M of 11.85M words differ, 56K left as before, and none that
+      no command may write (`--check-card` checks by heap memory; work that
+      binds the written-pages marks may write anything). Left: submission
+      49's 1.1M words (title shaders writing by title address; the same
+      229K words through three placed buffers over one heap), which its
+      card writes with other values: find its first input that differs.
+      Checked on a new capture, wrec-23 (w12, recorder with the fix):
+      replay equal to the presented picture (inf dB, 3 loops alike, 360 ms
+      a loop); card.bin 57 MB (wrec-22: 98); nothing differs before
+      submission 6; 2.99M of 14.96M words differ, 115K left as before, none
+      that no command may write; 2.19M of them in submission 48 (as 49 in
+      wrec-22).
 - [ ] The look after each submission compares all the parts the submission
       read, by page, without write watch: wrec-15's capture took 95 s, 85 s
       of it comparing (1.7 TB over 209 looks). Compare only what a
@@ -114,6 +128,10 @@ translation.
       `VICTORY_RECORD` gets all of `--seconds`, `36539d3d`). With it,
       wrec-22 (w12) was captured in 153.7 s: 227 looks, 148 s comparing
       (70.5 s of it after submissions); replay 101.8 dB, 325 ms a loop.
+      With no look after a submission that runs no shader (`02ac892f`),
+      wrec-23 took 107.2 s: 224 looks, 102 s comparing, 22.7 s after
+      submissions. The look before each submission (~79 s, ~7.6 GB each)
+      is what is left.
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs

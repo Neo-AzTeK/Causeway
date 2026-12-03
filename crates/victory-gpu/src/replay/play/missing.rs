@@ -282,42 +282,67 @@ pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, usize)> {
     Ok((out, count))
 }
 
-/// Of a capture with `card.bin`: what it puts down to the card in memory the
-/// card cannot write (an upload heap): writes of the CPU made while a
-/// submission ran (the host's own tables, written from other threads), which
-/// the look after the submission took for the card's. By submission: the
-/// writes.
-pub fn cpu_as_card(frame: &Frame, card: &wire::CardWrites) -> Vec<(usize, Vec<Delta>)> {
-    let upload = upload_buffers(frame);
-    card.submits
+/// Of a capture with `card.bin`: what it puts down to the card that the card
+/// cannot have written: in memory it cannot write (an upload heap), or after
+/// a submission none of whose commands writes (barriers alone). Writes of
+/// the CPU made while a submission ran (the host's own tables, other title
+/// threads), which the look after the submission took for the card's. By
+/// submission: the writes.
+pub fn cpu_as_card(frame: &Frame, card: &wire::CardWrites) -> Result<Vec<(usize, Vec<Delta>)>> {
+    let (upload, idle) = (upload_buffers(frame), idle_submits(frame)?);
+    Ok(card
+        .submits
         .iter()
         .enumerate()
-        .map(|(i, all)| (i, all.iter().filter(|d| upload.contains(&d.res)).cloned().collect::<Vec<_>>()))
+        .map(|(i, all)| {
+            let cpu = all.iter().filter(|d| idle.contains(&i) || upload.contains(&d.res));
+            (i, cpu.cloned().collect::<Vec<_>>())
+        })
         .filter(|(_, all)| !all.is_empty())
-        .collect()
+        .collect())
+}
+
+/// The submissions none of whose commands writes memory: no draw, dispatch,
+/// copy, clear, resolve or immediate write.
+pub fn idle_submits(frame: &Frame) -> Result<HashSet<usize>> {
+    let mut out = HashSet::new();
+    for (i, s) in frame.submits.iter().enumerate() {
+        let mut writes = false;
+        for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+            writes |= Cmd::all(&frame.lists[l as usize].commands.0)?.iter().any(Cmd::may_write);
+        }
+        if !writes && !s.lists.is_empty() {
+            out.insert(i);
+        }
+    }
+    Ok(out)
 }
 
 /// Moves [`cpu_as_card`] writes from `card` to the CPU's writes of the
 /// submission they were seen after, after its own: the tables they fill are
 /// of views made for it (live, the submission read them). The bytes moved.
-pub fn take_cpu_writes(frame: &mut Frame, card: &mut wire::CardWrites) -> u64 {
+pub fn take_cpu_writes(frame: &mut Frame, card: &mut wire::CardWrites) -> Result<u64> {
     let mut moved = 0;
-    for (i, cpu) in split_card(card, &upload_buffers(frame)).into_iter().enumerate() {
+    let (upload, idle) = (upload_buffers(frame), idle_submits(frame)?);
+    for (i, cpu) in split_card(card, &upload, &idle).into_iter().enumerate() {
         moved += cpu.iter().map(|d| d.len).sum::<u64>();
         if let Some(s) = frame.submits.get_mut(i) {
             s.deltas.extend(cpu);
         }
     }
-    moved
+    Ok(moved)
 }
 
-/// Takes out of `card`, per submission, its writes of the `upload` buffers.
-fn split_card(card: &mut wire::CardWrites, upload: &HashSet<u32>) -> Vec<Vec<Delta>> {
+/// Takes out of `card`, per submission, its writes of the `upload` buffers,
+/// and all writes of the `idle` submissions.
+fn split_card(card: &mut wire::CardWrites, upload: &HashSet<u32>, idle: &HashSet<usize>) -> Vec<Vec<Delta>> {
     card.submits
         .iter_mut()
-        .map(|all| {
-            let (cpu, rest): (Vec<Delta>, Vec<Delta>) =
-                std::mem::take(all).into_iter().partition(|d| upload.contains(&d.res));
+        .enumerate()
+        .map(|(i, all)| {
+            let (cpu, rest): (Vec<Delta>, Vec<Delta>) = std::mem::take(all)
+                .into_iter()
+                .partition(|d| idle.contains(&i) || upload.contains(&d.res));
             *all = rest;
             cpu
         })
@@ -380,7 +405,7 @@ pub fn unnamed_textures(frame: &Frame) -> Result<(Vec<u32>, u64)> {
 
 /// About the bytes a texture takes: its top level times its layers (or
 /// depth), a third more with smaller levels.
-fn texture_bytes(d: &wire::Desc) -> u64 {
+pub(super) fn texture_bytes(d: &wire::Desc) -> u64 {
     let (w, h, layers) = (d.width, u64::from(d.height), u64::from(d.depth.max(1)));
     let top = match (super::sim::block(d.format), super::look::texel_bytes(d.format)) {
         (Some((side, block)), _) => w.div_ceil(u64::from(side)) * h.div_ceil(u64::from(side)) * block as u64,
@@ -396,8 +421,8 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
     // CPU writes card.bin took for the card's are the CPU's here too.
     let moved = match wire::CardWrites::read(&find(folder)?.join("card.bin"))? {
         Some(mut card) => {
-            let moved = cpu_as_card(&frame, &card);
-            take_cpu_writes(&mut frame, &mut card);
+            let moved = cpu_as_card(&frame, &card)?;
+            take_cpu_writes(&mut frame, &mut card)?;
             moved
         }
         None => Vec::new(),
@@ -495,15 +520,21 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
 mod tests {
     use super::*;
 
-    /// Writes card.bin holds of memory the card cannot write leave it, by
-    /// submission; the card's own stay.
+    /// Writes card.bin holds of memory the card cannot write, or of a
+    /// submission that writes nothing, leave it, by submission; the card's
+    /// own stay.
     #[test]
     fn the_cpu_writes_card_bin_holds_are_taken_out() {
         let d = |res, at| Delta { res, at, len: 4, file: at };
         let mut card = wire::CardWrites { submits: vec![vec![d(1, 0), d(2, 8)], vec![], vec![d(2, 16)]], missed: vec![] };
-        let cpu = split_card(&mut card, &HashSet::from([2]));
+        let cpu = split_card(&mut card, &HashSet::from([2]), &HashSet::new());
         assert_eq!(cpu, [vec![d(2, 8)], vec![], vec![d(2, 16)]]);
         assert_eq!(card.submits, [vec![d(1, 0)], vec![], vec![]]);
+        // After a submission that writes nothing, all of it is the CPU's.
+        let mut card = wire::CardWrites { submits: vec![vec![d(1, 0), d(2, 8)], vec![d(1, 4)]], missed: vec![] };
+        let cpu = split_card(&mut card, &HashSet::new(), &HashSet::from([1]));
+        assert_eq!(cpu, [vec![], vec![d(1, 4)]]);
+        assert_eq!(card.submits, [vec![d(1, 0), d(2, 8)], vec![]]);
     }
 
     #[test]

@@ -8,10 +8,88 @@ use super::*;
 /// Bytes read back at a time.
 const BATCH: u64 = 256 << 20;
 
-/// Differing words of a buffer in a submission: count, first offset, and
-/// how many of them the replay's card left as they were before the
-/// submission.
-type Differ = BTreeMap<u32, (u64, u64, u64)>;
+/// Slots after a root constant that count as reachable by it (as
+/// `--writers`' default).
+const REACH: u32 = 16;
+
+/// Differing words of a buffer in a submission.
+#[derive(Default)]
+struct Diff {
+    count: u64,
+    first: u64,
+    /// The replay's card left them as they were before the submission.
+    kept: u64,
+    /// No command of the submission may write them, not even through a view
+    /// a root constant may lead to: the CPU's.
+    unwritable: u64,
+}
+
+type Differ = BTreeMap<u32, Diff>;
+
+/// Memory: a heap's (placed resources share it) or a resource's own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Mem {
+    Heap(u32),
+    Own(u32),
+}
+
+/// Where a resource's bytes lie: its memory and its first byte there, and
+/// about how many bytes it takes.
+pub(super) fn memory_of(r: &wire::Resource) -> (Mem, u64, u64) {
+    let size = if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+        r.desc.width
+    } else {
+        missing::texture_bytes(&r.desc)
+    };
+    match r.place {
+        wire::Place::Placed { heap, offset } => (Mem::Heap(heap), offset, size),
+        _ => (Mem::Own(r.id), 0, size),
+    }
+}
+
+/// What each submission's commands may write, by memory (a write through
+/// one placed resource changes the others over the same bytes): ranges by
+/// (submission, memory); and the submissions whose work writes where no
+/// argument says (it binds [`crate::memory::MARKS_NAME`], title memory by
+/// address, or [`crate::shadow::VIEW_MARKS_NAME`], views its data picks),
+/// which may write anything.
+#[derive(Default)]
+pub(super) struct Writable {
+    ranges: HashMap<(usize, Mem), Vec<(u64, u64)>>,
+    by_address: HashSet<usize>,
+}
+
+pub(super) fn writable(frame: &Frame) -> Result<Writable> {
+    let all: HashSet<u32> = frame.resources.iter().map(|r| r.id).collect();
+    let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
+    let marks: HashSet<u32> = frame
+        .resources
+        .iter()
+        .filter(|r| [crate::memory::MARKS_NAME, crate::shadow::VIEW_MARKS_NAME].contains(&r.name.as_str()))
+        .map(|r| r.id)
+        .collect();
+    let (accesses, _) = query::analyse(frame, &all, REACH)?;
+    let mut out = Writable::default();
+    for a in accesses.iter().filter(|a| a.write && matches!(a.at, query::At::Command(..))) {
+        if marks.contains(&a.res) {
+            out.by_address.insert(a.submit);
+        }
+        let Some(r) = resources.get(&a.res) else { continue };
+        let (mem, base, size) = memory_of(r);
+        let (from, to) = a.range.unwrap_or((0, size));
+        out.ranges.entry((a.submit, mem)).or_default().push((base + from, base + to));
+    }
+    Ok(out)
+}
+
+/// Whether a command of submission `i` may write byte `at` of `r`.
+pub(super) fn may_write(w: &Writable, i: usize, r: &wire::Resource, at: u64) -> bool {
+    let (mem, base, _) = memory_of(r);
+    w.by_address.contains(&i)
+        || w.ranges
+            .get(&(i, mem))
+            .is_some_and(|ranges| ranges.iter().any(|&(from, to)| (from..to).contains(&(base + at))))
+}
 
 impl Player {
     /// Whether copies of what the CPU wrote are merged: only in a capture
@@ -29,6 +107,9 @@ impl Player {
                 "the capture has no card.bin: it was made before the recorder kept what the card wrote apart"
             );
         };
+        let may = writable(&self.frame)?;
+        let resources: HashMap<u32, wire::Resource> =
+            self.frame.resources.iter().map(|r| (r.id, r.clone())).collect();
         let mut report = Report::default();
         self.set_merging(false)?;
         let submits = self.edited(o, &mut report, &[]);
@@ -36,7 +117,7 @@ impl Player {
         self.restore(true)?;
         self.fresh = false;
         let file = File::open(self.folder.join("deltas.bin"))?;
-        let (mut words, mut differing, mut untouched, mut first) = (0u64, 0u64, 0u64, None);
+        let (mut words, mut all, mut first) = (0u64, Diff::default(), None);
         for (i, (delta, lists)) in built.steps.iter().enumerate() {
             self.views_for(i)?;
             if let Some(d) = delta {
@@ -56,34 +137,48 @@ impl Player {
                 .filter(|d| self.objects.contains_key(&d.res))
                 .collect();
             let before = self.card_parts(&parts)?;
-            let all: Vec<Option<ID3D12CommandList>> = lists
+            let lists: Vec<Option<ID3D12CommandList>> = lists
                 .iter()
                 .map(|l| l.list.cast::<ID3D12CommandList>().map(Some))
                 .collect::<std::result::Result<_, _>>()?;
-            if !all.is_empty() {
+            if !lists.is_empty() {
                 // SAFETY: closed lists, waited for.
-                unsafe { self.worker.queue.ExecuteCommandLists(&all) };
+                unsafe { self.worker.queue.ExecuteCommandLists(&lists) };
                 self.worker.idle().context("the card was lost")?;
             }
-            let (n, differ) = self.card_differs(&parts, &before, &file)?;
+            let (n, differ) = self.card_differs(&parts, &before, &file, |res, at| {
+                resources.get(&res).is_some_and(|r| may_write(&may, i, r, at))
+            })?;
             words += n;
-            let here: u64 = differ.values().map(|d| d.0).sum();
-            let kept: u64 = differ.values().map(|d| d.2).sum();
-            differing += here;
-            untouched += kept;
-            if here == 0 {
+            let mut here = Diff::default();
+            for d in differ.values() {
+                here.count += d.count;
+                here.kept += d.kept;
+                here.unwritable += d.unwritable;
+            }
+            all.count += here.count;
+            all.kept += here.kept;
+            all.unwritable += here.unwritable;
+            if here.count == 0 {
                 continue;
             }
             first.get_or_insert(i);
             let mut worst: Vec<_> = differ.into_iter().collect();
-            worst.sort_by_key(|w| std::cmp::Reverse(w.1.0));
+            worst.sort_by_key(|w| std::cmp::Reverse(w.1.count));
             say(format!(
-                "submission {i}: {here} of {n} words the card wrote differ from the recorded run's ({kept} left as before by the replay's card), in {} buffers",
+                "submission {i}: {} of {n} words the card wrote differ from the recorded run's ({} left as before by the replay's card, {} no command of it may write), in {} buffers",
+                here.count,
+                here.kept,
+                here.unwritable,
                 worst.len()
             ));
-            for (id, (count, at, kept)) in worst.into_iter().take(4) {
+            for (id, d) in worst.into_iter().take(4) {
                 say(format!(
-                    "    {count} words ({kept} left as before), the first at +{at:#x}: {}",
+                    "    {} words ({} left as before, {} no command may write), the first at +{:#x}: {}",
+                    d.count,
+                    d.kept,
+                    d.unwritable,
+                    d.first,
                     self.called(id)
                 ));
             }
@@ -96,20 +191,33 @@ impl Player {
                 card.missed
             )
         };
-        say(match first {
-            Some(i) => format!(
-                "{differing} of {words} words the card wrote differ; the first submission that differs: {i}{missed}
-                 of them {untouched} the replay's card left as they were before the submission (words the CPU wrote while the recorded submission ran, taken as the card's, or writes the replay's card did not make); the others it wrote with another value"
-            ),
-            None => format!("all {words} words the card wrote are as in the recorded run{missed}"),
-        });
+        match first {
+            Some(i) => {
+                say(format!(
+                    "{} of {words} words the card wrote differ; the first submission that differs: {i}{missed}",
+                    all.count
+                ));
+                say(format!(
+                    "of them {} the replay's card left as they were before the submission, the others it wrote with another value; {} no command of their submission may write (not even through a view a root constant may lead to, {REACH} slots, nor by title address or a view its data picks): the CPU's, written while the recorded submission ran and taken as the card's",
+                    all.kept, all.unwritable
+                ));
+            }
+            None => say(format!("all {words} words the card wrote are as in the recorded run{missed}")),
+        }
         Ok(())
     }
 
     /// Of `parts` (recorded bytes of what the card wrote), the words the
     /// replay holds now: how many there are, and those that differ by
-    /// buffer, against `before` (the same bytes before the submission).
-    fn card_differs(&mut self, parts: &[&Delta], before: &[Vec<u8>], file: &File) -> Result<(u64, Differ)> {
+    /// buffer, against `before` (the same bytes before the submission);
+    /// `may` says whether a command may write a byte of a resource.
+    fn card_differs(
+        &mut self,
+        parts: &[&Delta],
+        before: &[Vec<u8>],
+        file: &File,
+        may: impl Fn(u32, u64) -> bool,
+    ) -> Result<(u64, Differ)> {
         let (mut n, mut differ) = (0u64, Differ::new());
         let have = self.card_parts(parts)?;
         for ((d, now), old) in parts.iter().zip(&have).zip(before) {
@@ -118,9 +226,11 @@ impl Player {
             for (w, ((a, b), c)) in now.chunks(4).zip(was.chunks(4)).zip(old.chunks(4)).enumerate() {
                 n += 1;
                 if a != b {
-                    let e = differ.entry(d.res).or_insert((0, d.at + 4 * w as u64, 0));
-                    e.0 += 1;
-                    e.2 += u64::from(a == c);
+                    let at = d.at + 4 * w as u64;
+                    let e = differ.entry(d.res).or_insert_with(|| Diff { first: at, ..Diff::default() });
+                    e.count += 1;
+                    e.kept += u64::from(a == c);
+                    e.unwritable += u64::from(!may(d.res, at));
                 }
             }
         }
