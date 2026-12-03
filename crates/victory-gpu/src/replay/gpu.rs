@@ -1,6 +1,6 @@
 //! Small D3D12 helpers the recorder and the replayer share.
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -82,13 +82,32 @@ impl Worker {
     }
 
     pub(super) fn wait(&self, value: u64) -> Result<()> {
+        self.wait_within(value, INFINITE).map(|_| ())
+    }
+
+    /// Everything sent to the queue so far has run, if it does within
+    /// `ms` milliseconds (a queue may wait for a fence the title signals
+    /// later): whether it did.
+    pub(super) fn idle_within(&mut self, ms: u32) -> Result<bool> {
+        self.value += 1;
+        // SAFETY: our queue and fence.
+        unsafe { self.queue.Signal(&self.fence, self.value)? };
+        self.wait_within(self.value, ms)
+    }
+
+    fn wait_within(&self, value: u64, ms: u32) -> Result<bool> {
         // SAFETY: our fence and event.
         unsafe {
-            if self.fence.GetCompletedValue() < value {
+            // Again while not there: the event may be set by a value waited
+            // for before and given up.
+            while self.fence.GetCompletedValue() < value {
                 self.fence.SetEventOnCompletion(value, self.event)?;
-                WaitForSingleObject(self.event, INFINITE);
+                if WaitForSingleObject(self.event, ms) != WAIT_OBJECT_0 {
+                    break;
+                }
             }
-            self.device.GetDeviceRemovedReason()
+            self.device.GetDeviceRemovedReason()?;
+            Ok(self.fence.GetCompletedValue() >= value)
         }
     }
 

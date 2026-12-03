@@ -45,6 +45,9 @@ const PAGE: usize = 4096;
 const CHUNK: usize = 1 << 20;
 /// Frames waited, at the most, for one whose lists are all recorded.
 const PATIENCE: u64 = 100;
+/// How long the look after a submission waits for its work to run: a queue
+/// may wait for a fence the title signals only later.
+const CARD_WAIT_MS: u32 = 5000;
 
 #[derive(Default)]
 enum Stage {
@@ -134,6 +137,14 @@ pub(super) fn submit(
         }
     }
     go();
+    if let Stage::Capturing(c) = &mut phase.stage
+        && c.started
+    {
+        let _ours = Ours::new();
+        if let Err(e) = c.after(queue) {
+            stop(r, &mut phase, &*e);
+        }
+    }
     let mut states = lock(&r.states);
     for change in closed.iter().flatten().flat_map(|c| c.1.iter()) {
         states.change(change);
@@ -253,13 +264,31 @@ impl Reads {
                         whole(&Va::At { res, offset: 0 });
                     }
                 }
-                Cmd::CopyResource { src, .. } => whole(&Va::At {
-                    res: *src,
-                    offset: 0,
-                }),
+                // Destinations too: the look after the submission takes
+                // what the card wrote of the parts looked at before it.
+                Cmd::CopyResource { src, dst } => {
+                    for res in [*src, *dst] {
+                        whole(&Va::At { res, offset: 0 });
+                    }
+                }
                 Cmd::CopyBuffer {
-                    src, src_at, len, ..
-                } => parts.entry(*src).or_default().push((*src_at, src_at + len)),
+                    src,
+                    src_at,
+                    dst,
+                    dst_at,
+                    len,
+                } => {
+                    parts.entry(*src).or_default().push((*src_at, src_at + len));
+                    parts.entry(*dst).or_default().push((*dst_at, dst_at + len));
+                }
+                Cmd::ResolveQuery { count, dst, at, .. } => {
+                    // At the most: pipeline statistics are 88 bytes each.
+                    parts
+                        .entry(*dst)
+                        .or_default()
+                        .push((*at, at + 88 * u64::from(*count)));
+                }
+                Cmd::WriteImmediate { all } => all.iter().for_each(|(va, _, _)| whole(va)),
                 Cmd::CopyTexture {
                     src:
                         Loc::Placed {
@@ -272,6 +301,20 @@ impl Reads {
                     ..
                 } => {
                     // At the most: compressed formats have fewer rows.
+                    let len = u64::from(*pitch) * u64::from(size[1]) * u64::from(size[2].max(1));
+                    parts.entry(*res).or_default().push((*offset, offset + len));
+                }
+                Cmd::CopyTexture {
+                    dst:
+                        Loc::Placed {
+                            res,
+                            offset,
+                            size,
+                            pitch,
+                            ..
+                        },
+                    ..
+                } => {
                     let len = u64::from(*pitch) * u64::from(size[1]) * u64::from(size[2].max(1));
                     parts.entry(*res).or_default().push((*offset, offset + len));
                 }
@@ -367,8 +410,11 @@ struct CpuBuffer {
     /// read.
     through: Option<(usize, u64)>,
     size: usize,
-    /// What it held at the submission before (zeros before the first).
+    /// What it held when last looked at (zeros before the first).
     kept: Vec<u8>,
+    /// A bit per page looked at once: there `kept` is what it held, not
+    /// zeros.
+    looked: Vec<u64>,
     /// Of a mapping the system watches writes to (the title's memory): a
     /// bit per page that may differ from `kept`. Pages without it are not
     /// looked at again.
@@ -467,6 +513,17 @@ struct Capture {
     blocks: Vec<(ID3D12Resource, usize, u64, u64)>,
     deltas: File,
     delta_at: AtomicU64,
+    /// For each of `submits`: what the card wrote to memory the CPU sees, as
+    /// it stood when the submission's work had run (bytes in `deltas.bin`).
+    card: Vec<Vec<Delta>>,
+    /// Bytes of `deltas.bin` that are the card's.
+    card_bytes: u64,
+    /// Submissions whose work had not run within [`CARD_WAIT_MS`]: what
+    /// their card wrote is counted as the CPU's.
+    card_missed: Vec<u32>,
+    /// The parts the last submission's look compared: buffer (in
+    /// `buffers`), from, to.
+    parts: Vec<(usize, usize, usize)>,
     lists: Vec<Arc<Vec<u8>>>,
     /// The kind of queue each of `lists` was first sent to.
     kinds: Vec<i32>,
@@ -537,6 +594,10 @@ impl Capture {
             blocks: Vec::new(),
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
+            card: Vec::new(),
+            card_bytes: 0,
+            card_missed: Vec::new(),
+            parts: Vec::new(),
             lists: Vec::new(),
             kinds: Vec::new(),
             submits: Vec::new(),
@@ -888,15 +949,18 @@ impl Capture {
                 through,
                 size,
                 kept: vec![0; size],
+                looked: vec![0; size.div_ceil(PAGE).div_ceil(64)],
                 dirty,
             });
         }
         Ok(())
     }
 
-    /// What changed in the buffers the CPU sees, of what a submission reads
-    /// of them, since they were last looked at (the first time: what is not
-    /// zero).
+    /// What the CPU changed in the buffers it sees, of what a submission
+    /// reads of them, since they were last looked at (the first time: what
+    /// is not zero). Exact to the word once a buffer was looked at: the look
+    /// after each submission ([`Capture::after`]) took what the card wrote,
+    /// so a part of a page the CPU did not change is not brought.
     fn changed(&mut self, r: &Recorder, reads: &Reads) -> Result<Vec<Delta>, Fault> {
         self.new_buffers(r)?;
         {
@@ -914,9 +978,64 @@ impl Capture {
                     .map(move |(from, to)| (i, from, to))
             })
             .collect();
-        let began = Instant::now();
         self.looked.times += 1;
-        for &(i, from, to) in &parts {
+        let out = self.scan(&parts, false)?;
+        self.parts = parts;
+        // As it goes: a capture the title does not outlive still says.
+        if self.looked.times % 25 == 1 {
+            tracing::info!(
+                "frame recorder: {}; {} MB of changes",
+                self.looked.line(),
+                self.delta_at.load(Ordering::Relaxed) >> 20
+            );
+        }
+        Ok(out)
+    }
+
+    /// After a submission went to `queue`: once its work has run, what the
+    /// card wrote to the parts the look before it compared, kept apart from
+    /// the CPU's (`card.bin`). The title's memory is the card's too (heaps
+    /// opened over it): without this look, the card's results would come
+    /// with the next submission's changes as if the CPU had made them.
+    fn after(&mut self, queue: &ID3D12CommandQueue) -> Result<(), Fault> {
+        if self.card.len() >= self.submits.len() {
+            return Ok(());
+        }
+        let worker = if self.worker.queue.as_raw() == queue.as_raw() {
+            &mut self.worker
+        } else {
+            match self
+                .others
+                .iter_mut()
+                .find(|w| w.queue.as_raw() == queue.as_raw())
+            {
+                Some(w) => w,
+                None => return Ok(()),
+            }
+        };
+        let ran = worker.idle_within(CARD_WAIT_MS)?;
+        let parts = std::mem::take(&mut self.parts);
+        let card = if ran {
+            self.scan(&parts, true)?
+        } else {
+            self.card_missed.push(self.submits.len() as u32 - 1);
+            Vec::new()
+        };
+        self.card_bytes += card.iter().map(|d| d.len).sum::<u64>();
+        self.card.resize_with(self.submits.len() - 1, Vec::new);
+        self.card.push(card);
+        Ok(())
+    }
+
+    /// Compares `parts` (buffer in `buffers`, from, to) with what was kept,
+    /// brings what is kept up to date and writes the changed bytes to
+    /// `deltas.bin`. Of the CPU's changes (`card` false) in a buffer looked
+    /// at before: the changed words; else the changed pages. The card's
+    /// writes are not seen by the system's write watch: their look compares
+    /// all of the parts.
+    fn scan(&mut self, parts: &[(usize, usize, usize)], card: bool) -> Result<Vec<Delta>, Fault> {
+        let began = Instant::now();
+        for &(i, from, to) in parts {
             if self.buffers[i].through.is_some() {
                 self.looked.through += (to - from) as u64;
             }
@@ -924,7 +1043,7 @@ impl Capture {
         if parts.iter().any(|p| self.buffers[p.0].through.is_some()) {
             let (buffers, blocks) = (&self.buffers, &self.blocks);
             self.worker.run(|list| {
-                for &(i, from, to) in &parts {
+                for &(i, from, to) in parts {
                     let b = &buffers[i];
                     if let Some((block, at)) = b.through {
                         // SAFETY: an open list and live buffers.
@@ -945,21 +1064,28 @@ impl Capture {
         self.looked.copying += copied - began;
         // What the system saw written since the last look (a write after
         // this is seen by the next).
-        for b in &mut self.buffers {
-            if let Some(dirty) = &mut b.dirty {
-                // SAFETY: the buffer's mapping.
-                if !unsafe { watch_take(b.live, b.size, dirty, &mut self.found) } {
-                    // No longer watched: all of it is compared from now on.
-                    b.dirty = None;
+        if !card {
+            for b in &mut self.buffers {
+                if let Some(dirty) = &mut b.dirty {
+                    // SAFETY: the buffer's mapping.
+                    if !unsafe { watch_take(b.live, b.size, dirty, &mut self.found) } {
+                        // No longer watched: all of it is compared from now on.
+                        b.dirty = None;
+                    }
                 }
             }
         }
         let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
-        for &(i, from, to) in &parts {
+        for &(i, from, to) in parts {
             let b = &mut self.buffers[i];
-            for (from, to) in to_compare(b.dirty.as_mut(), from, to, b.size) {
+            let runs = if card {
+                vec![(from, to)]
+            } else {
+                to_compare(b.dirty.as_mut(), from, to, b.size)
+            };
+            for (from, to) in runs {
                 self.looked.compared += (to - from) as u64;
-                if b.dirty.is_none() {
+                if card || b.dirty.is_none() {
                     self.looked.unwatched += (to - from) as u64;
                 }
                 chunks.extend(
@@ -995,11 +1121,14 @@ impl Capture {
                         let Some(&(b, at, len)) = chunks.get(i) else {
                             break;
                         };
+                        // Of the CPU's, the changed words of pages looked at
+                        // before (read here only: marked after the threads).
+                        let exact = (!card).then_some((&buffers[b].looked[..], at / PAGE));
                         // SAFETY: a chunk of the buffer's memory (it may
                         // change meanwhile: what is kept is what was read)
                         // and of what is kept, which no other thread has.
                         let runs = unsafe {
-                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), len)
+                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), len, exact)
                         };
                         for (from, to) in runs {
                             // SAFETY: as above.
@@ -1027,15 +1156,13 @@ impl Capture {
         }
         let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
         out.sort_by_key(|d| (d.res, d.at));
-        self.looked.comparing += copied.elapsed();
-        // As it goes: a capture the title does not outlive still says.
-        if self.looked.times % 25 == 1 {
-            tracing::info!(
-                "frame recorder: {}; {} MB of changes",
-                self.looked.line(),
-                self.delta_at.load(Ordering::Relaxed) >> 20
-            );
+        for (i, at, len) in chunks {
+            let looked = &mut self.buffers[i].looked;
+            for p in at / PAGE..(at + len).div_ceil(PAGE) {
+                looked[p / 64] |= 1 << (p % 64);
+            }
         }
+        self.looked.comparing += copied.elapsed();
         Ok(out)
     }
 
@@ -1281,7 +1408,7 @@ impl Capture {
             .map(|c| c.len)
             .sum();
         notes.push(format!(
-            "{} submissions, {} lists, {} resources, {} pipelines; {} MB of the card's memory, {} MB of changes by the CPU; {:.1} s: {}",
+            "{} submissions, {} lists, {} resources, {} pipelines; {} MB of the card's memory, {} MB of changes; {:.1} s: {}",
             self.submits.len(),
             self.lists.len(),
             resources.len(),
@@ -1292,6 +1419,13 @@ impl Capture {
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
         notes.push(self.looked.line());
+        let total = self.delta_at.load(Ordering::Relaxed);
+        notes.push(format!(
+            "changes by the CPU and by the card kept apart (card.bin): {} MB the CPU's, to the word; {} MB the card's, by page; {} submissions not waited for",
+            total.saturating_sub(self.card_bytes) >> 20,
+            self.card_bytes >> 20,
+            self.card_missed.len()
+        ));
         for n in &notes {
             tracing::info!("frame recorder: {n}");
         }
@@ -1337,6 +1471,13 @@ impl Capture {
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
         };
+        let mut card = std::mem::take(&mut self.card);
+        card.resize_with(frame.submits.len(), Vec::new);
+        wire::CardWrites {
+            submits: card,
+            missed: std::mem::take(&mut self.card_missed),
+        }
+        .write(&r.folder.join("card.bin"))?;
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
         tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
@@ -1550,25 +1691,46 @@ fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
 }
 
 /// Compares `len` bytes at `live` with those at `kept`, page by page, brings
-/// the changed ones in `kept` up to date, and answers their runs.
+/// the changed ones in `kept` up to date, and answers their runs: whole
+/// pages, or the changed 4-byte words of those `exact` marks (a bit per page
+/// of the buffer, and the page `live` is in it; `live` and `kept` are
+/// aligned alike).
 ///
 /// # Safety
 /// Both are `len` bytes; `kept` is the caller's alone.
-unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize, usize)> {
+unsafe fn changed_runs(
+    live: *const u8,
+    kept: *mut u8,
+    len: usize,
+    exact: Option<(&[u64], usize)>,
+) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut add = |from: usize, to: usize| match runs.last_mut() {
+        Some(last) if last.1 == from => last.1 = to,
+        _ => runs.push((from, to)),
+    };
+    // Read once: title threads may write it meanwhile, and what is kept is
+    // what was compared.
+    let mut page = [0u8; PAGE];
     let mut at = 0;
     while at < len {
         let n = PAGE.min(len - at);
         // SAFETY: the caller's.
         unsafe {
-            let same = std::slice::from_raw_parts(live.add(at), n)
-                == std::slice::from_raw_parts(kept.add(at), n);
-            if !same {
-                std::ptr::copy_nonoverlapping(live.add(at), kept.add(at), n);
-                match runs.last_mut() {
-                    Some(last) if last.1 == at => last.1 = at + n,
-                    _ => runs.push((at, at + n)),
+            std::ptr::copy_nonoverlapping(live.add(at), page.as_mut_ptr(), n);
+            let (now, was) = (&page[..n], std::slice::from_raw_parts_mut(kept.add(at), n));
+            let p = exact.map(|(bits, first)| (bits, first + at / PAGE));
+            if now != was {
+                if p.is_some_and(|(bits, p)| bits[p / 64] & 1 << (p % 64) != 0) {
+                    for (w, (a, b)) in now.chunks(4).zip(was.chunks(4)).enumerate() {
+                        if a != b {
+                            add(at + w * 4, at + w * 4 + a.len());
+                        }
+                    }
+                } else {
+                    add(at, at + n);
                 }
+                was.copy_from_slice(now);
             }
         }
         at += n;
@@ -1648,7 +1810,7 @@ mod tests {
         let mut kept = live.clone();
         let find = |live: &[u8], kept: &mut [u8]| {
             // SAFETY: two arrays of one length.
-            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), live.len()) }
+            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), live.len(), None) }
         };
         assert!(find(&live, &mut kept).is_empty());
         live[PAGE + 5] = 1;
@@ -1660,6 +1822,52 @@ mod tests {
         );
         assert_eq!(live, kept);
         assert!(find(&live, &mut kept).is_empty());
+    }
+
+    #[test]
+    fn changes_are_found_by_word() {
+        let mut live = vec![0u8; 2 * PAGE + 6];
+        let mut kept = live.clone();
+        let all = [u64::MAX];
+        let find = |live: &[u8], kept: &mut [u8]| {
+            // SAFETY: two arrays of one length.
+            unsafe {
+                changed_runs(
+                    live.as_ptr(),
+                    kept.as_mut_ptr(),
+                    live.len(),
+                    Some((&all, 0)),
+                )
+            }
+        };
+        live[5] = 1;
+        live[8] = 2;
+        live[PAGE - 1] = 3;
+        live[PAGE] = 4;
+        live[2 * PAGE + 5] = 5;
+        // Words 4..12 run together, the last word of the first page runs
+        // into the first of the second; the tail is a part of a word.
+        assert_eq!(
+            find(&live, &mut kept),
+            [(4, 12), (PAGE - 4, PAGE + 4), (2 * PAGE + 4, 2 * PAGE + 6)]
+        );
+        assert_eq!(live, kept);
+        assert!(find(&live, &mut kept).is_empty());
+        // A page not looked at before is taken whole: what is kept of it is
+        // zeros, not what it held (here only page 1 was looked at).
+        let second = [0b10];
+        live[PAGE + 9] = 6;
+        live[2 * PAGE + 4] = 7;
+        // SAFETY: as above.
+        let runs = unsafe {
+            changed_runs(
+                live.as_ptr(),
+                kept.as_mut_ptr(),
+                live.len(),
+                Some((&second, 0)),
+            )
+        };
+        assert_eq!(runs, [(PAGE + 8, PAGE + 12), (2 * PAGE, 2 * PAGE + 6)]);
     }
 
     #[test]
@@ -1724,7 +1932,12 @@ mod tests {
             [(0, 100)],
             "a view without a description names all of it"
         );
-        assert!(reads.pages(5, 100, &none).is_empty() && reads.pages(9, 100, &none).is_empty());
+        assert!(reads.pages(5, 100, &none).is_empty());
+        assert_eq!(
+            reads.pages(9, 100, &none),
+            [(0, 100)],
+            "a copy's destination: the look after the submission takes what the card wrote"
+        );
         // A view's range: its pages, with what copies read.
         let mut cbv = Slot {
             kind: slot::CBV,

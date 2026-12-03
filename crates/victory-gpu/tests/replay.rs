@@ -1443,11 +1443,16 @@ impl Scene {
             l.Close().unwrap();
             self.send(&[&second, &l]);
             self.wait();
+            // The CPU writes over what the card wrote to memory the CPU sees,
+            // and a later submission reads it: the replay must bring the
+            // CPU's word, not keep the card's.
+            self.give(30_000 + 8, 0xc0de_0000 + n);
             // Another queue fetches a result, as the host layer's relay does.
             let (queue, allocator, list) = &self.copies;
             allocator.Reset().unwrap();
             list.Reset(allocator, None).unwrap();
             list.CopyBufferRegion(&self.back.0, 1 << 18, &self.sum, 0, 1024);
+            list.CopyBufferRegion(&self.back.0, (1 << 19) + 4096, &self.shared.0, 30_000, 1024);
             // And a texture in the common state: the copy promotes it to a
             // destination, the end of the submission decays it again.
             self.fill(32768, [90, 20 + 7 * n as u8, 160, 255]);
@@ -1632,6 +1637,7 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
         "looks at what the CPU changed",
         "waits of the drawing queue",
         "lists of a copy queue were recorded as submissions of their own",
+        "kept apart (card.bin)",
     ];
     assert!(
         !report
@@ -1755,6 +1761,7 @@ fn a_frame_is_recorded_and_replayed() {
         "present.bin",
         "notes.txt",
         "frame-0.png",
+        "card.bin",
     ] {
         assert!(folder.join(name).exists(), "{name}");
     }
@@ -1786,6 +1793,17 @@ fn a_frame_is_recorded_and_replayed() {
     };
     let mut player = Player::load(dir.path(), &plain).unwrap();
     check(&mut player, &plain, &expected, "unchanged");
+    // What the card wrote to memory the CPU sees was kept apart (the copy
+    // into `shared`), and the replay's card writes the same.
+    assert!(folder.join("card.bin").exists());
+    let mut said = Vec::new();
+    player.check_card(&plain, &mut |l| said.push(l)).unwrap();
+    println!("{}", said.join("\n"));
+    let last = said.last().unwrap();
+    assert!(
+        last.starts_with("all ") && !last.starts_with("all 0 "),
+        "{said:?}"
+    );
     let detailed = Options {
         detailed: true,
         ..plain.clone()

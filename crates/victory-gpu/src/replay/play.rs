@@ -30,6 +30,7 @@ use super::wire::{
     self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
+mod card;
 mod compare;
 pub mod diverge;
 pub mod look;
@@ -82,7 +83,8 @@ pub struct Options {
     pub skip_hash_passes: bool,
     pub one_submit: bool,
     /// Copies of what the CPU wrote leave alone what the card wrote in this
-    /// run (`merge`).
+    /// run (`merge`), in a capture whose deltas hold the card's results too
+    /// (one without `card.bin`).
     pub merge: bool,
     /// A full wait after every command that works.
     pub wait_all: bool,
@@ -614,6 +616,9 @@ pub struct Player {
     merging: bool,
     /// Resources the card may write in the frame.
     card_writes: HashSet<u32>,
+    /// What the card wrote to memory the CPU sees in each submission of the
+    /// recorded run (`card.bin`); with it the deltas are the CPU's alone.
+    card: Option<wire::CardWrites>,
     /// The results of clamp passes ([`RESULTS`]).
     results: Option<ID3D12Resource>,
     /// Other buffers of ours that commands name.
@@ -692,6 +697,7 @@ impl Player {
             merger: None,
             merging: false,
             card_writes: HashSet::new(),
+            card: None,
             results: None,
             extra: HashMap::new(),
             commands,
@@ -706,6 +712,13 @@ impl Player {
             frame,
         };
         player.check()?;
+        player.card = wire::CardWrites::read(&player.folder.join("card.bin"))?;
+        if player.card.is_some() {
+            player.notes.push(
+                "the CPU's changes are kept apart from the card's (card.bin): put as recorded, without the merge"
+                    .into(),
+            );
+        }
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
             steps.push((what, at.elapsed()));
@@ -3733,7 +3746,7 @@ impl Player {
             notes: self.notes.clone(),
             ..Default::default()
         };
-        self.set_merging(o.merge)?;
+        self.set_merging(self.merges(o))?;
         let clamps = if o.skip_clamps {
             self.clamp_results(&mut report)?
         } else {

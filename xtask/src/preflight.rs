@@ -72,13 +72,31 @@ pub fn names_in_tree(tree: &Path) -> BTreeSet<String> {
 }
 
 /// The switches in `envs` that the build does not know, each with the
-/// nearest it does (a typo is then a refusal, not a run on defaults).
+/// nearest it does (a typo is then a refusal, not a run on defaults). In a
+/// build, a number literal after a name (`"1"`) may follow it with no
+/// separator: a name found so is known. A name found only run on into other
+/// letters is refused with what was found, which tells a cut name from one
+/// the build keeps next to a literal.
 pub fn unknown_switches(envs: &[(String, String)], known: &BTreeSet<String>) -> Vec<String> {
+    let found = |name: &str| {
+        known.iter().any(|k| {
+            k.strip_prefix(name)
+                .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
     envs.iter()
-        .filter(|(name, _)| !known.contains(name))
+        .filter(|(name, _)| !found(name))
         .map(|(name, _)| {
+            let longer: Vec<&str> = known
+                .iter()
+                .filter(|k| k.starts_with(name.as_str()))
+                .map(String::as_str)
+                .collect();
             let near = known.iter().map(|k| (distance(name, k), k)).min();
             match near {
+                _ if !longer.is_empty() => {
+                    format!("{name} (found only as the start of {})", longer.join(", "))
+                }
                 Some((d, k)) if d <= 3 => format!("{name} (did you mean {k}?)"),
                 _ => name.clone(),
             }
@@ -215,8 +233,26 @@ mod tests {
         ];
         let bad = unknown_switches(&envs, &known);
         assert_eq!(bad.len(), 2, "{bad:?}");
-        assert!(bad[0].contains("did you mean VICTORY_PROBE_LOOPS"), "{bad:?}");
+        assert!(bad[0].contains("found only as the start of VICTORY_PROBE_LOOPS"), "{bad:?}");
         assert_eq!(bad[1], "VICTORY_ZZZZZZZZZZZZZZZ");
+    }
+
+    #[test]
+    fn a_name_run_on_into_a_number_literal_is_known() {
+        let known = names_in(b"\0VICTORY_RECORD_FRAMESVICTORY_RECORD_ALWAYS1VICTORY_RECORD_WHEN\0");
+        assert_eq!(
+            known,
+            BTreeSet::from([
+                "VICTORY_RECORD_FRAMES".into(),
+                "VICTORY_RECORD_ALWAYS1".into(),
+                "VICTORY_RECORD_WHEN".into()
+            ])
+        );
+        let envs = vec![
+            ("VICTORY_RECORD_ALWAYS".to_owned(), "1".to_owned()),
+            ("VICTORY_RECORD_WHEN".to_owned(), "x".to_owned()),
+        ];
+        assert!(unknown_switches(&envs, &known).is_empty());
     }
 
     #[test]
