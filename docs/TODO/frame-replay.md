@@ -158,6 +158,17 @@ translation.
       a linear sum: two top-bit flips cancel in one), reading the kept copy
       only where the live page's hash differs; about half the traffic,
       perhaps ~107 s to ~75 s a world frame.
+      Done (`e7e7e6b6`): offline 1 GiB, 1% changed, 25.9 GB/s compared
+      without, 50.2 with hashes on 12 threads (`compare_speed`). wrec-27
+      (w12): captured in 62.9 s (wrec-23: 107.2), 55.9 s comparing at 38
+      GB/s; replay 83.5 / 61.5 / 61.5 dB (the loops differ among themselves:
+      the card's), `--check-card` 2.09M of 2.36M differing words moved.
+      Seen there, not from the hashes: 45K words no command of their
+      submission may write (submissions 9 and 14, which run work), left as
+      before by the replay's card: CPU writes the look after took for the
+      card's. The replay moves such writes only after a submission that
+      writes nothing; moving any card write no command may write (by heap
+      memory, `card::writable`) would take them too.
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs

@@ -147,7 +147,7 @@ replay. A second recording of the same command (`wrec-11`, presents 1442,
 5.7 GB) does not replay equal: PSNR 27.8 dB, the character right but the
 stairs and railing behind it elsewhere and darker (`docs/TODO/frame-replay.md`). Recorded and replayed with (Git Bash):
 
-    # once, ~4 min; the capture stands the title still for ~52 s
+    # once, ~4 min; a world frame's capture takes ~1 min (wrec-27: 62.9 s)
     cargo xtask smoke --why "record a world frame" --exe <title exe> --out E:/Causeway-tools/runs/wrec-10 \
       --seconds 200 --console series-s --data-from <data folder> --quiet \
       --exe-victory target/diag/victory.exe --env VICTORY_CACHE_DIR=<warm cache> \
