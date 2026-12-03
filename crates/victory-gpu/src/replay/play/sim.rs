@@ -832,7 +832,7 @@ fn near(a: f32, b: f32, tolerance: f64) -> bool {
 }
 
 /// Bytes per block and texels per block side of the block formats.
-fn block(format: i32) -> Option<(u32, usize)> {
+pub(super) fn block(format: i32) -> Option<(u32, usize)> {
     Some(match format {
         70..=72 | 79..=81 => (4, 8),
         73..=78 | 82..=84 | 94..=99 => (4, 16),

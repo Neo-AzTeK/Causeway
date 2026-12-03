@@ -24,6 +24,22 @@ in seconds, then make sessions use them. Most useful first.
        Left elsewhere: the window shot (w95) and the intake scene are past a
        300 s run (`scene-library-gaps.md`); what the card writes still
        differs from the recorded run in places (`frame-replay.md`).
+   - [x] The final test, the window shot live and replayed (2026-12-03):
+       recorded as `wrec-19` (900 s run, picked by its picture), now in the
+       scene library (`cargo xtask scenes wrec-19`). It replays at 73.3 /
+       74.3 / 73.6 dB from the presented picture, 1.17 s a frame, and its
+       refcmp stops match the live frame's. Two replay defects stood in the
+       way, both replay-only: CPU writes of pooled upload pages put in at
+       the frame's start (detile tables under `3:63` read past their
+       buffer, card hung; fixed in `99233c16`), and our mesh record
+       converter's root constants holding the live addresses of the mesh
+       scratch and group base table, which the replay makes elsewhere (the
+       indirect depth prepass drew garbage: walls and ceiling missing,
+       6.5 dB; fixed in `8706b8d4`, `replay/play/rebase.rs`). Found with
+       `--missing`, `--pixel --depth`, `--check-card`. Left: the replay
+       needs 8.1 GB of the card's memory for a 7 GB budget, so its ms are
+       not the card's alone (`--no-restore` saves the restore copies but
+       later loops drift).
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture
@@ -137,6 +153,22 @@ in seconds, then make sessions use them. Most useful first.
        and the recorded output carries the replay's own noise (use
        `--make-baseline`); no pixel-level debugging of a draw (which
        primitive, which instance); one command per folder (no sequences).
+
+9. [x] Missing memory and our passes' bounds, offline (`victory replay
+       <folder> --missing`, docs/replay.md "What the capture lacks"), ~2 s:
+       the reads whose bytes the capture never held (no contents, no CPU
+       write, no earlier writer), by resource then in order; and every
+       detile dispatch checked against its tables' bytes at its submission
+       (`detile::outside`). A replay runs a detile dispatch that would reach
+       outside its buffers with no groups instead of hanging the card
+       (`--keep-outside`: as recorded). Also fixed: `--readers` over-counted
+       a copy from a block-compressed layout (texel rows taken for block
+       rows). Left: the read list is dominated by root views (to the
+       buffer's end: 11,524 of 11,552 on wrec-19), so only the exact lines
+       and the per-resource ranges are sharp; only the detile pass has a
+       bounds contract so far (other passes of ours: give each one an
+       `outside` next to its shader the same way); a word the CPU never
+       changed from the recorder's first look is "not in the capture".
 
 ## Making sessions use them
 

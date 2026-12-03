@@ -1,0 +1,459 @@
+//! What a frame reads that its capture does not hold, and what our own passes
+//! would reach outside their buffers: `victory replay <folder> --missing`.
+//! From the capture alone (no device, seconds), so a replay that hangs or
+//! draws garbage is first asked here.
+//!
+//! A read is missing where the bytes it names had no contents at the frame's
+//! start, no CPU write before its submission and no earlier write by a
+//! command of the frame. A buffer the CPU writes counts as held whole from
+//! its first write: the recorder's first look keeps only the pages that are
+//! not zero. What a draw or dispatch reads is what its arguments
+//! and tables name (`query`): a view's range, not what the shader touched, so
+//! those lines say so.
+//!
+//! Our own passes check nothing on the card: the detiling shader reads where
+//! its tables say. Its dispatches are checked against the bytes the capture
+//! gives its tables at their submission ([`crate::detile::outside`]); the
+//! replay dispatches none of a failing one ([`outside`]).
+
+use super::query::{self, Access, At, How};
+use super::*;
+
+/// Merged byte ranges.
+#[derive(Clone, Debug, Default)]
+struct Ranges(Vec<(u64, u64)>);
+
+impl Ranges {
+    fn add(&mut self, (a, b): (u64, u64)) {
+        if a >= b {
+            return;
+        }
+        self.0.push((a, b));
+        self.0.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.0.len());
+        for &(a, b) in &self.0 {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        self.0 = out;
+    }
+
+    /// The parts of `(a, b)` none of these hold.
+    fn outside(&self, (a, b): (u64, u64)) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut at = a;
+        for &(x, y) in &self.0 {
+            if y <= at {
+                continue;
+            }
+            if x >= b {
+                break;
+            }
+            if x > at {
+                out.push((at, x));
+            }
+            at = at.max(y);
+            if at >= b {
+                break;
+            }
+        }
+        if at < b {
+            out.push((at, b));
+        }
+        out
+    }
+}
+
+fn ranges_text(all: &[(u64, u64)]) -> String {
+    let shown: Vec<String> = all.iter().take(4).map(|(a, b)| format!("{a:#x}..{b:#x}")).collect();
+    let more = if all.len() > 4 { format!(" and {} more", all.len() - 4) } else { String::new() };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// One read of bytes the capture does not hold.
+#[derive(Debug)]
+pub struct Miss {
+    pub access: Access,
+    /// The bytes of its range (of a buffer) not held; empty for a texture.
+    pub bytes: Vec<(u64, u64)>,
+}
+
+/// The reads of the frame that name memory the capture never recorded, in
+/// the frame's order, and where each submission's first list lies. `Reach`
+/// reads (a heap slot a constant may lead to) are left out.
+pub fn misses(frame: &Frame) -> Result<(Vec<Miss>, Vec<u32>)> {
+    let all: HashSet<u32> = frame.resources.iter().map(|r| r.id).collect();
+    // (No reach: a constant leads to no slot.)
+    let (mut accesses, firsts) = query::analyse(frame, &all, 0)?;
+    // Within one command, reads before writes: a view that is written and
+    // may be read is not held by its own write.
+    accesses.sort_by_key(|a| (a.at.key(&firsts), a.write));
+    let buffers: HashMap<u32, &wire::Resource> = frame
+        .resources
+        .iter()
+        .filter(|r| r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0)
+        .map(|r| (r.id, r))
+        .collect();
+    let mut held: HashMap<u32, Ranges> = HashMap::new();
+    let mut textures: HashSet<u32> = HashSet::new();
+    for c in &frame.contents {
+        if buffers.contains_key(&c.res) {
+            held.entry(c.res).or_default().add((c.first, c.first + c.len));
+        } else {
+            textures.insert(c.res);
+        }
+    }
+    let mut out = Vec::new();
+    for a in accesses {
+        if a.how == How::Reach {
+            continue;
+        }
+        let buffer = buffers.contains_key(&a.res);
+        if a.write {
+            match (buffer, a.range) {
+                // The recorder's first look at a buffer the CPU sees takes
+                // the pages a submission reads that are not zero: from the
+                // CPU's first write on, what it did not write was zero.
+                (true, _) if matches!(a.at, At::Cpu(_)) => {
+                    let w = buffers[&a.res].desc.width;
+                    held.entry(a.res).or_default().add((0, w));
+                }
+                (true, Some(r)) => held.entry(a.res).or_default().add(r),
+                (true, None) => {
+                    let w = buffers[&a.res].desc.width;
+                    held.entry(a.res).or_default().add((0, w));
+                }
+                (false, _) => _ = textures.insert(a.res),
+            }
+            continue;
+        }
+        if buffer {
+            let range = a.range.unwrap_or((0, buffers[&a.res].desc.width));
+            let bytes = held.get(&a.res).map_or_else(|| vec![range], |h| h.outside(range));
+            if !bytes.is_empty() {
+                out.push(Miss { access: a, bytes });
+            }
+        } else if !textures.contains(&a.res) {
+            out.push(Miss { access: a, bytes: Vec::new() });
+        }
+    }
+    Ok((out, firsts))
+}
+
+/// A detiling dispatch that would reach outside its buffers, or whose
+/// tables the capture does not wholly hold.
+#[derive(Debug)]
+pub struct Outside {
+    /// Its list (place in the frame) and command.
+    pub at: (u32, usize),
+    pub submit: usize,
+    /// What it reaches outside its buffers: the replay runs it with no groups.
+    pub why: Vec<String>,
+    /// Table words not in the capture (one the CPU never changed from the
+    /// recorder's first look, or one it missed): reported only.
+    pub unknown: Vec<String>,
+}
+
+/// The capture's bytes of buffers the CPU writes, as they stand when a
+/// submission goes to the card: contents at the frame's start, then the
+/// CPU's writes up to that submission.
+struct Bytes {
+    contents: File,
+    deltas: File,
+    /// Per buffer: (submission, or None for the start; at, len, place in its
+    /// file, [`ZERO`] for zeros), in order.
+    pieces: HashMap<u32, Vec<(Option<usize>, u64, u64, u64)>>,
+}
+
+impl Bytes {
+    fn new(folder: &Path, frame: &Frame, of: &HashSet<u32>) -> Result<Bytes> {
+        let mut pieces: HashMap<u32, Vec<(Option<usize>, u64, u64, u64)>> = HashMap::new();
+        for c in frame.contents.iter().filter(|c| of.contains(&c.res)) {
+            pieces.entry(c.res).or_default().push((None, c.first, c.len, c.file));
+        }
+        for (i, s) in frame.submits.iter().enumerate() {
+            for d in s.deltas.iter().filter(|d| of.contains(&d.res)) {
+                pieces.entry(d.res).or_default().push((Some(i), d.at, d.len, d.file));
+            }
+        }
+        Ok(Bytes {
+            contents: File::open(folder.join("contents.bin"))?,
+            deltas: File::open(folder.join("deltas.bin"))?,
+            pieces,
+        })
+    }
+
+    /// The dword at byte `at` of `res` as submission `submit` finds it.
+    fn word(&self, res: u32, at: u64, submit: usize) -> Option<u32> {
+        let all = self.pieces.get(&res)?;
+        let (s, from, _, file) = all
+            .iter()
+            .rev()
+            .find(|(s, from, len, _)| s.is_none_or(|s| s <= submit) && *from <= at && at + 4 <= from + len)?;
+        if *file == ZERO {
+            return Some(0);
+        }
+        let f = if s.is_some() { &self.deltas } else { &self.contents };
+        let mut b = [0u8; 4];
+        f.seek_read(&mut b, file + (at - from)).ok().filter(|&n| n == 4)?;
+        Some(u32::from_le_bytes(b))
+    }
+}
+
+/// The pipelines of the frame that are our detiling shader: by name, or (a
+/// capture made before it was named) by its code.
+fn detiling(frame: &Frame) -> HashSet<u32> {
+    let code = crate::detile::code().map(|c| *blake3::hash(&c).as_bytes());
+    frame
+        .pipelines
+        .iter()
+        .filter(|p| {
+            p.name == crate::detile::NAME
+                || p.parts.iter().any(|part| match part {
+                    wire::Part::Code { blob, .. } => frame
+                        .codes
+                        .get(*blob as usize)
+                        .is_some_and(|c| code.is_some_and(|h| h == c.hash)),
+                    _ => false,
+                })
+        })
+        .map(|p| p.id)
+        .collect()
+}
+
+/// Every detiling dispatch of the frame that would read or write outside
+/// its buffers or could not be wholly checked, and how many there are in all.
+pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, usize)> {
+    let psos = detiling(frame);
+    if psos.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let width: HashMap<u32, u64> = frame.resources.iter().map(|r| (r.id, r.desc.width)).collect();
+    // The input buffers first: their bytes are read from the capture.
+    let mut inputs: HashSet<u32> = HashSet::new();
+    let walk = |each: &mut dyn FnMut(usize, (u32, usize), &[u32; 8], [u32; 3], (u32, u64), (u32, u64))| -> Result<()> {
+        let mut place = 0u32;
+        for (i, s) in frame.submits.iter().enumerate() {
+            for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+                let here = place;
+                place += 1;
+                let (mut pso, mut constants, mut views) = (NONE, [0u32; 8], [None, None]);
+                for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
+                    match c {
+                        Cmd::Pipeline { pso: p } => pso = *p,
+                        Cmd::RootSignature { graphics: false, .. } => (constants, views) = ([0; 8], [None, None]),
+                        Cmd::Constants { graphics: false, param: 0, offset, values } => {
+                            for (k, v) in values.iter().enumerate() {
+                                if let Some(w) = constants.get_mut(*offset as usize + k) {
+                                    *w = *v;
+                                }
+                            }
+                        }
+                        Cmd::RootView { graphics: false, param: p @ (1 | 2), va: Va::At { res, offset }, .. } => {
+                            views[*p as usize - 1] = Some((*res, *offset));
+                        }
+                        Cmd::Dispatch { groups } if psos.contains(&pso) => {
+                            if let [Some(input), Some(output)] = views {
+                                each(i, (here, n), &constants, *groups, input, output);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    walk(&mut |_, _, _, _, input, _| _ = inputs.insert(input.0))?;
+    let bytes = Bytes::new(&find(folder)?, frame, &inputs)?;
+    let (mut out, mut count) = (Vec::new(), 0);
+    walk(&mut |submit, at, constants, groups, (ir, io), (or, oo)| {
+        count += 1;
+        let reach = |res: u32, offset: u64| width.get(&res).copied().unwrap_or(0).saturating_sub(offset);
+        let r = crate::detile::outside(constants, groups, reach(ir, io), reach(or, oo), |a| {
+            bytes.word(ir, io + a, submit)
+        });
+        if !r.outside.is_empty() || !r.unknown.is_empty() {
+            out.push(Outside { at, submit, why: r.outside, unknown: r.unknown });
+        }
+    })?;
+    Ok((out, count))
+}
+
+/// Of a capture with `card.bin`: what it puts down to the card in memory the
+/// card cannot write (an upload heap): writes of the CPU made while a
+/// submission ran (the host's own tables, written from other threads), which
+/// the look after the submission took for the card's. By submission: the
+/// writes.
+pub fn cpu_as_card(frame: &Frame, card: &wire::CardWrites) -> Vec<(usize, Vec<Delta>)> {
+    let upload = upload_buffers(frame);
+    card.submits
+        .iter()
+        .enumerate()
+        .map(|(i, all)| (i, all.iter().filter(|d| upload.contains(&d.res)).cloned().collect::<Vec<_>>()))
+        .filter(|(_, all)| !all.is_empty())
+        .collect()
+}
+
+/// Moves [`cpu_as_card`] writes from `card` to the CPU's writes of the
+/// submission they were seen after, after its own: the tables they fill are
+/// of views made for it (live, the submission read them). The bytes moved.
+pub fn take_cpu_writes(frame: &mut Frame, card: &mut wire::CardWrites) -> u64 {
+    let mut moved = 0;
+    for (i, cpu) in split_card(card, &upload_buffers(frame)).into_iter().enumerate() {
+        moved += cpu.iter().map(|d| d.len).sum::<u64>();
+        if let Some(s) = frame.submits.get_mut(i) {
+            s.deltas.extend(cpu);
+        }
+    }
+    moved
+}
+
+/// Takes out of `card`, per submission, its writes of the `upload` buffers.
+fn split_card(card: &mut wire::CardWrites, upload: &HashSet<u32>) -> Vec<Vec<Delta>> {
+    card.submits
+        .iter_mut()
+        .map(|all| {
+            let (cpu, rest): (Vec<Delta>, Vec<Delta>) =
+                std::mem::take(all).into_iter().partition(|d| upload.contains(&d.res));
+            *all = rest;
+            cpu
+        })
+        .collect()
+}
+
+/// The buffers in memory the card cannot write.
+pub fn upload_buffers(frame: &Frame) -> HashSet<u32> {
+    frame
+        .resources
+        .iter()
+        .filter(|r| matches!(&r.place, Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0))
+        .map(|r| r.id)
+        .collect()
+}
+
+/// The report of `--missing`: at most `lines` lines of reads.
+pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    // CPU writes card.bin took for the card's are the CPU's here too.
+    let moved = match wire::CardWrites::read(&find(folder)?.join("card.bin"))? {
+        Some(mut card) => {
+            let moved = cpu_as_card(&frame, &card);
+            take_cpu_writes(&mut frame, &mut card);
+            moved
+        }
+        None => Vec::new(),
+    };
+    let (all, firsts) = misses(&frame)?;
+    let pipelines: HashMap<u32, &wire::Pipeline> = frame.pipelines.iter().map(|p| (p.id, p)).collect();
+    let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
+    let exact = all.iter().filter(|m| m.access.how == How::Exact).count();
+    line(&format!(
+        "{} reads name memory the capture does not hold (no contents at the start, no CPU write, no earlier write in the frame): {exact} exact, {} by a view's range",
+        all.len(),
+        all.len() - exact
+    ));
+    // By resource: how many reads, how many bytes, the first.
+    let mut by: BTreeMap<u32, (usize, Ranges, usize)> = BTreeMap::new();
+    for (i, m) in all.iter().enumerate() {
+        let e = by.entry(m.access.res).or_insert((0, Ranges::default(), i));
+        e.0 += 1;
+        for &r in &m.bytes {
+            e.1.add(r);
+        }
+    }
+    let mut order: Vec<(&u32, &(usize, Ranges, usize))> = by.iter().collect();
+    order.sort_by_key(|(_, (n, _, first))| (std::cmp::Reverse(*n), *first));
+    line(&format!("by resource ({}):", order.len()));
+    for (res, (n, bytes, first)) in &order {
+        let Some(r) = resources.get(res) else { continue };
+        let held = if bytes.0.is_empty() {
+            String::new()
+        } else {
+            let total: u64 = bytes.0.iter().map(|(a, b)| b - a).sum();
+            format!(", {total:#x} bytes not held: {}", ranges_text(&bytes.0))
+        };
+        line(&format!(
+            "  {}: {n} reads, first {}{held}; {}",
+            query::called(r),
+            query::place(&firsts, all[*first].access.at),
+            query::at_start(&frame, **res)
+        ));
+    }
+    line(&format!("reads, in the frame's order{}:", if all.len() > lines { format!(" (the first {lines})") } else { String::new() }));
+    for m in all.iter().take(lines) {
+        let held = if m.bytes.is_empty() { String::new() } else { format!(" (not held: {})", ranges_text(&m.bytes)) };
+        line(&format!(
+            "  {} of #{}{held}",
+            query::text(&frame, &pipelines, &firsts, &m.access),
+            m.access.res
+        ));
+    }
+    let total: u64 = moved.iter().flat_map(|(_, all)| all).map(|d| d.len).sum();
+    line(&format!(
+        "CPU writes made while a submission ran, which card.bin puts down to the card (memory the card cannot write; the replay and this report put them in before that submission): {total:#x} bytes in {} submissions",
+        moved.len()
+    ));
+    for (i, all) in &moved {
+        let mut by: BTreeMap<u32, u64> = BTreeMap::new();
+        for d in all {
+            *by.entry(d.res).or_default() += d.len;
+        }
+        let each: Vec<String> = by
+            .iter()
+            .map(|(res, n)| format!("{} {n:#x} bytes", resources.get(res).map_or_else(|| format!("#{res}"), |r| query::called(r))))
+            .collect();
+        line(&format!("  submission {i}: {}", each.join("; ")));
+    }
+    let (bad, count) = outside(folder, &frame)?;
+    let mut psos: Vec<u32> = detiling(&frame).into_iter().collect();
+    psos.sort_unstable();
+    let reaching = bad.iter().filter(|o| !o.why.is_empty()).count();
+    line(&format!(
+        "our detiling dispatches (pipelines {psos:?}): {count}; {reaching} reach outside their buffers (the replay runs these with no groups; --keep-outside: as recorded), {} have table words the capture lacks (run as recorded)",
+        bad.len() - reaching
+    ));
+    for o in &bad {
+        let all: Vec<&String> = o.why.iter().chain(&o.unknown).collect();
+        let tag = if o.why.is_empty() { "unchecked" } else { "OUTSIDE" };
+        line(&format!(
+            "  {}:{} (submission {}) {tag}: {}",
+            o.at.0,
+            o.at.1,
+            o.submit,
+            all.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes card.bin holds of memory the card cannot write leave it, by
+    /// submission; the card's own stay.
+    #[test]
+    fn the_cpu_writes_card_bin_holds_are_taken_out() {
+        let d = |res, at| Delta { res, at, len: 4, file: at };
+        let mut card = wire::CardWrites { submits: vec![vec![d(1, 0), d(2, 8)], vec![], vec![d(2, 16)]], missed: vec![] };
+        let cpu = split_card(&mut card, &HashSet::from([2]));
+        assert_eq!(cpu, [vec![d(2, 8)], vec![], vec![d(2, 16)]]);
+        assert_eq!(card.submits, [vec![d(1, 0)], vec![], vec![]]);
+    }
+
+    #[test]
+    fn ranges_merge_and_say_what_they_lack() {
+        let mut r = Ranges::default();
+        r.add((0x10, 0x20));
+        r.add((0x30, 0x40));
+        r.add((0x18, 0x30));
+        assert_eq!(r.0, [(0x10, 0x40)]);
+        r.add((0x80, 0x90));
+        assert_eq!(r.outside((0, 0x100)), [(0, 0x10), (0x40, 0x80), (0x90, 0x100)]);
+        assert!(r.outside((0x10, 0x40)).is_empty());
+        assert_eq!(r.outside((0x38, 0x88)), [(0x40, 0x80)]);
+    }
+}

@@ -121,7 +121,8 @@ fn make() -> windows::core::Result<Scratch> {
         }
         bases.Unmap(0, None);
     }
-    crate::host::name(&scratch, || "mesh scratch".to_owned());
+    crate::host::name(&scratch, || SCRATCH_NAME.to_owned());
+    crate::host::name(&bases, || BASES_NAME.to_owned());
     Ok(Scratch {
         buffer: scratch,
         bases,
@@ -233,7 +234,29 @@ fn make_converter() -> windows::core::Result<Converter> {
     use windows::core::s;
     let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
     let (root, pso) = crate::rootsig::compute_pipeline(device, CONVERT, s!("mesh records"), 0, "mesh record converter")?;
+    crate::host::name(&pso, || CONVERTER_NAME.into());
     Ok(Converter { root, pso })
+}
+
+/// Names a frame capture knows the converter and its buffers by
+/// (`crate::replay`): its root constants hold the buffers' GPU addresses
+/// (`CONVERTER_ADDRESSES`), which a replay made at other addresses rewrites.
+pub(crate) const CONVERTER_NAME: &str = "victory: mesh records";
+pub(crate) const SCRATCH_NAME: &str = "mesh scratch";
+pub(crate) const BASES_NAME: &str = "mesh group bases";
+/// Where, in the converter's root constants, the scratch's and the group
+/// base table's addresses sit (low word, then high word).
+#[cfg(feature = "diagnostics")]
+pub(crate) const CONVERTER_ADDRESSES: [usize; 2] = [7, 9];
+/// Bytes of the group base table.
+#[cfg(feature = "diagnostics")]
+pub(crate) const BASES_BYTES: u64 = BASES as u64 * 4;
+
+/// The converter's code, as its pipeline is made from it: a capture made
+/// before the pipeline was named knows it by these bytes.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn converter_code() -> Option<Vec<u8>> {
+    crate::rootsig::compile_compute(CONVERT, windows::core::s!("mesh records"), 0, "mesh record converter").ok()
 }
 
 /// Records, in `list`, the conversion of `records` clamped mesh dispatch

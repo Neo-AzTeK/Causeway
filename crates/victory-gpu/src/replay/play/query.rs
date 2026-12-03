@@ -153,7 +153,7 @@ pub enum At {
 }
 
 impl At {
-    fn key(self, firsts: &[u32]) -> (u32, i64) {
+    pub(super) fn key(self, firsts: &[u32]) -> (u32, i64) {
         match self {
             At::Cpu(s) => (firsts.get(s).copied().unwrap_or(0), -1),
             At::Command(l, c) => (l, c as i64),
@@ -822,8 +822,17 @@ impl Walk<'_> {
                             self.push(at, *res, write, what.clone(), none, via.into(), How::Exact, None, parts);
                         }
                         Loc::Placed { res, offset, format, size, pitch } => {
-                            let rows = u64::from(size[1]) * u64::from(size[2].max(1));
-                            let row = texel_bytes(*format).map_or(u64::from(*pitch), |b| b as u64 * u64::from(size[0]));
+                            // A row of a block-compressed format is a row of blocks.
+                            let (rows, row) = match super::sim::block(*format) {
+                                Some((side, bytes)) => (
+                                    u64::from(size[1].div_ceil(side)) * u64::from(size[2].max(1)),
+                                    u64::from(size[0].div_ceil(side)) * bytes as u64,
+                                ),
+                                None => (
+                                    u64::from(size[1]) * u64::from(size[2].max(1)),
+                                    texel_bytes(*format).map_or(u64::from(*pitch), |b| b as u64 * u64::from(size[0])),
+                                ),
+                            };
                             let len = rows.saturating_sub(1) * u64::from(*pitch) + row;
                             let range = (*offset, offset + len);
                             self.push(at, *res, write, what.clone(), none, format!("{via} (laid out as a texture)"), How::Exact, Some(range), Parts::ALL);
@@ -897,7 +906,7 @@ fn slot_name(s: &Slot) -> String {
 }
 
 /// A resource as a report names it.
-fn called(r: &wire::Resource) -> String {
+pub(super) fn called(r: &wire::Resource) -> String {
     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
         format!("#{} '{}' buffer {:#x} bytes", r.id, r.name, r.desc.width)
     } else {
@@ -940,7 +949,7 @@ fn dxil(frame: &Frame, p: &wire::Pipeline) -> String {
 }
 
 /// How a resource got its contents at the frame's start.
-fn at_start(frame: &Frame, res: u32) -> String {
+pub(super) fn at_start(frame: &Frame, res: u32) -> String {
     let own: Vec<_> = frame.contents.iter().filter(|c| c.res == res).collect();
     let Some(r) = frame.resources.iter().find(|r| r.id == res) else {
         return String::new();
@@ -1085,11 +1094,16 @@ fn view_names(frame: &Frame, res: u32) -> String {
         .join("; ")
 }
 
-fn text(frame: &Frame, pipelines: &HashMap<u32, &wire::Pipeline>, firsts: &[u32], a: &Access) -> String {
-    let place = match a.at {
+/// Where an access is, as a report says it.
+pub(super) fn place(firsts: &[u32], at: At) -> String {
+    match at {
         At::Cpu(s) => format!("before submission {s} (list {})", firsts.get(s).copied().unwrap_or(0)),
         At::Command(l, c) => format!("{l}:{c}"),
-    };
+    }
+}
+
+pub(super) fn text(frame: &Frame, pipelines: &HashMap<u32, &wire::Pipeline>, firsts: &[u32], a: &Access) -> String {
+    let place = place(firsts, a.at);
     let pso = match pipelines.get(&a.pso) {
         Some(p) => format!(" pso {} '{}' DXIL {}", p.id, p.name, dxil(frame, p)),
         None => String::new(),

@@ -18,15 +18,22 @@ Off unless `VICTORY_RECORD` is set. Build with
 | `VICTORY_RECORD_DISK=any` | no disk check: by default a capture whose contents would leave less than 2 GiB free on its disk fails (`failed.txt`) before writing them |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
+| `VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]` | contents of these resources are left out of the capture (`notes.txt` says so): an item is a resource's number or its description (`d<dimension>:<w>x<h>x<depth>:f<format>:m<levels>`, the same in every run). Before each copy list of the card's memory the recorder writes `contents-progress.txt` (that list's resources): when a copy hangs the card, it names what to leave out |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
 were all recorded; the next frame is captured: everything sent to the drawing
 queue between two presents (the first may be the swap chain's own work for
 the frame before). One capture per process. At the frame's first submission
-the card is drained and its memory copied out; before each later one what the
-CPU changed is written, and after each, once its work has run (5 s at most),
-what the card wrote to memory the CPU sees (`card.bin`). The title stands
+the card is drained and its memory copied out, in copy lists of at most
+32 MB, each made resident for its copy (the host keeps textures no draw has
+reached not resident, and a copy reading one hangs the card); before each
+later one what the CPU changed is written, and after each, once its work has
+run (waited for past the system's GPU timeout, at least 5 s), what the card
+wrote to memory the CPU sees (`card.bin`). A file named `go` in the
+`VICTORY_RECORD` folder starts the recording at once: a script that watches
+the saved frames can pick a shot by its picture (the window shot:
+`E:/Causeway-tools/window-watch/watch_go.py`). The title stands
 still meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
 in the folder mean it is done; `failed.txt` that it failed.
 
@@ -206,6 +213,7 @@ library below does both in one command.
 | `--diff-targets` | with `--compare`: each texture and buffer the frame writes, as a difference between the two runs (below) |
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
+| `--keep-outside` | our detiling dispatches that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
@@ -317,6 +325,53 @@ changed bytes, how many and where (`changed 64 bytes in 0x0..=0xfc`), and bytes
 that changed between commands (changed by something that is not on the list).
 The tracked buffer state is a guess for buffers promoted from the common state;
 under the debug layer a copy may name a state the recorded commands did not.
+
+## What the capture lacks: `--missing`
+
+    victory replay <folder> --missing [--missing-lines 200]
+
+From the capture alone (no device; ~2 s on wrec-19, 38,000 resources), two
+answers that took hours of replays by hand:
+
+- **Reads of memory the capture does not hold**: every read whose bytes had
+  no contents at the frame's start, no CPU write before its submission and
+  no earlier write by a command of the frame. First by resource (reads,
+  first reader, the bytes not held, how the resource starts), then each read
+  in the frame's order as `--readers` prints it. Draws and dispatches read
+  what their arguments and tables name (`[view's range only]`): a root view
+  reaches to its buffer's end, so most of those lines are over-estimates;
+  the exact ones (copies, index, vertex and indirect buffers) are counted
+  apart in the head line. A buffer the CPU writes counts as held whole from
+  its first write (the recorder's first look keeps only pages that are not
+  zero). Missing memory caused wrec-11, wrec-14 and c42a.
+- **CPU writes `card.bin` took for the card's**: writes in memory the card
+  cannot write (an upload heap) that the look after a submission found
+  (the host's own tables, written from other threads while the submission
+  ran). The replay, `--missing` and `--check-card` put them in as the CPU's,
+  before that submission (wrec-19: `0x25000` bytes of the view-slot remap
+  table and the view marks, in submission 5).
+- **Our detiling dispatches** (`crate::detile`): the shader checks nothing
+  and reads where its tables say, so a bad table word hangs the card. Each
+  dispatch is checked against the bytes the capture gives its tables at its
+  submission (`detile::outside`: tables inside the input, the largest row
+  plus column word inside it, writes inside the output). `OUTSIDE` lines
+  reach past a buffer: **a replay runs those with no groups** and says so in
+  its notes (`--keep-outside`: as recorded). `unchecked` lines have table
+  words the capture lacks (a word the CPU never changed from the recorder's
+  first look is not in the deltas): run as recorded. The pipeline is known
+  by its name (`detile::NAME`), or in a capture made before it was named by
+  its code (the shader compiled again: the same compiler gives the same
+  bytes).
+
+Found with it on wrec-19 (2026-12-03): the hang at `3:63` is the replay's
+order of CPU writes, not the capture. With the writes of the pooled upload
+pages as they stand at the end of the frame (the order before `99233c16`),
+`3:63` reads its row word 25 = `0xffffffff` and reaches `0x1fffffa0e` in a
+buffer of `0x80000`, and 6 more detiling dispatches of submission 3 run
+past their input; with each write at its own submission, none do, and the
+replay on the card plays. Its picture was then still wrong (walls missing,
+6.5 dB) for another reason, our mesh converter's address constants (see
+Limits); with both fixed it replays at 73.6 dB.
 
 ## Experiments with state
 
@@ -484,7 +539,14 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
   one last used (aliasing) is taken as without contents.
 - Addresses in memory are not rewritten: indirect arguments with addresses
   (vertex buffers, root views) are reported, and would be wrong. Descriptors
-  and root arguments are.
+  and root arguments are. Root constants that hold an address of one of our
+  own buffers are rewritten where the pass declares them
+  (`replay/play/rebase.rs`; the mesh record converter's scratch and group
+  base table, `mesh::CONVERTER_ADDRESSES`), and the notes count them. Before
+  this the converter's mesh dispatches wrote wherever the live addresses
+  fell in the replay: wrec-19 lost its depth prepass (6.5 dB, 2.4 s a
+  frame; with the rewrite 73.6 dB, 1.2 s); smaller captures happened to get
+  the same addresses back.
 - Views replaced during the frame get a heap of their own per submission in
   the replay (64 MB for two million views). A heap whose versions add up to
   more than a million views (2048 samplers) is one heap, rewritten between
