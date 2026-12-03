@@ -49,9 +49,16 @@ in seconds, then make sessions use them. Most useful first.
        past their input. Fixed in `99233c16` (each such write at its own
        submission, unit test): all 121 detile dispatches then stay inside
        (2 have column word 0 not in the capture, most likely an unchanged
-       zero). Not yet proven on the card. Next, one GPU replay of wrec-19
-       (`--no-restore --loops 3`, then with restore): plays, and the PSNR;
-       then the depth at the wall (`--pixel 400,900 --depth`) if it stays.
+       zero). Proven on the card the same day: `--no-restore --loops 3`
+       plays all three loops (2.4 s a frame, 8124 MB of the card's memory
+       for a budget of 7075, so the system moves some to the PC's), no
+       dispatch run with no groups. The picture is still 6.5 dB, as with
+       `--skip-submission 3`: the walls and the ceiling are not there (the
+       sky shows through them), the hair and the back are in pieces, the
+       window and the posters are right. Next: the depth at the wall
+       (`--pixel 400,900 --depth`), and what `--missing` says the frame
+       reads without the capture holding it (#2646: 10,933 view reads, the
+       title memory page table `0x1000..0x4000`).
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture

@@ -360,7 +360,9 @@ order of CPU writes, not the capture. With the writes of the pooled upload
 pages as they stand at the end of the frame (the order before `99233c16`),
 `3:63` reads its row word 25 = `0xffffffff` and reaches `0x1fffffa0e` in a
 buffer of `0x80000`, and 6 more detiling dispatches of submission 3 run
-past their input; with each write at its own submission, none do.
+past their input; with each write at its own submission, none do, and the
+replay on the card plays (its picture is still wrong elsewhere:
+`docs/TODO/fast-loop.md`).
 
 ## Experiments with state
 
