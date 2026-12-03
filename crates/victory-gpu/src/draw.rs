@@ -1471,6 +1471,37 @@ impl State {
         let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, depth_format) else {
             return false;
         };
+        // Bind the first live SRV texture from the graphics root tables into
+        // DescriptorSet 0 binding 0 so 2D/3D pixel shaders sample real pixels.
+        'bind_srv: for root in &self.graphics {
+            let Root::Table(base) = *root else { continue };
+            for offset in 0..8u64 {
+                if let Some(crate::descriptor::View::Shader(res_key, _)) =
+                    crate::descriptor::view(base.wrapping_add(offset * 32))
+                {
+                    if let Some(rt_view) = vk.render_target_view(res_key) {
+                        vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
+                        break 'bind_srv;
+                    }
+                    if let Some((ptr, _)) = crate::resource::texture_memory(res_key as This)
+                        && let Some(r) = crate::resource::host_resource(res_key as This)
+                    {
+                        // SAFETY: valid D3D12 resource handle & title texture memory.
+                        let d = unsafe { r.GetDesc() };
+                        let (tw, th) = (d.Width as u32, d.Height);
+                        let need = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+                        if need > 0 && crate::shadow::find(ptr as u64, need as u64).is_some() {
+                            // SAFETY: verified mapped range of `need` bytes in title memory.
+                            let rgba = unsafe { std::slice::from_raw_parts(ptr as *const u8, need) };
+                            if let Some(srv_view) = vk.get_or_upload_sampled_image(res_key, tw, th, rgba) {
+                                vk.update_descriptor_set_image(0, 0, srv_view, 0, 5);
+                                break 'bind_srv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut push = [0u32; 18];
         if let Some(t) = p.stages[0].shader.translated() {
             for u in &t.host.user_data {
@@ -2605,6 +2636,14 @@ impl State {
         // Rectangles: completed by the pipeline's geometry shader, else
         // expanded into vertex buffers of their own.
         let rects = self.topology == RECTANGLES && !self.completes_rectangles();
+        if !rects
+            && self.pipeline != 0
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && self.try_execute_native_vulkan_graphics(p, vertices, instances, None)
+        {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let ran = self.prepare(list, false)
             && (!rects || self.rectangles(list, vertices, first) || {
                 not_run("rectangle vertices outside their buffer");
@@ -2617,12 +2656,6 @@ impl State {
             } else {
                 (vertices, first)
             };
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-                && self.try_execute_native_vulkan_graphics(p, count, instances, None)
-            {
-                DRAWN.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
             #[cfg(feature = "diagnostics")]
             {
                 let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
@@ -2724,14 +2757,16 @@ impl State {
             once!("indexed rectangles not drawn");
             not_run("indexed rectangles");
         }
+        if !rects
+            && self.pipeline != 0
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)))
+        {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let ran = !rects && self.prepare(list, true);
         if ran {
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-                && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)))
-            {
-                DRAWN.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
             #[cfg(feature = "diagnostics")]
             {
                 let _part = crate::copystat::rec(crate::copystat::Rec::Probes);

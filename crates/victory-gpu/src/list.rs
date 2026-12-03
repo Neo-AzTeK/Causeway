@@ -981,6 +981,12 @@ extern "system" fn clear_rtv(
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("clear target {:#x} to {color:?}", record.resource as usize));
+            if let Some(vk) = crate::vk::global()
+                && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
+                && vk.has_render_target(record.resource as usize)
+            {
+                vk.clear_render_target(record.resource as usize, *color);
+            }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }

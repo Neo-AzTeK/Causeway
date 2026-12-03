@@ -60,11 +60,13 @@ const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
 const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
+const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
 const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 0x10000;
 const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
+const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
@@ -910,6 +912,7 @@ type FnCmdPipelineBarrier = unsafe extern "system" fn(
     *const VkImageMemoryBarrier,
 );
 type FnCmdCopyImageToBuffer = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, *const VkBufferImageCopy);
+type FnCmdCopyBufferToImage = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32, *const VkBufferImageCopy);
 type FnCreateSampler = unsafe extern "system" fn(*mut c_void, *const VkSamplerCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroySampler = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnDestroyPipeline = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
@@ -983,6 +986,7 @@ struct VkLoader {
     cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
     cmd_pipeline_barrier: FnCmdPipelineBarrier,
     cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer,
+    cmd_copy_buffer_to_image: FnCmdCopyBufferToImage,
     create_sampler: FnCreateSampler,
     destroy_sampler: FnDestroySampler,
     destroy_pipeline: FnDestroyPipeline,
@@ -1060,6 +1064,7 @@ impl VkLoader {
                 cmd_bind_vertex_buffers: sym(lib, c"vkCmdBindVertexBuffers")?,
                 cmd_pipeline_barrier: sym(lib, c"vkCmdPipelineBarrier")?,
                 cmd_copy_image_to_buffer: sym(lib, c"vkCmdCopyImageToBuffer")?,
+                cmd_copy_buffer_to_image: sym(lib, c"vkCmdCopyBufferToImage")?,
                 create_sampler: sym(lib, c"vkCreateSampler")?,
                 destroy_sampler: sym(lib, c"vkDestroySampler")?,
                 destroy_pipeline: sym(lib, c"vkDestroyPipeline")?,
@@ -1252,6 +1257,7 @@ pub struct VkContext {
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32), (u64, u64)>>,
     render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
     depth_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
+    sampled_images: Mutex<HashMap<usize, (u64, u64, u64, u32, u32)>>,
     descriptor_heap_buf: Mutex<Option<VkBdaBuffer>>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub caps: VulkanCaps,
@@ -1621,6 +1627,7 @@ impl VkContext {
             graphics_cache: Mutex::new(HashMap::new()),
             render_targets: Mutex::new(HashMap::new()),
             depth_targets: Mutex::new(HashMap::new()),
+            sampled_images: Mutex::new(HashMap::new()),
             descriptor_heap_buf: Mutex::new(None),
             mem_props,
             caps,
@@ -1891,7 +1898,263 @@ impl VkContext {
             self.destroy_image(old_img);
             self.free_memory(old_mem);
         }
+        drop(rts);
+        let _ = self.clear_render_target(key, [0.0, 0.0, 0.0, 1.0]);
         Some((view, width, height))
+    }
+
+    /// Returns the `VkImageView` for an existing native Vulkan render target.
+    pub fn render_target_view(&self, key: usize) -> Option<u64> {
+        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        rts.get(&key).map(|&(_, _, view, _, _, _)| view)
+    }
+
+    /// Clears a native Vulkan render target to `color` using dynamic rendering.
+    pub fn clear_render_target(&self, key: usize, color: [f32; 4]) -> bool {
+        let Some((view, width, height)) = ({
+            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            rts.get(&key).map(|&(_, _, view, w, h, _)| (view, w, h))
+        }) else {
+            return false;
+        };
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        unsafe {
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                inheritance_info: std::ptr::null(),
+            };
+            if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                return false;
+            }
+            let att = VkRenderingAttachmentInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                p_next: std::ptr::null(),
+                image_view: view,
+                image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                resolve_mode: 0,
+                resolve_image_view: 0,
+                resolve_image_layout: 0,
+                load_op: 1,  // CLEAR
+                store_op: 0, // STORE
+                clear_value: color,
+            };
+            let ri = VkRenderingInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                render_area: VkRect2D { offset: [0, 0], extent: [width, height] },
+                layer_count: 1,
+                view_mask: 0,
+                color_attachment_count: 1,
+                color_attachments: &att,
+                depth_attachment: std::ptr::null(),
+                stencil_attachment: std::ptr::null(),
+            };
+            (self.vk.cmd_begin_rendering)(cmd, &ri);
+            (self.vk.cmd_end_rendering)(cmd);
+            if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                return false;
+            }
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                command_buffers: &cmd,
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+        }
+    }
+
+    /// Uploads linear RGBA8 texture data into a cached sparse 2D `VkImage` and
+    /// returns its `VkImageView` in `SHADER_READ_ONLY_OPTIMAL` layout.
+    pub fn get_or_upload_sampled_image(&self, key: usize, width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
+        if let Some(rt_view) = self.render_target_view(key) {
+            return Some(rt_view);
+        }
+        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+            return None;
+        }
+        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if rgba.len() < byte_len {
+            return None;
+        }
+        {
+            let cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(_, _, view, w, h)) = cache.get(&key)
+                && w == width
+                && h == height
+            {
+                return Some(view);
+            }
+        }
+        let (img, reqs) = self.create_sparse_image_2d_with_usage(
+            width,
+            height,
+            1,
+            37, // VK_FORMAT_R8G8B8A8_UNORM
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        )?;
+        let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
+            self.destroy_image(img);
+            return None;
+        };
+        let Some(view) = self.create_image_view_2d(img, 37) else {
+            self.destroy_image(img);
+            self.free_memory(mem);
+            return None;
+        };
+        let Some(staging) = self.alloc_host_bda_buffer(byte_len as u64) else {
+            self.destroy_image_view(view);
+            self.destroy_image(img);
+            self.free_memory(mem);
+            return None;
+        };
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mapped = unsafe { (self.vk.map_mem)(self.device, staging.memory, 0, staging.size, 0, &mut ptr) } == VK_SUCCESS
+            && !ptr.is_null();
+        if mapped {
+            unsafe {
+                std::ptr::copy_nonoverlapping(rgba.as_ptr(), ptr.cast::<u8>(), byte_len);
+                (self.vk.unmap_mem)(self.device, staging.memory);
+            }
+        }
+        let uploaded = mapped && {
+            let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+            let cmd = *cmd_guard;
+            unsafe {
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: std::ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    inheritance_info: std::ptr::null(),
+                };
+                if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                    false
+                } else {
+                    let to_dst = VkImageMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        p_next: std::ptr::null(),
+                        src_access_mask: 0,
+                        dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                        old_layout: 0,
+                        new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        src_queue_family_index: u32::MAX,
+                        dst_queue_family_index: u32::MAX,
+                        image: img,
+                        subresource_range: VkImageSubresourceRange {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                    };
+                    (self.vk.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        1,
+                        &to_dst,
+                    );
+                    let region = VkBufferImageCopy {
+                        buffer_offset: 0,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: VkImageSubresourceLayers {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_offset: [0, 0, 0],
+                        image_extent: [width, height, 1],
+                    };
+                    (self.vk.cmd_copy_buffer_to_image)(
+                        cmd,
+                        staging.buffer,
+                        img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1,
+                        &region,
+                    );
+                    let to_srv = VkImageMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        p_next: std::ptr::null(),
+                        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                        dst_access_mask: 0,
+                        old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        src_queue_family_index: u32::MAX,
+                        dst_queue_family_index: u32::MAX,
+                        image: img,
+                        subresource_range: VkImageSubresourceRange {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                    };
+                    (self.vk.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        1,
+                        &to_srv,
+                    );
+                    if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                        false
+                    } else {
+                        let si = VkSubmitInfo {
+                            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            p_next: std::ptr::null(),
+                            wait_sem_count: 0,
+                            wait_sems: std::ptr::null(),
+                            wait_dst_stage_mask: std::ptr::null(),
+                            command_buffer_count: 1,
+                            command_buffers: &cmd,
+                            signal_sem_count: 0,
+                            signal_sems: std::ptr::null(),
+                        };
+                        (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                            && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+                    }
+                }
+            }
+        };
+        self.free_buffer(staging);
+        if !uploaded {
+            self.destroy_image_view(view);
+            self.destroy_image(img);
+            self.free_memory(mem);
+            return None;
+        }
+        let mut cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((old_img, old_mem, old_view, _, _)) = cache.insert(key, (img, mem, view, width, height)) {
+            self.destroy_image_view(old_view);
+            self.destroy_image(old_img);
+            self.free_memory(old_mem);
+        }
+        Some(view)
     }
 
     /// Returns true if a native Vulkan render target has been created for `key`.
@@ -2283,7 +2546,7 @@ impl VkContext {
                 resolve_mode: 0,
                 resolve_image_view: 0,
                 resolve_image_layout: 0,
-                load_op: 1,  // CLEAR
+                load_op: 0,  // LOAD (preserves prior draws; clears happen via clear_render_target)
                 store_op: 0, // STORE
                 clear_value: [0.0, 0.0, 0.0, 1.0],
             };
@@ -2295,7 +2558,7 @@ impl VkContext {
                 resolve_mode: 0,
                 resolve_image_view: 0,
                 resolve_image_layout: 0,
-                load_op: 1,  // CLEAR
+                load_op: 0,  // LOAD
                 store_op: 0, // STORE
                 clear_value: [1.0, 0.0, 0.0, 0.0],
             };
@@ -3304,6 +3567,13 @@ impl Drop for VkContext {
         }
         if let Ok(mut dts) = self.depth_targets.lock() {
             for (_, (img, mem, view, _, _, _)) in dts.drain() {
+                self.destroy_image_view(view);
+                self.destroy_image(img);
+                self.free_memory(mem);
+            }
+        }
+        if let Ok(mut imgs) = self.sampled_images.lock() {
+            for (_, (img, mem, view, _, _)) in imgs.drain() {
                 self.destroy_image_view(view);
                 self.destroy_image(img);
                 self.free_memory(mem);
