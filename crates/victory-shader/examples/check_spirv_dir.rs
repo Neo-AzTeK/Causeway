@@ -34,6 +34,8 @@ fn main() {
             victory_shader::emit::translate_compute_spirv(&bytes)
         } else if name.starts_with("vertex_") {
             victory_shader::emit::translate_vertex_spirv(&bytes)
+        } else if name.starts_with("mesh_") {
+            victory_shader::emit::translate_mesh_spirv(&bytes)
         } else {
             victory_shader::emit::translate_pixel_spirv(&bytes)
         }
@@ -87,6 +89,8 @@ fn main() {
                         victory_shader::emit::translate_compute_spirv(&bytes)
                     } else if name.starts_with("vertex_") {
                         victory_shader::emit::translate_vertex_spirv(&bytes)
+                    } else if name.starts_with("mesh_") {
+                        victory_shader::emit::translate_mesh_spirv(&bytes)
                     } else if name.starts_with("pixel_") {
                         victory_shader::emit::translate_pixel_spirv(&bytes)
                     } else {

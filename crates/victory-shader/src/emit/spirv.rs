@@ -135,6 +135,7 @@ const CAP_INT64: u32 = 11;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 // Addressing / Memory models.
@@ -145,8 +146,12 @@ const MEM_GLSL450: u32 = 1;
 const EXEC_VERTEX: u32 = 0;
 const EXEC_FRAGMENT: u32 = 4;
 const EXEC_GLCOMPUTE: u32 = 5;
+const EXEC_MESH_EXT: u32 = 5365;
 const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const MODE_LOCAL_SIZE: u32 = 17;
+const MODE_OUTPUT_VERTICES: u32 = 26;
+const MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+const MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 // Storage classes.
 const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -804,6 +809,11 @@ pub enum SpirvStage {
     Compute { local_size: [u32; 3] },
     Vertex,
     Pixel,
+    Mesh {
+        local_size: [u32; 3],
+        max_vertices: u32,
+        max_primitives: u32,
+    },
 }
 
 /// Emits a GFX10 compute [`Program`] directly to SPIR-V 1.5 using
@@ -823,6 +833,24 @@ pub fn emit_vertex_bda(program: &Program) -> Result<SpirvShader, ShaderError> {
 /// `PhysicalStorageBuffer64`.
 pub fn emit_pixel_bda(program: &Program) -> Result<SpirvShader, ShaderError> {
     emit_stage_bda(program, SpirvStage::Pixel)
+}
+
+/// Emits a GFX10 mesh [`Program`] directly to SPIR-V 1.5 (`MeshEXT`) using
+/// `SPV_EXT_mesh_shader` and `PhysicalStorageBuffer64`.
+pub fn emit_mesh_bda(
+    program: &Program,
+    local_size: [u32; 3],
+    max_vertices: u32,
+    max_primitives: u32,
+) -> Result<SpirvShader, ShaderError> {
+    emit_stage_bda(
+        program,
+        SpirvStage::Mesh {
+            local_size,
+            max_vertices: max_vertices.max(1),
+            max_primitives: max_primitives.max(1),
+        },
+    )
 }
 
 fn structurize_selection_tails(input: &Program) -> Program {
@@ -1071,10 +1099,10 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     const LDS_DWORDS: u32 = 16384; // 64 KiB workgroup LDS
 
     let local_size = match stage {
-        SpirvStage::Compute { local_size } => local_size,
+        SpirvStage::Compute { local_size } | SpirvStage::Mesh { local_size, .. } => local_size,
         SpirvStage::Vertex | SpirvStage::Pixel => [1, 1, 1],
     };
-    let uses_lds = matches!(stage, SpirvStage::Compute { .. })
+    let uses_lds = matches!(stage, SpirvStage::Compute { .. } | SpirvStage::Mesh { .. })
         && program
             .blocks
             .iter()
@@ -1207,6 +1235,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         SpirvStage::Compute { .. } => EXEC_GLCOMPUTE,
         SpirvStage::Vertex => EXEC_VERTEX,
         SpirvStage::Pixel => EXEC_FRAGMENT,
+        SpirvStage::Mesh { .. } => EXEC_MESH_EXT,
     };
     let mut ep_ops = vec![exec_model, fn_main];
     ep_ops.extend(encode_string("main"));
@@ -1219,7 +1248,15 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     }
 
     match stage {
-        SpirvStage::Compute { .. } => {
+        SpirvStage::Compute { .. } | SpirvStage::Mesh { .. } => {
+            if let SpirvStage::Mesh { max_vertices, max_primitives, .. } = stage {
+                push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_MESH_SHADING_EXT]);
+                let ext = encode_string("SPV_EXT_mesh_shader");
+                push_inst(&mut b.extensions, OP_EXTENSION, &ext);
+                push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_main, MODE_OUTPUT_VERTICES, max_vertices]);
+                push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_main, MODE_OUTPUT_PRIMITIVES_EXT, max_primitives]);
+                push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_main, MODE_OUTPUT_TRIANGLES_EXT]);
+            }
             v_lid = b.alloc_id();
             push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v3, v_lid, SC_INPUT]);
             push_inst(&mut b.decorations, OP_DECORATE, &[v_lid, DEC_BUILTIN, BUILTIN_LOCAL_INVOCATION_ID]);
@@ -1327,7 +1364,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     let c_sem_wg = b.c_u32(SEM_ACQ_REL_WORKGROUP);
 
     let (lid_vec, wgid_vec, vtx_id, inst_id, frag_vec) = match stage {
-        SpirvStage::Compute { .. } => {
+        SpirvStage::Compute { .. } | SpirvStage::Mesh { .. } => {
             let lid = b.alloc_id();
             push_inst(&mut b.functions, OP_LOAD, &[t_v3u32, lid, v_lid]);
             let wg = b.alloc_id();
@@ -1375,12 +1412,12 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             Reg::S(idx) if u32::from(idx) < USER_DATA_DWORDS => {
                 load_push_u32(&mut b, u32::from(idx))
             }
-            Reg::S(idx @ 16..=18) if matches!(stage, SpirvStage::Compute { .. }) => {
+            Reg::S(idx @ 16..=18) if matches!(stage, SpirvStage::Compute { .. } | SpirvStage::Mesh { .. }) => {
                 let comp = b.alloc_id();
                 push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_u32, comp, wgid_vec, u32::from(idx - 16)]);
                 comp
             }
-            Reg::V(idx @ 0..=2) if matches!(stage, SpirvStage::Compute { .. }) => {
+            Reg::V(idx @ 0..=2) if matches!(stage, SpirvStage::Compute { .. } | SpirvStage::Mesh { .. }) => {
                 let comp = b.alloc_id();
                 push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_u32, comp, lid_vec, u32::from(idx)]);
                 comp

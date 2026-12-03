@@ -628,6 +628,32 @@ pub fn translate_pixel_spirv(container: &[u8]) -> Result<spirv::SpirvShader, Sha
     spirv::emit_pixel_bda(&p)
 }
 
+/// Translates a GFX10 mesh shader container directly to SPIR-V 1.5 (`MeshEXT`).
+pub fn translate_mesh_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ms)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a mesh program",
+        })?;
+    let (threads, max_v, max_p) = match &native.io {
+        crate::native::StageIo::Ms(ms) => (
+            u32::from(ms.threads).max(1),
+            u32::from(ms.max_vertices).max(1),
+            u32::from(ms.max_primitives).max(1),
+        ),
+        _ => (64, 64, 64),
+    };
+    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    spirv::emit_mesh_bda(&p, [threads, 1, 1], max_v, max_p)
+}
+
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
