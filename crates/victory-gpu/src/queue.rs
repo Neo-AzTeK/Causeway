@@ -377,9 +377,16 @@ extern "system" fn present(
                 for &(r, texture, state) in &shown {
                     if vk.has_render_target(r as usize)
                         && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
-                        && rgba.chunks_exact(4).any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                     {
-                        let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                        let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                        if frame < 40 || frame % 128 == 0 {
+                            tracing::info!(frame, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
+                        }
+                        if lit > 0 {
+                            let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                        }
+                    } else if frame < 40 || frame % 128 == 0 {
+                        tracing::info!(frame, plane = r as usize, "native Vulkan plane: no render target");
                     }
                 }
             }

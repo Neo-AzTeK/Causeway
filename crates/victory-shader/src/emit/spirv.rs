@@ -1324,6 +1324,12 @@ fn emit_stage_bda_with_vs(
         for blk in &program.blocks {
             for inst in &blk.insts {
                 if let Fields::Exp { target, .. } = inst.fields {
+                    // GFX10 pixel export targets: 0..=7 colour, 8 MRTZ, 9 null.
+                    // Only colour targets map to Vulkan outputs; the others
+                    // are dropped (a `Location 9` output crashes RADV).
+                    if matches!(stage, SpirvStage::Pixel) && target >= 8 {
+                        continue;
+                    }
                     exp_vars.entry(target).or_insert_with(|| {
                         let var = b.alloc_id();
                         push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_out_v4f, var, SC_OUTPUT]);
@@ -4814,6 +4820,102 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
                 }
                 return false;
             }
+        }
+    }
+    check_ssa_dominance(fn_words, &lbl_to_idx, &idom, &rpo_pos)
+}
+
+/// SSA check: every use of a function-local value must be dominated by its
+/// definition (OpPhi: the definition must dominate the incoming parent block).
+/// Only opcodes whose operand layout is known are checked.
+fn check_ssa_dominance(
+    fn_words: &[u32],
+    lbl_to_idx: &HashMap<u32, usize>,
+    idom: &[usize],
+    rpo_pos: &[usize],
+) -> bool {
+    // (op, operands, block index, position in function)
+    let mut insts: Vec<(u16, &[u32], usize)> = Vec::new();
+    let mut def: HashMap<u32, (usize, usize)> = HashMap::new(); // id -> (block, pos)
+    let mut cur: Option<usize> = None;
+    let mut nblk = 0usize;
+    let mut i = 0usize;
+    while i < fn_words.len() {
+        let w0 = fn_words[i];
+        let wc = (w0 >> 16) as usize;
+        let op = (w0 & 0xffff) as u16;
+        if wc == 0 || i + wc > fn_words.len() {
+            return false;
+        }
+        let ops = &fn_words[i + 1..i + wc];
+        if op == OP_LABEL {
+            cur = Some(nblk);
+            nblk += 1;
+        } else if let Some(b) = cur {
+            let has_result = matches!(op, OP_PHI | OP_EXT_INST | OP_VARIABLE | OP_LOAD)
+                || (80..=100).contains(&op)
+                || (109..=145).contains(&op)
+                || (164..=199).contains(&op);
+            if has_result && ops.len() >= 2 {
+                def.insert(ops[1], (b, insts.len()));
+            }
+            insts.push((op, ops, b));
+        }
+        i += wc;
+    }
+    let _ = lbl_to_idx;
+    let use_ok = |id: u32, ub: usize, upos: usize| -> bool {
+        let Some(&(db, dpos)) = def.get(&id) else {
+            return true;
+        };
+        if rpo_pos[ub] == usize::MAX {
+            return true;
+        }
+        if db == ub {
+            dpos < upos
+        } else {
+            dominates(idom, rpo_pos, db, ub)
+        }
+    };
+    for (pos, &(op, ops, b)) in insts.iter().enumerate() {
+        let ok = match op {
+            OP_PHI => {
+                let mut ok = true;
+                for pair in ops[2..].chunks_exact(2) {
+                    let Some(&pb) = lbl_to_idx.get(&pair[1]) else {
+                        return false;
+                    };
+                    if let Some(&(db, _)) = def.get(&pair[0]) {
+                        if rpo_pos[pb] != usize::MAX && !dominates(idom, rpo_pos, db, pb) {
+                            ok = false;
+                        }
+                    }
+                }
+                ok
+            }
+            OP_LOAD | OP_CONVERT_F_TO_U | OP_CONVERT_F_TO_S | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F | OP_U_CONVERT | OP_BITCAST | OP_F_NEGATE | OP_COMPOSITE_EXTRACT
+                if ops.len() >= 3 =>
+            {
+                use_ok(ops[2], b, pos)
+            }
+            OP_STORE if ops.len() >= 2 => use_ok(ops[0], b, pos) && use_ok(ops[1], b, pos),
+            OP_BRANCH_CONDITIONAL if !ops.is_empty() => use_ok(ops[0], b, pos),
+            OP_ACCESS_CHAIN | OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => {
+                ops[2..].iter().all(|&id| use_ok(id, b, pos))
+            }
+            OP_I_ADD | OP_F_ADD | OP_I_SUB | OP_F_SUB | OP_I_MUL | OP_F_MUL | OP_F_DIV
+            | OP_SELECT | OP_I_EQUAL | OP_I_NOT_EQUAL | OP_U_GREATER_THAN | OP_S_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL | OP_S_GREATER_THAN_EQUAL | OP_U_LESS_THAN
+            | OP_S_LESS_THAN | OP_LOGICAL_AND
+                if ops.len() >= 3 =>
+            {
+                ops[2..].iter().all(|&id| use_ok(id, b, pos))
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
         }
     }
     true

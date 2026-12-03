@@ -1418,6 +1418,34 @@ impl State {
         self.user_value(compute, slot, root, dword)
     }
 
+    /// Maps and fills the sparse-buffer range holding the shadowed title
+    /// memory region that covers `addr` (at least `len` bytes, if the region
+    /// is that long), so native shaders read the title's bytes instead of
+    /// zeros. Returns whether the range is mapped.
+    fn upload_title_range(sparse: &crate::vk::VkSparseBackend<'_>, addr: u64, len: usize, import: bool) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let Some(s) = crate::shadow::find(addr, 1).filter(|s| s.len > 0) else {
+            // Not shadowed: map it so reads are defined (zeros).
+            return sparse.ensure_mapped(addr, len.max(1));
+        };
+        let end = (addr + len.max(1) as u64).min(s.start + s.len as u64);
+        if end <= addr {
+            return sparse.ensure_mapped(addr, 1);
+        }
+        let n = (end - addr) as usize;
+        if import {
+            sparse.ensure_host_imported(addr, n);
+        }
+        if !sparse.ensure_mapped(addr, n) {
+            return false;
+        }
+        // SAFETY: `shadow::find` covers `[s.start, s.start + s.len)` in title memory.
+        let src = unsafe { std::slice::from_raw_parts(addr as *const u8, n) };
+        sparse.write_mapped(addr, src)
+    }
+
     /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
     fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, color_format: u32, depth_format: u32) -> Option<(u64, u64)> {
@@ -1435,6 +1463,17 @@ impl State {
         }
         let vs_spv = vs.spirv()?;
         let ps_spv = ps.spirv()?;
+        if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
+            let spv_dir = std::path::PathBuf::from(dir).join("spirv");
+            for (sh, spv) in [(vs, &vs_spv), (ps, &ps_spv)] {
+                let path = spv_dir.join(format!("{}_{}.spv", sh.stage, sh.hash));
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(&spv_dir);
+                    let bytes: Vec<u8> = spv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::write(&path, &bytes);
+                }
+            }
+        }
         let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
         let mut attrs = Vec::with_capacity(p.inputs.len());
         let mut bindings: Vec<crate::vk::VkVertexInputBindingDescription> = Vec::new();
@@ -1500,6 +1539,7 @@ impl State {
             })
             .unwrap_or((1280, 720, 37));
         let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, color_fmt) else {
+            once!("native Vulkan graphics: no render target ({w}x{h} fmt {color_fmt})");
             return false;
         };
         let depth_view = if self.depth != 0 {
@@ -1509,6 +1549,7 @@ impl State {
         };
         let depth_format = if depth_view.is_some() { 126 } else { 0 };
         let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, color_fmt, depth_format) else {
+            once!(pipeline = p.name, "native Vulkan graphics: pipeline not prepared");
             return false;
         };
         // Bind the first live SRV texture from the graphics root tables into
@@ -1552,7 +1593,7 @@ impl State {
             let Some(sparse) = crate::vk::sparse() else {
                 return false;
             };
-            if self.index.address == 0 || !sparse.ensure_mapped(self.index.address, self.index.size as usize) {
+            if self.index.address == 0 || !Self::upload_title_range(sparse, self.index.address, self.index.size as usize, true) {
                 return false;
             }
             let index_type = if self.index.format == 42 { 1 } else { 0 }; // R32_UINT=1, R16_UINT=0
@@ -1574,18 +1615,88 @@ impl State {
             for root in &self.graphics {
                 match *root {
                     Root::View(addr) | Root::Table(addr) if addr != 0 => {
-                        let _ = sparse.ensure_mapped(addr, 65536);
+                        let _ = Self::upload_title_range(sparse, addr, 65536, false);
                     }
                     _ => {}
                 }
             }
+            // Buffers the tables' descriptors name (constant buffers etc.):
+            // the shaders read raw descriptors from title memory and follow
+            // their addresses, so those bytes must be present too.
+            for stage in &p.stages {
+                let Some(t) = stage.shader.translated() else {
+                    continue;
+                };
+                for r in t.used.iter().filter(|r| r.root == RootType::Table) {
+                    if r.kind == ResourceType::Sampler {
+                        continue;
+                    }
+                    let Some(Root::Table(table)) = self.graphics.get(usize::from(r.slot)) else {
+                        continue;
+                    };
+                    let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+                    let range = match crate::descriptor::view(desc_addr) {
+                        Some(View::Constant(addr, size)) => Some((addr, u64::from(size))),
+                        Some(ref v) => crate::descriptor::host::buffer_range(v),
+                        None => None,
+                    };
+                    if let Some((addr, len)) = range {
+                        let _ = Self::upload_title_range(sparse, addr, len as usize, true);
+                        // The title's table holds our `vVIE` records, not
+                        // hardware descriptors: patch the sparse copy with
+                        // the address and size the shader decodes.
+                        let words = [addr as u32, (addr >> 32) as u32 & 0xffff, len as u32, 0];
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let _ = sparse.write_mapped(desc_addr, &bytes);
+                    }
+                }
+            }
             for (slot, v) in self.vertex.iter().enumerate() {
-                if v.address != 0 && v.size != 0 && sparse.ensure_mapped(v.address, v.size as usize) {
+                if v.address != 0 && v.size != 0 && Self::upload_title_range(sparse, v.address, v.size as usize, true) {
                     vbufs.push((slot as u32, sparse.buffer, v.address));
                 }
             }
         }
-        vk.execute_graphics_pass_full(
+        static DBG_DRAWS: AtomicU64 = AtomicU64::new(0);
+        if DBG_DRAWS.fetch_add(1, Ordering::Relaxed) < 6
+            && let Some(sparse) = crate::vk::sparse()
+        {
+            let mut roots_text = String::new();
+            for (i, r) in self.graphics.iter().enumerate() {
+                use std::fmt::Write as _;
+                let _ = match *r {
+                    Root::View(a) => write!(roots_text, " [{i}] view {a:#x}"),
+                    Root::Table(a) => write!(roots_text, " [{i}] table {a:#x}"),
+                    _ => write!(roots_text, " [{i}] other"),
+                };
+            }
+            let dump = |name: &str, addr: u64, len: usize| {
+                let mut b = vec![0u8; len];
+                let ok = sparse.read_mapped(addr, &mut b);
+                let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                tracing::info!(name, addr = format_args!("{addr:#x}"), ok, words = ?words, "native Vulkan graphics data");
+                words
+            };
+            tracing::info!(roots = %roots_text, topology = self.topology, "native Vulkan graphics roots");
+            let ps_addr = u64::from(push[23]) | (u64::from(push[24]) << 32);
+            let w = dump("ps user table", ps_addr, 32);
+            if w.len() >= 2 {
+                let buf = u64::from(w[0]) | (u64::from(w[1] & 0xffff) << 32);
+                dump("ps cbuffer +32", buf + 32, 32);
+                let sh = crate::shadow::find(buf, 1).map(|s| (s.start, s.len));
+                // SAFETY: diagnostics only; the address came from a live view.
+                let raw: [u32; 24] = unsafe { (buf as *const [u32; 24]).read_unaligned() };
+                tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, raw = ?raw, "native Vulkan graphics cbuffer source");
+            }
+            for &(slot, _, addr) in &vbufs {
+                tracing::info!(slot, "native Vulkan graphics vertex slot");
+                dump("vertex buffer", addr, 64);
+            }
+            for i in &p.inputs {
+                tracing::info!(slot = i.slot, offset = i.offset, format = i.format, "native Vulkan graphics input");
+            }
+        }
+        let ok = vk.execute_graphics_pass_full(
             layout,
             pso,
             view,
@@ -1597,7 +1708,24 @@ impl State {
             instances,
             indexed,
             &vbufs,
-        )
+        );
+        static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
+        let n = NATIVE_DRAWS.fetch_add(1, Ordering::Relaxed);
+        if n < 20 || n % 2000 == 0 {
+            tracing::info!(
+                n,
+                ok,
+                pipeline = %p.name,
+                vertices,
+                instances,
+                vw,
+                vh,
+                vbufs = vbufs.len(),
+                push = ?&push[..],
+                "native Vulkan graphics draw"
+            );
+        }
+        ok
     }
 
     /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.
