@@ -1495,11 +1495,31 @@ impl State {
         } else {
             None
         };
+        let mut vbufs: Vec<(u64, u64)> = Vec::new();
         if let Some(sparse) = crate::vk::sparse() {
             push[16] = sparse.bda_base as u32;
             push[17] = (sparse.bda_base >> 32) as u32;
+            for v in &self.vertex {
+                if v.address != 0 && v.size != 0 && sparse.ensure_mapped(v.address, v.size as usize) {
+                    vbufs.push((sparse.buffer, v.address));
+                } else {
+                    break;
+                }
+            }
         }
-        vk.execute_graphics_pass_full(layout, pso, view, depth_view, vw, vh, &push, vertices, instances, indexed)
+        vk.execute_graphics_pass_full(
+            layout,
+            pso,
+            view,
+            depth_view,
+            vw,
+            vh,
+            &push,
+            vertices,
+            instances,
+            indexed,
+            &vbufs,
+        )
     }
 
     /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.

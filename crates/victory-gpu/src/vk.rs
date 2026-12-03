@@ -58,6 +58,13 @@ const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
 const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
+const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
+const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
+const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 0x10000;
+const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
+const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
@@ -108,10 +115,11 @@ const VK_SHADER_STAGE_ALL_GRAPHICS: u32 = 0x1f;
 const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: u32 = 0x1;
 const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x2;
 const VK_IMAGE_TYPE_2D: u32 = 1;
+const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
+const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
 const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
 const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x20;
-const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x1;
 const VK_IMAGE_ASPECT_DEPTH_BIT: u32 = 0x2;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
@@ -635,6 +643,69 @@ struct VkPipelineDepthStencilStateCreateInfo {
 }
 
 #[repr(C)]
+struct VkImageSubresourceRange {
+    aspect_mask: u32,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+#[repr(C)]
+struct VkImageMemoryBarrier {
+    s_type: u32,
+    p_next: *const c_void,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    old_layout: u32,
+    new_layout: u32,
+    src_queue_family_index: u32,
+    dst_queue_family_index: u32,
+    image: u64,
+    subresource_range: VkImageSubresourceRange,
+}
+
+#[repr(C)]
+struct VkImageSubresourceLayers {
+    aspect_mask: u32,
+    mip_level: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+#[repr(C)]
+struct VkBufferImageCopy {
+    buffer_offset: u64,
+    buffer_row_length: u32,
+    buffer_image_height: u32,
+    image_subresource: VkImageSubresourceLayers,
+    image_offset: [i32; 3],
+    image_extent: [u32; 3],
+}
+
+#[repr(C)]
+struct VkSamplerCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    mag_filter: u32,
+    min_filter: u32,
+    mipmap_mode: u32,
+    address_mode_u: u32,
+    address_mode_v: u32,
+    address_mode_w: u32,
+    mip_lod_bias: f32,
+    anisotropy_enable: u32,
+    max_anisotropy: f32,
+    compare_enable: u32,
+    compare_op: u32,
+    min_lod: f32,
+    max_lod: f32,
+    border_color: u32,
+    unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
 struct VkPipelineColorBlendAttachmentState {
     blend_enable: u32,
     src_color_blend_factor: u32,
@@ -826,6 +897,21 @@ type FnCmdDraw = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32);
 type FnCmdDrawIndexed = unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32);
 type FnCmdBindIndexBuffer = unsafe extern "system" fn(*mut c_void, u64, u64, u32);
 type FnCmdBindVertexBuffers = unsafe extern "system" fn(*mut c_void, u32, u32, *const u64, *const u64);
+type FnCmdPipelineBarrier = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const c_void,
+    u32,
+    *const c_void,
+    u32,
+    *const VkImageMemoryBarrier,
+);
+type FnCmdCopyImageToBuffer = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, *const VkBufferImageCopy);
+type FnCreateSampler = unsafe extern "system" fn(*mut c_void, *const VkSamplerCreateInfo, *const c_void, *mut u64) -> i32;
+type FnDestroySampler = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnDestroyPipeline = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateCmdPool = unsafe extern "system" fn(*mut c_void, *const VkCommandPoolCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyCmdPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
@@ -894,8 +980,11 @@ struct VkLoader {
     cmd_draw: FnCmdDraw,
     cmd_draw_indexed: FnCmdDrawIndexed,
     cmd_bind_index_buffer: FnCmdBindIndexBuffer,
-    #[allow(dead_code)]
     cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
+    cmd_pipeline_barrier: FnCmdPipelineBarrier,
+    cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer,
+    create_sampler: FnCreateSampler,
+    destroy_sampler: FnDestroySampler,
     destroy_pipeline: FnDestroyPipeline,
     create_cmd_pool: FnCreateCmdPool,
     destroy_cmd_pool: FnDestroyCmdPool,
@@ -969,6 +1058,10 @@ impl VkLoader {
                 cmd_draw_indexed: sym(lib, c"vkCmdDrawIndexed")?,
                 cmd_bind_index_buffer: sym(lib, c"vkCmdBindIndexBuffer")?,
                 cmd_bind_vertex_buffers: sym(lib, c"vkCmdBindVertexBuffers")?,
+                cmd_pipeline_barrier: sym(lib, c"vkCmdPipelineBarrier")?,
+                cmd_copy_image_to_buffer: sym(lib, c"vkCmdCopyImageToBuffer")?,
+                create_sampler: sym(lib, c"vkCreateSampler")?,
+                destroy_sampler: sym(lib, c"vkDestroySampler")?,
                 destroy_pipeline: sym(lib, c"vkDestroyPipeline")?,
                 create_cmd_pool: sym(lib, c"vkCreateCommandPool")?,
                 destroy_cmd_pool: sym(lib, c"vkDestroyCommandPool")?,
@@ -1152,6 +1245,7 @@ pub struct VkContext {
     default_set_layout: u64,
     default_desc_pool: u64,
     default_desc_set: u64,
+    default_sampler: u64,
     reusable_cmd: Mutex<*mut c_void>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
@@ -1469,6 +1563,47 @@ impl VkContext {
             }
             return None;
         }
+        let sci = VkSamplerCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            mag_filter: 1, // VK_FILTER_LINEAR
+            min_filter: 1,
+            mipmap_mode: 1,
+            address_mode_u: 0, // VK_SAMPLER_ADDRESS_MODE_REPEAT
+            address_mode_v: 0,
+            address_mode_w: 0,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: 16.0,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let mut default_sampler = 0u64;
+        if unsafe { (vk.create_sampler)(device, &sci, std::ptr::null(), &mut default_sampler) } == VK_SUCCESS {
+            let img_info = VkDescriptorImageInfo {
+                sampler: default_sampler,
+                image_view: 0,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            let w = VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: default_desc_set,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                image_info: &img_info,
+                buffer_info: std::ptr::null(),
+                texel_buffer_view: std::ptr::null(),
+            };
+            unsafe { (vk.update_descriptor_sets)(device, 1, &w, 0, std::ptr::null()) };
+        }
         Some(Self {
             vk,
             instance,
@@ -1479,6 +1614,7 @@ impl VkContext {
             default_set_layout,
             default_desc_pool,
             default_desc_set,
+            default_sampler,
             reusable_cmd: Mutex::new(reusable_cmd),
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
@@ -1567,7 +1703,10 @@ impl VkContext {
             height,
             mip_levels,
             vk_format,
-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_USAGE_SAMPLED_BIT
+                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         )
     }
 
@@ -1746,12 +1885,226 @@ impl VkContext {
             self.free_memory(mem);
             return None;
         };
+        let _ = self.transition_image_layout(img, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if let Some((old_img, old_mem, old_view, _, _, _)) = rts.insert(key, (img, mem, view, width, height, vk_format)) {
             self.destroy_image_view(old_view);
             self.destroy_image(old_img);
             self.free_memory(old_mem);
         }
         Some((view, width, height))
+    }
+
+    /// Returns true if a native Vulkan render target has been created for `key`.
+    pub fn has_render_target(&self, key: usize) -> bool {
+        self.render_targets
+            .lock()
+            .map(|rts| rts.contains_key(&key))
+            .unwrap_or(false)
+    }
+
+    fn transition_image_layout(&self, image: u64, aspect_mask: u32, old_layout: u32, new_layout: u32) -> bool {
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        unsafe {
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                inheritance_info: std::ptr::null(),
+            };
+            if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                return false;
+            }
+            let barrier = VkImageMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                p_next: std::ptr::null(),
+                src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                old_layout,
+                new_layout,
+                src_queue_family_index: u32::MAX,
+                dst_queue_family_index: u32::MAX,
+                image,
+                subresource_range: VkImageSubresourceRange {
+                    aspect_mask,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+            };
+            (self.vk.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                1,
+                &barrier,
+            );
+            if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                return false;
+            }
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                command_buffers: &cmd,
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+        }
+    }
+
+    /// Reads back RGBA8 pixel data from a native Vulkan render target into a
+    /// CPU `Vec<u8>` for presentation or capture.
+    pub fn readback_render_target(&self, key: usize) -> Option<(Vec<u8>, u32, u32)> {
+        let (image, width, height) = {
+            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let &(img, _, _, w, h, _) = rts.get(&key)?;
+            (img, w, h)
+        };
+        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if byte_len == 0 {
+            return None;
+        }
+        let staging = self.alloc_host_bda_buffer(byte_len as u64)?;
+        let ok = {
+            let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+            let cmd = *cmd_guard;
+            unsafe {
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: std::ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    inheritance_info: std::ptr::null(),
+                };
+                if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                    false
+                } else {
+                    let to_src = VkImageMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        p_next: std::ptr::null(),
+                        src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                        old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        src_queue_family_index: u32::MAX,
+                        dst_queue_family_index: u32::MAX,
+                        image,
+                        subresource_range: VkImageSubresourceRange {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                    };
+                    (self.vk.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        1,
+                        &to_src,
+                    );
+                    let region = VkBufferImageCopy {
+                        buffer_offset: 0,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: VkImageSubresourceLayers {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_offset: [0, 0, 0],
+                        image_extent: [width, height, 1],
+                    };
+                    (self.vk.cmd_copy_image_to_buffer)(
+                        cmd,
+                        image,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        staging.buffer,
+                        1,
+                        &region,
+                    );
+                    let to_att = VkImageMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        p_next: std::ptr::null(),
+                        src_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        src_queue_family_index: u32::MAX,
+                        dst_queue_family_index: u32::MAX,
+                        image,
+                        subresource_range: VkImageSubresourceRange {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                    };
+                    (self.vk.cmd_pipeline_barrier)(
+                        cmd,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        1,
+                        &to_att,
+                    );
+                    if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                        false
+                    } else {
+                        let si = VkSubmitInfo {
+                            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            p_next: std::ptr::null(),
+                            wait_sem_count: 0,
+                            wait_sems: std::ptr::null(),
+                            wait_dst_stage_mask: std::ptr::null(),
+                            command_buffer_count: 1,
+                            command_buffers: &cmd,
+                            signal_sem_count: 0,
+                            signal_sems: std::ptr::null(),
+                        };
+                        (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                            && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+                    }
+                }
+            }
+        };
+        let mut out = None;
+        if ok {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { (self.vk.map_mem)(self.device, staging.memory, 0, staging.size, 0, &mut ptr) } == VK_SUCCESS
+                && !ptr.is_null()
+            {
+                let mut bytes = vec![0u8; byte_len];
+                unsafe { std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), bytes.as_mut_ptr(), byte_len) };
+                unsafe { (self.vk.unmap_mem)(self.device, staging.memory) };
+                out = Some((bytes, width, height));
+            }
+        }
+        self.free_buffer(staging);
+        out
     }
 
     /// Returns or creates a sparse 2D depth-target `VkImageView` + `(width, height)`
@@ -1891,6 +2244,7 @@ impl VkContext {
             vertex_count,
             instance_count,
             None,
+            &[],
         )
     }
 
@@ -1907,6 +2261,7 @@ impl VkContext {
         vertex_count: u32,
         instance_count: u32,
         indexed: Option<VkIndexedDraw>,
+        vertex_buffers: &[(u64, u64)],
     ) -> bool {
         let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
@@ -1988,6 +2343,11 @@ impl VkContext {
                     (push_constants.len() * 4) as u32,
                     push_constants.as_ptr().cast(),
                 );
+            }
+            if !vertex_buffers.is_empty() {
+                let bufs: Vec<u64> = vertex_buffers.iter().map(|&(b, _)| b).collect();
+                let offs: Vec<u64> = vertex_buffers.iter().map(|&(_, o)| o).collect();
+                (self.vk.cmd_bind_vertex_buffers)(cmd, 0, bufs.len() as u32, bufs.as_ptr(), offs.as_ptr());
             }
             if let Some(idx) = indexed {
                 (self.vk.cmd_bind_index_buffer)(cmd, idx.buffer, idx.offset, idx.index_type);
@@ -2955,6 +3315,9 @@ impl Drop for VkContext {
             self.free_buffer(buf);
         }
         unsafe {
+            if self.default_sampler != 0 {
+                (self.vk.destroy_sampler)(self.device, self.default_sampler, std::ptr::null());
+            }
             (self.vk.destroy_descriptor_pool)(self.device, self.default_desc_pool, std::ptr::null());
             (self.vk.destroy_descriptor_set_layout)(self.device, self.default_set_layout, std::ptr::null());
             (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());
@@ -3829,6 +4192,12 @@ mod tests {
 
         let push = [0u32; 18];
         assert!(ctx.execute_graphics_pass_with_depth(layout, pso, color_view, Some(depth_view), 64, 64, &push, 3, 1));
+        assert!(ctx.has_render_target(1));
+        let (rgba, rw, rh) = ctx.readback_render_target(1).expect("readback RGBA8 render target");
+        assert_eq!((rw, rh), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        // Clear value is (0, 0, 0, 1.0) -> alpha channel must be 255.
+        assert_eq!(rgba[3], 255);
         ctx.destroy_graphics_pipeline(layout, pso);
     }
 }

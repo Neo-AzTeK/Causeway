@@ -370,6 +370,17 @@ extern "system" fn present(
             })
             .collect();
         if let Some(&(top, _, top_state)) = shown.last() {
+            if let Some(vk) = crate::vk::global()
+                && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
+            {
+                for &(r, texture, state) in &shown {
+                    if vk.has_render_target(r as usize)
+                        && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
+                    {
+                        let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                    }
+                }
+            }
             let planes: Vec<_> = shown.iter().map(|&(_, texture, state)| (texture, state)).collect();
             let result = host.present(&planes, frame);
             for &(r, _, state) in &shown {
