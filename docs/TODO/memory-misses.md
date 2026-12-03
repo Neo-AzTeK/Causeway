@@ -22,7 +22,9 @@ their writes go back.
       (`VICTORY_INPLACE_WRITES=0`: as before). Warm run, 300 s: no line
       with withheld pages (main: some in nearly every line), committed misses
       only at world entry, no c42a dispatch at 100 ms or more (main: 51), no
-      crash or removal. Judged by: gate against main (below).
+      crash or removal. Gate against main (warm seed, 300 s): no regression,
+      fps 0.75 vs 0.40, gpu_ms 922 vs 2317, detail_pct 4.9 vs 2.8; lines with
+      withheld pages 0 of 161 (main 92 of 97), with committed misses 8 (86).
 - [ ] Most first-read misses were section views (physical pages) no copy
       held: page tables name every mapped section page now (above). What
       misses remain at world entry: private memory first reached by a
