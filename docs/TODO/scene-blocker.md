@@ -228,6 +228,29 @@ items are not explained.
       input of 195:17/195:32 (a static cached map like these, a cascade,
       or a volume) and compare it with the window opening; `--readers` of
       the maps those programs bind, then the same texel measurement.
+      The sun, measured 2026-12-03 (`--extract` notes name each slot's
+      resource; `--writers` the frame's writers):
+      - 195:17 (2dc364df5d3278b8) and 195:32 (940c2635dc1312f4) **contain
+        no shadow-compare sample** (no `image_sample_c`): the sun's
+        visibility is not tested there; it must arrive in an input they load.
+        Their inputs by slot (table [5], base 881013): depth #7812, packed
+        normals #2971 (1280x720 BGRA8, noise-like pictures: an encoding),
+        linear depth #2920 (-9200..10000), #2924, #7714, #7706-#7709 (the
+        stages' own targets), #16521, #7668/#7666/#7664 and many buffers;
+        the unaimable tile order (see above) keeps a lane from showing which
+        one carries the sun's shadow. Not found.
+      - 207:583's table offset 0x1400 (and 0x0afc, the earlier "sun shadow
+        mask" label) is **#7813** (1280x720 f61 render target): its only
+        writer in the frame is `ClearRenderTarget` at 183:450, no draw or
+        dispatch writes it (`--writers 7813`; `--flow 183..207` shows no draw
+        bound to it), zero at the frame's start too. The program only does
+        `v45 = max(v45, mask)` with it (v45 is already 1 at the bunk), so it
+        is not what darkens the bunk, but **a render target that is cleared
+        and never drawn into is a missing pass**: a draw that should fill
+        it is absent from the frame or not replayed. Open: which draws the
+        title issues into it (candidates: draws dropped for pipelines our
+        replay refuses; `--listing` counts), and whether it is the "lit-
+        surface mask" item below.
       Also open: the palette (0x07fc), which gives the bunk its near-black,
       red-less albedo. Nothing here is a code fix; no title run;
       `cargo xtask scenes` not run. A copy of the 5cf00dc39042edaf
