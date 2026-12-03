@@ -251,6 +251,48 @@ items are not explained.
         title issues into it (candidates: draws dropped for pipelines our
         replay refuses; `--listing` counts), and whether it is the "lit-
         surface mask" item below.
+      - **#7813 is not shown to be a missing pass** (2026-12-04). The
+        capture is the title's own command stream: `--flow 1..300
+        --flow-draws` names #7813 nowhere (no target, no table entry), the
+        clear 183:450 is its only writer, the replay refuses no pipeline
+        ("0 refused"), and no other resource has its bytes (the only
+        neighbour, #7814, is 160x90x13). The draws right after the clear
+        (183:474, 183:483: 36 and 42 indices, viewport 40x23, no render
+        target) write unordered views, not it. The reader is the 207
+        variants only: `v45 = max(v45, mask)`, where v45 is 1.0 when a
+        per-pixel condition (0x0258) holds, then `v75 = v71 * v45` and
+        `1 - v45` blend a per-light factor (0x1a7c-0x1ac8). So the mask
+        matters only for pixels whose condition is false, and at the bunk
+        v45 is already 1: written or not, the bunk would not change.
+        Which pixels have v45 = 0 is not measured.
+      - **The "sun shadow mask" of the older notes is #2932** (wrec-19 mean
+        0.0343: the lit level, `.034-.046`; so this capture is a lit one, the
+        sampler fix is in). Decoded (R9G9B9E5) at the pixels, after 195:59:
+        bunk, papers, wall (200,300), wall (900,150) and window are 0 in
+        #2931 and #2932; the shirt has #2931 (0.069, 0.030, 0.027) and #2932
+        (0.115, 0.048, 0.040); the girl and the yard only #2931 (0.057 and
+        0.053 red). Only the shirt, girl and yard get sun in the room's
+        picture, no wall or bunk does.
+      - **195:58 picks its source by a per-pixel class that is the
+        stencil plane of #7812** (`image_load` at 0x11ec, table offset 0x100
+        = slot 881048 = #7812's stencil view). Aimed at the pixels (195:58 is
+        deterministic: group = (x/8, y/4), thread = (y%4)*8 + x%8; 8x4 groups
+        in plain row order, unlike 205:51's Morton order): **bunk and wall
+        have stencil 4 and read #7708 (0x1474; 0 at both) and never reach
+        the #7707 read at 0x1830; the shirt has stencil 28 and reads both
+        (0)**. #7707, written by the tile programs 195:17/195:32, is
+        **(0.859, 0.508, 0.531) at the bunk pixel**, the only non-zero value
+        of these targets in the room, a warm rose like the reference's
+        shadows, and nothing reads it for stencil 4. #7708 is 0 at bunk and
+        wall; at the window pixel (500,150) #7708 is (8.1, 2.1, 0.7) (warm
+        sun) and #7700 (0.16, 0.04, 0.01). Open: what #7707 is (it is read
+        by 195:39/195:45/195:58), why the tile program wrote a rose value
+        for a pixel whose class does not read it, and whether stencil 4 is
+        right for walls and the bunk (the stencil is written by the
+        geometry draws; compare with the pixels that do read #7707).
+        Next: dump #7812's stencil (`--texture 7812` stencil plane) and see
+        which classes cover walls, bunk, shirt, then which writer sets the
+        bits, and what 195:17/32 do for each class.
       Also open: the palette (0x07fc), which gives the bunk its near-black,
       red-less albedo. Nothing here is a code fix; no title run;
       `cargo xtask scenes` not run. A copy of the 5cf00dc39042edaf
