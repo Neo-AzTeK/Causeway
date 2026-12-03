@@ -445,11 +445,124 @@ fn converter() -> Option<&'static Converter> {
 fn compile() -> windows::core::Result<Converter> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let (root, pso) = crate::rootsig::compute_pipeline(device, SOURCE, s!("detile"), 0, "detiling shader")?;
+    crate::host::name(&pso, || NAME.into());
     Ok(Converter { root, pso })
+}
+
+/// The detiling pipeline's name in a frame capture (`crate::replay`).
+pub(crate) const NAME: &str = "victory: detiling";
+
+/// The detiling shader's code, as its pipeline is made from it: a capture
+/// made before pipelines were named knows it by these bytes.
+pub(crate) fn code() -> Option<Vec<u8>> {
+    crate::rootsig::compile_compute(SOURCE, s!("detile"), 0, "detiling shader").ok()
+}
+
+/// Of one dispatch of the detiling shader: what it reads or writes outside
+/// its buffers (the shader checks nothing, so any of these hangs or faults
+/// the card), and table words that could not be checked.
+#[derive(Debug, Default)]
+pub(crate) struct Reach {
+    pub(crate) outside: Vec<String>,
+    pub(crate) unknown: Vec<String>,
+}
+
+/// [`Reach`] of one dispatch: `constants` and `groups` as dispatched,
+/// `input` and `output` the bytes its two root views reach (from their
+/// address to their buffer's end), `word(at)` the input's dword at byte `at`
+/// (None: not known).
+pub(crate) fn outside(
+    constants: &[u32; 8],
+    groups: [u32; 3],
+    input: u64,
+    output: u64,
+    mut word: impl FnMut(u64) -> Option<u32>,
+) -> Reach {
+    let [row_dwords, height, element, out, pitch, slice_pitch, columns, rows] = constants.map(u64::from);
+    let [_, gy, gz] = groups.map(u64::from);
+    let mut bad = Vec::new();
+    if element == 0 {
+        bad.push("ElementDwords is 0".into());
+        return Reach { outside: bad, unknown: Vec::new() };
+    }
+    let column_words = row_dwords.div_ceil(element);
+    let row_words = gz * gy.min(height);
+    for (what, at, n) in [("column table", columns, column_words), ("row table", rows, row_words)] {
+        if at + 4 * n > input {
+            bad.push(format!("the {what} ({n} words at {at:#x}) runs past the input's end ({input:#x})"));
+        }
+    }
+    if gy > height {
+        bad.push(format!("{gy} groups down for {height} rows: rows past the table are read"));
+    }
+    if row_dwords > 0 && gy > 0 && gz > 0 {
+        let end = out + (gz - 1) * slice_pitch + (gy - 1) * pitch + row_dwords * 4;
+        if end > output {
+            bad.push(format!("writes up to {end:#x}, past the output's end ({output:#x})"));
+        }
+    }
+    if !bad.is_empty() {
+        return Reach { outside: bad, unknown: Vec::new() };
+    }
+    // Every read is row + column + a dword of the element: the largest of
+    // each table bounds them all.
+    let mut unknown = Vec::new();
+    let mut most = |what: &str, at: u64, n: u64, lost: &mut Vec<String>| {
+        let mut high: Option<(u64, u32)> = None;
+        let mut lost_words = Vec::new();
+        for i in 0..n {
+            match word(at + 4 * i) {
+                Some(w) if high.is_none_or(|h| w > h.1) => high = Some((i, w)),
+                Some(_) => {}
+                None => lost_words.push(i),
+            }
+        }
+        if !lost_words.is_empty() {
+            let first: Vec<String> = lost_words.iter().take(4).map(u64::to_string).collect();
+            lost.push(format!(
+                "{} of the {n} words of the {what} at {at:#x} are not in the capture (word {})",
+                lost_words.len(),
+                first.join(", ")
+            ));
+        }
+        high
+    };
+    let column = most("column table", columns, column_words, &mut unknown);
+    let row = most("row table", rows, row_words, &mut unknown);
+    if let (Some((ci, c)), Some((ri, r))) = (column, row) {
+        let end = u64::from(r) + u64::from(c) + element * 4;
+        if end > input {
+            bad.push(format!(
+                "row word {ri} ({r:#x}) + column word {ci} ({c:#x}) reads up to {end:#x}, past the input's end ({input:#x})"
+            ));
+        }
+    }
+    Reach { outside: bad, unknown }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A dispatch whose tables stay inside its input passes; a table word
+    /// past the input's end, or one the capture lacks, is named.
+    #[test]
+    fn a_dispatch_reading_outside_its_input_is_named() {
+        // 2 elements of 2 dwords a row, 3 rows, 1 slice; tables after 64 bytes.
+        let constants = [4, 3, 2, 0, 16, 48, 64, 72];
+        let mut words = std::collections::HashMap::from([(64, 0), (68, 8), (72, 0), (76, 16), (80, 32)]);
+        let ok = super::outside(&constants, [1, 3, 1], 84, 48, |at| words.get(&at).copied());
+        assert!(ok.outside.is_empty() && ok.unknown.is_empty(), "{ok:?}");
+        words.insert(80, 0x4000);
+        let far = super::outside(&constants, [1, 3, 1], 84, 48, |at| words.get(&at).copied());
+        assert!(far.outside.iter().any(|b| b.contains("row word 2 (0x4000)")), "{far:?}");
+        words.remove(&76);
+        let lost = super::outside(&constants, [1, 3, 1], 84, 48, |at| words.get(&at).copied());
+        assert!(lost.unknown.iter().any(|b| b.contains("1 of the 3 words of the row table") && b.contains("(word 1)")), "{lost:?}");
+        let short = super::outside(&constants, [1, 3, 1], 76, 48, |_| Some(0));
+        assert!(short.outside.iter().any(|b| b.contains("row table")), "{short:?}");
+        let wide = super::outside(&constants, [1, 3, 1], 84, 40, |_| Some(0));
+        assert!(wide.outside.iter().any(|b| b.contains("past the output's end")), "{wide:?}");
+    }
+
     /// The detiling shader builds with whichever compiler the host has
     /// (under Wine's, textures were detiled on the CPU).
     #[test]

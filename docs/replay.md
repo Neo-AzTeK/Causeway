@@ -213,6 +213,7 @@ library below does both in one command.
 | `--diff-targets` | with `--compare`: each texture and buffer the frame writes, as a difference between the two runs (below) |
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
+| `--keep-outside` | our detiling dispatches that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
@@ -324,6 +325,42 @@ changed bytes, how many and where (`changed 64 bytes in 0x0..=0xfc`), and bytes
 that changed between commands (changed by something that is not on the list).
 The tracked buffer state is a guess for buffers promoted from the common state;
 under the debug layer a copy may name a state the recorded commands did not.
+
+## What the capture lacks: `--missing`
+
+    victory replay <folder> --missing [--missing-lines 200]
+
+From the capture alone (no device; ~2 s on wrec-19, 38,000 resources), two
+answers that took hours of replays by hand:
+
+- **Reads of memory the capture does not hold**: every read whose bytes had
+  no contents at the frame's start, no CPU write before its submission and
+  no earlier write by a command of the frame. First by resource (reads,
+  first reader, the bytes not held, how the resource starts), then each read
+  in the frame's order as `--readers` prints it. Draws and dispatches read
+  what their arguments and tables name (`[view's range only]`): a root view
+  reaches to its buffer's end, so most of those lines are over-estimates;
+  the exact ones (copies, index, vertex and indirect buffers) are counted
+  apart in the head line. Missing memory caused wrec-11, wrec-14 and c42a.
+- **Our detiling dispatches** (`crate::detile`): the shader checks nothing
+  and reads where its tables say, so a bad table word hangs the card. Each
+  dispatch is checked against the bytes the capture gives its tables at its
+  submission (`detile::outside`: tables inside the input, the largest row
+  plus column word inside it, writes inside the output). `OUTSIDE` lines
+  reach past a buffer: **a replay runs those with no groups** and says so in
+  its notes (`--keep-outside`: as recorded). `unchecked` lines have table
+  words the capture lacks (a word the CPU never changed from the recorder's
+  first look is not in the deltas): run as recorded. The pipeline is known
+  by its name (`detile::NAME`), or in a capture made before it was named by
+  its code (the shader compiled again: the same compiler gives the same
+  bytes).
+
+Found with it on wrec-19 (2026-12-03): the hang at `3:63` is the replay's
+order of CPU writes, not the capture. With the writes of the pooled upload
+pages as they stand at the end of the frame (the order before `99233c16`),
+`3:63` reads its row word 25 = `0xffffffff` and reaches `0x1fffffa0e` in a
+buffer of `0x80000`, and 6 more detiling dispatches of submission 3 run
+past their input; with each write at its own submission, none do.
 
 ## Experiments with state
 

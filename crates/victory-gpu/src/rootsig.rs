@@ -194,7 +194,7 @@ fn item(s: &str) -> Result<Item, String> {
 }
 
 #[cfg(windows)]
-pub(crate) use host::compute_pipeline;
+pub(crate) use host::{compile_compute, compute_pipeline};
 
 #[cfg(windows)]
 mod host {
@@ -345,19 +345,11 @@ mod host {
         }
     }
 
-    /// Compiles compute shader `source` (entry `main`, `cs_5_1`, `flags`)
-    /// and makes its pipeline with the root signature it names
-    /// ([`super::named`]), whichever compiler the host has. `name` labels
-    /// the compiler's messages, which are logged with `label`.
-    pub(crate) fn compute_pipeline(
-        device: &ID3D12Device,
-        source: &str,
-        name: PCSTR,
-        flags: u32,
-        label: &str,
-    ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-        let signature = super::named(source).ok_or_else(|| fail(format!("{label}: no named root signature")))?;
-        let root = create(device, signature)?;
+    /// Compiles compute shader `source` (entry `main`, `cs_5_1`, `flags`),
+    /// whichever compiler the host has: the bytes a pipeline of it is made
+    /// from, the same each time with the same compiler. `name` labels the
+    /// compiler's messages, which are logged with `label`.
+    pub(crate) fn compile_compute(source: &str, name: PCSTR, flags: u32, label: &str) -> windows::core::Result<Vec<u8>> {
         let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
         // SAFETY: the source and names live through the call; out pointers ours.
         let compiled = unsafe {
@@ -386,9 +378,24 @@ mod host {
             return Err(e);
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
-        // SAFETY: the blob's own bytes; `root` outlives the call.
+        // SAFETY: the blob's own bytes.
+        Ok(unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) }.to_vec())
+    }
+
+    /// Compiles compute shader `source` ([`compile_compute`]) and makes its
+    /// pipeline with the root signature it names ([`super::named`]).
+    pub(crate) fn compute_pipeline(
+        device: &ID3D12Device,
+        source: &str,
+        name: PCSTR,
+        flags: u32,
+        label: &str,
+    ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+        let signature = super::named(source).ok_or_else(|| fail(format!("{label}: no named root signature")))?;
+        let root = create(device, signature)?;
+        let bytes = compile_compute(source, name, flags, label)?;
+        // SAFETY: `root` outlives the call.
         let pso = unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },

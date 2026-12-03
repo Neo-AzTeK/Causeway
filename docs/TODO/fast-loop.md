@@ -38,11 +38,20 @@ in seconds, then make sessions use them. Most useful first.
        (`--skip-submission 3`) it plays but draws 6.5 dB from the presented
        picture: at the left wall (`--pixel 400,900`) the G-buffer has the
        wall (albedo .12, draw `112:1292`) but the depth is 0 (far) after
-       `105:8`, so the lighting gives it sky light. Next: why `3:63` hangs
-       (its tables in buffer 73574 are CPU writes before submission 3; a root
-       view has no bounds), then the depth (`--pixel ... --depth`). The
-       replay does not fit the card with restore copies (17127 refused):
-       `--no-restore`.
+       `105:8`, so the lighting gives it sky light. The replay does not fit
+       the card with restore copies (17127 refused): `--no-restore`.
+       Cause of the `3:63` hang found offline (2026-12-03, `--missing`, no
+       GPU): the replay put the CPU's writes of pooled upload pages (detile
+       tables of several textures in one buffer) in at the frame's start, so
+       a later texture's tables stood under `3:63`'s; with the frame's last
+       bytes `3:63` reads row word 25 = `0xffffffff` (to `0x1fffffa0e` in a
+       `0x80000` buffer) and 6 more detile dispatches of submission 3 run
+       past their input. Fixed in `99233c16` (each such write at its own
+       submission, unit test): all 121 detile dispatches then stay inside
+       (2 have column word 0 not in the capture, most likely an unchanged
+       zero). Not yet proven on the card. Next, one GPU replay of wrec-19
+       (`--no-restore --loops 3`, then with restore): plays, and the PSNR;
+       then the depth at the wall (`--pixel 400,900 --depth`) if it stays.
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture
@@ -156,6 +165,22 @@ in seconds, then make sessions use them. Most useful first.
        and the recorded output carries the replay's own noise (use
        `--make-baseline`); no pixel-level debugging of a draw (which
        primitive, which instance); one command per folder (no sequences).
+
+9. [x] Missing memory and our passes' bounds, offline (`victory replay
+       <folder> --missing`, docs/replay.md "What the capture lacks"), ~2 s:
+       the reads whose bytes the capture never held (no contents, no CPU
+       write, no earlier writer), by resource then in order; and every
+       detile dispatch checked against its tables' bytes at its submission
+       (`detile::outside`). A replay runs a detile dispatch that would reach
+       outside its buffers with no groups instead of hanging the card
+       (`--keep-outside`: as recorded). Also fixed: `--readers` over-counted
+       a copy from a block-compressed layout (texel rows taken for block
+       rows). Left: the read list is dominated by root views (to the
+       buffer's end: 11,524 of 11,552 on wrec-19), so only the exact lines
+       and the per-resource ranges are sharp; only the detile pass has a
+       bounds contract so far (other passes of ours: give each one an
+       `outside` next to its shader the same way); a word the CPU never
+       changed from the recorder's first look is "not in the capture".
 
 ## Making sessions use them
 

@@ -35,6 +35,7 @@ mod compare;
 pub mod diverge;
 pub mod look;
 mod merge;
+pub mod missing;
 pub mod pixel;
 pub mod query;
 pub mod sim;
@@ -123,6 +124,9 @@ pub struct Options {
     pub diff_targets: bool,
     /// The software adapter (WARP) instead of the card.
     pub warp: bool,
+    /// Our detiling dispatches that would reach outside their buffers
+    /// ([`missing::outside`]) run as recorded, not with no groups.
+    pub keep_outside: bool,
 }
 
 impl Default for Options {
@@ -156,6 +160,7 @@ impl Default for Options {
             tweaks: Tweaks::default(),
             diff_targets: false,
             warp: false,
+            keep_outside: false,
         }
     }
 }
@@ -2744,6 +2749,25 @@ impl Player {
         }
         let mut hash = self.pipelines_named(COMPARE);
         hash.extend(self.pipelines_named(COMPARE_BATCH));
+        // Our dispatches that would hang the card run with no groups.
+        let mut outside: HashMap<u32, Vec<usize>> = HashMap::new();
+        if !o.keep_outside {
+            match missing::outside(&self.folder, &self.frame) {
+                Ok((all, _)) => {
+                    let bad: Vec<_> = all.iter().filter(|b| !b.why.is_empty()).collect();
+                    for b in &bad {
+                        outside.entry(b.at.0).or_default().push(b.at.1);
+                    }
+                    if !bad.is_empty() {
+                        report.notes.push(format!(
+                            "{} detiling dispatches that would reach outside their buffers run with no groups (`--missing` says why; --keep-outside: as recorded)",
+                            bad.len()
+                        ));
+                    }
+                }
+                Err(e) => report.notes.push(format!("detiling dispatches not checked: {e:#}")),
+            }
+        }
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
@@ -2758,6 +2782,11 @@ impl Player {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
+                for &n in outside.get(&here).into_iter().flatten() {
+                    if let Some(Cmd::Dispatch { groups }) = cmds.get_mut(n) {
+                        *groups = [0; 3];
+                    }
+                }
                 if whole {
                     left_out += 1;
                     lists.push(edit::barriers_only(cmds));

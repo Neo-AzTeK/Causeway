@@ -163,6 +163,18 @@ pub(crate) struct Replay {
     /// Which commands read a resource (as --writers).
     #[arg(long)]
     readers: Vec<String>,
+    /// What the frame reads that the capture does not hold, and which of our
+    /// detiling dispatches would reach outside their buffers. From the
+    /// capture alone, no device is made.
+    #[arg(long)]
+    missing: bool,
+    /// With --missing: reads listed one by one, at most.
+    #[arg(long, default_value_t = 200)]
+    missing_lines: usize,
+    /// Our detiling dispatches that would reach outside their buffers (see
+    /// --missing) run as recorded: by default they run with no groups.
+    #[arg(long)]
+    keep_outside: bool,
     /// With --writers or --readers: only the last one before `<list>:<command>`.
     #[arg(long)]
     before: Option<String>,
@@ -375,6 +387,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if !r.writers.is_empty() || !r.readers.is_empty() {
         return queries(&r);
     }
+    if r.missing {
+        return play::missing::report(&r.folder, r.missing_lines, &mut |line| println!("{line}"));
+    }
     let until = match &r.until {
         Some(text) => Some(
             text.split_once(':')
@@ -424,6 +439,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         tweaks,
         diff_targets: r.diff_targets,
         warp: r.warp,
+        keep_outside: r.keep_outside,
     };
     if !r.extract.is_empty() {
         let out = r.out.clone().context("--extract needs --out <folder>")?;
