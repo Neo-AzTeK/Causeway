@@ -288,6 +288,12 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
     history::mapped(at as u64, len as u64, section, offset);
 }
 
+/// Whether a section view the runtime mapped ([`title_memory_section`],
+/// with in-place sections on) holds title address `at` now.
+pub fn title_memory_section_holds(at: usize) -> bool {
+    shown_now(&sections().views, at as u64).is_some()
+}
+
 /// The title's section views by address, each with our own handle to its
 /// section and its offset there: [`write_beside`] writes their pages
 /// through a view of ours. A lock of its own taken last: nothing else is

@@ -12,7 +12,7 @@ Not a ranked problem.
       about one run in five beside the other `shadow::` tests.
 - [ ] In-place tests that unmap a view right after letting its copy go
       (`inplace::tests::loose_memory_of_a_view_is_in_page_tables`,
-      `memory::tests::writes_in_place_are_dropped_and_withhold`), about one
+      `memory::tests::writes_in_place_land_unless_dropped`), about one
       suite run in five: another test's page table names the copy until its
       next submission. Tests that make tables name copies take
       `memory::tests::tables()`; draw tests' tables do not. Compare two

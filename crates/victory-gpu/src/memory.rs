@@ -24,11 +24,11 @@
 //! or went (two views per new copy); per list a bitmap of 256 KiB in video
 //! memory and its readback buffer, copied and zeroed by the GPU.
 //!
-//! Where writes to title memory in place are let through
-//! ([`writes_in_place`]), pages of section views the runtime mapped that no
-//! copy holds are named at their place in a buffer over the whole section
-//! ([`crate::inplace::shown`]), as the console's page table names physical
-//! pages ([`shows_sections`]).
+//! Shaders write in-place copies where they are, as the console GPU writes
+//! title memory ([`writes_in_place`]), and pages of section views the
+//! runtime mapped that no copy holds are named at their place in a buffer
+//! over the whole section ([`crate::inplace::shown`]), as the console's
+//! page table names physical pages ([`shows_sections`]).
 //! Memory no copy holds reads 0 and takes no writes (null views,
 //! bounds-checked); shaders mark such pages (or 256 MiB regions with no
 //! block) in the bitmap and [`log_frame`] counts them. A missed page the
@@ -1048,9 +1048,9 @@ impl Shared {
                     own
                 }
             };
-            // In place, the GPU would write title memory itself, where a
-            // list's writes cannot be withheld: they are dropped, and the
-            // list's withheld ([`Missed`]).
+            // In place, the GPU writes title memory itself, where a list's
+            // writes cannot be withheld: unless [`writes_in_place`], they
+            // are dropped, and the list's withheld ([`Missed`]).
             slots.push(entries(&slot, writes_in_place() || !c.is_in_place()));
             named.push(c);
         }
@@ -1077,7 +1077,7 @@ impl Shared {
                 }
             }
         }
-        // As in-place copies: the GPU would write title memory itself.
+        // As in-place copies: the GPU writes title memory itself.
         let sections: HashMap<usize, Vec<u32>> =
             self.sections.iter().map(|(&id, own)| (id, entries(own, writes_in_place()))).collect();
         let seen: Vec<Seen> = shown
@@ -1131,19 +1131,18 @@ struct Misses {
 static MISSES: Mutex<Misses> =
     Mutex::new(Misses { pages: BTreeSet::new(), new_regions: BTreeSet::new(), regions: BTreeSet::new(), seen: BTreeSet::new() });
 
-/// Whether page tables let shaders write in-place copies
-/// (`VICTORY_PROBE_INPLACE_WRITES=1`, diagnostics). Off: such writes broke
-/// the title (2 of 2 runs read a pointer of -1 within a minute of the
-/// world; none with them dropped), and unlike a host copy's they land at
-/// once, so a list that computed from missed memory cannot be withheld.
+/// Whether page tables let shaders write in-place copies, as the console
+/// GPU writes title memory (`VICTORY_INPLACE_WRITES=0`: no; their UAV is
+/// then null, such writes are dropped and withhold the list's other
+/// writes). Dropped, they left every list that wrote a section page
+/// withheld each frame, its results only in host copies, where a refresh
+/// after a title write to the page put title memory's stale bytes over
+/// them (a copy program read its size from such bytes: problem
+/// `memory-misses`). Unlike a host copy's, these writes land at once, so a
+/// list that computed from missed memory is not withheld ([`withheld_by`]).
 fn writes_in_place() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_INPLACE_WRITES").is_ok_and(|v| v == "1"))
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    false
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INPLACE_WRITES").map_or(true, |v| v != "0"))
 }
 
 /// Whether what a list wrote (through its page table and in the ranges it
@@ -1170,7 +1169,7 @@ fn withheld_by(real: bool, in_place: bool, forced: Option<bool>) -> bool {
 }
 
 /// Whether page tables name section pages no copy holds
-/// ([`crate::inplace::shown`]): only with writes there let through
+/// ([`crate::inplace::shown`]): with writes there let through
 /// ([`writes_in_place`]), and in tests. With them dropped, a read of such a
 /// page is the title's bytes but not what GPU work should have written
 /// there, so lists compute from stale data and are withheld all the same
@@ -1604,10 +1603,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A page shaders wrote through an in-place copy is dropped (its entry
-    /// says so) and withholds the list's writes; a read of it is no miss.
+    /// A page shaders wrote through an in-place copy lands where it is and
+    /// withholds nothing; with such writes off ([`writes_in_place`]) it is
+    /// dropped (its entry says so) and withholds the list's writes. A read
+    /// of it is no miss.
     #[test]
-    fn writes_in_place_are_dropped_and_withhold() {
+    fn writes_in_place_land_unless_dropped() {
         let _tables = tables();
         use crate::caps::ExistingHeaps;
         use crate::inplace::FORM;
@@ -1632,8 +1633,12 @@ pub(crate) mod tests {
         let entry = BLOCK + 5;
         marks[entry / 32] |= 1 << (entry % 32);
         let m = Missed::of(&marks, &l);
-        assert_eq!(m.dropped, vec![0x12 << 28 | 5 << 16]);
-        assert!(m.real(), "a dropped write withholds the list");
+        if writes_in_place() {
+            assert!(m.dropped.is_empty() && !m.real(), "a write in place withholds nothing");
+        } else {
+            assert_eq!(m.dropped, vec![0x12 << 28 | 5 << 16]);
+            assert!(m.real(), "a dropped write withholds the list");
+        }
         crate::shadow::let_go(at as u64, len as u64);
         drop((l, copy));
         assert!(unmap(at));
@@ -1806,7 +1811,8 @@ pub(crate) mod tests {
         marks[e / 32] |= 1 << (e % 32);
         let m = Missed::of(&marks, &l);
         assert!(m.committed.is_empty() && m.uncommitted.is_empty(), "no miss");
-        assert_eq!(m.dropped, vec![0x6_3ecd_0000], "a write, dropped");
+        let dropped: &[u64] = if writes_in_place() { &[] } else { &[0x6_3ecd_0000] };
+        assert_eq!(m.dropped, dropped, "a write, in place unless dropped");
     }
 
     /// Copies in more regions than a table has room for: the largest are

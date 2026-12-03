@@ -10,11 +10,25 @@ their writes go back.
 
 ## Next
 
+- [x] Why the BVH lists missed memory and were withheld every frame: the
+      pages they read and wrote were physical-page section views the GPU
+      side did not know. Since the unified-memory change, xmem reported a
+      new view before the remap it reports, and the remap forgot views
+      there, the new one too: no section opened in place in a world run.
+      Fixed (view reported after the remap; xmem test). Then their writes to
+      section pages were dropped (page tables named in-place copies
+      read-only) and withheld the lists all the same; now in-place writes
+      land as on the console and page tables name every mapped section page
+      (`VICTORY_INPLACE_WRITES=0`: as before). Warm run, 300 s: no line
+      with withheld pages (main: some in nearly every line), committed misses
+      only at world entry, no c42a dispatch at 100 ms or more (main: 51), no
+      crash or removal. Gate against main (warm seed, 300 s): no regression,
+      fps 0.75 vs 0.40, gpu_ms 922 vs 2317, detail_pct 4.9 vs 2.8; lines with
+      withheld pages 0 of 161 (main 92 of 97), with committed misses 8 (86).
 - [ ] Most first-read misses were section views (physical pages) no copy
-      held. Page tables can name every mapped section page at its place in a
-      buffer over the whole section, as the console's page table does, but
-      only with `VICTORY_PROBE_INPLACE_WRITES=1`: with writes there dropped,
-      reads are real but stale and a copy program loops for seconds a frame.
+      held: page tables name every mapped section page now (above). What
+      misses remain at world entry: private memory first reached by a
+      pointer (covered a frame later).
 - [ ] The bad input: BVH builds whose leaf pass reads unpacked vertices
       nobody wrote (zero bounds). For the large meshes the writers did not
       translate (a select on a waterfall loop's SCC): fixed, those builds
@@ -22,7 +36,7 @@ their writes go back.
       zeros; next: name their producer with `VICTORY_PROBE_WRITERS` on
       their vertex range (one of the untranslated compute programs with a
       12-byte-stride output is the lead), then rerun with
-      `VICTORY_PROBE_INPLACE_WRITES=1` and the store probe. Count zero
+      in-place writes and the store probe. Count zero
       vertices in title memory and
       every copy: these vertices live in a host copy only.
 - [x] Guard: warm-cache world runs ended in a driver timeout: a copy program
