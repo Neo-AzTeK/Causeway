@@ -144,6 +144,20 @@ translation.
       wrec-23 took 107.2 s: 224 looks, 102 s comparing, 22.7 s after
       submissions. The look before each submission (~79 s, ~7.6 GB each)
       is what is left.
+      Tried (2026-12-03, reverted `c40ff305`): `crate::watch` trackers over
+      the title memory the recorder compares, to compare only blocks the
+      CPU wrote. Those sections are physical-page views: `VirtualProtect`
+      fails on them, so `protect` falls back to a `VirtualQuery` per 64 KiB
+      block, over 20 s for 7.6 GB, and the title's watchdog ended the
+      capture (wrec-24, 25, 26; `VICTORY_STACKS` put the recorder in
+      `watch::protect` < `VirtualQuery` in all 5 dumps). Neither guards nor
+      the system's write watch see CPU writes there. The look is at memory
+      bandwidth: 1,714 GB in 79.4 s on wrec-23, read twice (live and kept),
+      ~43 GB/s with 6 threads on dual-channel DDR5-4800. Left, if capture
+      time matters: a 64-bit hash per 4 KiB page of what is kept (xxh3, not
+      a linear sum: two top-bit flips cancel in one), reading the kept copy
+      only where the live page's hash differs; about half the traffic,
+      perhaps ~107 s to ~75 s a world frame.
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs
