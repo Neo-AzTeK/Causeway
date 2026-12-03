@@ -172,52 +172,45 @@ items are not explained.
         and has no red whatever the light is. Which of the byte order or the
         lookup coordinates is wrong is **not** established (the texel at the
         sampled place is dark in both channel orders).
-      Checked at the end (`--until 132:0 --texture 3385.1 --raw`, the .bin
-      read as u16/65535): the cache's texels at the two lookups are 108,543
-      = 0.512 (3x3 neighbourhood 0.5117-0.5128) and 327,545 = 0.430
-      (0.4249-0.4307), a smooth gradient with no edge; the receiver's
-      reference depths are 0.711 and 0.600 (the earlier session's values;
-      the two lookups' uv and depths are not re-derived in this run).
-      The ratio 0.72 at both lights is **not** a depth scale of ours:
-      - the encodings agree in form: the shadow pixel shader (7d85c9cab3c80721)
-        writes `k * (radial distance + c)` (one `exp mrtz`), and 205:51 builds
-        its reference as `k' * (radial distance - bias) - c'` from the same
-        kind of per-light constants; both radial and linear;
-      - the draw (130:108, extracted with `--extract`) has viewport depth
-        0..1 and the copies keep the bits (D16 to D16), the twin program
-        scales nothing;
-      - **the same texel differs between recordings of the same shot**: in
-        wrec-35 (as wrec-19, ref t071-t080; its twin #4045, `--until 132:0
-        --texture 4045.1 --raw`) the L0 texel holds 0.715, which is the
-        receiver's own depth (0.711) and would pass, while the L1 texel
-        holds 0.430 as in wrec-19. So the static cache is a product of
-        the recording run and varies with it; the lit/shadowed words of
-        #7801 (wrec-19 #7801 after 205:52; wrec-35 #9068 after 202:52, the
-        same program at 202:51) vary too: the bunk tile (133,66) lights 0
-        and 1 are 0 in both, a floor tile (100,60) has 0xffffffff for
-        lights 0 and 1 in wrec-19 and 0 in wrec-35, a wall tile (25,37)
-        is partial in both.
-      Not shown: that wrec-35's L0 lookup lands on the same texel (the
-      camera and animation may differ a little), and why its bunk tile is
-      0 for light 0 although that texel passes; the constant ratio at two
-      lights fits two lights standing close together with one nearer
-      surface between them and the bunk (k scales both sides alike), not
-      checked.
-      Next: (a) which draws built the static map in the recording run and
-      when (the room arrives piece by piece, `reference-differences` 11: a
-      cache built while the room's meshes or pipelines were not yet right
-      stays so until the title invalidates it): a capture at the moment the
-      cache is made (list 130's neighbours differ per run) or the recorder
-      noting the first frame the twins were written; (b) `--values` of
-      205:51 at the thread of the bunk pixel (thread 0 of group 133,66 does
-      not enter the cube path: the group's 32 threads are 4x8 pixels with
-      lanes of their own) to get the uv, face and reference depth of both
-      recordings and compare texels exactly; (c) the palette (0x07fc): what
-      makes its three coordinates, and whether a lit pixel (shirt) reads a
-      bright row. Nothing here is a code fix; no title run; `cargo xtask
-      scenes` not run (nothing changed in the code). A copy of the 5cf00dc39042edaf container
-      was put into wrec-35's `containers` folder (outside the repository)
-      so `--values` runs on that capture.
+      Measured on the pixel's own threads (2026-12-03; thread index of a
+      4x8 group is Morton order: x0,y0,x1,y1,y2; a thread's pixel is x =
+      2*(4*gx+tx)+parity, y = 8*gy+ty; the bunk pixel is thread 19 of group
+      133,66, the shirt (580,540) thread 20 of 72,67). The compare samples
+      are at 0x573c, 0x57c4, 0x5950, 0x598c, 0x59b0, 0x59bc; the reference
+      depth is exactly `distance to the light / 6` (4.2765 and 3.6056 m give
+      0.7122 and 0.6004). Light A reads #3054 (heap slot 1314), light B
+      #3057 (slot 1327):
+      | pixel | light | distance | reference | map, slice, uv | stored | result |
+      | bunk (wrec-19) | A | 4.28 m | 0.711 | #3054, 1, (0.148,0.710) | 0.508 | 0 |
+      | bunk (wrec-19) | B | 3.61 m | 0.600 | #3057, 1, (0.432,0.709) | 0.432 | 0 |
+      | bunk (wrec-35) | A, B | 4.2, 3.6 m | 0.700, 0.585 | slice 1, same uv +-0.005 | 0.50, 0.43 | 0, 0 |
+      | shirt (wrec-19) | A | 4.32 m | 0.719 | #3054, 0, (0.716,0.004) | 0.564 | 0 |
+      | shirt (wrec-19) | B | 3.34 m | 0.556 | #3057, 1, (0.319,0.719) | 0.561 | 1 |
+      So the stored/reference ratio is **1.009 at the shirt for light B**:
+      encoding, scale, copies and lookup agree where the receiver is the
+      surface the map saw. The 0.72 of the bunk is therefore not a scale of
+      ours (retracted: the earlier note here that the cache differs between
+      recordings was wrong; it came from reading the wrong twin, 4045; the
+      two recordings agree to 2%). The maps say a surface stands 3.05 m
+      (A) and 2.59 m (B) from the lights on the bunk's rays, nearer than
+      the bunk by 1.2 and 1.0 m: the bunk corner is under the upper bunk,
+      so the point lights are shadowed there as they would be in the real
+      game. (Shirt, light A: slice 0 is the dynamic slice, 0.564 against
+      0.719 at v = 0.004, an edge texel, not judged.)
+      **Consequence: the missing light of the bunk corner, papers and walls
+      is not the point lights' shadow test. Next lead: the sun.** The
+      room's sun term is #2931 from #7709 (195:17/195:32), black in the
+      room, and the bunk's own sun mask (0x1400 / 0x0afc) is 0; the
+      reference has a low warm sun through the window on the wall, bunk,
+      hair and shirt (`reference-differences` 2). Find the sun's shadow
+      input of 195:17/195:32 (a static cached map like these, a cascade,
+      or a volume) and compare it with the window opening; `--readers` of
+      the maps those programs bind, then the same texel measurement.
+      Also open: the palette (0x07fc), which gives the bunk its near-black,
+      red-less albedo. Nothing here is a code fix; no title run;
+      `cargo xtask scenes` not run. A copy of the 5cf00dc39042edaf
+      container was put into wrec-35's `containers` folder (outside the
+      repository) so `--values` runs on that capture.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
