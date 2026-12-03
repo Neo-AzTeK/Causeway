@@ -3032,7 +3032,12 @@ impl Player {
             next >> 10
         ));
         if n == 0 {
-            return Ok(clamps);
+            // The clamp of `crate::indirect` rewrites the arguments in place
+            // (root views 1 and 2); this finds the form that wrote a scratch
+            // buffer (root view 3), which no capture of ours has.
+            bail!(
+                "--skip-clamps: no clamp pass that writes a scratch buffer in this capture (ours clamps the arguments in place): nothing to skip"
+            );
         }
         self.results = Some(
             gpu::buffer(

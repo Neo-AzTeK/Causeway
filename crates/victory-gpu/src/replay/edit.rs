@@ -178,6 +178,9 @@ pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Cla
     for (at, c) in cmds.iter().enumerate() {
         match c {
             Cmd::Pipeline { pso } => bound = *pso,
+            // Arguments of another pass (the mesh record converter's
+            // commands are a root view 3 too) are not the clamp's.
+            Cmd::RootSignature { graphics: false, .. } => (constants, to) = ([0; 6], None),
             Cmd::Constants {
                 graphics: false,
                 param: 0,
@@ -669,6 +672,22 @@ mod tests {
             merge_barriers(list).0,
             vec![barriers(&[part(0, 4, 8), part(1, 4, 8), part(ALL, 8, 64)])]
         );
+    }
+
+    /// Our clamp rewrites its arguments in place (root views 1 and 2): a
+    /// root view 3 bound under another root signature is not its scratch.
+    #[test]
+    fn another_pass_view_is_no_clamp_scratch() {
+        let view3 = Cmd::RootView { graphics: false, kind: 3, param: 3, va: Va::At { res: 7, offset: 0 } };
+        let cmds = vec![
+            Cmd::RootSignature { graphics: false, root: 1 },
+            view3,
+            Cmd::RootSignature { graphics: false, root: 2 },
+            pso(9),
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![2, 12, 4, 0] },
+            go(),
+        ];
+        assert!(find_clamps(&cmds, &HashSet::from([9]), &mut 0).is_empty());
     }
 
     #[test]

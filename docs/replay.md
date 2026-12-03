@@ -198,7 +198,7 @@ library below does both in one command.
 | switch | does |
 |---|---|
 | `--compare` | runs the frame unchanged and with the experiments turn by turn, and prints the difference |
-| `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run |
+| `--skip-clamps` | no argument clamps and no barriers of their scratch buffers; draws read arguments kept from a first run. For the clamp form that writes a scratch buffer (foxhound's): ours clamps the arguments in place, so on our captures it stops with that reason (before 2026-12-03 it took the mesh converter's commands for a scratch and lost the card on wrec-19) |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |

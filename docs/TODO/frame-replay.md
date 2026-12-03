@@ -245,10 +245,11 @@ translation.
       have bounds checks next to their shaders (`indirect::outside`,
       `mesh::outside`), which `--missing` lists and the replay applies as
       for detiling; wrec-19, 27, 31: none outside. Found meanwhile:
-      `--skip-clamps` looks for a clamp with a scratch view at root
-      parameter 3, but the clamp now rewrites the arguments in place
-      (parameters 1 and 2), so it likely finds none; not checked on a
-      capture.
+      `--skip-clamps` (foxhound's, for a clamp writing a scratch buffer)
+      took the mesh converter's commands view for a clamp's scratch and
+      lost the card on wrec-19; it now finds no clamp on our captures (ours
+      clamps in place) and stops with that reason. Skipping an in-place
+      clamp is not offered.
       Seen meanwhile: `cargo xtask scenes` failed wrec-19 once on its floor
       (loops 74.6 / 68.3 / 74.1 dB); 5 loops on the build before the change
       gave 71.7 to 74.1, after it 73.5 to 74.4: the loops' spread, which
