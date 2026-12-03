@@ -1368,13 +1368,7 @@ impl State {
                 if len == 0 {
                     continue;
                 }
-                sparse.ensure_host_imported(start, len);
-                if !sparse.ensure_mapped(start, len) {
-                    return false;
-                }
-                // SAFETY: `shadow::find` covers `[start, start + len)` in title memory.
-                let src = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-                if !sparse.write_mapped(start, src) {
+                if !Self::copy_committed_to_sparse(&sparse, start, len, true) {
                     return false;
                 }
             }
@@ -1418,6 +1412,59 @@ impl State {
         self.user_value(compute, slot, root, dword)
     }
 
+    /// Maps `[addr, addr + len)` in `sparse` and copies only the committed,
+    /// readable sub-ranges from title memory (skipping uncommitted or guarded
+    /// holes so streamed/partially-committed allocations cannot fault).
+    fn copy_committed_to_sparse(
+        sparse: &crate::vk::VkSparseBackend<'_>,
+        addr: u64,
+        len: usize,
+        import: bool,
+    ) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        };
+        if len == 0 {
+            return true;
+        }
+        if import {
+            sparse.ensure_host_imported(addr, len);
+        }
+        if !sparse.ensure_mapped(addr, len) {
+            return false;
+        }
+        let mut p = addr as usize;
+        let Some(end) = p.checked_add(len) else {
+            return false;
+        };
+        while p < end {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+            if n == 0 {
+                break;
+            }
+            let next = (info.BaseAddress as usize)
+                .saturating_add(info.RegionSize)
+                .min(end);
+            if next <= p {
+                break;
+            }
+            let readable = info.State == MEM_COMMIT
+                && info.Protect != 0
+                && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+            if readable {
+                let chunk = next - p;
+                // SAFETY: `VirtualQuery` just confirmed `[p, p + chunk)` is `MEM_COMMIT` and readable.
+                let src = unsafe { std::slice::from_raw_parts(p as *const u8, chunk) };
+                if !sparse.write_mapped(p as u64, src) {
+                    return false;
+                }
+            }
+            p = next;
+        }
+        true
+    }
+
     /// Maps and fills the sparse-buffer range holding the shadowed title
     /// memory region that covers `addr` (at least `len` bytes, if the region
     /// is that long), so native shaders read the title's bytes instead of
@@ -1435,15 +1482,7 @@ impl State {
             return sparse.ensure_mapped(addr, 1);
         }
         let n = (end - addr) as usize;
-        if import {
-            sparse.ensure_host_imported(addr, n);
-        }
-        if !sparse.ensure_mapped(addr, n) {
-            return false;
-        }
-        // SAFETY: `shadow::find` covers `[s.start, s.start + s.len)` in title memory.
-        let src = unsafe { std::slice::from_raw_parts(addr as *const u8, n) };
-        sparse.write_mapped(addr, src)
+        Self::copy_committed_to_sparse(sparse, addr, n, import)
     }
 
     /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
