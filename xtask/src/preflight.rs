@@ -29,24 +29,25 @@ pub fn out_is_free(dir: &Path) -> Result<()> {
 }
 
 /// The `VICTORY_*` names in a file's bytes (a build's strings, or a source).
-/// A build keeps its literals side by side without a separator, so a name
-/// ends where the next `VICTORY_` starts, and one may run on into the
-/// literal after it (see [`unknown_switches`]).
 pub fn names_in(bytes: &[u8]) -> BTreeSet<String> {
     let key = b"VICTORY_";
     let mut names = BTreeSet::new();
     let mut at = 0;
     while let Some(i) = bytes[at..].windows(key.len()).position(|w| w == key) {
         let start = at + i;
-        let run = bytes[start..]
+        let end = bytes[start..]
             .iter()
             .position(|b| !(b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'))
             .map_or(bytes.len(), |n| start + n);
-        let end = bytes[start + key.len()..run]
-            .windows(key.len())
-            .position(|w| w == key)
-            .map_or(run, |n| start + key.len() + n);
-        names.insert(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+        // The linker lays string literals end to end with no separator: a
+        // run of name characters can hold several names, each from its key.
+        let run = &bytes[start..end];
+        let mut cuts: Vec<usize> =
+            run.windows(key.len()).enumerate().filter(|(_, w)| *w == key).map(|(i, _)| i).collect();
+        cuts.push(run.len());
+        for pair in cuts.windows(2) {
+            names.insert(String::from_utf8_lossy(&run[pair[0]..pair[1]]).into_owned());
+        }
         at = end.max(start + key.len());
     }
     names
@@ -158,7 +159,7 @@ pub fn disk_fast_enough(speed: f64, need: f64) -> bool {
 
 /// The tree (a folder with `.git` and `Cargo.toml`) a build sits in.
 pub fn tree_of(exe: &Path) -> Option<PathBuf> {
-    // A relative path's last ancestor is "", which names no tree.
+    // A relative path's last ancestor is the empty path (the current folder).
     let exe = std::path::absolute(exe).ok()?;
     exe.ancestors().skip(1).find(|d| d.join(".git").exists() && d.join("Cargo.toml").is_file()).map(Path::to_owned)
 }
@@ -209,6 +210,19 @@ mod tests {
     }
 
     #[test]
+    fn names_laid_end_to_end_are_each_read() {
+        let known = names_in(b"\0VICTORY_PROBE_COUNTVICTORY_GPU_TIMINGVICTORY_PROBE_COUNT_BYTES\0");
+        assert_eq!(
+            known,
+            BTreeSet::from([
+                "VICTORY_PROBE_COUNT".into(),
+                "VICTORY_GPU_TIMING".into(),
+                "VICTORY_PROBE_COUNT_BYTES".into()
+            ])
+        );
+    }
+
+    #[test]
     fn names_are_read_from_bytes_and_a_typo_is_refused_with_the_near_one() {
         let known = names_in(b"\0VICTORY_PROBE_LOOPS\0x VICTORY_CAPTURE=1 VICTORY_ ");
         assert_eq!(known, BTreeSet::from(["VICTORY_PROBE_LOOPS".into(), "VICTORY_CAPTURE".into(), "VICTORY_".into()]));
@@ -224,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn names_a_build_keeps_side_by_side_are_found_apart() {
+    fn a_name_run_on_into_a_number_literal_is_known() {
         let known = names_in(b"\0VICTORY_RECORD_FRAMESVICTORY_RECORD_ALWAYS1VICTORY_RECORD_WHEN\0");
         assert_eq!(
             known,
@@ -274,6 +288,8 @@ mod tests {
         assert_eq!(tree_of(&exe).as_deref(), Some(dir.as_path()));
         assert!(newest_source(&dir).is_some());
         assert!(tree_of(&std::env::temp_dir().join("nowhere/victory.exe")).is_none());
+        // Relative to the current folder (tests run in this tree).
+        assert!(tree_of(Path::new("target/diag/victory.exe")).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

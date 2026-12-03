@@ -35,10 +35,25 @@ their writes go back.
       works (it reports lanes a limit stops) but recompiles every compute
       pipeline, which this machine refuses for memory, so no world count
       exists. Count the loops over 255 of a warm probe cache when memory allows.
-- [ ] The header: in the arena, at the copy program's own source pointer. Next:
-      `VICTORY_PROBE_WRITERS=auto` armed on that pointer (a run armed on
-      another root view of the program); name the pass that writes it and
-      whether it ran before the copy.
+- [x] The header: no GPU pass wrote it. The BVH lists are withheld (they
+      miss committed memory), so what their shaders wrote (header by
+      3cea4534 / f6e47efa / 5552dac6, nodes) lives only in the host copies;
+      a title write anywhere in the 64 KiB page made the next refresh copy
+      the page whole from title memory, which holds zeros or old title data
+      there, and c42a read a size from that. Capture: when-2 capture-1, 60:347
+      (`replay --watch 15541:ca000:1800 --lists 60`: the source holds an
+      internal node at frame start, no command of the frame writes it).
+      A fix, NOT merged (branch claude/busy-dirac-70bd65): pages withheld
+      lists wrote are held (`Tracked::hold`); a refresh after a title write
+      merges what the title changed. Loop limit 4,096, warm cache: 0 of 820
+      c42a size words >= 0x100000 (were 3 s dispatches), slowest 154 ms (a
+      healthy 7.4 MB header; main had 34 at 100-200 ms). Gate against main
+      (E:/Causeway-tools/gate-c42a, seed cache-512): REGRESSION, gpu_ms 2014
+      vs 755, fps 0.4 vs 0.9, detail_pct 3.2 vs 5.7; page-table dispatches per
+      frame 653 vs 384 (median), withheld pages 2592 vs 14, views kept 442 vs
+      208 MB: the BVH data kept is computed from memory with no copy, and
+      keeping it grows the BVH work. The real fix is the lists' missed
+      memory (above), so that their writes go back as on the console.
 - [ ] A pass dropped while its pipeline is made (cold cache, world entry)
       leaves its consumers running on what it did not write: the BVH bounds
       pass was dropped and the refit still ran on zero bounds. With in-place
