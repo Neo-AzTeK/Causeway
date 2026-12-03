@@ -538,7 +538,14 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
   one last used (aliasing) is taken as without contents.
 - Addresses in memory are not rewritten: indirect arguments with addresses
   (vertex buffers, root views) are reported, and would be wrong. Descriptors
-  and root arguments are.
+  and root arguments are. Root constants that hold an address of one of our
+  own buffers are rewritten where the pass declares them
+  (`replay/play/rebase.rs`; the mesh record converter's scratch and group
+  base table, `mesh::CONVERTER_ADDRESSES`), and the notes count them. Before
+  this the converter's mesh dispatches wrote wherever the live addresses
+  fell in the replay: wrec-19 lost its depth prepass (6.5 dB, 2.4 s a
+  frame; with the rewrite 73.6 dB, 1.2 s); smaller captures happened to get
+  the same addresses back.
 - Views replaced during the frame get a heap of their own per submission in
   the replay (64 MB for two million views). A heap whose versions add up to
   more than a million views (2048 samplers) is one heap, rewritten between

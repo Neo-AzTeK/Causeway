@@ -193,8 +193,10 @@ fn item(s: &str) -> Result<Item, String> {
     }
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use host::compile_compute;
 #[cfg(windows)]
-pub(crate) use host::{compile_compute, compute_pipeline};
+pub(crate) use host::compute_pipeline;
 
 #[cfg(windows)]
 mod host {

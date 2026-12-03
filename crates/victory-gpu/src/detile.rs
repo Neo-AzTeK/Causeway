@@ -454,6 +454,7 @@ pub(crate) const NAME: &str = "victory: detiling";
 
 /// The detiling shader's code, as its pipeline is made from it: a capture
 /// made before pipelines were named knows it by these bytes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn code() -> Option<Vec<u8>> {
     crate::rootsig::compile_compute(SOURCE, s!("detile"), 0, "detiling shader").ok()
 }
@@ -461,6 +462,7 @@ pub(crate) fn code() -> Option<Vec<u8>> {
 /// Of one dispatch of the detiling shader: what it reads or writes outside
 /// its buffers (the shader checks nothing, so any of these hangs or faults
 /// the card), and table words that could not be checked.
+#[cfg(any(test, feature = "diagnostics"))]
 #[derive(Debug, Default)]
 pub(crate) struct Reach {
     pub(crate) outside: Vec<String>,
@@ -471,6 +473,7 @@ pub(crate) struct Reach {
 /// `input` and `output` the bytes its two root views reach (from their
 /// address to their buffer's end), `word(at)` the input's dword at byte `at`
 /// (None: not known).
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn outside(
     constants: &[u32; 8],
     groups: [u32; 3],

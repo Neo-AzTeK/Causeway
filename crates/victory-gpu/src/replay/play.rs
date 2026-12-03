@@ -38,6 +38,7 @@ mod merge;
 pub mod missing;
 pub mod pixel;
 pub mod query;
+mod rebase;
 pub mod sim;
 mod upcopies;
 
@@ -2774,6 +2775,24 @@ impl Player {
                 Err(e) => report.notes.push(format!("detiling dispatches not checked: {e:#}")),
             }
         }
+        // Our own buffers' addresses in root constants: the replay's.
+        let converters = rebase::converters(&self.frame);
+        let mut addresses = rebase::Rebase::default();
+        if !converters.is_empty() {
+            match rebase::converter_buffers(&self.frame) {
+                Ok(buffers) => {
+                    let vas: Vec<u64> = buffers.iter().map(|b| self.objects.get(b).map_or(0, |o| o.va)).collect();
+                    if vas.contains(&0) {
+                        report.notes.push("mesh record converter: its buffers were not made; addresses as recorded".into());
+                    } else {
+                        addresses.words = crate::mesh::CONVERTER_ADDRESSES.iter().copied().zip(vas).collect();
+                        addresses.psos = converters;
+                    }
+                }
+                Err(e) => report.notes.push(format!("mesh record converter: {e}; addresses as recorded")),
+            }
+        }
+        let mut rebased = 0;
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
@@ -2793,6 +2812,7 @@ impl Player {
                         *groups = [0; 3];
                     }
                 }
+                rebased += rebase::apply(&mut cmds, &addresses);
                 if whole {
                     left_out += 1;
                     lists.push(edit::barriers_only(cmds));
@@ -2834,6 +2854,11 @@ impl Player {
                 lists.push(cmds);
             }
             out.push(lists);
+        }
+        if rebased > 0 {
+            report
+                .notes
+                .push(format!("mesh record converter: {rebased} constant commands take the replay's buffer addresses"));
         }
         if !skip.is_empty() {
             report

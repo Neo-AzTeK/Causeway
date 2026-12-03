@@ -71,10 +71,23 @@ in seconds, then make sessions use them. Most useful first.
        branch (wrec-12 replays at 72.6 dB with it). `--check-card` against
        wrec-15 as a baseline (ordering noise in the big title buffer):
        divergences proper to wrec-19 are at submission 23 (`#2806`, `#2807`,
-       30,668 words), and maybe 19 (`#2686`). Next: why the indirect mesh
-       prepass skips the walls: `--pixel <wall> --depth --split 21:<n>` on
-       its indirect draws near the wall, or `--watch` the indirect arguments
-       the converter reads against `card.bin`.
+       30,668 words), and maybe 19 (`#2686`).
+       Cause found and fixed (2026-12-03, replay only): our mesh record
+       converter (`mesh::convert`) takes the GPU addresses of the mesh
+       scratch and the group base table as root constants. The capture
+       kept the live addresses; the replay makes those buffers elsewhere,
+       so the emulated mesh dispatches wrote their vertices wherever the
+       old addresses fell, and the indirect prepass drew from garbage. The
+       replay now rewrites them (`replay/play/rebase.rs`; host names the
+       converter `victory: mesh records` and the table `mesh group bases`;
+       older captures: the converter by its code, the table as the upload
+       buffer of its size made next after the scratch). wrec-19 with
+       restore, 3 loops: 73.3 / 74.3 / 73.6 dB from the presented picture
+       (walls, ceiling, hair, back right), 1.17 s a frame on the card
+       (was 2.3 s); `--no-restore`: first loop 72.1 dB, later loops drift
+       (26 dB) since nothing is put back. Not the live game's problem: live
+       the constants are right. Left: record wrec-19 in the scene library
+       (`cargo xtask scenes`), and merge the branch through the gate.
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture
