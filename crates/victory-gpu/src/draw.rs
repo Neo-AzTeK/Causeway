@@ -1361,7 +1361,11 @@ impl State {
             push[16] = sparse.bda_base as u32;
             push[17] = (sparse.bda_base >> 32) as u32;
             for &(start, len, _) in &root_ranges {
-                if len == 0 || !sparse.ensure_mapped(start, len) {
+                if len == 0 {
+                    continue;
+                }
+                sparse.ensure_host_imported(start, len);
+                if !sparse.ensure_mapped(start, len) {
                     return false;
                 }
                 // SAFETY: `shadow::find` covers `[start, start + len)` in title memory.

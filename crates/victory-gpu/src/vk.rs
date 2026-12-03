@@ -2466,6 +2466,8 @@ pub struct VkSparseBackend<'a> {
 
 struct SparseState {
     mapped: HashMap<u32, (usize, u32)>,
+    host_imported: std::collections::HashSet<u32>,
+    host_heaps: Vec<u64>,
     free: Vec<Vec<u32>>,
     heaps: Vec<u64>,
     heap_ptrs: Vec<*mut u8>,
@@ -2482,9 +2484,18 @@ impl<'a> VkSparseBackend<'a> {
         if !ctx.caps.sparse_residency_buffer || !ctx.caps.buffer_device_address {
             return None;
         }
-        let bci = VkBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        let ext_buf = VkExternalMemoryBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
             p_next: std::ptr::null(),
+            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        };
+        let mut bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: if ctx.caps.external_memory_host {
+                (&raw const ext_buf).cast()
+            } else {
+                std::ptr::null()
+            },
             flags: VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
             size: ADDRESS_SPAN,
             usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
@@ -2497,7 +2508,10 @@ impl<'a> VkSparseBackend<'a> {
         };
         let mut buffer = 0u64;
         if unsafe { (ctx.vk.create_buffer)(ctx.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
-            return None;
+            bci.p_next = std::ptr::null();
+            if unsafe { (ctx.vk.create_buffer)(ctx.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
+                return None;
+            }
         }
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (ctx.vk.get_buf_mem_reqs)(ctx.device, buffer, &mut reqs) };
@@ -2525,6 +2539,8 @@ impl<'a> VkSparseBackend<'a> {
             host_visible,
             state: Mutex::new(SparseState {
                 mapped: HashMap::new(),
+                host_imported: std::collections::HashSet::new(),
+                host_heaps: Vec::new(),
                 free: Vec::new(),
                 heaps: Vec::new(),
                 heap_ptrs: Vec::new(),
@@ -2561,6 +2577,71 @@ impl<'a> VkSparseBackend<'a> {
         Some((mem, ptr.cast::<u8>()))
     }
 
+    /// Zero-copy imports full 64 KiB tiles within `[addr, addr + len)` directly
+    /// from host virtual memory via `VK_EXT_external_memory_host`, skipping copies
+    /// in [`Self::write_mapped`] and [`Self::read_mapped`].
+    pub fn ensure_host_imported(&self, addr: u64, len: usize) -> usize {
+        if !self.ctx.caps.external_memory_host || len < TILE_SIZE as usize {
+            return 0;
+        }
+        let Some(end) = addr.checked_add(len as u64) else {
+            return 0;
+        };
+        if end > ADDRESS_SPAN {
+            return 0;
+        }
+        let aligned_start = (addr + TILE_SIZE - 1) & !(TILE_SIZE - 1);
+        let aligned_end = end & !(TILE_SIZE - 1);
+        if aligned_start >= aligned_end {
+            return 0;
+        }
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut imported = 0usize;
+        let mut cur = aligned_start;
+        while cur < aligned_end {
+            let tile = (cur / TILE_SIZE) as u32;
+            if !s.mapped.contains_key(&tile) && !s.host_imported.contains(&tile) {
+                let flags_info = VkMemoryAllocateFlagsInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                    p_next: std::ptr::null(),
+                    flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                    device_mask: 0,
+                };
+                let import_info = VkImportMemoryHostPointerInfoEXT {
+                    s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                    p_next: (&raw const flags_info).cast(),
+                    handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                    host_pointer: cur as *mut c_void,
+                };
+                let mai = VkMemoryAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    p_next: (&raw const import_info).cast(),
+                    allocation_size: TILE_SIZE,
+                    memory_type_index: self.mem_type,
+                };
+                let mut mem = 0u64;
+                if unsafe { (self.ctx.vk.alloc_mem)(self.ctx.device, &mai, std::ptr::null(), &mut mem) } == VK_SUCCESS {
+                    s.host_heaps.push(mem);
+                    s.host_imported.insert(tile);
+                    s.pending.push(VkSparseMemoryBind {
+                        resource_offset: cur,
+                        size: TILE_SIZE,
+                        memory: mem,
+                        memory_offset: 0,
+                        flags: 0,
+                    });
+                    imported += 1;
+                }
+            }
+            cur += TILE_SIZE;
+        }
+        drop(s);
+        if imported > 0 {
+            GpuMemoryBackend::flush_mappings(self);
+        }
+        imported
+    }
+
     /// Ensures `[addr, addr + len)` is mapped in the `2^40` sparse buffer.
     pub fn ensure_mapped(&self, addr: u64, len: usize) -> bool {
         if len == 0 {
@@ -2595,6 +2676,10 @@ impl<'a> VkSparseBackend<'a> {
             let tile = (cur / TILE_SIZE) as u32;
             let in_tile = (cur % TILE_SIZE) as usize;
             let chunk = (src.len() - off).min(TILE_SIZE as usize - in_tile);
+            if s.host_imported.contains(&tile) {
+                off += chunk;
+                continue;
+            }
             let Some(&(heap_idx, heap_tile)) = s.mapped.get(&tile) else {
                 return false;
             };
@@ -2623,6 +2708,10 @@ impl<'a> VkSparseBackend<'a> {
             let tile = (cur / TILE_SIZE) as u32;
             let in_tile = (cur % TILE_SIZE) as usize;
             let chunk = (dst.len() - off).min(TILE_SIZE as usize - in_tile);
+            if s.host_imported.contains(&tile) {
+                off += chunk;
+                continue;
+            }
             let Some(&(heap_idx, heap_tile)) = s.mapped.get(&tile) else {
                 return false;
             };
@@ -2648,6 +2737,9 @@ impl Drop for VkSparseBackend<'_> {
             for &mem in &s.heaps {
                 (self.ctx.vk.free_mem)(self.ctx.device, mem, std::ptr::null());
             }
+            for &mem in &s.host_heaps {
+                (self.ctx.vk.free_mem)(self.ctx.device, mem, std::ptr::null());
+            }
         }
     }
 }
@@ -2667,7 +2759,7 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..pages as u32 {
             let tile = first + i;
-            if s.mapped.contains_key(&tile) {
+            if s.mapped.contains_key(&tile) || s.host_imported.contains(&tile) {
                 continue;
             }
             let (heap_idx, heap_tile) = if let Some(h) = s.free.iter().position(|f| !f.is_empty()) {
@@ -3041,5 +3133,26 @@ mod tests {
         ctx.destroy_image_view(view);
         ctx.destroy_image(img);
         ctx.free_memory(mem);
+    }
+
+    #[test]
+    fn native_vulkan_sparse_zero_copy_host_import() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        let caps = crate::caps::Caps::unknown();
+        let Some(sparse) = VkSparseBackend::new(&ctx, &caps) else {
+            return;
+        };
+        let host_ptr = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!host_ptr.is_null());
+        let addr = host_ptr as u64;
+        if addr < ADDRESS_SPAN {
+            let n = sparse.ensure_host_imported(addr, 65536);
+            assert!(n <= 1);
+            assert!(sparse.ensure_mapped(addr, 65536));
+        }
+        unsafe { VirtualFree(host_ptr, 0, MEM_RELEASE) };
     }
 }
