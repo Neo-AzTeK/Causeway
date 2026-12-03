@@ -1787,10 +1787,21 @@ fn a_frame_is_recorded_and_replayed() {
     assert!(copies >= 1, "a copy queue's list has its kind: {kinds:?}");
     assert!(kinds.iter().any(|k| k == "0"), "{kinds:?}");
 
+    // The textures kept still are named by nothing in the frame: they are
+    // made only when all resources are asked for, as here, to check their
+    // restore.
     let plain = Options {
         loops: 3,
+        all_resources: true,
         ..Default::default()
     };
+    {
+        let mut lean = Player::load(dir.path(), &Options::default()).unwrap();
+        for still in &expected.still {
+            let id = lean.named(still.name).unwrap();
+            assert!(lean.contents_of(id, 0).unwrap().is_none(), "{} is made", still.name);
+        }
+    }
     let mut player = Player::load(dir.path(), &plain).unwrap();
     check(&mut player, &plain, &expected, "unchanged");
     // What the card wrote to memory the CPU sees was kept apart (the copy

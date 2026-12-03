@@ -19,7 +19,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
 | `VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]` | contents of these resources are left out of the capture (`notes.txt` says so): an item is a resource's number or its description (`d<dimension>:<w>x<h>x<depth>:f<format>:m<levels>`, the same in every run). Before each copy list of the card's memory the recorder writes `contents-progress.txt` (that list's resources): when a copy hangs the card, it names what to leave out |
-| `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
+| `VICTORY_RECORD_ALWAYS=0` | record lists only once a capture is near; by default they are recorded from the start (since 2026-12-03: lists here live across frames, and recorded late no frame had all its lists within 80 frames) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
 were all recorded; the next frame is captured: everything sent to the drawing
@@ -82,9 +82,9 @@ it holds (`frame recorder: ... lists are recorded from now on`). A condition
 that does not parse stops the title at once. The capture is of a frame
 *after* the one the condition saw: use a condition whose cause lasts (the
 same garbage word every frame, a slow program that repeats). A bug that is
-gone in the next frame needs `VICTORY_RECORD_ALWAYS=1`
-to record lists from the start (the captured frame is then a later one all
-the same).
+gone in the next frame is not caught: lists are recorded from the start, so
+those made before the condition held are in the capture, but the captured
+frame is a later one all the same.
 
 Example, the copy program of `docs/TODO/memory-misses.md` reading a garbage
 size (its source is the address in root constants 16 and 17, the size word is
@@ -152,7 +152,7 @@ stairs and railing behind it elsewhere and darker (`docs/TODO/frame-replay.md`).
       --seconds 200 --console series-s --data-from <data folder> --quiet \
       --exe-victory target/diag/victory.exe --env VICTORY_CACHE_DIR=<warm cache> \
       --env VICTORY_RECORD=C:/Users/theod/causeway-captures/wrec-10 --env VICTORY_RECORD_AT=w12 \
-      --env VICTORY_RECORD_ALWAYS=1 --env VICTORY_RECORD_LIMIT_S=25
+      --env VICTORY_RECORD_LIMIT_S=25
     # then, as often as wanted:
     cargo xtask alone -- target/diag/victory.exe replay C:/Users/theod/causeway-captures/wrec-10/capture-1 --loops 3
 
@@ -214,6 +214,7 @@ library below does both in one command.
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--keep-outside` | our detiling dispatches that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
+| `--all-resources` | also makes the committed textures nothing of the frame names (no command, no view in a descriptor heap, no present): by default a replay leaves them out (`missing::unnamed_textures`; wrec-19: 6977 textures, ~3.2 GB, which brought it from 8.1 GB of the card's memory to 6.6 GB, under the budget) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
@@ -430,7 +431,7 @@ capture with `card.bin` has the CPU's changes alone and needs no merge.
 | `--watch <id>:<offset>:<bytes>` | which lists (with `--lists`: commands) change those words |
 | `--slots <list>:<command>` | the heap slots its constants name |
 | `--check-written` | that everything the frame changes is put back |
-| `--check-card` | (a capture with `card.bin`) runs the frame once and compares, after each submission, what its card wrote to memory the CPU sees with what the recorded run's card wrote: the first submission that differs is the earliest step that went another way |
+| `--check-card` | (a capture with `card.bin`) runs the frame once and compares, after each submission, what its card wrote to memory the CPU sees with what the recorded run's card wrote: the first submission that differs is the earliest step that went another way. Of the words that differ it counts those the replay's card left as they were before the submission: the CPU's writes made while the recorded submission ran (taken as the card's) or writes the replay's card did not make; the others it wrote with another value |
 | `--upcopies` | runs the frame twice: which words the copies of the CPU's sides of card buffers bring that the card holds another value of (those the card wrote alike in both runs are the ones to look at), and which pieces shaders wrote that were not declared as written. The live check is `VICTORY_UPCOPY_CHECK=1` (`host/upcheck.rs`) |
 | `--flow <lists>` | what the dispatches (`--flow-draws`: draws too) have bound: pipeline, root arguments, heap slots their constants lead to; no device is made |
 | `--images <folder>` | runs the frame once and saves the textures its shaders write (or `--texture <id>[.<sub>]`, repeatable) as pictures, with least, mean and greatest values; `--raw`: the values too; of a buffer named, its bytes |
@@ -526,6 +527,7 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
   shading rate, newer creation methods (`CreateCommittedResource1`, `2`,
   `CreatePlacedResource1`, `2`, `CreateReservedResource1`),
   the queue's `UpdateTileMappings` (a world frame calls it 19 times).
+- Not made: committed textures nothing of the frame names (`--all-resources` makes them), so a look at one of those needs that switch.
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB.
 - Lists of a compute or copy queue are recorded as submissions of their own

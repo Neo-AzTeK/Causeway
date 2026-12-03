@@ -175,6 +175,11 @@ pub(crate) struct Replay {
     /// --missing) run as recorded: by default they run with no groups.
     #[arg(long)]
     keep_outside: bool,
+    /// Also make the committed textures nothing of the frame names (no
+    /// command, view or present): by default they are left out, which keeps
+    /// a big frame within the card's memory. For looking at one of them.
+    #[arg(long)]
+    all_resources: bool,
     /// With --writers or --readers: only the last one before `<list>:<command>`.
     #[arg(long)]
     before: Option<String>,
@@ -440,6 +445,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         diff_targets: r.diff_targets,
         warp: r.warp,
         keep_outside: r.keep_outside,
+        all_resources: r.all_resources,
     };
     if !r.extract.is_empty() {
         let out = r.out.clone().context("--extract needs --out <folder>")?;

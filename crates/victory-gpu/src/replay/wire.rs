@@ -419,7 +419,80 @@ wire_enum! {
 #[cfg(test)]
 const LAST_CMD: u8 = 34;
 
+impl Va {
+    /// The resource it lies in, if one.
+    pub fn res(&self) -> Option<u32> {
+        match self {
+            Va::At { res, .. } => Some(*res),
+            _ => None,
+        }
+    }
+}
+
+impl Loc {
+    pub fn res(&self) -> u32 {
+        match self {
+            Loc::Sub { res, .. } | Loc::Placed { res, .. } => *res,
+        }
+    }
+}
+
 impl Cmd {
+    /// Every resource it names itself (views by the resources they hold;
+    /// not what a table or a root constant leads to).
+    pub fn resources(&self, each: &mut dyn FnMut(u32)) {
+        match self {
+            Cmd::CopyBuffer { dst, src, .. } | Cmd::CopyResource { dst, src } => {
+                each(*dst);
+                each(*src);
+            }
+            Cmd::CopyTexture { dst, src, .. } => {
+                each(dst.res());
+                each(src.res());
+            }
+            Cmd::Resolve { dst, src, .. } | Cmd::ResolveRegion { dst, src, .. } => {
+                each(*dst);
+                each(*src);
+            }
+            Cmd::Barriers { all } => {
+                for b in all {
+                    match b {
+                        Barrier::Transition { res, .. } | Barrier::Uav { res, .. } => each(*res),
+                        Barrier::Alias { before, after, .. } => {
+                            each(*before);
+                            each(*after);
+                        }
+                    }
+                }
+            }
+            Cmd::RootView { va, .. } => va.res().into_iter().for_each(&mut *each),
+            Cmd::IndexBuffer { view } => view.iter().filter_map(|v| v.0.res()).for_each(&mut *each),
+            Cmd::VertexBuffers { views, .. } => {
+                views.iter().flatten().filter_map(|v| v.0.res()).for_each(&mut *each)
+            }
+            Cmd::Targets { colors, depth } => {
+                colors.iter().chain(depth).for_each(|s| {
+                    each(s.res);
+                    each(s.counter);
+                })
+            }
+            Cmd::ClearDepth { view, .. } | Cmd::ClearTarget { view, .. } => each(view.res),
+            Cmd::Discard { res, .. } => each(*res),
+            Cmd::ResolveQuery { dst, .. } => each(*dst),
+            Cmd::Indirect { args, count, .. } => {
+                each(*args);
+                each(*count);
+            }
+            Cmd::WriteImmediate { all } => all.iter().filter_map(|w| w.0.res()).for_each(&mut *each),
+            Cmd::ClearUav { view, res, .. } => {
+                each(view.res);
+                each(view.counter);
+                each(*res);
+            }
+            _ => {}
+        }
+    }
+
     /// The commands of a list's bytes.
     pub fn all(bytes: &[u8]) -> Result<Vec<Cmd>, Bad> {
         let mut from = Dec::new(bytes);
@@ -774,6 +847,46 @@ pub(crate) mod tests {
             res: 3,
             offset: 1 << 40,
         }
+    }
+
+    #[test]
+    fn commands_name_the_resources_they_touch() {
+        let names = |c: &Cmd| {
+            let mut out = Vec::new();
+            c.resources(&mut |r| out.push(r));
+            out
+        };
+        for c in every_command() {
+            let named = names(&c);
+            let touches = !matches!(
+                c,
+                Cmd::Draw { .. }
+                    | Cmd::DrawIndexed { .. }
+                    | Cmd::Dispatch { .. }
+                    | Cmd::DispatchMesh { .. }
+                    | Cmd::Topology { .. }
+                    | Cmd::Viewports { .. }
+                    | Cmd::Scissors { .. }
+                    | Cmd::BlendFactor { .. }
+                    | Cmd::StencilRef { .. }
+                    | Cmd::Pipeline { .. }
+                    | Cmd::Heaps { .. }
+                    | Cmd::RootSignature { .. }
+                    | Cmd::Table { .. }
+                    | Cmd::Constants { .. }
+                    | Cmd::BeginQuery { .. }
+                    | Cmd::EndQuery { .. }
+                    | Cmd::DepthBounds { .. }
+                    | Cmd::IndexBuffer { view: None }
+                    | Cmd::VertexBuffers { views: None, .. }
+            );
+            // A view may be empty or at an address in no known buffer.
+            assert!(named.is_empty() || touches, "{c:?}: {named:?}");
+        }
+        let copy = Cmd::CopyTexture { dst: Loc::Sub { res: 7, sub: 0 }, at: [0; 3], src: Loc::Placed { res: 8, offset: 0, format: 0, size: [1; 3], pitch: 256 }, part: None };
+        assert_eq!(names(&copy), [7, 8]);
+        let barriers = Cmd::Barriers { all: vec![Barrier::Transition { flags: 0, res: 4, sub: 0, before: 0, after: 1 }, Barrier::Alias { flags: 0, before: 5, after: 6 }] };
+        assert_eq!(names(&barriers), [4, 5, 6]);
     }
 
     pub(crate) fn every_command() -> Vec<Cmd> {

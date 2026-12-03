@@ -277,25 +277,39 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
 }
 
 /// What a submission reads of buffers, by id: parts of them (copied from),
-/// or all (read some other way).
+/// or all (read some other way); and of those, what it may write (`wrote_*`:
+/// UAV root views, copy and resolve destinations, immediate writes).
 #[derive(Default)]
 struct Reads {
     all: HashSet<u32>,
     parts: HashMap<u32, Vec<(u64, u64)>>,
+    wrote_all: HashSet<u32>,
+    wrote_parts: HashMap<u32, Vec<(u64, u64)>>,
 }
 
 impl Reads {
     fn note(&mut self, cmds: &[Cmd]) {
         let (all, parts) = (&mut self.all, &mut self.parts);
+        let (wrote_all, wrote_parts) = (&mut self.wrote_all, &mut self.wrote_parts);
         let mut whole = |va: &Va| {
             if let Va::At { res, .. } = va {
                 all.insert(*res);
             }
         };
+        let mut wrote = |va: &Va| {
+            if let Va::At { res, .. } = va {
+                wrote_all.insert(*res);
+            }
+        };
         for c in cmds {
             match c {
-                Cmd::RootView { va, .. }
-                | Cmd::IndexBuffer {
+                Cmd::RootView { va, kind, .. } => {
+                    whole(va);
+                    if *kind == slot::UAV {
+                        wrote(va);
+                    }
+                }
+                Cmd::IndexBuffer {
                     view: Some((va, _, _)),
                 } => whole(va),
                 Cmd::VertexBuffers {
@@ -312,6 +326,7 @@ impl Reads {
                     for res in [*src, *dst] {
                         whole(&Va::At { res, offset: 0 });
                     }
+                    wrote(&Va::At { res: *dst, offset: 0 });
                 }
                 Cmd::CopyBuffer {
                     src,
@@ -322,6 +337,7 @@ impl Reads {
                 } => {
                     parts.entry(*src).or_default().push((*src_at, src_at + len));
                     parts.entry(*dst).or_default().push((*dst_at, dst_at + len));
+                    wrote_parts.entry(*dst).or_default().push((*dst_at, dst_at + len));
                 }
                 Cmd::ResolveQuery { count, dst, at, .. } => {
                     // At the most: pipeline statistics are 88 bytes each.
@@ -329,8 +345,16 @@ impl Reads {
                         .entry(*dst)
                         .or_default()
                         .push((*at, at + 88 * u64::from(*count)));
+                    wrote_parts.entry(*dst).or_default().push((*at, at + 88 * u64::from(*count)));
                 }
-                Cmd::WriteImmediate { all } => all.iter().for_each(|(va, _, _)| whole(va)),
+                Cmd::WriteImmediate { all } => all.iter().for_each(|(va, _, _)| {
+                    whole(va);
+                    wrote(va);
+                }),
+                Cmd::ClearUav { res, .. } => {
+                    whole(&Va::At { res: *res, offset: 0 });
+                    wrote(&Va::At { res: *res, offset: 0 });
+                }
                 Cmd::CopyTexture {
                     src:
                         Loc::Placed {
@@ -359,6 +383,7 @@ impl Reads {
                 } => {
                     let len = u64::from(*pitch) * u64::from(size[1]) * u64::from(size[2].max(1));
                     parts.entry(*res).or_default().push((*offset, offset + len));
+                    wrote_parts.entry(*res).or_default().push((*offset, offset + len));
                 }
                 _ => {}
             }
@@ -368,31 +393,48 @@ impl Reads {
     /// The whole pages read of a buffer of `size` bytes; `viewed` by a
     /// descriptor, all of it is.
     fn pages(&self, id: u32, size: usize, viewed: &Viewed) -> Vec<(usize, usize)> {
-        if viewed.whole.contains(&id) || self.all.contains(&id) {
-            return vec![(0, size)];
-        }
-        let parts = self.parts.get(&id).into_iter().flatten();
-        let views = viewed.parts.get(&id).into_iter().flatten();
-        let mut pages: Vec<(usize, usize)> = parts
-            .chain(views)
-            .map(|&(from, to)| {
-                (
-                    (from.min(size as u64) as usize) / PAGE * PAGE,
-                    (to.min(size as u64) as usize).next_multiple_of(PAGE).min(size),
-                )
-            })
-            .filter(|(from, to)| from < to)
-            .collect();
-        pages.sort_unstable();
-        let mut out: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in pages {
-            match out.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => out.push((from, to)),
-            }
-        }
-        out
+        pages_of((&self.all, &self.parts), id, size, viewed)
     }
+
+    /// Of [`Reads::pages`], those the submission may write: `writable` is
+    /// what UAV descriptors name.
+    fn written_pages(&self, id: u32, size: usize, writable: &Viewed) -> Vec<(usize, usize)> {
+        pages_of((&self.wrote_all, &self.wrote_parts), id, size, writable)
+    }
+}
+
+/// The whole pages of a buffer of `size` bytes that `all` or `parts` name,
+/// or a view in `viewed`.
+fn pages_of(
+    (all, parts): (&HashSet<u32>, &HashMap<u32, Vec<(u64, u64)>>),
+    id: u32,
+    size: usize,
+    viewed: &Viewed,
+) -> Vec<(usize, usize)> {
+    if viewed.whole.contains(&id) || all.contains(&id) {
+        return vec![(0, size)];
+    }
+    let parts = parts.get(&id).into_iter().flatten();
+    let views = viewed.parts.get(&id).into_iter().flatten();
+    let mut pages: Vec<(usize, usize)> = parts
+        .chain(views)
+        .map(|&(from, to)| {
+            (
+                (from.min(size as u64) as usize) / PAGE * PAGE,
+                (to.min(size as u64) as usize).next_multiple_of(PAGE).min(size),
+            )
+        })
+        .filter(|(from, to)| from < to)
+        .collect();
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in pages {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
 }
 
 /// What descriptors name of buffers: all of some, parts of others (merged,
@@ -550,6 +592,8 @@ struct Capture {
     known: HashSet<u32>,
     /// What descriptors name, or named during the frame.
     viewed: Viewed,
+    /// Of `viewed`, what UAV descriptors name: what the card may write.
+    writable: Viewed,
     /// Read-back buffers for the slow ones: the buffer, its mapping, size,
     /// and how much of it is taken.
     blocks: Vec<(ID3D12Resource, usize, u64, u64)>,
@@ -563,8 +607,8 @@ struct Capture {
     /// Submissions whose work had not run within [`card_wait_ms`]: what
     /// their card wrote is counted as the CPU's.
     card_missed: Vec<u32>,
-    /// The parts the last submission's look compared: buffer (in
-    /// `buffers`), from, to.
+    /// Of the parts the last submission's look compared, those its work
+    /// may write: buffer (in `buffers`), from, to.
     parts: Vec<(usize, usize, usize)>,
     lists: Vec<Arc<Vec<u8>>>,
     /// The kind of queue each of `lists` was first sent to.
@@ -592,18 +636,24 @@ struct Looked {
     copying: std::time::Duration,
     comparing: std::time::Duration,
     times: u32,
+    /// Of `compared` and `comparing`: the looks after a submission, for
+    /// what the card wrote.
+    card_compared: u64,
+    card_comparing: std::time::Duration,
 }
 
 impl Looked {
     fn line(&self) -> String {
         format!(
-            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s",
+            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s ({} MB in {:.1} s after submissions)",
             self.times,
             self.through >> 20,
             self.copying.as_secs_f64(),
             self.compared >> 20,
             self.unwatched >> 20,
-            self.comparing.as_secs_f64()
+            self.comparing.as_secs_f64(),
+            self.card_compared >> 20,
+            self.card_comparing.as_secs_f64()
         )
     }
 }
@@ -633,6 +683,7 @@ impl Capture {
             buffers: Vec::new(),
             known: HashSet::new(),
             viewed: Viewed::default(),
+            writable: Viewed::default(),
             blocks: Vec::new(),
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
@@ -1042,7 +1093,19 @@ impl Capture {
             .collect();
         self.looked.times += 1;
         let out = self.scan(&parts, false)?;
-        self.parts = parts;
+        // The look after the submission: only what its work may write
+        // (within what was just compared, so what is kept is up to date).
+        self.parts = self
+            .buffers
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| {
+                reads
+                    .written_pages(b.id, b.size, &self.writable)
+                    .into_iter()
+                    .map(move |(from, to)| (i, from, to))
+            })
+            .collect();
         // As it goes: a capture the title does not outlive still says.
         if self.looked.times % 25 == 1 {
             tracing::info!(
@@ -1147,6 +1210,9 @@ impl Capture {
             };
             for (from, to) in runs {
                 self.looked.compared += (to - from) as u64;
+                if card {
+                    self.looked.card_compared += (to - from) as u64;
+                }
                 if card || b.dirty.is_none() {
                     self.looked.unwatched += (to - from) as u64;
                 }
@@ -1225,6 +1291,9 @@ impl Capture {
             }
         }
         self.looked.comparing += copied.elapsed();
+        if card {
+            self.looked.card_comparing += copied.elapsed();
+        }
         Ok(out)
     }
 
@@ -1248,7 +1317,12 @@ impl Capture {
             let heaps: Vec<Arc<Heap>> = read(&r.descriptors).visible().cloned().collect();
             for h in heaps {
                 let runs = runs_of(r, &h.all());
-                runs.iter().for_each(|(_, _, s)| self.viewed.add(s));
+                for (_, _, s) in &runs {
+                    self.viewed.add(s);
+                    if s.kind == slot::UAV {
+                        self.writable.add(s);
+                    }
+                }
                 self.heaps.push((h, runs));
             }
         } else {
@@ -1271,6 +1345,9 @@ impl Capture {
                     if seen.insert((heap, i)) {
                         let s = resolved(r, h.get(i));
                         self.viewed.add(&s);
+                        if s.kind == slot::UAV {
+                            self.writable.add(&s);
+                        }
                         views.push((heap, i, s));
                     }
                 }
@@ -1965,6 +2042,24 @@ mod tests {
             )
         };
         assert_eq!(runs, [(PAGE + 8, PAGE + 12), (2 * PAGE, 2 * PAGE + 6)]);
+    }
+
+    #[test]
+    fn what_a_submission_may_write() {
+        let mut reads = Reads::default();
+        reads.note(&[
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 0, va: Va::At { res: 3, offset: 0 } },
+            Cmd::RootView { graphics: false, kind: slot::SRV, param: 1, va: Va::At { res: 4, offset: 0 } },
+            Cmd::CopyBuffer { dst: 9, dst_at: 8192, src: 4, src_at: 0, len: 16 },
+        ]);
+        let none = Viewed::default();
+        assert_eq!(reads.written_pages(3, 100, &none), [(0, 100)], "a UAV root view");
+        assert!(reads.written_pages(4, 1 << 20, &none).is_empty(), "read only");
+        assert_eq!(reads.pages(4, 1 << 20, &none), [(0, 1 << 20)]);
+        assert_eq!(reads.written_pages(9, 1 << 20, &none), [(8192, 12288)], "a copy's destination");
+        let mut writable = Viewed::default();
+        writable.add(&Slot { kind: slot::UAV, res: 5, ..Slot::EMPTY });
+        assert_eq!(reads.written_pages(5, 100, &writable), [(0, 100)], "a UAV descriptor");
     }
 
     #[test]

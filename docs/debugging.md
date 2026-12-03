@@ -104,7 +104,7 @@ Crashes and host GPU failures append to `crashes.log` in the title's data folder
 cargo xtask smoke --exe <title exe> --out runs\<name> --why "<what replay cannot show>"   # runs/ is git-ignored
 ```
 
-A question about one frame starts with a frame replay (`docs/replay.md`), not a run. `--why` is required: one line on what this run shows that a replay or a test cannot (command translation, timing, memory, a merge gate); it goes into `run.txt` and the digest. Without `--gate` a run ends 120 s after its first world line (`End::WorldCap`, "crash" passes); `--gate` gives it all of `--seconds`, for merge gates, crash proofs and steady-line measures (`--world-lines` needs it).
+A question about one frame starts with a frame replay (`docs/replay.md`), not a run. `--why` is required: one line on what this run shows that a replay or a test cannot (command translation, timing, memory, a merge gate); it goes into `run.txt` and the digest. Without `--gate` a run ends 120 s after its first world line (`End::WorldCap`, "crash" passes), unless it records a frame (`VICTORY_RECORD`: the capture holds the title still); `--gate` gives it all of `--seconds`, for merge gates, crash proofs and steady-line measures (`--world-lines` needs it).
 
 Runs a title unattended (`--seconds`, default `300`; `--console`, default `series-s`, where the title picks its 1080p settings: compare only runs of the same console), drives menus via `VICTORY_KEYS` (`--keys` overrides; ineffective with XInput connected), and judges graphics areas in `report.txt` and `report.json` (`--log <file>` judges an existing log). Exits non-zero on failed areas; missing log data is `"unknown"`.
 

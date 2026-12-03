@@ -39,7 +39,8 @@ pub struct Settings {
     /// Frames to capture.
     pub frames: u32,
     /// Record lists from the start on, not only once a capture is near: for
-    /// a title that submits lists it recorded long before.
+    /// a title that submits lists it recorded long before. On unless
+    /// `VICTORY_RECORD_ALWAYS=0`; only runs that record pay for it.
     pub always: bool,
     /// Conditions that arm the recorder as well as `at`
     /// (`VICTORY_RECORD_WHEN`, [`super::when`]).
@@ -63,7 +64,7 @@ pub enum At {
 
 impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, `f<frame>` or `w<frames after the world's first>`),
-    /// `VICTORY_RECORD_FRAMES`, `VICTORY_RECORD_ALWAYS=1` and
+    /// `VICTORY_RECORD_FRAMES`, `VICTORY_RECORD_ALWAYS` (`0` turns it off) and
     /// `VICTORY_RECORD_WHEN` (conditions, [`super::when::parse`]; one that
     /// does not parse stops the title: a wrong one would never fire).
     pub fn from_env() -> Option<Settings> {
@@ -73,7 +74,7 @@ impl Settings {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1);
-        let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_some_and(|v| v == "1");
+        let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_none_or(|v| v != "0");
         let when = match std::env::var("VICTORY_RECORD_WHEN") {
             Ok(text) => super::when::parse(&text).unwrap_or_else(|e| panic!("VICTORY_RECORD_WHEN: {e}")),
             Err(_) => Vec::new(),

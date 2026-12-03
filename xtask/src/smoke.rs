@@ -648,7 +648,10 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         .stdout(file.try_clone()?)
         .stderr(file);
     let mut watch = Watch::new(&log, args.world_lines.map(|asked| asked as usize));
-    watch.world_cap = (!args.gate).then_some(WORLD_CAP);
+    // A run that records a frame holds the title still while it captures
+    // (minutes for a world frame): it gets all of --seconds too.
+    let records = args.envs.iter().any(|(n, v)| n == "VICTORY_RECORD" && !v.is_empty());
+    watch.world_cap = (!args.gate && !records).then_some(WORLD_CAP);
     // A run played by hand, or through the first-start screens, may sit in the
     // menus for long: only a run on the default keys is stopped for no world.
     watch.no_world_stop = args.keys.is_none() && !args.accept_terms;
