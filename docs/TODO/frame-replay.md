@@ -212,7 +212,10 @@ translation.
       put back what they hold and left the rest as the first loop wrote
       it. Fixed: such subresources are zeroed, as made. 0 differ on
       wrec-27, wrec-12, wrec-19; wrec-27 loops 82.9 / 84.6 / 84.5 / 80.5 /
-      83.3 dB.
+      83.3 dB. What is left is the card's: `--diverge 3` from the same
+      memory finds the title's appends through atomic counters first
+      (submission 6, list 6, command 28, compute `1c4b3c0547e3e6fa`: the
+      same values in another order), as on wrec-10.
 - [ ] Limits of the replay's tools, each worth fixing when a question hits it:
       `--writers`/`--readers` answer a whole buffer bound as a root view by
       the view's range (`--measured` says which bytes changed; reading the
