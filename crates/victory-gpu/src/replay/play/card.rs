@@ -22,7 +22,26 @@ struct Diff {
     /// No command of the submission may write them, not even through a view
     /// a root constant may lead to: the CPU's.
     unwritable: u64,
+    /// The first few: offset, the recorded run's word, the replay's, and the
+    /// word before the submission.
+    samples: Vec<(u64, u32, u32, u32)>,
+    /// Of the differing words, the recorded run's values less the replay's,
+    /// by value: what is left over was not written elsewhere in the buffer.
+    values: HashMap<u32, i64>,
 }
+
+impl Diff {
+    /// Differing words whose recorded value the replay wrote elsewhere in
+    /// the buffer: the same values in another order (an append through an
+    /// atomic counter puts them where the threads' order says).
+    fn moved(&self) -> u64 {
+        let left: i64 = self.values.values().filter(|&&n| n > 0).sum();
+        self.count - left as u64
+    }
+}
+
+/// Differing words shown for a buffer.
+const SAMPLES: usize = 6;
 
 type Differ = BTreeMap<u32, Diff>;
 
@@ -117,7 +136,7 @@ impl Player {
         self.restore(true)?;
         self.fresh = false;
         let file = File::open(self.folder.join("deltas.bin"))?;
-        let (mut words, mut all, mut first) = (0u64, Diff::default(), None);
+        let (mut words, mut all, mut all_moved, mut first) = (0u64, Diff::default(), 0u64, None);
         for (i, (delta, lists)) in built.steps.iter().enumerate() {
             self.views_for(i)?;
             if let Some(d) = delta {
@@ -150,15 +169,17 @@ impl Player {
                 resources.get(&res).is_some_and(|r| may_write(&may, i, r, at))
             })?;
             words += n;
-            let mut here = Diff::default();
+            let (mut here, mut moved) = (Diff::default(), 0);
             for d in differ.values() {
                 here.count += d.count;
                 here.kept += d.kept;
                 here.unwritable += d.unwritable;
+                moved += d.moved();
             }
             all.count += here.count;
             all.kept += here.kept;
             all.unwritable += here.unwritable;
+            all_moved += moved;
             if here.count == 0 {
                 continue;
             }
@@ -166,21 +187,30 @@ impl Player {
             let mut worst: Vec<_> = differ.into_iter().collect();
             worst.sort_by_key(|w| std::cmp::Reverse(w.1.count));
             say(format!(
-                "submission {i}: {} of {n} words the card wrote differ from the recorded run's ({} left as before by the replay's card, {} no command of it may write), in {} buffers",
+                "submission {i}: {} of {n} words the card wrote differ from the recorded run's ({} moved, {} left as before by the replay's card, {} no command of it may write), in {} buffers",
                 here.count,
+                moved,
                 here.kept,
                 here.unwritable,
                 worst.len()
             ));
             for (id, d) in worst.into_iter().take(4) {
                 say(format!(
-                    "    {} words ({} left as before, {} no command may write), the first at +{:#x}: {}",
+                    "    {} words ({} moved, {} left as before, {} no command may write), the first at +{:#x}: {}",
                     d.count,
+                    d.moved(),
                     d.kept,
                     d.unwritable,
                     d.first,
                     self.called(id)
                 ));
+                for (at, was, now, old) in &d.samples {
+                    say(format!(
+                        "      +{at:#x}: recorded {was:#010x} ({}), replay {now:#010x} ({}), before {old:#010x}",
+                        f32::from_bits(*was),
+                        f32::from_bits(*now)
+                    ));
+                }
             }
         }
         let missed = if card.missed.is_empty() {
@@ -198,7 +228,7 @@ impl Player {
                     all.count
                 ));
                 say(format!(
-                    "of them {} the replay's card left as they were before the submission, the others it wrote with another value; {} no command of their submission may write (not even through a view a root constant may lead to, {REACH} slots, nor by title address or a view its data picks): the CPU's, written while the recorded submission ran and taken as the card's",
+                    "of them {all_moved} moved (the replay wrote their recorded values elsewhere in the buffer: the same values in another order, as appends through an atomic counter make them); {} the replay's card left as they were before the submission, the others it wrote with another value; {} no command of their submission may write (not even through a view a root constant may lead to, {REACH} slots, nor by title address or a view its data picks): the CPU's, written while the recorded submission ran and taken as the card's",
                     all.kept, all.unwritable
                 ));
             }
@@ -231,6 +261,12 @@ impl Player {
                     e.count += 1;
                     e.kept += u64::from(a == c);
                     e.unwritable += u64::from(!may(d.res, at));
+                    let word = |w: &[u8]| u32::from_le_bytes(w.try_into().unwrap_or([0; 4]));
+                    *e.values.entry(word(b)).or_default() += 1;
+                    *e.values.entry(word(a)).or_default() -= 1;
+                    if e.samples.len() < SAMPLES {
+                        e.samples.push((at, word(b), word(a), word(c)));
+                    }
                 }
             }
         }
@@ -275,5 +311,23 @@ impl ReadExact for File {
             at += n as u64;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_in_another_order_count_as_moved() {
+        let mut d = Diff::default();
+        // Recorded 1 2 3 9, replayed 2 3 1 7 where they differ: three moved,
+        // one written with a value the recorded run did not write.
+        for (was, now) in [(1, 2), (2, 3), (3, 1), (9, 7)] {
+            d.count += 1;
+            *d.values.entry(was).or_default() += 1;
+            *d.values.entry(now).or_default() -= 1;
+        }
+        assert_eq!(d.moved(), 3);
     }
 }
