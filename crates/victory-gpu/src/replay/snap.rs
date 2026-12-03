@@ -43,6 +43,33 @@ fn time_limit() -> Option<std::time::Duration> {
     });
     (s > 0).then(|| std::time::Duration::from_secs(s))
 }
+/// Resources whose contents the capture leaves out
+/// (`VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]`): an item is a resource's
+/// number, or its description as `contents-progress.txt` writes it
+/// ([`describe`]), which names it again in another run.
+fn left_out(res: &Res) -> bool {
+    static ITEMS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let items = ITEMS.get_or_init(|| {
+        std::env::var("VICTORY_RECORD_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty())
+            .collect()
+    });
+    !items.is_empty() && {
+        let (id, key) = (res.id.to_string(), describe(res));
+        items.iter().any(|i| *i == id || *i == key)
+    }
+}
+
+/// A resource's description, the same in every run of a title:
+/// `<dimension>:<width>x<height>x<depth>:f<format>:m<levels>`.
+fn describe(res: &Res) -> String {
+    let d = &res.desc;
+    format!("d{}:{}x{}x{}:f{}:m{}", d.dimension, d.width, d.height, d.depth, d.format, d.mips)
+}
+
 /// What the CPU changes is kept in units of.
 const PAGE: usize = 4096;
 /// What one thread compares at a time.
@@ -734,6 +761,10 @@ impl Capture {
             if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
                 continue;
             }
+            if left_out(res) {
+                r.problem("contents of resources named by VICTORY_RECORD_LEAVE_OUT are not in the capture");
+                continue;
+            }
             if res.is_buffer() {
                 let mut at = 0;
                 while at < res.desc.width {
@@ -861,6 +892,7 @@ impl Capture {
             }
             // Moved in: the writers end when it goes.
             let todo = todo;
+            let mut sent = 0usize;
             for mut pieces in batches {
                 // The title stands still meanwhile, and its own watchdog ends
                 // it after 30 s (foxhound #18: 1.27 GB in 30 s on an
@@ -885,6 +917,10 @@ impl Capture {
                     continue;
                 }
                 let i = freed.recv()?;
+                // What each copy list reads, written before it is sent: when
+                // a copy hangs the card, the file names what it read.
+                progress(&r.folder, sent, end.load(Ordering::Relaxed), &pieces, &self.states);
+                sent += 1;
                 let value = self
                     .worker
                     .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))?;
@@ -1507,6 +1543,32 @@ struct Piece {
     count: u32,
     len: u64,
     at: u64,
+}
+
+/// Writes `contents-progress.txt`: the copy list about to be sent of the
+/// card's memory, one line per piece. Best effort: a capture does not fail
+/// for it.
+fn progress(folder: &std::path::Path, list: usize, written: u64, pieces: &[Piece], states: &States) {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "copy list {list} of the card's memory, sent after {} MB written; its pieces (resource,          description, first, count, bytes, how it got its memory, recorded states):
+",
+        written >> 20
+    );
+    for p in pieces {
+        let _ = writeln!(
+            text,
+            "{} {} {} {} {} {:?} {:?}",
+            p.res.id,
+            describe(&p.res),
+            p.first,
+            p.count,
+            p.len,
+            p.res.place,
+            states.get(p.res.id)
+        );
+    }
+    let _ = std::fs::write(folder.join("contents-progress.txt"), text);
 }
 
 /// Records the copies of `pieces` into `to`. Textures are moved to a state

@@ -18,6 +18,7 @@ Off unless `VICTORY_RECORD` is set. Build with
 | `VICTORY_RECORD_DISK=any` | no disk check: by default a capture whose contents would leave less than 2 GiB free on its disk fails (`failed.txt`) before writing them |
 | file `<folder>\go` | when it appears, the capture starts (always watched) |
 | `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
+| `VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]` | contents of these resources are left out of the capture (`notes.txt` says so): an item is a resource's number or its description (`d<dimension>:<w>x<h>x<depth>:f<format>:m<levels>`, the same in every run). Before each copy list of the card's memory the recorder writes `contents-progress.txt` (that list's resources): when a copy hangs the card, it names what to leave out |
 | `VICTORY_RECORD_ALWAYS=1` | record lists from the start: needed only if notes say lists were not recorded (a title that submits old lists again) |
 
 At the time given, lists are recorded for a few frames, until a frame's lists
