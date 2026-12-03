@@ -123,7 +123,7 @@ translation.
       elsewhere in the buffer): 2.67M of 2.99M; ~312K of the 315K left are
       in submission 48 (values computed from the appended entries). Not a
       replay defect; the picture is equal (inf dB).
-- [ ] The look after each submission compares all the parts the submission
+- [x] The look after each submission compares all the parts the submission
       read, by page, without write watch: wrec-15's capture took 95 s, 85 s
       of it comparing (1.7 TB over 209 looks). Compare only what a
       submission can write (its UAV views, copy destinations): done in
@@ -170,6 +170,14 @@ translation.
       its submission may write (by heap memory, `card::writable`); wrec-27
       `--check-card`: no command may write 45.5K → 0 words, left as before
       222K → 180K; replay 83.7 / 61.5 / 61.5 dB; load time unchanged.
+      Closed (2026-12-03): captures take ~63 s a world frame, and the hold
+      (watchdog item below) lets them take what they need: 4 of 4 whole.
+      What is left, the look before each submission over ~7.6 GB, needs
+      what each submission's shaders can reach; translated shaders pick
+      heap views by indices computed at run time (page-table loads:
+      `createHandleFromHeap(%31)`, 898 such handles against 149 fixed
+      bindings in a ped garment compute shader under `dxc -dumpbin`), so
+      no reading of the DXIL narrows it.
 - [x] 2 of 5 captures (wrec-7, wrec-9; also wrec-13, wrec-24..26) had the
       title end itself (+0x23cf683, its watchdog) ~30 s after the capture
       began. Found (2026-12-03): the capture's first submission (card
@@ -228,12 +236,19 @@ translation.
       memory finds the title's appends through atomic counters first
       (submission 6, list 6, command 28, compute `1c4b3c0547e3e6fa`: the
       same values in another order), as on wrec-10.
-- [ ] Limits of the replay's tools, each worth fixing when a question hits it:
+- [x] Limits of the replay's tools, each worth fixing when a question hits it:
       `--writers`/`--readers` answer a whole buffer bound as a root view by
       the view's range (`--measured` says which bytes changed; reading the
       DXIL's handle indices would narrow bindless access); `--extract` takes what bindless shaders may pick by slot
       distance (`--reach`; a lighting dispatch needs 490 MB) and one command
       per folder.
+      Closed (2026-12-03): the DXIL cannot narrow either. Translated
+      shaders reach memory through the page table and pick heap views by
+      indices loaded at run time (see the capture-time item), and root-view
+      offsets are computed in registers; `--measured` (bytes a run changed)
+      and `--reach` stay the answers. `--extract` takes several commands in
+      one run (`--extract` is repeatable, one folder each, by design: each
+      is its own `sim` input).
       Done (2026-12-03): `--missing` was dominated by our own passes' root
       views (clamp budget, detiling output, converter lost word, clamp
       arguments written through bindless slots): each is now read as its
