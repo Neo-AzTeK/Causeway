@@ -82,7 +82,7 @@ is left, most damaging first:
         lights only, so the loss is in their shadow test (205:51 reads the
         cached cube map at depth 0.51/0.43 where the receiver is 0.71/0.60,
         a smooth surface, ratio 0.72 at both lights), not a missing input.
-        Unverified: whether the cache (list 130) or the lookup is wrong.
+        The cube cache is static data the frame does not write (it is what the recording run built earlier), and the same texel holds 0.512 in wrec-19 and 0.715 (the receiver's own depth) in wrec-35, so the cache is a product of the run, not a depth scale of ours. Unverified: when and with what in the room it was built, and why wrec-35's bunk tile is still 0 for light 0.
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. The barycentric-reading programs once suspected are
         bloom and grid resampling, not the hair: no lead now.

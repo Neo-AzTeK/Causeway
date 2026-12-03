@@ -150,17 +150,18 @@ items are not explained.
         face 2 (+y), slice `face >> 1` = 1, uv (0.141, 0.708), reference
         depth 0.711; second: slice 1, uv (0.427, 0.710), reference 0.600
         (the stored depths 0.51 and 0.43 are the earlier session's).
-        The shadow maps (#3054, #3057, D16, 768x768x3) are copies of the
-        'depth twin' #3385 (132:1-7, 132:5-7), which **the frame itself
-        rebuilds** in list 130 (copies 129:25-27, a 24x24x3 and an 8x8x3
-        dispatch of ec982aaadc623a49, mesh dispatch 130:89, DrawIndexed
-        130:108 and more); the dynamic draws of list 133 only add to slice 0
-        (faces 0 and 1). The bunk's face lands in slice 1, so its stored
-        depth is entirely list 130's work, which our mesh and mesh-converter
-        path draws. So "legitimately shadowed" is not shown: it holds only
-        if list 130 renders the static room right, and the stored/reference
-        ratio of 0.72 at two different lights (0.51/0.71, 0.43/0.60) looks
-        systematic rather than an occluder.
+        The shadow maps (#3054, #3057, D16, 768x768x3) hold a static part
+        (slices 1 and 2) and a dynamic part (slice 0, the draws of list
+        130 and 133). **Correction of an earlier note here: the frame does
+        not build the static part.** Its sources (#3063, #3060, #3105) have
+        no writer in the frame (`--writers`: "recorded contents at the
+        frame's start"); 130:63/67/71 (ec982aaadc623a49, 58 instructions)
+        copy them one to one into the twins (#3385, #3387, #3511: gather4,
+        unorm stores, no scale), the twins go through staging (129:21-27,
+        132:1-7) as same-format D16 copies into #3054/#3057. So the static
+        depth the lookup reads is **what the recording run had built before
+        this frame**, not something list 130 draws; nothing in the replay
+        of this frame can be wrong for it except the lookup.
       - The 256x16 asset (#16524, BGRA8, 22.7% zero) is not a colour grade
         (not close to identity under any channel order): a palette of warm
         oranges and dark reds in its rows (tile 8, row 0: 229,79,2 as bytes).
@@ -174,24 +175,49 @@ items are not explained.
       Checked at the end (`--until 132:0 --texture 3385.1 --raw`, the .bin
       read as u16/65535): the cache's texels at the two lookups are 108,543
       = 0.512 (3x3 neighbourhood 0.5117-0.5128) and 327,545 = 0.430
-      (0.4249-0.4307), a smooth gradient with no edge, i.e. a plain surface
-      and not an occluder's border; the receiver's reference depths are
-      0.711 and 0.600. So the shadow test is "receiver behind a smooth
-      surface by 0.2 and 0.17 in depth", the same cache texels the earlier
-      session read from #3054. Whether that surface is the room's own wall
-      (then the receiver is wrongly further than the wall: wrong cube-face
-      or uv at the lookup, or the lookup's reference depth encoded for
-      another near/far) or a surface that should not be there is not shown
-      yet.
-      Next (in this order): (a) with the light's matrix from the constants
-      205:51 reads, project the bunk's world position into the cube face
-      and compare: does the cache hold, at the true texel, the bunk wall's
-      depth (0.711) at all (look in #3385.1 for 0.71 near 108,543 and for
-      0.60 near 327,545; `--pixel 3385.1:x,y`)? (b) if list 130 is wrong, the
-      draw that writes the nearer surface (`--primitives`, `--split` on the
-      mesh dispatches); (c) the palette: what in the title makes the three
-      coordinates of 0x07fc, and whether a lit pixel (shirt) reads a bright
-      row. Nothing here is a code fix; nothing was run in the title.
+      (0.4249-0.4307), a smooth gradient with no edge; the receiver's
+      reference depths are 0.711 and 0.600 (the earlier session's values;
+      the two lookups' uv and depths are not re-derived in this run).
+      The ratio 0.72 at both lights is **not** a depth scale of ours:
+      - the encodings agree in form: the shadow pixel shader (7d85c9cab3c80721)
+        writes `k * (radial distance + c)` (one `exp mrtz`), and 205:51 builds
+        its reference as `k' * (radial distance - bias) - c'` from the same
+        kind of per-light constants; both radial and linear;
+      - the draw (130:108, extracted with `--extract`) has viewport depth
+        0..1 and the copies keep the bits (D16 to D16), the twin program
+        scales nothing;
+      - **the same texel differs between recordings of the same shot**: in
+        wrec-35 (as wrec-19, ref t071-t080; its twin #4045, `--until 132:0
+        --texture 4045.1 --raw`) the L0 texel holds 0.715, which is the
+        receiver's own depth (0.711) and would pass, while the L1 texel
+        holds 0.430 as in wrec-19. So the static cache is a product of
+        the recording run and varies with it; the lit/shadowed words of
+        #7801 (wrec-19 #7801 after 205:52; wrec-35 #9068 after 202:52, the
+        same program at 202:51) vary too: the bunk tile (133,66) lights 0
+        and 1 are 0 in both, a floor tile (100,60) has 0xffffffff for
+        lights 0 and 1 in wrec-19 and 0 in wrec-35, a wall tile (25,37)
+        is partial in both.
+      Not shown: that wrec-35's L0 lookup lands on the same texel (the
+      camera and animation may differ a little), and why its bunk tile is
+      0 for light 0 although that texel passes; the constant ratio at two
+      lights fits two lights standing close together with one nearer
+      surface between them and the bunk (k scales both sides alike), not
+      checked.
+      Next: (a) which draws built the static map in the recording run and
+      when (the room arrives piece by piece, `reference-differences` 11: a
+      cache built while the room's meshes or pipelines were not yet right
+      stays so until the title invalidates it): a capture at the moment the
+      cache is made (list 130's neighbours differ per run) or the recorder
+      noting the first frame the twins were written; (b) `--values` of
+      205:51 at the thread of the bunk pixel (thread 0 of group 133,66 does
+      not enter the cube path: the group's 32 threads are 4x8 pixels with
+      lanes of their own) to get the uv, face and reference depth of both
+      recordings and compare texels exactly; (c) the palette (0x07fc): what
+      makes its three coordinates, and whether a lit pixel (shirt) reads a
+      bright row. Nothing here is a code fix; no title run; `cargo xtask
+      scenes` not run (nothing changed in the code). A copy of the 5cf00dc39042edaf container
+      was put into wrec-35's `containers` folder (outside the repository)
+      so `--values` runs on that capture.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
