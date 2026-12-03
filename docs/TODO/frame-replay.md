@@ -53,7 +53,7 @@ translation.
       is at best partial (wrec-12's 75.6 dB may be the scene), not proven and
       not the only cause; (c) w12 landed on the stairs in wrec-10/11/12 but on
       other shots in wrec-13/14, so `world+N` does not name one scene per run
-      (fast-loop item 6); (d) replay repeatability depends on the scene:
+      (`VICTORY_CAPTURE_WORLD` counts frames, not scenes); (d) replay repeatability depends on the scene:
       wrec-13's loops spread 42 to 71 dB, wrec-12's 71 to 75. To decide: a
       capture of the stairs scene made with this recorder (w12 hit it 3 times
       of 5; a run that reaches the scene by picture, not by count), then
@@ -71,6 +71,13 @@ translation.
       the word, and the replay puts them without the merge. wrec-15 (same
       shot as wrec-13) replays at 73.6 to 86.8 dB. wrec-11's own cause stays
       unproven (no controlled pair); it is closed as superseded.
+- [x] The window shot (`wrec-19`, in the scene library) replays at 73.3 to
+      74.3 dB, its refcmp stops the live frame's (2026-12-03). Two replay
+      defects fixed: the CPU's writes of pooled upload pages went in at the
+      frame's start (detile tables read past their buffer, card hung at
+      `3:63`; `99233c16`), and our mesh record converter's root constants
+      kept the live addresses of its buffers (indirect depth prepass drew
+      garbage, walls missing, 6.5 dB; `8706b8d4`, `replay/play/rebase.rs`).
 - [ ] What the card writes differs from the recorded run in places:
       `--check-card` on wrec-15 finds 26% of the 2.65M words the card wrote
       to memory the CPU sees differ, from submission 6 on, in the same
@@ -100,3 +107,19 @@ translation.
 - [ ] The title-boundary recorder (branch `frame-record`) is lost: no ref or
       object left in this clone. It reran command translation too; rebuild
       it only if host-level replay cannot answer a question.
+- [ ] The window shot's replay (wrec-19) needs 8.1 GB of the card's memory
+      for a 7 GB budget: the system moves some to the PC's, so its ms are
+      not the card's alone, and with restore copies 18,365 resources are
+      read from the capture's files each loop. Make it fit (restore only
+      what a loop changes, or smaller copies).
+- [ ] Limits of the replay's tools, each worth fixing when a question hits it:
+      `--writers`/`--readers` answer a whole buffer bound as a root view by
+      the view's range (`--measured` says which bytes changed; reading the
+      DXIL's handle indices would narrow bindless access); experiments
+      cannot edit root parameters, and an edit applies to every draw of a
+      pipeline; `--extract` takes what bindless shaders may pick by slot
+      distance (`--reach`; a lighting dispatch needs 490 MB) and one command
+      per folder; no per-primitive debugging of a draw; `--missing` is
+      dominated by root views reaching to their buffer's end, and only the
+      detiling pass has a bounds check (`detile::outside`): give our other
+      passes one next to their shader.
