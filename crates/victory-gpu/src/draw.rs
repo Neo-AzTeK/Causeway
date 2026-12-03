@@ -1531,6 +1531,13 @@ impl State {
         if let Some(sparse) = crate::vk::sparse() {
             push[30] = sparse.bda_base as u32;
             push[31] = (sparse.bda_base >> 32) as u32;
+            for root in &self.graphics {
+                if let Root::View(addr) = *root
+                    && addr != 0
+                {
+                    let _ = sparse.ensure_mapped(addr, 65536);
+                }
+            }
             for v in &self.vertex {
                 if v.address != 0 && v.size != 0 && sparse.ensure_mapped(v.address, v.size as usize) {
                     vbufs.push((sparse.buffer, v.address));
