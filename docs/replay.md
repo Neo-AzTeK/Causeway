@@ -369,8 +369,9 @@ pages as they stand at the end of the frame (the order before `99233c16`),
 `3:63` reads its row word 25 = `0xffffffff` and reaches `0x1fffffa0e` in a
 buffer of `0x80000`, and 6 more detiling dispatches of submission 3 run
 past their input; with each write at its own submission, none do, and the
-replay on the card plays (its picture is still wrong elsewhere:
-`docs/TODO/fast-loop.md`).
+replay on the card plays. Its picture was then still wrong (walls missing,
+6.5 dB) for another reason, our mesh converter's address constants (see
+Limits); with both fixed it replays at 73.6 dB.
 
 ## Experiments with state
 

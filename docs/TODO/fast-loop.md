@@ -24,70 +24,22 @@ in seconds, then make sessions use them. Most useful first.
        Left elsewhere: the window shot (w95) and the intake scene are past a
        300 s run (`scene-library-gaps.md`); what the card writes still
        differs from the recorded run in places (`frame-replay.md`).
-   - [ ] The final test, the window shot live and replayed (2026-12-03): the
-       shot is recorded (`wrec-19`, presents ~1469, 38041 resources, 5.7 GB
-       of the card's memory, 0 submissions not waited for; picked by its
-       picture: a watcher scores each saved world frame against an earlier
-       window frame and writes the recorder's `go` file), but it does not
-       replay. Recording it needed the capture to make what its copies read
-       resident: the host makes textures not resident until a draw reaches
-       them, and copying one hung the card (wrec-16 to 18, 0x887A0006). The
-       replay hangs the card at `3:63`, a host detile dispatch (pipeline 8781,
-       breadcrumb 33 of 144, no page fault), with or without restore copies
-       and with buffers in the PC's memory; without that list
-       (`--skip-submission 3`) it plays but draws 6.5 dB from the presented
-       picture: at the left wall (`--pixel 400,900`) the G-buffer has the
-       wall (albedo .12, draw `112:1292`) but the depth is 0 (far) after
-       `105:8`, so the lighting gives it sky light. The replay does not fit
-       the card with restore copies (17127 refused): `--no-restore`.
-       Cause of the `3:63` hang found offline (2026-12-03, `--missing`, no
-       GPU): the replay put the CPU's writes of pooled upload pages (detile
-       tables of several textures in one buffer) in at the frame's start, so
-       a later texture's tables stood under `3:63`'s; with the frame's last
-       bytes `3:63` reads row word 25 = `0xffffffff` (to `0x1fffffa0e` in a
-       `0x80000` buffer) and 6 more detile dispatches of submission 3 run
-       past their input. Fixed in `99233c16` (each such write at its own
-       submission, unit test): all 121 detile dispatches then stay inside
-       (2 have column word 0 not in the capture, most likely an unchanged
-       zero). Proven on the card the same day: `--no-restore --loops 3`
-       plays all three loops (2.4 s a frame, 8124 MB of the card's memory
-       for a budget of 7075, so the system moves some to the PC's), no
-       dispatch run with no groups. The picture is still 6.5 dB, as with
-       `--skip-submission 3`: the walls and the ceiling are not there (the
-       sky shows through them), the hair and the back are in pieces, the
-       window and the posters are right. Narrowed the same day (5 more
-       card replays): the depth target `#2667` (f19, 1280x720) is cleared
-       at `21:1540` and the depth prepass then writes only the yard, the
-       people outside and spiky pieces of the girl (after list 21, 86%
-       still zero; before `105:8`, 77%): no wall, no bunk, no body. `105:8`
-       copies it to `#8005`, so the wall reads as sky. The wall's G-buffer
-       draw `112:1292` does draw it. The prepass of list 21 is 463 indirect
-       mesh draws (pso 11944, mesh `2cdb0c5a958f7384`, our mesh emulation:
-       a converter dispatch, pso 15565, then ExecuteIndirect); lists 73-108
-       are direct ones. Not the cause: missing memory (`--missing` finds
-       nothing the prepass reads unrecorded once CPU-seen zero pages count),
-       the replay's residency (it makes every resource resident), the CPU
-       writes `card.bin` took for the card's (fixed, still 6.5 dB), this
-       branch (wrec-12 replays at 72.6 dB with it). `--check-card` against
-       wrec-15 as a baseline (ordering noise in the big title buffer):
-       divergences proper to wrec-19 are at submission 23 (`#2806`, `#2807`,
-       30,668 words), and maybe 19 (`#2686`).
-       Cause found and fixed (2026-12-03, replay only): our mesh record
-       converter (`mesh::convert`) takes the GPU addresses of the mesh
-       scratch and the group base table as root constants. The capture
-       kept the live addresses; the replay makes those buffers elsewhere,
-       so the emulated mesh dispatches wrote their vertices wherever the
-       old addresses fell, and the indirect prepass drew from garbage. The
-       replay now rewrites them (`replay/play/rebase.rs`; host names the
-       converter `victory: mesh records` and the table `mesh group bases`;
-       older captures: the converter by its code, the table as the upload
-       buffer of its size made next after the scratch). wrec-19 with
-       restore, 3 loops: 73.3 / 74.3 / 73.6 dB from the presented picture
-       (walls, ceiling, hair, back right), 1.17 s a frame on the card
-       (was 2.3 s); `--no-restore`: first loop 72.1 dB, later loops drift
-       (26 dB) since nothing is put back. Not the live game's problem: live
-       the constants are right. Left: record wrec-19 in the scene library
-       (`cargo xtask scenes`), and merge the branch through the gate.
+   - [x] The final test, the window shot live and replayed (2026-12-03):
+       recorded as `wrec-19` (900 s run, picked by its picture), now in the
+       scene library (`cargo xtask scenes wrec-19`). It replays at 73.3 /
+       74.3 / 73.6 dB from the presented picture, 1.17 s a frame, and its
+       refcmp stops match the live frame's. Two replay defects stood in the
+       way, both replay-only: CPU writes of pooled upload pages put in at
+       the frame's start (detile tables under `3:63` read past their
+       buffer, card hung; fixed in `99233c16`), and our mesh record
+       converter's root constants holding the live addresses of the mesh
+       scratch and group base table, which the replay makes elsewhere (the
+       indirect depth prepass drew garbage: walls and ceiling missing,
+       6.5 dB; fixed in `8706b8d4`, `replay/play/rebase.rs`). Found with
+       `--missing`, `--pixel --depth`, `--check-card`. Left: the replay
+       needs 8.1 GB of the card's memory for a 7 GB budget, so its ms are
+       not the card's alone (`--no-restore` saves the restore copies but
+       later loops drift).
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture
