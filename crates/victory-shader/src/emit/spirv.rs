@@ -120,6 +120,7 @@ const OP_ATOMIC_XOR: u16 = 242;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
+const OP_UNREACHABLE: u16 = 255;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
@@ -490,6 +491,22 @@ struct CfgMerges {
     loops: HashMap<usize, (usize, usize)>,
     /// Selection headers: block -> `merge_block`.
     selections: HashMap<usize, usize>,
+    /// Immediate dominator per block (`usize::MAX` for unreachable).
+    idom: Vec<usize>,
+}
+
+fn dominates(idom: &[usize], rpo_pos: &[usize], a: usize, mut b: usize) -> bool {
+    if rpo_pos[a] == usize::MAX || rpo_pos[b] == usize::MAX {
+        return false;
+    }
+    while rpo_pos[b] > rpo_pos[a] {
+        let p = idom[b];
+        if p == b || p == usize::MAX {
+            return false;
+        }
+        b = p;
+    }
+    b == a
 }
 
 fn compute_rpo(program: &Program) -> (Vec<usize>, Vec<usize>) {
@@ -522,7 +539,97 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
     let mut loops = HashMap::new();
     let mut selections = HashMap::new();
     if n <= 1 {
-        return CfgMerges { loops, selections };
+        return CfgMerges { loops, selections, idom: vec![0; n] };
+    }
+
+    // Compute immediate dominators (Cooper-Harvey-Kennedy) from block 0.
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let intersect_dom = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
+        while b1 != b2 {
+            while rpo_pos[b1] > rpo_pos[b2] {
+                b1 = idom[b1];
+            }
+            while rpo_pos[b2] > rpo_pos[b1] {
+                b2 = idom[b2];
+            }
+        }
+        b1
+    };
+    let mut dom_changed = true;
+    while dom_changed {
+        dom_changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom = usize::MAX;
+            for &p in &program.blocks[b].preds {
+                if rpo_pos[p] != usize::MAX && idom[p] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        p
+                    } else {
+                        intersect_dom(p, new_idom, &idom)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && idom[b] != new_idom {
+                idom[b] = new_idom;
+                dom_changed = true;
+            }
+        }
+    }
+
+    // Compute forward-CFG immediate post-dominators (Cooper-Harvey-Kennedy)
+    // using a virtual EXIT node at index `n` for blocks with no forward successors.
+    let mut fwd_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in rpo {
+        for s in program.blocks[b].exit.successors() {
+            if rpo_pos[s] > rpo_pos[b] {
+                fwd_succs[b].push(s);
+            }
+        }
+        if matches!(program.blocks[b].exit, Exit::End | Exit::Indirect) {
+            fwd_succs[b].push(n);
+        }
+    }
+    let mut post_pos = vec![usize::MAX; n + 1];
+    post_pos[n] = 0;
+    let mut rev_rpo: Vec<usize> = Vec::with_capacity(n + 1);
+    rev_rpo.push(n);
+    for (idx, &b) in rpo.iter().rev().enumerate() {
+        post_pos[b] = idx + 1;
+        rev_rpo.push(b);
+    }
+    let mut ipdom = vec![usize::MAX; n + 1];
+    ipdom[n] = n;
+    let intersect_pdom = |mut b1: usize, mut b2: usize, ipdom: &[usize]| -> usize {
+        while b1 != b2 {
+            while post_pos[b1] > post_pos[b2] {
+                b1 = ipdom[b1];
+            }
+            while post_pos[b2] > post_pos[b1] {
+                b2 = ipdom[b2];
+            }
+        }
+        b1
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &rev_rpo[1..] {
+            let mut new_ipdom = usize::MAX;
+            for &s in &fwd_succs[b] {
+                if ipdom[s] != usize::MAX {
+                    new_ipdom = if new_ipdom == usize::MAX {
+                        s
+                    } else {
+                        intersect_pdom(s, new_ipdom, &ipdom)
+                    };
+                }
+            }
+            if new_ipdom != usize::MAX && ipdom[b] != new_ipdom {
+                ipdom[b] = new_ipdom;
+                changed = true;
+            }
+        }
     }
 
     // Identify natural loop headers: block `h` has a reachable predecessor `p` with `rpo_pos[p] >= rpo_pos[h]`.
@@ -536,8 +643,6 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             .collect();
         if !back_preds.is_empty() {
             let continue_blk = *back_preds.iter().max_by_key(|&&p| rpo_pos[p]).unwrap();
-            // Collect all blocks in the loop body (those that can reach `continue_blk`
-            // without leaving `h`'s dominated RPO span).
             let mut in_loop = HashSet::new();
             let mut stack = vec![continue_blk];
             while let Some(cur) = stack.pop() {
@@ -549,13 +654,50 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
                     }
                 }
             }
-            let merge = in_loop
-                .iter()
-                .flat_map(|&b| program.blocks[b].exit.successors())
-                .filter(|&s| !in_loop.contains(&s) && rpo_pos[s] > rpo_pos[h])
-                .min_by_key(|&s| rpo_pos[s]);
-            if let Some(merge) = merge && merge != h && merge != continue_blk {
-                loops.insert(h, (merge, continue_blk));
+            let mut merge = usize::MAX;
+            for &b in &in_loop {
+                for s in program.blocks[b].exit.successors() {
+                    if !in_loop.contains(&s) && rpo_pos[s] > rpo_pos[h] {
+                        merge = if merge == usize::MAX {
+                            s
+                        } else {
+                            intersect_pdom(s, merge, &ipdom)
+                        };
+                    }
+                }
+            }
+            if merge < n && merge != h && merge != continue_blk {
+                let mut merge = merge;
+                loop {
+                    let mut expanded = merge;
+                    'expand: for &b in rpo {
+                        if rpo_pos[b] >= rpo_pos[h]
+                            && rpo_pos[b] < rpo_pos[expanded]
+                            && dominates(&idom, rpo_pos, h, b)
+                        {
+                            for s in program.blocks[b].exit.successors() {
+                                if rpo_pos[s] > rpo_pos[b]
+                                    && ipdom[s] != usize::MAX
+                                    && !in_loop.contains(&s)
+                                    && (!dominates(&idom, rpo_pos, h, s) || rpo_pos[s] >= rpo_pos[expanded])
+                                {
+                                    expanded = intersect_pdom(s, expanded, &ipdom);
+                                    if expanded >= n {
+                                        break 'expand;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if expanded == merge || expanded >= n {
+                        merge = expanded;
+                        break;
+                    }
+                    merge = expanded;
+                }
+                if merge < n && merge != h && merge != continue_blk {
+                    loops.insert(h, (merge, continue_blk));
+                }
             }
         }
     }
@@ -565,30 +707,14 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
         if loops.contains_key(&bi) {
             continue;
         }
-        let blk = &program.blocks[bi];
-        if let Exit::Branch { taken, not_taken } = blk.exit {
-            let reach = |start: usize| -> HashSet<usize> {
-                let mut seen = HashSet::new();
-                let mut stack = vec![start];
-                while let Some(cur) = stack.pop() {
-                    if seen.insert(cur) {
-                        for succ in program.blocks[cur].exit.successors() {
-                            if rpo_pos[succ] > rpo_pos[cur] {
-                                stack.push(succ);
-                            }
-                        }
-                    }
-                }
-                seen
-            };
-            let rt = reach(taken);
-            let rf = reach(not_taken);
-            if let Some(merge) = rt.intersection(&rf).copied().min_by_key(|&m| rpo_pos[m]) {
+        if let Exit::Branch { .. } = program.blocks[bi].exit {
+            let merge = ipdom[bi];
+            if merge < n && merge != bi {
                 selections.insert(bi, merge);
             }
         }
     }
-    CfgMerges { loops, selections }
+    CfgMerges { loops, selections, idom }
 }
 
 /// Shader stage for direct SPIR-V emission over `PhysicalStorageBuffer64`.
@@ -618,10 +744,217 @@ pub fn emit_pixel_bda(program: &Program) -> Result<SpirvShader, ShaderError> {
     emit_stage_bda(program, SpirvStage::Pixel)
 }
 
+fn structurize_selection_tails(input: &Program) -> Program {
+    let mut prog = input.clone();
+    let mut next_val = prog
+        .inputs
+        .iter()
+        .map(|&(_, v)| v.0)
+        .chain(prog.blocks.iter().flat_map(|b| {
+            b.phis
+                .iter()
+                .map(|p| p.value.0)
+                .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1.0)))
+        }))
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    // Normalize loop headers so each loop header has at most one back-edge block
+    // (and never a self-loop back-edge `h -> h`).
+    {
+        let (rpo, rpo_pos) = compute_rpo(&prog);
+        for &h in &rpo {
+            let back_preds: Vec<usize> = prog.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&p| rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h])
+                .collect();
+            if back_preds.len() > 1 || (back_preds.len() == 1 && back_preds[0] == h) {
+                let latch_idx = prog.blocks.len();
+                let mut latch_phis = Vec::new();
+                let back_set: HashSet<usize> = back_preds.iter().copied().collect();
+                let mut kept_preds = Vec::new();
+                let mut back_pos = Vec::new();
+                for (idx, &p) in prog.blocks[h].preds.iter().enumerate() {
+                    if back_set.contains(&p) {
+                        back_pos.push(idx);
+                    } else {
+                        kept_preds.push(p);
+                    }
+                }
+                kept_preds.push(latch_idx);
+                prog.blocks[h].preds = kept_preds;
+                for phi in &mut prog.blocks[h].phis {
+                    let lv = crate::ir::Value(next_val);
+                    next_val += 1;
+                    let mut latch_args = Vec::with_capacity(back_pos.len());
+                    for &bp in &back_pos {
+                        if let Some(&a) = phi.args.get(bp) {
+                            latch_args.push(a);
+                        }
+                    }
+                    latch_phis.push(crate::ir::Phi {
+                        reg: phi.reg,
+                        value: lv,
+                        args: latch_args,
+                    });
+                    let mut new_args: Vec<_> = phi
+                        .args
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !back_pos.contains(i))
+                        .map(|(_, &a)| a)
+                        .collect();
+                    new_args.push(lv);
+                    phi.args = new_args;
+                }
+                let latch_preds: Vec<usize> = back_pos.iter().map(|_| 0).collect();
+                let mut lp = Vec::with_capacity(latch_preds.len());
+                for &p in &back_preds {
+                    if !lp.contains(&p) {
+                        lp.push(p);
+                    }
+                }
+                for &p in &lp {
+                    match &mut prog.blocks[p].exit {
+                        Exit::Jump(tgt) if *tgt == h => *tgt = latch_idx,
+                        Exit::Branch { taken, not_taken } => {
+                            if *taken == h {
+                                *taken = latch_idx;
+                            }
+                            if *not_taken == h {
+                                *not_taken = latch_idx;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                prog.blocks.push(crate::ir::Block {
+                    offset: prog.blocks[h].offset,
+                    preds: lp,
+                    phis: latch_phis,
+                    insts: Vec::new(),
+                    store_waits: Vec::new(),
+                    exit: Exit::Jump(h),
+                });
+            }
+        }
+    }
+
+    for _ in 0..512 {
+        let (rpo, rpo_pos) = compute_rpo(&prog);
+        let merges = analyze_cfg_merges(&prog, &rpo, &rpo_pos);
+        let mut edit: Option<(usize, usize)> = None;
+        'outer: for &h in &rpo {
+            let Some(&merge) = merges.selections.get(&h) else {
+                continue;
+            };
+            for &x in &rpo {
+                if rpo_pos[x] < rpo_pos[h] || rpo_pos[x] >= rpo_pos[merge] {
+                    continue;
+                }
+                if !dominates(&merges.idom, &rpo_pos, h, x) {
+                    continue;
+                }
+                for succ in prog.blocks[x].exit.successors() {
+                    if succ == merge
+                        || rpo_pos[succ] <= rpo_pos[x]
+                        || rpo_pos[succ] >= rpo_pos[merge]
+                        || dominates(&merges.idom, &rpo_pos, h, succ)
+                        || merges.loops.contains_key(&succ)
+                    {
+                        continue;
+                    }
+                    let ok_tail = match prog.blocks[succ].exit {
+                        Exit::Jump(ts) => rpo_pos[ts] > rpo_pos[succ],
+                        Exit::End | Exit::Indirect => true,
+                        Exit::Branch { .. } => false,
+                    };
+                    if ok_tail && prog.blocks[succ].preds.len() > 1 {
+                        edit = Some((x, succ));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let Some((x, t)) = edit else {
+            break;
+        };
+
+        let mut t_clone = prog.blocks[t].clone();
+        let pos_in_t = prog.blocks[t].preds.iter().position(|&p| p == x);
+        if let Some(pos) = pos_in_t {
+            prog.blocks[t].preds.remove(pos);
+            t_clone.preds = vec![x];
+            for (pi, phi) in prog.blocks[t].phis.iter_mut().enumerate() {
+                let arg = phi.args.remove(pos);
+                t_clone.phis[pi].args = vec![arg];
+            }
+        } else {
+            t_clone.preds = vec![x];
+            for phi in &mut t_clone.phis {
+                phi.args.truncate(1);
+            }
+        }
+
+        let mut remap: HashMap<crate::ir::Value, crate::ir::Value> = HashMap::new();
+        for phi in &mut t_clone.phis {
+            let nv = crate::ir::Value(next_val);
+            next_val += 1;
+            remap.insert(phi.value, nv);
+            phi.value = nv;
+        }
+        for inst in &mut t_clone.insts {
+            for (_, v) in &mut inst.reads {
+                if let Some(&nv) = remap.get(v) {
+                    *v = nv;
+                }
+            }
+            for (_, v) in &mut inst.writes {
+                let nv = crate::ir::Value(next_val);
+                next_val += 1;
+                remap.insert(*v, nv);
+                *v = nv;
+            }
+        }
+
+        let new_idx = prog.blocks.len();
+        if let Exit::Jump(ts) = t_clone.exit {
+            let tpos = prog.blocks[ts].preds.iter().position(|&p| p == t);
+            prog.blocks[ts].preds.push(new_idx);
+            if let Some(tp) = tpos {
+                for phi in &mut prog.blocks[ts].phis {
+                    if let Some(&a) = phi.args.get(tp) {
+                        phi.args.push(remap.get(&a).copied().unwrap_or(a));
+                    }
+                }
+            }
+        }
+        prog.blocks.push(t_clone);
+        match &mut prog.blocks[x].exit {
+            Exit::Jump(tgt) if *tgt == t => *tgt = new_idx,
+            Exit::Branch { taken, not_taken } => {
+                if *taken == t {
+                    *taken = new_idx;
+                }
+                if *not_taken == t {
+                    *not_taken = new_idx;
+                }
+            }
+            _ => {}
+        }
+    }
+    prog
+}
+
 fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, ShaderError> {
     if program.blocks.is_empty() {
         return Err(ShaderError::Unsupported { offset: 0, what: "empty program" });
     }
+    let structurized = structurize_selection_tails(program);
+    let program = &structurized;
     const USER_DATA_DWORDS: u32 = 16;
     const PUSH_DWORDS: u32 = 18; // 0..15: user data SGPRs, 16..17: 2^40 sparse BDA base
     const LDS_DWORDS: u32 = 16384; // 64 KiB workgroup LDS
@@ -847,10 +1180,12 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     let (rpo, rpo_pos) = compute_rpo(program);
     let merges = analyze_cfg_merges(program, &rpo, &rpo_pos);
     let mut claimed_merges: HashSet<usize> = HashSet::new();
-    let mut active_trampolines: Vec<(usize, u32)> = Vec::new();
-    let mut extra_trampolines: Vec<(u32, usize)> = Vec::new();
+    let mut active_trampolines: Vec<(usize, usize, u32)> = Vec::new();
+    let mut extra_trampolines: Vec<(u32, usize, u32)> = Vec::new();
+    let mut unreachable_merges: Vec<u32> = Vec::new();
+    let mut cloned_returns: Vec<u32> = Vec::new();
     let mut redirected_preds: HashMap<(usize, usize), u32> = HashMap::new();
-    let mut tramp_preds: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut tramp_preds: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut spv_edges: HashMap<u32, Vec<u32>> = HashMap::new();
 
     // Pre-allocate Phi result IDs and record whether a value is boolean (SCC or VCC compare).
@@ -3475,53 +3810,109 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         }
 
         // Emit structured merge + block terminator.
-        active_trampolines.retain(|&(m, _)| rpo_pos[bi] < rpo_pos[m]);
-        let mut target_label = |target: usize, tramps: &[(usize, u32)]| -> u32 {
-            match tramps.iter().rev().find(|&&(m, _)| target == m) {
-                Some(&(m, tl)) => {
+        active_trampolines.retain(|&(_, m, _)| rpo_pos[bi] < rpo_pos[m]);
+        let mut target_label = |target: usize,
+                                tramps: &[(usize, usize, u32)],
+                                b: &mut SpirvBuilder,
+                                tramp_preds: &mut HashMap<u32, Vec<u32>>|
+         -> u32 {
+            match tramps
+                .iter()
+                .rev()
+                .find(|&&(hdr, m, _)| target == m && dominates(&merges.idom, &rpo_pos, hdr, bi))
+            {
+                Some(&(_, m, tl)) => {
                     redirected_preds.insert((m, bi), tl);
                     let list = tramp_preds.entry(tl).or_default();
-                    if !list.contains(&bi) {
-                        list.push(bi);
+                    let plbl = block_labels[bi];
+                    if !list.contains(&plbl) {
+                        list.push(plbl);
                     }
                     tl
                 }
-                None => block_labels[target],
+                None => {
+                    let tblk = &program.blocks[target];
+                    if tblk.phis.is_empty()
+                        && tblk.insts.iter().all(|i| matches!(i.machine.name(), Some("s_endpgm" | "s_nop" | "s_waitcnt" | "s_waitcnt_vscnt")))
+                        && matches!(tblk.exit, Exit::End | Exit::Indirect)
+                        && !dominates(&merges.idom, &rpo_pos, bi, target)
+                    {
+                        let rl = b.alloc_id();
+                        cloned_returns.push(rl);
+                        rl
+                    } else {
+                        block_labels[target]
+                    }
+                }
+            }
+        };
+        let mut emit_loop_merge = |merge: usize, cont: usize, body: &mut Vec<u32>, active_trampolines: &mut Vec<(usize, usize, u32)>| {
+            if merge >= program.blocks.len() {
+                let ul = b.alloc_id();
+                unreachable_merges.push(ul);
+                push_inst(body, OP_LOOP_MERGE, &[ul, block_labels[cont], 0]);
+            } else if dominates(&merges.idom, &rpo_pos, bi, merge) && claimed_merges.insert(merge) {
+                push_inst(body, OP_LOOP_MERGE, &[block_labels[merge], block_labels[cont], 0]);
+            } else {
+                let tl = b.alloc_id();
+                let next_lbl = if let Some(&(_, _, outer_tl)) = active_trampolines
+                    .iter()
+                    .rev()
+                    .find(|&&(hdr, m, _)| m == merge && dominates(&merges.idom, &rpo_pos, hdr, bi))
+                {
+                    tramp_preds.entry(outer_tl).or_default().push(tl);
+                    outer_tl
+                } else {
+                    block_labels[merge]
+                };
+                extra_trampolines.push((tl, merge, next_lbl));
+                active_trampolines.push((bi, merge, tl));
+                push_inst(body, OP_LOOP_MERGE, &[tl, block_labels[cont], 0]);
             }
         };
         match blk.exit {
             Exit::Jump(target) => {
-                let lbl = target_label(target, &active_trampolines);
+                if let Some(&(merge, cont)) = merges.loops.get(&bi) {
+                    emit_loop_merge(merge, cont, &mut body, &mut active_trampolines);
+                }
+                let lbl = target_label(target, &active_trampolines, &mut b, &mut tramp_preds);
                 spv_edges.entry(lbl).or_default().push(block_labels[bi]);
                 push_inst(&mut body, OP_BRANCH, &[lbl]);
             }
             Exit::Branch { taken, not_taken } => {
                 if let Some(&(merge, cont)) = merges.loops.get(&bi) {
-                    if claimed_merges.insert(merge) {
-                        push_inst(&mut body, OP_LOOP_MERGE, &[block_labels[merge], block_labels[cont], 0]);
-                    } else {
-                        let tl = b.alloc_id();
-                        extra_trampolines.push((tl, merge));
-                        active_trampolines.push((merge, tl));
-                        push_inst(&mut body, OP_LOOP_MERGE, &[tl, block_labels[cont], 0]);
-                    }
+                    emit_loop_merge(merge, cont, &mut body, &mut active_trampolines);
                 } else if let Some(&merge) = merges.selections.get(&bi) {
-                    if claimed_merges.insert(merge) {
+                    if dominates(&merges.idom, &rpo_pos, bi, merge) && claimed_merges.insert(merge) {
                         push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
                     } else {
                         let tl = b.alloc_id();
-                        extra_trampolines.push((tl, merge));
-                        active_trampolines.push((merge, tl));
+                        let next_lbl = if let Some(&(_, _, outer_tl)) = active_trampolines
+                            .iter()
+                            .rev()
+                            .find(|&&(hdr, m, _)| m == merge && dominates(&merges.idom, &rpo_pos, hdr, bi))
+                        {
+                            tramp_preds.entry(outer_tl).or_default().push(tl);
+                            outer_tl
+                        } else {
+                            block_labels[merge]
+                        };
+                        extra_trampolines.push((tl, merge, next_lbl));
+                        active_trampolines.push((bi, merge, tl));
                         push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
                     }
+                } else {
+                    let ul = b.alloc_id();
+                    unreachable_merges.push(ul);
+                    push_inst(&mut body, OP_SELECTION_MERGE, &[ul, 0]);
                 }
                 let cond = branch_cond.unwrap_or_else(|| {
                     let c = b.alloc_id();
                     push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
                     c
                 });
-                let taken_lbl = target_label(taken, &active_trampolines);
-                let not_taken_lbl = target_label(not_taken, &active_trampolines);
+                let taken_lbl = target_label(taken, &active_trampolines, &mut b, &mut tramp_preds);
+                let not_taken_lbl = target_label(not_taken, &active_trampolines, &mut b, &mut tramp_preds);
                 spv_edges.entry(taken_lbl).or_default().push(block_labels[bi]);
                 spv_edges.entry(not_taken_lbl).or_default().push(block_labels[bi]);
                 push_inst(
@@ -3540,7 +3931,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
 
     let mut tramp_phi_ids: HashMap<(usize, u32, usize), u32> = HashMap::new();
     let mut tramp_blocks: HashMap<usize, Vec<(u32, Vec<u32>)>> = HashMap::new();
-    for (tl, merge_bi) in extra_trampolines {
+    for (tl, merge_bi, next_lbl) in extra_trampolines.into_iter().rev() {
         let mut tinsts = Vec::new();
         push_inst(&mut tinsts, OP_LABEL, &[tl]);
         if let Some(preds) = tramp_preds.get(&tl)
@@ -3550,26 +3941,29 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             for (pi, phi) in merge_phis.iter().enumerate() {
                 let tid = b.alloc_id();
                 let mut ops = vec![phi.result_ty, tid];
-                for &p in preds {
-                    let mut arg_val = phi
-                        .preds
-                        .iter()
-                        .zip(&phi.args)
-                        .find(|&(&pp, _)| pp == p)
-                        .and_then(|(_, &a)| vals.get(&a).copied())
-                        .unwrap_or(c_zero);
+                for &pred_lbl in preds {
+                    let mut arg_val = if let Some(&inner_tid) = tramp_phi_ids.get(&(merge_bi, pred_lbl, pi)) {
+                        inner_tid
+                    } else {
+                        phi.preds
+                            .iter()
+                            .zip(&phi.args)
+                            .find(|&(&pp, _)| block_labels[pp] == pred_lbl)
+                            .and_then(|(_, &a)| vals.get(&a).copied())
+                            .unwrap_or(c_zero)
+                    };
                     if phi.result_ty == t_u32 {
                         arg_val = b.bool_as_u32.get(&arg_val).copied().unwrap_or(arg_val);
                     }
                     ops.push(arg_val);
-                    ops.push(block_labels[p]);
+                    ops.push(pred_lbl);
                 }
                 push_inst(&mut tinsts, OP_PHI, &ops);
                 tramp_phi_ids.insert((merge_bi, tl, pi), tid);
             }
         }
-        push_inst(&mut tinsts, OP_BRANCH, &[block_labels[merge_bi]]);
-        spv_edges.entry(block_labels[merge_bi]).or_default().push(tl);
+        push_inst(&mut tinsts, OP_BRANCH, &[next_lbl]);
+        spv_edges.entry(next_lbl).or_default().push(tl);
         tramp_blocks.entry(merge_bi).or_default().push((tl, tinsts));
     }
 
@@ -3623,6 +4017,14 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             push_inst(&mut b.functions, OP_PHI, &ops);
         }
         b.functions.extend_from_slice(&body);
+    }
+    for rl in cloned_returns {
+        push_inst(&mut b.functions, OP_LABEL, &[rl]);
+        push_inst(&mut b.functions, OP_RETURN, &[]);
+    }
+    for ul in unreachable_merges {
+        push_inst(&mut b.functions, OP_LABEL, &[ul]);
+        push_inst(&mut b.functions, OP_UNREACHABLE, &[]);
     }
 
     push_inst(&mut b.functions, OP_FUNCTION_END, &[]);
