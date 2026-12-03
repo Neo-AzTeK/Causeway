@@ -178,6 +178,7 @@ pub(super) fn submit(
         if first {
             tracing::info!(
                 kind,
+                thread = std::thread::current().name().unwrap_or("unnamed"),
                 hold = crate::pause::state(),
                 "frame recorder: the capture starts at this submission"
             );

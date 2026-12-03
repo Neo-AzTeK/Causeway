@@ -182,10 +182,15 @@ translation.
       (`snap::submit`, its look after, `present`) holds, whoever submits;
       a sleep is logged as it starts being lengthened too. wrec-28 (w12):
       the sleep lengthened from 6 s in (the 5 s grace), 59.6 s in all,
-      capture whole in 65.3 s. One run: the failure rate (2 of 5) is not
-      re-measured. Which path submits the first lists at the present is not
-      known. `VICTORY_RECORD_LIMIT_S` (20 s) still gives up a slow capture
-      of the card's memory, though the title no longer needs it to.
+      capture whole in 65.3 s. wrec-29, 30, 31 (w12) alike: 4 of 4 whole
+      (62.4 to 65.4 s, sleeps lengthened 56.6 to 59.8 s), each starting
+      with 0 holds 0.0 s after a present. Which path sends that first
+      submission is not known: in wrec-31 it is one recorded list of one
+      global UAV barrier (`--listing 0..1`), sent outside `Host::submit`;
+      the swap chain's `Present` right after `record::present` is a guess.
+      The "capture starts" line now names the submitting thread. Left:
+      `VICTORY_RECORD_LIMIT_S` (20 s) still gives up a slow capture of the
+      card's memory, though the title no longer needs it to.
 - [x] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a
       world frame; 11 in wrec-12). Known limit, not a defect (2026-12-03):
       the recorder makes every reserved resource again as a committed one
