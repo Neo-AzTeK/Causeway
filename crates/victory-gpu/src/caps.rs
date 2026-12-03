@@ -154,6 +154,7 @@ pub struct VulkanCaps {
     pub subgroup64: bool,
     pub memory_budget: bool,
     pub native_swizzle: bool,
+    pub external_memory_host: bool,
 }
 
 /// Who the adapter is. For logs and [`WORKAROUNDS`] only.

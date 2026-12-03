@@ -15,11 +15,11 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
-use crate::caps::{Caps, TITLE_ADDRESS_BITS, VulkanCaps, memory_plan};
+use crate::caps::{BackendKind, Caps, TITLE_ADDRESS_BITS, VulkanCaps, backend_plan, memory_plan};
 use crate::vmm::{GpuMemoryBackend, PAGE_SIZE, PageHome};
 
 pub const TILE_SIZE: u64 = 64 * 1024;
@@ -40,7 +40,22 @@ const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO: u32 = 19;
+const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: u32 = 20;
+const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: u32 = 22;
+const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: u32 = 23;
+const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: u32 = 24;
+const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: u32 = 26;
+const VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO: u32 = 27;
+const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
 const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
+const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1_000_044_000;
+const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1_000_044_001;
+const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
+const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
+const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
 const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
@@ -52,7 +67,10 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1_000_225_001;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
+const VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: u32 = 1_000_178_000;
+const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: u32 = 1_000_072_000;
 const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
+const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: u32 = 0x80;
 
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x2;
@@ -68,9 +86,19 @@ const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x20;
 const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u32 = 0x0002_0000;
+const VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT: u32 = 0x0040_0000;
 const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 
+const VK_SHADER_STAGE_VERTEX_BIT: u32 = 0x1;
+const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 0x10;
 const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x20;
+const VK_SHADER_STAGE_ALL_GRAPHICS: u32 = 0x1f;
+const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: u32 = 0x1;
+const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x2;
+const VK_IMAGE_TYPE_2D: u32 = 1;
+const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
+const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
+const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
@@ -247,10 +275,10 @@ struct VkBufferCreateInfo {
 
 #[repr(C)]
 #[derive(Default)]
-struct VkMemoryRequirements {
-    size: u64,
-    alignment: u64,
-    memory_type_bits: u32,
+pub struct VkMemoryRequirements {
+    pub size: u64,
+    pub alignment: u64,
+    pub memory_type_bits: u32,
 }
 
 #[repr(C)]
@@ -267,6 +295,21 @@ struct VkMemoryAllocateInfo {
     p_next: *const c_void,
     allocation_size: u64,
     memory_type_index: u32,
+}
+
+#[repr(C)]
+struct VkExternalMemoryBufferCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_types: u32,
+}
+
+#[repr(C)]
+struct VkImportMemoryHostPointerInfoEXT {
+    s_type: u32,
+    p_next: *const c_void,
+    handle_type: u32,
+    host_pointer: *mut c_void,
 }
 
 #[repr(C)]
@@ -291,6 +334,73 @@ struct VkSparseBufferMemoryBindInfo {
     buffer: u64,
     bind_count: u32,
     binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+struct VkSparseImageOpaqueMemoryBindInfo {
+    image: u64,
+    bind_count: u32,
+    binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+struct VkImageViewCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    image: u64,
+    view_type: u32,
+    format: u32,
+    components: [u32; 4],
+    aspect_mask: u32,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+#[repr(C)]
+struct VkViewport {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+}
+
+#[repr(C)]
+struct VkRect2D {
+    offset: [i32; 2],
+    extent: [u32; 2],
+}
+
+#[repr(C)]
+struct VkRenderingAttachmentInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    image_view: u64,
+    image_layout: u32,
+    resolve_mode: u32,
+    resolve_image_view: u64,
+    resolve_image_layout: u32,
+    load_op: u32,
+    store_op: u32,
+    clear_value: [f32; 4],
+}
+
+#[repr(C)]
+struct VkRenderingInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    render_area: VkRect2D,
+    layer_count: u32,
+    view_mask: u32,
+    color_attachment_count: u32,
+    color_attachments: *const VkRenderingAttachmentInfo,
+    depth_attachment: *const c_void,
+    stencil_attachment: *const c_void,
 }
 
 #[repr(C)]
@@ -391,6 +501,153 @@ struct VkCommandBufferBeginInfo {
 }
 
 #[repr(C)]
+struct VkImageCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    image_type: u32,
+    format: u32,
+    extent: [u32; 3],
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u32,
+    tiling: u32,
+    usage: u32,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    queue_family_indices: *const u32,
+    initial_layout: u32,
+}
+
+#[repr(C)]
+struct VkPipelineRenderingCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    view_mask: u32,
+    color_attachment_count: u32,
+    color_attachment_formats: *const u32,
+    depth_attachment_format: u32,
+    stencil_attachment_format: u32,
+}
+
+#[repr(C)]
+struct VkPipelineVertexInputStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    vertex_binding_description_count: u32,
+    vertex_binding_descriptions: *const c_void,
+    vertex_attribute_description_count: u32,
+    vertex_attribute_descriptions: *const c_void,
+}
+
+#[repr(C)]
+struct VkPipelineInputAssemblyStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    topology: u32,
+    primitive_restart_enable: u32,
+}
+
+#[repr(C)]
+struct VkPipelineViewportStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    viewport_count: u32,
+    viewports: *const c_void,
+    scissor_count: u32,
+    scissors: *const c_void,
+}
+
+#[repr(C)]
+struct VkPipelineRasterizationStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    depth_clamp_enable: u32,
+    rasterizer_discard_enable: u32,
+    polygon_mode: u32,
+    cull_mode: u32,
+    front_face: u32,
+    depth_bias_enable: u32,
+    depth_bias_constant_factor: f32,
+    depth_bias_clamp: f32,
+    depth_bias_slope_factor: f32,
+    line_width: f32,
+}
+
+#[repr(C)]
+struct VkPipelineMultisampleStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    rasterization_samples: u32,
+    sample_shading_enable: u32,
+    min_sample_shading: f32,
+    sample_mask: *const u32,
+    alpha_to_coverage_enable: u32,
+    alpha_to_one_enable: u32,
+}
+
+#[repr(C)]
+struct VkPipelineColorBlendAttachmentState {
+    blend_enable: u32,
+    src_color_blend_factor: u32,
+    dst_color_blend_factor: u32,
+    color_blend_op: u32,
+    src_alpha_blend_factor: u32,
+    dst_alpha_blend_factor: u32,
+    alpha_blend_op: u32,
+    color_write_mask: u32,
+}
+
+#[repr(C)]
+struct VkPipelineColorBlendStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    logic_op_enable: u32,
+    logic_op: u32,
+    attachment_count: u32,
+    attachments: *const VkPipelineColorBlendAttachmentState,
+    blend_constants: [f32; 4],
+}
+
+#[repr(C)]
+struct VkPipelineDynamicStateCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    dynamic_state_count: u32,
+    dynamic_states: *const u32,
+}
+
+#[repr(C)]
+struct VkGraphicsPipelineCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    stage_count: u32,
+    stages: *const VkPipelineShaderStageCreateInfo,
+    vertex_input_state: *const VkPipelineVertexInputStateCreateInfo,
+    input_assembly_state: *const VkPipelineInputAssemblyStateCreateInfo,
+    tessellation_state: *const c_void,
+    viewport_state: *const VkPipelineViewportStateCreateInfo,
+    rasterization_state: *const VkPipelineRasterizationStateCreateInfo,
+    multisample_state: *const VkPipelineMultisampleStateCreateInfo,
+    depth_stencil_state: *const c_void,
+    color_blend_state: *const VkPipelineColorBlendStateCreateInfo,
+    dynamic_state: *const VkPipelineDynamicStateCreateInfo,
+    layout: u64,
+    render_pass: u64,
+    subpass: u32,
+    base_pipeline_handle: u64,
+    base_pipeline_index: i32,
+}
+
+#[repr(C)]
 struct VkSubmitInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -430,6 +687,17 @@ type FnDestroyShaderModule = unsafe extern "system" fn(*mut c_void, u64, *const 
 type FnCreatePipelineLayout = unsafe extern "system" fn(*mut c_void, *const VkPipelineLayoutCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyPipelineLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateComputePipelines = unsafe extern "system" fn(*mut c_void, u64, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut u64) -> i32;
+type FnCreateGraphicsPipelines = unsafe extern "system" fn(*mut c_void, u64, u32, *const VkGraphicsPipelineCreateInfo, *const c_void, *mut u64) -> i32;
+type FnCreateImage = unsafe extern "system" fn(*mut c_void, *const VkImageCreateInfo, *const c_void, *mut u64) -> i32;
+type FnDestroyImage = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+type FnGetImgMemReqs = unsafe extern "system" fn(*mut c_void, u64, *mut VkMemoryRequirements);
+type FnCreateImageView = unsafe extern "system" fn(*mut c_void, *const VkImageViewCreateInfo, *const c_void, *mut u64) -> i32;
+type FnDestroyImageView = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+type FnCmdBeginRendering = unsafe extern "system" fn(*mut c_void, *const VkRenderingInfo);
+type FnCmdEndRendering = unsafe extern "system" fn(*mut c_void);
+type FnCmdSetViewport = unsafe extern "system" fn(*mut c_void, u32, u32, *const VkViewport);
+type FnCmdSetScissor = unsafe extern "system" fn(*mut c_void, u32, u32, *const VkRect2D);
+type FnCmdDraw = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32);
 type FnDestroyPipeline = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateCmdPool = unsafe extern "system" fn(*mut c_void, *const VkCommandPoolCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyCmdPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
@@ -474,6 +742,17 @@ struct VkLoader {
     create_pipeline_layout: FnCreatePipelineLayout,
     destroy_pipeline_layout: FnDestroyPipelineLayout,
     create_compute_pipelines: FnCreateComputePipelines,
+    create_graphics_pipelines: FnCreateGraphicsPipelines,
+    create_image: FnCreateImage,
+    destroy_image: FnDestroyImage,
+    get_img_mem_reqs: FnGetImgMemReqs,
+    create_image_view: FnCreateImageView,
+    destroy_image_view: FnDestroyImageView,
+    cmd_begin_rendering: FnCmdBeginRendering,
+    cmd_end_rendering: FnCmdEndRendering,
+    cmd_set_viewport: FnCmdSetViewport,
+    cmd_set_scissor: FnCmdSetScissor,
+    cmd_draw: FnCmdDraw,
     destroy_pipeline: FnDestroyPipeline,
     create_cmd_pool: FnCreateCmdPool,
     destroy_cmd_pool: FnDestroyCmdPool,
@@ -522,6 +801,17 @@ impl VkLoader {
                 create_pipeline_layout: sym(lib, c"vkCreatePipelineLayout")?,
                 destroy_pipeline_layout: sym(lib, c"vkDestroyPipelineLayout")?,
                 create_compute_pipelines: sym(lib, c"vkCreateComputePipelines")?,
+                create_graphics_pipelines: sym(lib, c"vkCreateGraphicsPipelines")?,
+                create_image: sym(lib, c"vkCreateImage")?,
+                destroy_image: sym(lib, c"vkDestroyImage")?,
+                get_img_mem_reqs: sym(lib, c"vkGetImageMemoryRequirements")?,
+                create_image_view: sym(lib, c"vkCreateImageView")?,
+                destroy_image_view: sym(lib, c"vkDestroyImageView")?,
+                cmd_begin_rendering: sym(lib, c"vkCmdBeginRendering")?,
+                cmd_end_rendering: sym(lib, c"vkCmdEndRendering")?,
+                cmd_set_viewport: sym(lib, c"vkCmdSetViewport")?,
+                cmd_set_scissor: sym(lib, c"vkCmdSetScissor")?,
+                cmd_draw: sym(lib, c"vkCmdDraw")?,
                 destroy_pipeline: sym(lib, c"vkDestroyPipeline")?,
                 create_cmd_pool: sym(lib, c"vkCreateCommandPool")?,
                 destroy_cmd_pool: sym(lib, c"vkDestroyCommandPool")?,
@@ -634,6 +924,7 @@ fn probe_on_instance(vk: &VkLoader, inst: *mut c_void) -> Option<(*mut c_void, V
             subgroup64: f13.f[4] != 0 && sg.min_subgroup_size <= 64 && sg.max_subgroup_size >= 64,
             memory_budget: has_ext("VK_EXT_memory_budget"),
             native_swizzle: false,
+            external_memory_host: has_ext("VK_EXT_external_memory_host"),
         };
         let discrete = props2.props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         if best.is_none() || (discrete && !best.as_ref().unwrap().2) {
@@ -643,6 +934,56 @@ fn probe_on_instance(vk: &VkLoader, inst: *mut c_void) -> Option<(*mut c_void, V
     best.map(|(pd, caps, _)| (pd, caps))
 }
 
+/// Process-wide native Vulkan context when [`backend_plan`] selects
+/// [`BackendKind::VulkanNative`].
+static GLOBAL_VK: OnceLock<Option<VkContext>> = OnceLock::new();
+static GLOBAL_SPARSE: OnceLock<Option<VkSparseBackend<'static>>> = OnceLock::new();
+
+/// Initializes the process-wide native Vulkan context when `caps` plans
+/// [`BackendKind::VulkanNative`] (unless `VICTORY_NATIVE_VK=0`).
+pub fn init(caps: &Caps) -> Option<&'static VkContext> {
+    if backend_plan(caps) != BackendKind::VulkanNative {
+        return None;
+    }
+    if std::env::var_os("VICTORY_NATIVE_VK").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return None;
+    }
+    let ctx = GLOBAL_VK
+        .get_or_init(|| {
+            let ctx = VkContext::new();
+            if ctx.is_some() {
+                tracing::info!("native Vulkan 1.3 compute + BDA context ready");
+            }
+            ctx
+        })
+        .as_ref()?;
+    GLOBAL_SPARSE.get_or_init(|| VkSparseBackend::new(ctx, caps));
+    Some(ctx)
+}
+
+/// Returns the initialized process-wide native Vulkan context, if any.
+pub fn global() -> Option<&'static VkContext> {
+    GLOBAL_VK.get().and_then(|v| v.as_ref())
+}
+
+/// Returns the process-wide `2^40`-byte native Vulkan sparse backend, if any.
+pub fn sparse() -> Option<&'static VkSparseBackend<'static>> {
+    GLOBAL_SPARSE.get().and_then(|s| s.as_ref())
+}
+
+#[derive(Clone, Copy)]
+struct CachedComputePipeline {
+    layout: u64,
+    pipeline: u64,
+}
+
+#[derive(Default)]
+struct PendingBatch {
+    recording: bool,
+    dispatches: usize,
+    uavs: Vec<(u64, usize)>,
+}
+
 /// Live native Vulkan 1.3+ compute + sparse-memory device context.
 pub struct VkContext {
     vk: VkLoader,
@@ -650,6 +991,10 @@ pub struct VkContext {
     device: *mut c_void,
     queue: *mut c_void,
     cmd_pool: u64,
+    reusable_cmd: Mutex<*mut c_void>,
+    pending_batch: Mutex<PendingBatch>,
+    pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
+    graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32), (u64, u64)>>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub caps: VulkanCaps,
 }
@@ -668,7 +1013,10 @@ pub struct VkBdaBuffer {
 
 impl VkContext {
     pub fn new() -> Option<Self> {
-        let vk = VkLoader::load()?;
+        let Some(vk) = VkLoader::load() else {
+            tracing::warn!("VkContext::new: VkLoader::load failed");
+            return None;
+        };
         let app = VkApplicationInfo {
             s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
             p_next: std::ptr::null(),
@@ -689,14 +1037,18 @@ impl VkContext {
             exts: std::ptr::null(),
         };
         let mut instance = std::ptr::null_mut();
-        if unsafe { (vk.create_instance)(&ici, std::ptr::null(), &mut instance) } != VK_SUCCESS {
+        let rc = unsafe { (vk.create_instance)(&ici, std::ptr::null(), &mut instance) };
+        if rc != VK_SUCCESS {
+            tracing::warn!(rc, "VkContext::new: vkCreateInstance failed");
             return None;
         }
         let Some((pd, caps)) = probe_on_instance(&vk, instance) else {
+            tracing::warn!("VkContext::new: probe_on_instance failed");
             unsafe { (vk.destroy_instance)(instance, std::ptr::null()) };
             return None;
         };
         if !caps.buffer_device_address {
+            tracing::warn!("VkContext::new: missing bufferDeviceAddress");
             unsafe { (vk.destroy_instance)(instance, std::ptr::null()) };
             return None;
         }
@@ -706,7 +1058,8 @@ impl VkContext {
         unsafe { (vk.get_queue_families)(pd, &mut qcount, qprops.as_mut_ptr()) };
         let qfam = qprops
             .iter()
-            .position(|q| (q.queue_flags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT))
+            .position(|q| (q.queue_flags & (0x1 | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)) == (0x1 | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT))
+            .or_else(|| qprops.iter().position(|q| (q.queue_flags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)))
             .or_else(|| qprops.iter().position(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0))? as u32;
 
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
@@ -721,24 +1074,54 @@ impl VkContext {
             queue_count: 1,
             queue_priorities: &prio,
         };
+        let mut qf13 = VkPhysicalDeviceVulkan13Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            ..Default::default()
+        };
+        let mut qf12 = VkPhysicalDeviceVulkan12Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            p_next: (&raw mut qf13).cast(),
+            ..Default::default()
+        };
+        let mut qfeats2 = VkPhysicalDeviceFeatures2 {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            p_next: (&raw mut qf12).cast(),
+            features: VkPhysicalDeviceFeatures::default(),
+        };
+        unsafe { (vk.get_feats2)(pd, &mut qfeats2) };
+
         let mut f13 = VkPhysicalDeviceVulkan13Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             ..Default::default()
         };
-        if caps.subgroup64 {
-            f13.f[4] = 1; // subgroupSizeControl
+        if caps.subgroup64 && qf13.f[7] != 0 {
+            f13.f[7] = 1; // subgroupSizeControl
+        }
+        if qf13.f[12] != 0 {
+            f13.f[12] = 1; // dynamicRendering
         }
         let mut f12 = VkPhysicalDeviceVulkan12Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             p_next: (&raw mut f13).cast(),
             ..Default::default()
         };
-        f12.f[39] = 1; // bufferDeviceAddress
+        if qf12.f[39] != 0 {
+            f12.f[39] = 1; // bufferDeviceAddress
+        }
         let mut core_feats = VkPhysicalDeviceFeatures::default();
-        core_feats.f[49] = 1; // shaderInt64
-        if caps.sparse_residency_buffer {
+        if qfeats2.features.f[49] != 0 {
+            core_feats.f[49] = 1; // shaderInt64
+        }
+        if caps.sparse_residency_buffer && qfeats2.features.f[40] != 0 && qfeats2.features.f[41] != 0 {
             core_feats.f[40] = 1; // sparseBinding
             core_feats.f[41] = 1; // sparseResidencyBuffer
+        }
+        let mut exts: Vec<*const i8> = Vec::new();
+        if caps.external_memory_host {
+            exts.push(c"VK_EXT_external_memory_host".as_ptr());
+        }
+        if caps.descriptor_buffer {
+            exts.push(c"VK_EXT_descriptor_buffer".as_ptr());
         }
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -748,12 +1131,14 @@ impl VkContext {
             queue_create_infos: &qci,
             enabled_layer_count: 0,
             enabled_layer_names: std::ptr::null(),
-            enabled_extension_count: 0,
-            enabled_extension_names: std::ptr::null(),
+            enabled_extension_count: exts.len() as u32,
+            enabled_extension_names: if exts.is_empty() { std::ptr::null() } else { exts.as_ptr().cast() },
             enabled_features: &core_feats,
         };
         let mut device = std::ptr::null_mut();
-        if unsafe { (vk.create_device)(pd, &dci, std::ptr::null(), &mut device) } != VK_SUCCESS {
+        let dev_rc = unsafe { (vk.create_device)(pd, &dci, std::ptr::null(), &mut device) };
+        if dev_rc != VK_SUCCESS {
+            tracing::warn!(rc = dev_rc, "VkContext::new: vkCreateDevice failed");
             unsafe { (vk.destroy_instance)(instance, std::ptr::null()) };
             return None;
         }
@@ -766,14 +1151,46 @@ impl VkContext {
             queue_family_index: qfam,
         };
         let mut cmd_pool = 0u64;
-        if unsafe { (vk.create_cmd_pool)(device, &cpci, std::ptr::null(), &mut cmd_pool) } != VK_SUCCESS {
+        let pool_rc = unsafe { (vk.create_cmd_pool)(device, &cpci, std::ptr::null(), &mut cmd_pool) };
+        if pool_rc != VK_SUCCESS {
+            tracing::warn!(rc = pool_rc, "VkContext::new: vkCreateCommandPool failed");
             unsafe {
                 (vk.destroy_device)(device, std::ptr::null());
                 (vk.destroy_instance)(instance, std::ptr::null());
             }
             return None;
         }
-        Some(Self { vk, instance, device, queue, cmd_pool, mem_props, caps })
+        let cbai = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            command_pool: cmd_pool,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        let mut reusable_cmd = std::ptr::null_mut();
+        let cb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &cbai, &mut reusable_cmd) };
+        if cb_rc != VK_SUCCESS {
+            tracing::warn!(rc = cb_rc, "VkContext::new: vkAllocateCommandBuffers failed");
+            unsafe {
+                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
+                (vk.destroy_device)(device, std::ptr::null());
+                (vk.destroy_instance)(instance, std::ptr::null());
+            }
+            return None;
+        }
+        Some(Self {
+            vk,
+            instance,
+            device,
+            queue,
+            cmd_pool,
+            reusable_cmd: Mutex::new(reusable_cmd),
+            pending_batch: Mutex::new(PendingBatch::default()),
+            pipeline_cache: Mutex::new(HashMap::new()),
+            graphics_cache: Mutex::new(HashMap::new()),
+            mem_props,
+            caps,
+        })
     }
 
     fn find_memory_type(&self, type_bits: u32, req_flags: u32) -> Option<u32> {
@@ -843,6 +1260,625 @@ impl VkContext {
         Some(VkBdaBuffer { buffer, memory, size, bda })
     }
 
+    /// Creates a `sparse_residency_image_2d` 2D image backed by sparse tiles.
+    pub fn create_sparse_image_2d(&self, width: u32, height: u32, mip_levels: u32, vk_format: u32) -> Option<(u64, VkMemoryRequirements)> {
+        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+            return None;
+        }
+        let ici = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+            image_type: VK_IMAGE_TYPE_2D,
+            format: vk_format,
+            extent: [width, height, 1],
+            mip_levels: mip_levels.max(1),
+            array_layers: 1,
+            samples: 1,
+            tiling: 0, // VK_IMAGE_TILING_OPTIMAL
+            usage: VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: std::ptr::null(),
+            initial_layout: 0, // VK_IMAGE_LAYOUT_UNDEFINED
+        };
+        let mut image = 0u64;
+        if unsafe { (self.vk.create_image)(self.device, &ici, std::ptr::null(), &mut image) } != VK_SUCCESS {
+            return None;
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        unsafe { (self.vk.get_img_mem_reqs)(self.device, image, &mut reqs) };
+        Some((image, reqs))
+    }
+
+    pub fn destroy_image(&self, image: u64) {
+        unsafe { (self.vk.destroy_image)(self.device, image, std::ptr::null()) };
+    }
+
+    /// Allocates device-local memory and binds it to a sparse 2D image via
+    /// `vkQueueBindSparse`.
+    pub fn bind_sparse_image_2d(&self, image: u64, reqs: &VkMemoryRequirements) -> Option<u64> {
+        let mem_type = self.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_type,
+        };
+        let mut memory = 0u64;
+        if unsafe { (self.vk.alloc_mem)(self.device, &mai, std::ptr::null(), &mut memory) } != VK_SUCCESS {
+            return None;
+        }
+        let bind = VkSparseMemoryBind {
+            resource_offset: 0,
+            size: reqs.size,
+            memory,
+            memory_offset: 0,
+            flags: 0,
+        };
+        let img_bind = VkSparseImageOpaqueMemoryBindInfo {
+            image,
+            bind_count: 1,
+            binds: &bind,
+        };
+        let bsi = VkBindSparseInfo {
+            s_type: VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            p_next: std::ptr::null(),
+            wait_sem_count: 0,
+            wait_sems: std::ptr::null(),
+            buffer_bind_count: 0,
+            buffer_binds: std::ptr::null(),
+            image_opaque_bind_count: 1,
+            image_opaque_binds: (&raw const img_bind).cast(),
+            image_bind_count: 0,
+            image_binds: std::ptr::null(),
+            signal_sem_count: 0,
+            signal_sems: std::ptr::null(),
+        };
+        let ok = unsafe {
+            (self.vk.queue_bind_sparse)(self.queue, 1, &bsi, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+        };
+        if ok {
+            Some(memory)
+        } else {
+            unsafe { (self.vk.free_mem)(self.device, memory, std::ptr::null()) };
+            None
+        }
+    }
+
+    pub fn free_memory(&self, memory: u64) {
+        unsafe { (self.vk.free_mem)(self.device, memory, std::ptr::null()) };
+    }
+
+    pub fn create_image_view_2d(&self, image: u64, vk_format: u32) -> Option<u64> {
+        let ivci = VkImageViewCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            image,
+            view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
+            format: vk_format,
+            components: [0, 0, 0, 0],
+            aspect_mask: 1, // VK_IMAGE_ASPECT_COLOR_BIT
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let mut view = 0u64;
+        if unsafe { (self.vk.create_image_view)(self.device, &ivci, std::ptr::null(), &mut view) } == VK_SUCCESS {
+            Some(view)
+        } else {
+            None
+        }
+    }
+
+    pub fn destroy_image_view(&self, view: u64) {
+        unsafe { (self.vk.destroy_image_view)(self.device, view, std::ptr::null()) };
+    }
+
+    /// Records and executes a Vulkan 1.3 dynamic-rendering draw pass into
+    /// `color_view` using a compiled graphics pipeline.
+    pub fn execute_graphics_pass(
+        &self,
+        layout: u64,
+        pipeline: u64,
+        color_view: u64,
+        width: u32,
+        height: u32,
+        push_constants: &[u32],
+        vertex_count: u32,
+        instance_count: u32,
+    ) -> bool {
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        unsafe {
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                inheritance_info: std::ptr::null(),
+            };
+            if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                return false;
+            }
+            let att = VkRenderingAttachmentInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                p_next: std::ptr::null(),
+                image_view: color_view,
+                image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                resolve_mode: 0,
+                resolve_image_view: 0,
+                resolve_image_layout: 0,
+                load_op: 1,  // CLEAR
+                store_op: 0, // STORE
+                clear_value: [0.0, 0.0, 0.0, 1.0],
+            };
+            let ri = VkRenderingInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                render_area: VkRect2D { offset: [0, 0], extent: [width, height] },
+                layer_count: 1,
+                view_mask: 0,
+                color_attachment_count: 1,
+                color_attachments: &att,
+                depth_attachment: std::ptr::null(),
+                stencil_attachment: std::ptr::null(),
+            };
+            (self.vk.cmd_begin_rendering)(cmd, &ri);
+            (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            let vp = VkViewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let sc = VkRect2D { offset: [0, 0], extent: [width, height] };
+            (self.vk.cmd_set_viewport)(cmd, 0, 1, &vp);
+            (self.vk.cmd_set_scissor)(cmd, 0, 1, &sc);
+            if !push_constants.is_empty() {
+                (self.vk.cmd_push_constants)(
+                    cmd,
+                    layout,
+                    VK_SHADER_STAGE_ALL_GRAPHICS,
+                    0,
+                    (push_constants.len() * 4) as u32,
+                    push_constants.as_ptr().cast(),
+                );
+            }
+            (self.vk.cmd_draw)(cmd, vertex_count, instance_count, 0, 0);
+            (self.vk.cmd_end_rendering)(cmd);
+            if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                return false;
+            }
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                command_buffers: &cmd,
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+        }
+    }
+
+    /// Compiles a native Vulkan 1.3 dynamic-rendering graphics pipeline from
+    /// direct Vertex + Pixel SPIR-V shaders.
+    pub fn compile_graphics_pipeline(
+        &self,
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+    ) -> Option<(u64, u64)> {
+        let make_mod = |words: &[u32]| -> Option<u64> {
+            let smci = VkShaderModuleCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                code_size: words.len() * 4,
+                code: words.as_ptr(),
+            };
+            let mut m = 0u64;
+            if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut m) } == VK_SUCCESS {
+                Some(m)
+            } else {
+                None
+            }
+        };
+        let vs_mod = make_mod(vs_words)?;
+        let Some(ps_mod) = make_mod(ps_words) else {
+            unsafe { (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null()) };
+            return None;
+        };
+        let pc_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_ALL_GRAPHICS,
+            offset: 0,
+            size: push_dwords * 4,
+        };
+        let plci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            set_layout_count: 0,
+            set_layouts: std::ptr::null(),
+            push_constant_range_count: if push_dwords == 0 { 0 } else { 1 },
+            push_constant_ranges: &pc_range,
+        };
+        let mut layout = 0u64;
+        if unsafe { (self.vk.create_pipeline_layout)(self.device, &plci, std::ptr::null(), &mut layout) } != VK_SUCCESS {
+            unsafe {
+                (self.vk.destroy_shader_module)(self.device, ps_mod, std::ptr::null());
+                (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null());
+            }
+            return None;
+        }
+        let stages = [
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_VERTEX_BIT,
+                module: vs_mod,
+                name: c"main".as_ptr().cast(),
+                specialization_info: std::ptr::null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                module: ps_mod,
+                name: c"main".as_ptr().cast(),
+                specialization_info: std::ptr::null(),
+            },
+        ];
+        let vi = VkPipelineVertexInputStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            vertex_binding_description_count: 0,
+            vertex_binding_descriptions: std::ptr::null(),
+            vertex_attribute_description_count: 0,
+            vertex_attribute_descriptions: std::ptr::null(),
+        };
+        let ia = VkPipelineInputAssemblyStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            topology: 3, // TRIANGLE_LIST
+            primitive_restart_enable: 0,
+        };
+        let vp = VkPipelineViewportStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            viewport_count: 1,
+            viewports: std::ptr::null(),
+            scissor_count: 1,
+            scissors: std::ptr::null(),
+        };
+        let rs = VkPipelineRasterizationStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            depth_clamp_enable: 0,
+            rasterizer_discard_enable: 0,
+            polygon_mode: 0,
+            cull_mode: 0,
+            front_face: 0,
+            depth_bias_enable: 0,
+            depth_bias_constant_factor: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_bias_slope_factor: 0.0,
+            line_width: 1.0,
+        };
+        let ms = VkPipelineMultisampleStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            rasterization_samples: 1,
+            sample_shading_enable: 0,
+            min_sample_shading: 0.0,
+            sample_mask: std::ptr::null(),
+            alpha_to_coverage_enable: 0,
+            alpha_to_one_enable: 0,
+        };
+        let cba = VkPipelineColorBlendAttachmentState {
+            blend_enable: 0,
+            src_color_blend_factor: 1,
+            dst_color_blend_factor: 0,
+            color_blend_op: 0,
+            src_alpha_blend_factor: 1,
+            dst_alpha_blend_factor: 0,
+            alpha_blend_op: 0,
+            color_write_mask: 0xf,
+        };
+        let cb = VkPipelineColorBlendStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            logic_op_enable: 0,
+            logic_op: 0,
+            attachment_count: 1,
+            attachments: &cba,
+            blend_constants: [0.0; 4],
+        };
+        let dyn_states = [0u32, 1u32]; // VIEWPORT, SCISSOR
+        let ds = VkPipelineDynamicStateCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            dynamic_state_count: 2,
+            dynamic_states: dyn_states.as_ptr(),
+        };
+        let rend = VkPipelineRenderingCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            p_next: std::ptr::null(),
+            view_mask: 0,
+            color_attachment_count: 1,
+            color_attachment_formats: &color_format,
+            depth_attachment_format: 0,
+            stencil_attachment_format: 0,
+        };
+        let gpci = VkGraphicsPipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            p_next: (&raw const rend).cast(),
+            flags: 0,
+            stage_count: 2,
+            stages: stages.as_ptr(),
+            vertex_input_state: &vi,
+            input_assembly_state: &ia,
+            tessellation_state: std::ptr::null(),
+            viewport_state: &vp,
+            rasterization_state: &rs,
+            multisample_state: &ms,
+            depth_stencil_state: std::ptr::null(),
+            color_blend_state: &cb,
+            dynamic_state: &ds,
+            layout,
+            render_pass: 0,
+            subpass: 0,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline = 0u64;
+        let ok = unsafe {
+            (self.vk.create_graphics_pipelines)(self.device, 0, 1, &gpci, std::ptr::null(), &mut pipeline) == VK_SUCCESS
+        };
+        unsafe {
+            (self.vk.destroy_shader_module)(self.device, ps_mod, std::ptr::null());
+            (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null());
+        }
+        if ok {
+            Some((layout, pipeline))
+        } else {
+            unsafe { (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null()) };
+            None
+        }
+    }
+
+    pub fn destroy_graphics_pipeline(&self, layout: u64, pipeline: u64) {
+        unsafe {
+            (self.vk.destroy_pipeline)(self.device, pipeline, std::ptr::null());
+            (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
+        }
+    }
+
+    /// Returns a cached native Vulkan graphics `(layout, pipeline)` for
+    /// `(vs_key, ps_key, color_format)`.
+    pub fn get_or_compile_graphics_pipeline(
+        &self,
+        vs_key: [u8; 32],
+        ps_key: [u8; 32],
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+    ) -> Option<(u64, u64)> {
+        let key = (vs_key, ps_key, color_format);
+        {
+            let cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&entry) = cache.get(&key) {
+                return Some(entry);
+            }
+        }
+        let compiled = self.compile_graphics_pipeline(vs_words, ps_words, push_dwords, color_format)?;
+        let mut cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(key, compiled);
+        Some(compiled)
+    }
+
+    /// Records a cached SPIR-V BDA compute dispatch into the pending batch
+    /// (submitted together at [`Self::flush_compute_batch`]).
+    pub fn queue_compute_dispatch(
+        &self,
+        key: [u8; 32],
+        spirv_words: &[u32],
+        push_constants: &[u32],
+        groups: [u32; 3],
+        required_subgroup_size: Option<u32>,
+        uav_readbacks: &[(u64, usize)],
+    ) -> bool {
+        let push_dwords = push_constants.len() as u32;
+        let cache_key = (key, required_subgroup_size, push_dwords);
+        let compiled = {
+            let mut cache = self.pipeline_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&entry) = cache.get(&cache_key) {
+                entry
+            } else {
+                let Some(entry) = self.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size) else {
+                    return false;
+                };
+                cache.insert(cache_key, entry);
+                entry
+            }
+        };
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if !batch.recording {
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: std::ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    inheritance_info: std::ptr::null(),
+                };
+                if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                    return false;
+                }
+                batch.recording = true;
+            }
+            (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
+            if !push_constants.is_empty() {
+                (self.vk.cmd_push_constants)(
+                    cmd,
+                    compiled.layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    push_dwords * 4,
+                    push_constants.as_ptr().cast(),
+                );
+            }
+            (self.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+        }
+        batch.dispatches += 1;
+        batch.uavs.extend_from_slice(uav_readbacks);
+        true
+    }
+
+    /// Submits any pending batched compute dispatches in a single `vkQueueSubmit`
+    /// and syncs recorded UAV ranges back to title memory.
+    pub fn flush_compute_batch(&self, sparse: Option<&VkSparseBackend<'_>>) -> bool {
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
+        if !batch.recording || batch.dispatches == 0 {
+            batch.recording = false;
+            batch.dispatches = 0;
+            batch.uavs.clear();
+            return true;
+        }
+        let ok = unsafe {
+            let mut good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
+            if good {
+                let si = VkSubmitInfo {
+                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    p_next: std::ptr::null(),
+                    wait_sem_count: 0,
+                    wait_sems: std::ptr::null(),
+                    wait_dst_stage_mask: std::ptr::null(),
+                    command_buffer_count: 1,
+                    command_buffers: &cmd,
+                    signal_sem_count: 0,
+                    signal_sems: std::ptr::null(),
+                };
+                good = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                    && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
+            }
+            good
+        };
+        if ok && let Some(sparse) = sparse {
+            for &(start, len) in &batch.uavs {
+                if len > 0 {
+                    // SAFETY: `start..start+len` came from a live `Shadow` range.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
+                    let _ = sparse.read_mapped(start, dst);
+                }
+            }
+        }
+        batch.recording = false;
+        batch.dispatches = 0;
+        batch.uavs.clear();
+        ok
+    }
+
+    /// Zero-copy import of a 4 KiB-aligned host virtual allocation into a
+    /// Vulkan BDA buffer via `VK_EXT_external_memory_host`.
+    pub fn import_host_bda_buffer(&self, host_ptr: *mut c_void, size: u64) -> Option<VkBdaBuffer> {
+        if !self.caps.external_memory_host || host_ptr.is_null() || size == 0 {
+            return None;
+        }
+        let ext_buf = VkExternalMemoryBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        };
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: (&raw const ext_buf).cast(),
+            flags: 0,
+            size,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: std::ptr::null(),
+        };
+        let mut buffer = 0u64;
+        if unsafe { (self.vk.create_buffer)(self.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
+            return None;
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        unsafe { (self.vk.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
+        let Some(mem_type) = self.find_memory_type(
+            reqs.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        ).or_else(|| self.find_memory_type(reqs.memory_type_bits, 0)) else {
+            unsafe { (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return None;
+        };
+        let flags_info = VkMemoryAllocateFlagsInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            device_mask: 0,
+        };
+        let import_info = VkImportMemoryHostPointerInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            p_next: (&raw const flags_info).cast(),
+            handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            host_pointer: host_ptr,
+        };
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: (&raw const import_info).cast(),
+            allocation_size: reqs.size.max(size),
+            memory_type_index: mem_type,
+        };
+        let mut memory = 0u64;
+        if unsafe { (self.vk.alloc_mem)(self.device, &mai, std::ptr::null(), &mut memory) } != VK_SUCCESS {
+            unsafe { (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return None;
+        }
+        if unsafe { (self.vk.bind_buf_mem)(self.device, buffer, memory, 0) } != VK_SUCCESS {
+            unsafe {
+                (self.vk.free_mem)(self.device, memory, std::ptr::null());
+                (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null());
+            }
+            return None;
+        }
+        let bdai = VkBufferDeviceAddressInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            p_next: std::ptr::null(),
+            buffer,
+        };
+        let bda = unsafe { (self.vk.get_bda)(self.device, &bdai) };
+        Some(VkBdaBuffer { buffer, memory, size, bda })
+    }
+
     pub fn write_buffer(&self, buf: &VkBdaBuffer, data: &[u8]) -> bool {
         let mut ptr = std::ptr::null_mut();
         if unsafe { (self.vk.map_mem)(self.device, buf.memory, 0, buf.size, 0, &mut ptr) } != VK_SUCCESS {
@@ -872,6 +1908,232 @@ impl VkContext {
             (self.vk.destroy_buffer)(self.device, buf.buffer, std::ptr::null());
             (self.vk.free_mem)(self.device, buf.memory, std::ptr::null());
         }
+    }
+
+    fn compile_compute_pipeline(
+        &self,
+        spirv_words: &[u32],
+        push_dwords: u32,
+        required_subgroup_size: Option<u32>,
+    ) -> Option<CachedComputePipeline> {
+        let smci = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            code_size: spirv_words.len() * 4,
+            code: spirv_words.as_ptr(),
+        };
+        let mut module = 0u64;
+        if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut module) } != VK_SUCCESS {
+            return None;
+        }
+        let pc_range = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: push_dwords * 4,
+        };
+        let plci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            set_layout_count: 0,
+            set_layouts: std::ptr::null(),
+            push_constant_range_count: if push_dwords == 0 { 0 } else { 1 },
+            push_constant_ranges: &pc_range,
+        };
+        let mut layout = 0u64;
+        if unsafe { (self.vk.create_pipeline_layout)(self.device, &plci, std::ptr::null(), &mut layout) } != VK_SUCCESS {
+            unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
+            return None;
+        }
+        let sg_info = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            required_subgroup_size: required_subgroup_size.unwrap_or(32),
+        };
+        let stage_p_next = if required_subgroup_size.is_some() && self.caps.subgroup64 {
+            (&raw const sg_info).cast()
+        } else {
+            std::ptr::null()
+        };
+        let cpci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: stage_p_next,
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module,
+                name: c"main".as_ptr().cast(),
+                specialization_info: std::ptr::null(),
+            },
+            layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline = 0u64;
+        tracing::info!(
+            push_dwords,
+            words = spirv_words.len(),
+            ?required_subgroup_size,
+            subgroup64 = self.caps.subgroup64,
+            "compiling native Vulkan compute pipeline"
+        );
+        let ok = unsafe {
+            (self.vk.create_compute_pipelines)(self.device, 0, 1, &cpci, std::ptr::null(), &mut pipeline) == VK_SUCCESS
+        };
+        unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
+        if !ok {
+            unsafe { (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null()) };
+            return None;
+        }
+        Some(CachedComputePipeline { layout, pipeline })
+    }
+
+    /// Dispatches a cached SPIR-V BDA compute pipeline using a reusable command buffer.
+    pub fn dispatch_cached_spirv_bda(
+        &self,
+        key: [u8; 32],
+        spirv_words: &[u32],
+        push_constants: &[u32],
+        groups: [u32; 3],
+        required_subgroup_size: Option<u32>,
+    ) -> bool {
+        let push_dwords = push_constants.len() as u32;
+        let cache_key = (key, required_subgroup_size, push_dwords);
+        let compiled = {
+            let mut cache = self.pipeline_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&entry) = cache.get(&cache_key) {
+                entry
+            } else {
+                let Some(entry) = self.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size) else {
+                    return false;
+                };
+                cache.insert(cache_key, entry);
+                entry
+            }
+        };
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        unsafe {
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                inheritance_info: std::ptr::null(),
+            };
+            let mut good = (self.vk.begin_cmd_buf)(cmd, &bi) == VK_SUCCESS;
+            if good {
+                (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
+                if !push_constants.is_empty() {
+                    (self.vk.cmd_push_constants)(
+                        cmd,
+                        compiled.layout,
+                        VK_SHADER_STAGE_COMPUTE_BIT,
+                        0,
+                        push_dwords * 4,
+                        push_constants.as_ptr().cast(),
+                    );
+                }
+                (self.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+                good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
+            }
+            if good {
+                let si = VkSubmitInfo {
+                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    p_next: std::ptr::null(),
+                    wait_sem_count: 0,
+                    wait_sems: std::ptr::null(),
+                    wait_dst_stage_mask: std::ptr::null(),
+                    command_buffer_count: 1,
+                    command_buffers: &cmd,
+                    signal_sem_count: 0,
+                    signal_sems: std::ptr::null(),
+                };
+                good = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                    && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
+            }
+            good
+        }
+    }
+
+    /// Allocates a host-visible `VK_EXT_descriptor_buffer` resource descriptor
+    /// buffer with a 64-bit BDA pointer.
+    pub fn alloc_descriptor_buffer(&self, size: u64) -> Option<VkBdaBuffer> {
+        if !self.caps.descriptor_buffer || size == 0 {
+            return None;
+        }
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            size,
+            usage: VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: std::ptr::null(),
+        };
+        let mut buffer = 0u64;
+        if unsafe { (self.vk.create_buffer)(self.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
+            return None;
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        unsafe { (self.vk.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
+        let mem_type = self.find_memory_type(
+            reqs.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )?;
+        let flags_info = VkMemoryAllocateFlagsInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            device_mask: 0,
+        };
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: (&raw const flags_info).cast(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_type,
+        };
+        let mut memory = 0u64;
+        if unsafe { (self.vk.alloc_mem)(self.device, &mai, std::ptr::null(), &mut memory) } != VK_SUCCESS {
+            unsafe { (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return None;
+        }
+        if unsafe { (self.vk.bind_buf_mem)(self.device, buffer, memory, 0) } != VK_SUCCESS {
+            unsafe {
+                (self.vk.free_mem)(self.device, memory, std::ptr::null());
+                (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null());
+            }
+            return None;
+        }
+        let bdai = VkBufferDeviceAddressInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            p_next: std::ptr::null(),
+            buffer,
+        };
+        let bda = unsafe { (self.vk.get_bda)(self.device, &bdai) };
+        Some(VkBdaBuffer { buffer, memory, size, bda })
+    }
+
+    /// Begins a batched native Vulkan command buffer for recording multiple
+    /// compute dispatches in a single `vkQueueSubmit`.
+    pub fn begin_batch(&self) -> Option<VkBatch<'_>> {
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        let bi = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            inheritance_info: std::ptr::null(),
+        };
+        if unsafe { (self.vk.begin_cmd_buf)(cmd, &bi) } != VK_SUCCESS {
+            return None;
+        }
+        Some(VkBatch { ctx: self, cmd_guard, dispatches: 0 })
     }
 
     /// Compiles and dispatches a direct SPIR-V compute shader with push constants
@@ -1017,10 +2279,102 @@ impl VkContext {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
+        if let Ok(mut cache) = self.pipeline_cache.lock() {
+            for (_, entry) in cache.drain() {
+                unsafe {
+                    (self.vk.destroy_pipeline)(self.device, entry.pipeline, std::ptr::null());
+                    (self.vk.destroy_pipeline_layout)(self.device, entry.layout, std::ptr::null());
+                }
+            }
+        }
+        if let Ok(mut gcache) = self.graphics_cache.lock() {
+            for (_, (layout, pso)) in gcache.drain() {
+                unsafe {
+                    (self.vk.destroy_pipeline)(self.device, pso, std::ptr::null());
+                    (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
+                }
+            }
+        }
         unsafe {
             (self.vk.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
             (self.vk.destroy_device)(self.device, std::ptr::null());
             (self.vk.destroy_instance)(self.instance, std::ptr::null());
+        }
+    }
+}
+
+/// Batched native Vulkan command buffer recording multiple compute dispatches
+/// into a single `vkQueueSubmit`.
+pub struct VkBatch<'a> {
+    ctx: &'a VkContext,
+    cmd_guard: std::sync::MutexGuard<'a, *mut c_void>,
+    dispatches: usize,
+}
+
+impl VkBatch<'_> {
+    pub fn dispatch_bda(
+        &mut self,
+        key: [u8; 32],
+        spirv_words: &[u32],
+        push_constants: &[u32],
+        groups: [u32; 3],
+        required_subgroup_size: Option<u32>,
+    ) -> bool {
+        let push_dwords = push_constants.len() as u32;
+        let cache_key = (key, required_subgroup_size, push_dwords);
+        let compiled = {
+            let mut cache = self.ctx.pipeline_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&entry) = cache.get(&cache_key) {
+                entry
+            } else {
+                let Some(entry) = self.ctx.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size) else {
+                    return false;
+                };
+                cache.insert(cache_key, entry);
+                entry
+            }
+        };
+        let cmd = *self.cmd_guard;
+        unsafe {
+            (self.ctx.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
+            if !push_constants.is_empty() {
+                (self.ctx.vk.cmd_push_constants)(
+                    cmd,
+                    compiled.layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    push_dwords * 4,
+                    push_constants.as_ptr().cast(),
+                );
+            }
+            (self.ctx.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+        }
+        self.dispatches += 1;
+        true
+    }
+
+    pub fn submit_and_wait(self) -> bool {
+        let cmd = *self.cmd_guard;
+        unsafe {
+            if (self.ctx.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                return false;
+            }
+            if self.dispatches == 0 {
+                return true;
+            }
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                command_buffers: &cmd,
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            (self.ctx.vk.queue_submit)(self.ctx.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.ctx.vk.queue_wait_idle)(self.ctx.queue) == VK_SUCCESS
         }
     }
 }
@@ -1032,6 +2386,7 @@ pub struct VkSparseBackend<'a> {
     buffer: u64,
     pub bda_base: u64,
     mem_type: u32,
+    host_visible: bool,
     state: Mutex<SparseState>,
 }
 
@@ -1039,9 +2394,14 @@ struct SparseState {
     mapped: HashMap<u32, (usize, u32)>,
     free: Vec<Vec<u32>>,
     heaps: Vec<u64>,
+    heap_ptrs: Vec<*mut u8>,
     max_heaps: usize,
     pending: Vec<VkSparseMemoryBind>,
 }
+
+// SAFETY: `heap_ptrs` are persistent coherent host-visible mappings guarded by `state`.
+unsafe impl Send for SparseState {}
+unsafe impl Sync for SparseState {}
 
 impl<'a> VkSparseBackend<'a> {
     pub fn new(ctx: &'a VkContext, caps: &Caps) -> Option<Self> {
@@ -1067,7 +2427,14 @@ impl<'a> VkSparseBackend<'a> {
         }
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (ctx.vk.get_buf_mem_reqs)(ctx.device, buffer, &mut reqs) };
-        let mem_type = ctx.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+        let hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let (mem_type, host_visible) = if let Some(t) = ctx.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) {
+            (t, true)
+        } else if let Some(t) = ctx.find_memory_type(reqs.memory_type_bits, hv) {
+            (t, true)
+        } else {
+            (ctx.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?, false)
+        };
         let bdai = VkBufferDeviceAddressInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             p_next: std::ptr::null(),
@@ -1081,35 +2448,121 @@ impl<'a> VkSparseBackend<'a> {
             buffer,
             bda_base,
             mem_type,
+            host_visible,
             state: Mutex::new(SparseState {
                 mapped: HashMap::new(),
                 free: Vec::new(),
                 heaps: Vec::new(),
+                heap_ptrs: Vec::new(),
                 max_heaps,
                 pending: Vec::new(),
             }),
         })
     }
 
-    fn alloc_chunk(&self) -> Option<u64> {
+    fn alloc_chunk(&self) -> Option<(u64, *mut u8)> {
         let flags_info = VkMemoryAllocateFlagsInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
             p_next: std::ptr::null(),
             flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
             device_mask: 0,
         };
+        let chunk_size = u64::from(CHUNK_TILES) * TILE_SIZE;
         let mai = VkMemoryAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             p_next: (&raw const flags_info).cast(),
-            allocation_size: u64::from(CHUNK_TILES) * TILE_SIZE,
+            allocation_size: chunk_size,
             memory_type_index: self.mem_type,
         };
         let mut mem = 0u64;
-        if unsafe { (self.ctx.vk.alloc_mem)(self.ctx.device, &mai, std::ptr::null(), &mut mem) } == VK_SUCCESS {
-            Some(mem)
-        } else {
-            None
+        if unsafe { (self.ctx.vk.alloc_mem)(self.ctx.device, &mai, std::ptr::null(), &mut mem) } != VK_SUCCESS {
+            return None;
         }
+        let mut ptr = std::ptr::null_mut();
+        if self.host_visible
+            && unsafe { (self.ctx.vk.map_mem)(self.ctx.device, mem, 0, chunk_size, 0, &mut ptr) } != VK_SUCCESS
+        {
+            ptr = std::ptr::null_mut();
+        }
+        Some((mem, ptr.cast::<u8>()))
+    }
+
+    /// Ensures `[addr, addr + len)` is mapped in the `2^40` sparse buffer.
+    pub fn ensure_mapped(&self, addr: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len as u64) else {
+            return false;
+        };
+        if end > ADDRESS_SPAN {
+            return false;
+        }
+        let first = addr & !(TILE_SIZE - 1);
+        let last_tile = (end - 1) & !(TILE_SIZE - 1);
+        let pages = ((last_tile - first) / TILE_SIZE + 1) as usize;
+        if GpuMemoryBackend::map_pages(self, first, pages, PageHome::DeviceVram) {
+            GpuMemoryBackend::flush_mappings(self);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Copies host bytes into already-mapped host-visible sparse tiles.
+    pub fn write_mapped(&self, addr: u64, src: &[u8]) -> bool {
+        if !self.host_visible || src.is_empty() {
+            return src.is_empty();
+        }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut off = 0usize;
+        while off < src.len() {
+            let cur = addr + off as u64;
+            let tile = (cur / TILE_SIZE) as u32;
+            let in_tile = (cur % TILE_SIZE) as usize;
+            let chunk = (src.len() - off).min(TILE_SIZE as usize - in_tile);
+            let Some(&(heap_idx, heap_tile)) = s.mapped.get(&tile) else {
+                return false;
+            };
+            let base = s.heap_ptrs[heap_idx];
+            if base.is_null() {
+                return false;
+            }
+            unsafe {
+                let dst = base.add(heap_tile as usize * TILE_SIZE as usize + in_tile);
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(off), dst, chunk);
+            }
+            off += chunk;
+        }
+        true
+    }
+
+    /// Reads bytes from already-mapped host-visible sparse tiles.
+    pub fn read_mapped(&self, addr: u64, dst: &mut [u8]) -> bool {
+        if !self.host_visible || dst.is_empty() {
+            return dst.is_empty();
+        }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut off = 0usize;
+        while off < dst.len() {
+            let cur = addr + off as u64;
+            let tile = (cur / TILE_SIZE) as u32;
+            let in_tile = (cur % TILE_SIZE) as usize;
+            let chunk = (dst.len() - off).min(TILE_SIZE as usize - in_tile);
+            let Some(&(heap_idx, heap_tile)) = s.mapped.get(&tile) else {
+                return false;
+            };
+            let base = s.heap_ptrs[heap_idx];
+            if base.is_null() {
+                return false;
+            }
+            unsafe {
+                let src = base.add(heap_tile as usize * TILE_SIZE as usize + in_tile);
+                std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr().add(off), chunk);
+            }
+            off += chunk;
+        }
+        true
     }
 }
 
@@ -1146,10 +2599,11 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             let (heap_idx, heap_tile) = if let Some(h) = s.free.iter().position(|f| !f.is_empty()) {
                 (h, s.free[h].pop().unwrap())
             } else if s.heaps.len() < s.max_heaps {
-                let Some(mem) = self.alloc_chunk() else {
+                let Some((mem, ptr)) = self.alloc_chunk() else {
                     return false;
                 };
                 s.heaps.push(mem);
+                s.heap_ptrs.push(ptr);
                 s.free.push((1..CHUNK_TILES).rev().collect());
                 (s.heaps.len() - 1, 0)
             } else {
@@ -1356,5 +2810,162 @@ mod tests {
         ctx.free_buffer(dst);
         ctx.free_buffer(counter);
         ctx.free_buffer(params);
+    }
+
+    #[test]
+    fn native_vulkan_imports_host_pointer_zero_copy_bda() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        if !ctx.caps.external_memory_host {
+            return;
+        }
+        let size = 65536u64;
+        let host_ptr = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!host_ptr.is_null());
+        let imported = ctx.import_host_bda_buffer(host_ptr, size);
+        if let Some(buf) = imported {
+            assert_ne!(buf.bda, 0);
+            ctx.free_buffer(buf);
+        }
+        unsafe { VirtualFree(host_ptr, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn native_vulkan_batches_dispatches_and_allocates_descriptor_buffer() {
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        if ctx.caps.descriptor_buffer {
+            let db = ctx.alloc_descriptor_buffer(4096).expect("descriptor buffer");
+            assert_ne!(db.bda, 0);
+            ctx.free_buffer(db);
+        }
+        let words: &[u32] = &[
+            (0b111101 << 26) | (0x00 << 18) | (6 << 6) | 2,
+            125 << 25,
+            (0b110111 << 26) | (0x32 << 18) | (2 << 14),
+            (0 << 16) | (0 << 8) | 0,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let prog = victory_shader::ir::build(&code, true, 8).expect("valid IR");
+        let spv = victory_shader::emit::spirv::emit_compute_bda(&prog, [1, 1, 1]).expect("SPIR-V");
+
+        let b1 = ctx.alloc_host_bda_buffer(16).expect("b1");
+        let b2 = ctx.alloc_host_bda_buffer(16).expect("b2");
+        assert!(ctx.write_buffer(&b1, &[0u8; 16]));
+        assert!(ctx.write_buffer(&b2, &[0u8; 16]));
+
+        let key = [0x42u8; 32];
+        let mut batch = ctx.begin_batch().expect("begin_batch");
+        let mut p1 = [0u32; 18];
+        p1[0] = b1.bda as u32;
+        p1[1] = (b1.bda >> 32) as u32;
+        let mut p2 = [0u32; 18];
+        p2[0] = b2.bda as u32;
+        p2[1] = (b2.bda >> 32) as u32;
+        assert!(batch.dispatch_bda(key, &spv.words, &p1, [1, 1, 1], spv.required_subgroup_size));
+        assert!(batch.dispatch_bda(key, &spv.words, &p2, [1, 1, 1], spv.required_subgroup_size));
+        assert!(batch.submit_and_wait());
+
+        ctx.free_buffer(b1);
+        ctx.free_buffer(b2);
+    }
+
+    #[test]
+    fn native_vulkan_creates_sparse_image_2d_and_graphics_pipeline() {
+        use victory_shader::emit::spirv::{emit_pixel_bda, emit_vertex_bda};
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        if ctx.caps.sparse_residency_image_2d {
+            let (img, reqs) = ctx.create_sparse_image_2d(1024, 1024, 1, 37).expect("sparse 2D image");
+            assert_ne!(img, 0);
+            assert!(reqs.size > 0);
+            ctx.destroy_image(img);
+        }
+        let vs_words: &[u32] = &[
+            (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,
+            (0b111110 << 26) | (1 << 11) | (12 << 4) | 0xf,
+            (1 << 24) | (1 << 16) | (1 << 8) | 1,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let ps_words: &[u32] = &[
+            (0b0111111 << 25) | (0 << 17) | (0x01 << 9) | 242,
+            (0b111110 << 26) | (1 << 11) | (0 << 4) | 0xf,
+            0,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let to_bytes = |ws: &[u32]| {
+            let mut out = Vec::with_capacity(ws.len() * 4);
+            for &w in ws {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vs_prog = victory_shader::ir::build(&to_bytes(vs_words), true, 8).expect("VS IR");
+        let ps_prog = victory_shader::ir::build(&to_bytes(ps_words), true, 8).expect("PS IR");
+        let vs_spv = emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
+        let ps_spv = emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
+        let (layout, pso) = ctx
+            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
+            .expect("dynamic rendering graphics pipeline");
+        assert_ne!(layout, 0);
+        assert_ne!(pso, 0);
+        ctx.destroy_graphics_pipeline(layout, pso);
+    }
+
+    #[test]
+    fn native_vulkan_executes_dynamic_rendering_draw_on_sparse_image() {
+        use victory_shader::emit::spirv::{emit_pixel_bda, emit_vertex_bda};
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        if !ctx.caps.sparse_residency_image_2d {
+            return;
+        }
+        let (img, reqs) = ctx.create_sparse_image_2d(64, 64, 1, 37).expect("sparse 2D image");
+        let mem = ctx.bind_sparse_image_2d(img, &reqs).expect("bind sparse 2D image");
+        let view = ctx.create_image_view_2d(img, 37).expect("image view");
+
+        let vs_words: &[u32] = &[
+            (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,
+            (0b111110 << 26) | (1 << 11) | (12 << 4) | 0xf,
+            (1 << 24) | (1 << 16) | (1 << 8) | 1,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let ps_words: &[u32] = &[
+            (0b0111111 << 25) | (0 << 17) | (0x01 << 9) | 242,
+            (0b111110 << 26) | (1 << 11) | (0 << 4) | 0xf,
+            0,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let to_bytes = |ws: &[u32]| {
+            let mut out = Vec::with_capacity(ws.len() * 4);
+            for &w in ws {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vs_prog = victory_shader::ir::build(&to_bytes(vs_words), true, 8).expect("VS IR");
+        let ps_prog = victory_shader::ir::build(&to_bytes(ps_words), true, 8).expect("PS IR");
+        let vs_spv = emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
+        let ps_spv = emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
+        let (layout, pso) = ctx
+            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
+            .expect("dynamic rendering graphics pipeline");
+
+        let push = [0u32; 18];
+        assert!(ctx.execute_graphics_pass(layout, pso, view, 64, 64, &push, 3, 1));
+
+        ctx.destroy_graphics_pipeline(layout, pso);
+        ctx.destroy_image_view(view);
+        ctx.destroy_image(img);
+        ctx.free_memory(mem);
     }
 }

@@ -141,3 +141,74 @@ fn direct_spirv_loop_smem_lds_and_atomic_validates_with_spirv_val() {
     assert_eq!(spv.required_subgroup_size, Some(64));
     validate_spirv(&spv.as_bytes());
 }
+
+#[test]
+fn direct_spirv_extended_compute_opcodes_validate_with_spirv_val() {
+    let words: &[u32] = &[
+        (0b10 << 30) | (0x0f << 23) | (4 << 16) | (2 << 8) | 0, // s_and_b64 s[4:5], s[0:1], s[2:3]
+        (0b10 << 30) | (0x2f << 23) | (6 << 16) | (1 << 8) | 0, // s_lshl2_add_u32 s6, s0, s1
+        (0b10 << 30) | (0x35 << 23) | (7 << 16) | (1 << 8) | 0, // s_mul_hi_u32 s7, s0, s1
+        0b1011_1111_1 << 23,                                   // s_nop 0
+        (0x0b << 25) | (1 << 17) | (256 << 9) | 0,             // v_mul_u32_u24 v1, s0, v0
+        (0x2b << 25) | (1 << 17) | (256 << 9) | 129,           // v_fmac_f32 v1, 1, v0
+        (0b0111111 << 25) | (8 << 17) | (0x02 << 9) | 257,     // v_readfirstlane_b32 s8, v1
+        (0b1011_1111_1 << 23) | (0x01 << 16),                  // s_endpgm
+    ];
+    let mut code = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let decoded = gfx10::decode(&code).expect("valid GFX10 extended compute opcodes");
+    let names: Vec<_> = decoded.iter().filter_map(|i| i.name()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "s_and_b64",
+            "s_lshl2_add_u32",
+            "s_mul_hi_u32",
+            "s_nop",
+            "v_mul_u32_u24",
+            "v_fmac_f32",
+            "v_readfirstlane_b32",
+            "s_endpgm",
+        ]
+    );
+    let prog = ir::build(&code, true, 16).expect("valid wave64 SSA IR");
+    let spv = emit_compute_bda(&prog, [64, 1, 1]).expect("direct SPIR-V emission");
+    validate_spirv(&spv.as_bytes());
+}
+
+#[test]
+fn direct_spirv_vertex_and_pixel_validate_with_spirv_val() {
+    use victory_shader::emit::spirv::{emit_pixel_bda, emit_vertex_bda};
+
+    // Vertex: v_cvt_f32_u32 v1, v0; exp pos0, v1, v1, v1, v1 done; s_endpgm
+    let vs_words: &[u32] = &[
+        (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,           // v_cvt_f32_u32 v1, v0
+        (0b111110 << 26) | (1 << 11) | (12 << 4) | 0xf,              // exp pos0, done, en=0xf
+        (1 << 24) | (1 << 16) | (1 << 8) | 1,                        // v1, v1, v1, v1
+        (0b1011_1111_1 << 23) | (0x01 << 16),                        // s_endpgm
+    ];
+    let mut vs_code = Vec::with_capacity(vs_words.len() * 4);
+    for &w in vs_words {
+        vs_code.extend_from_slice(&w.to_le_bytes());
+    }
+    let vs_prog = ir::build(&vs_code, true, 8).expect("valid VS IR");
+    let vs_spv = emit_vertex_bda(&vs_prog).expect("direct VS SPIR-V");
+    validate_spirv(&vs_spv.as_bytes());
+
+    // Pixel: v_mov_b32 v0, 1.0; exp mrt0, v0, v0, v0, v0 done; s_endpgm
+    let ps_words: &[u32] = &[
+        (0b0111111 << 25) | (0 << 17) | (0x01 << 9) | 242,           // v_mov_b32 v0, 1.0
+        (0b111110 << 26) | (1 << 11) | (0 << 4) | 0xf,               // exp mrt0, done, en=0xf
+        0,                                                           // v0, v0, v0, v0
+        (0b1011_1111_1 << 23) | (0x01 << 16),                        // s_endpgm
+    ];
+    let mut ps_code = Vec::with_capacity(ps_words.len() * 4);
+    for &w in ps_words {
+        ps_code.extend_from_slice(&w.to_le_bytes());
+    }
+    let ps_prog = ir::build(&ps_code, true, 8).expect("valid PS IR");
+    let ps_spv = emit_pixel_bda(&ps_prog).expect("direct PS SPIR-V");
+    validate_spirv(&ps_spv.as_bytes());
+}

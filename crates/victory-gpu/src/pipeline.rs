@@ -61,6 +61,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    pub(crate) container_hash: [u8; 32],
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
@@ -68,6 +69,10 @@ pub(crate) struct Shader {
     /// the first such dispatch that needs it (`crate::list`'s `DispatchX`).
     #[cfg(windows)]
     counted: OnceLock<Option<Translated>>,
+    /// Direct SPIR-V 1.5 translation (`PhysicalStorageBuffer64`) for native
+    /// Vulkan compute dispatch when `BackendKind::VulkanNative` is active.
+    #[cfg(windows)]
+    spirv: OnceLock<Option<victory_shader::emit::spirv::SpirvShader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -92,14 +97,18 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let full = blake3::hash(bytes);
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash: full.to_hex()[..16].to_owned(),
+            container_hash: *full.as_bytes(),
             container: bytes.to_vec(),
             #[cfg(windows)]
             translated: OnceLock::new(),
             #[cfg(windows)]
             counted: OnceLock::new(),
+            #[cfg(windows)]
+            spirv: OnceLock::new(),
         }
     }
 }
@@ -121,6 +130,28 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 self.dump();
                 self.translate(false)
+            })
+            .as_ref()
+    }
+
+    /// Direct SPIR-V 1.5 translation (`PhysicalStorageBuffer64`), made lazily
+    /// for compute, vertex, and pixel shaders when native Vulkan is active.
+    pub(crate) fn spirv(&self) -> Option<&victory_shader::emit::spirv::SpirvShader> {
+        self.spirv
+            .get_or_init(|| {
+                let res = match self.stage {
+                    "compute" => victory_shader::emit::translate_compute_spirv(&self.container),
+                    "vertex" => victory_shader::emit::translate_vertex_spirv(&self.container),
+                    "pixel" => victory_shader::emit::translate_pixel_spirv(&self.container),
+                    _ => return None,
+                };
+                match res {
+                    Ok(spv) => Some(spv),
+                    Err(e) => {
+                        tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "SPIR-V translation unsupported");
+                        None
+                    }
+                }
             })
             .as_ref()
     }

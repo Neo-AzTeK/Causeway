@@ -37,6 +37,9 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
@@ -50,7 +53,12 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_WRITE: u16 = 99;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -67,6 +75,7 @@ const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
 const OP_LOGICAL_NOT: u16 = 168;
+const OP_LOGICAL_AND: u16 = 167;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -91,7 +100,12 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
+const OP_U_MUL_EXTENDED: u16 = 151;
+const OP_S_MUL_EXTENDED: u16 = 152;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
 const OP_ATOMIC_I_ADD: u16 = 234;
@@ -109,10 +123,13 @@ const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 
 // Capabilities.
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 // Addressing / Memory models.
@@ -120,11 +137,16 @@ const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
 const MEM_GLSL450: u32 = 1;
 
 // Execution models / modes.
+const EXEC_VERTEX: u32 = 0;
+const EXEC_FRAGMENT: u32 = 4;
 const EXEC_GLCOMPUTE: u32 = 5;
+const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const MODE_LOCAL_SIZE: u32 = 17;
 
 // Storage classes.
+const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
+const SC_OUTPUT: u32 = 3;
 const SC_WORKGROUP: u32 = 4;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
@@ -133,23 +155,41 @@ const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
+const DEC_FLAT: u32 = 14;
+const DEC_LOCATION: u32 = 30;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 
 // BuiltIns.
+const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+const BUILTIN_VERTEX_INDEX: u32 = 42;
+const BUILTIN_INSTANCE_INDEX: u32 = 43;
 
 // Memory operands / scopes / semantics.
 const MEM_OP_ALIGNED: u32 = 0x2;
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
+const SCOPE_SUBGROUP: u32 = 3;
 const SEM_NONE: u32 = 0x0;
 const SEM_ACQ_REL_WORKGROUP: u32 = 0x0008 | 0x0100;
 
 // GLSL.std.450 opcodes.
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_TRUNC: u32 = 3;
 const GLSL_FABS: u32 = 4;
+const GLSL_SABS: u32 = 5;
 const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
 const GLSL_FRACT: u32 = 10;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_EXP2: u32 = 28;
+const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMIN: u32 = 37;
@@ -159,6 +199,11 @@ const GLSL_FMAX: u32 = 40;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 55;
+const GLSL_UNPACK_HALF_2X16: u32 = 58;
+const GLSL_FIND_LSB: u32 = 73;
+const GLSL_FIND_SMSB: u32 = 74;
+const GLSL_FIND_UMSB: u32 = 75;
 
 /// Low-level SPIR-V binary module builder with section separation and ID
 /// deduplication.
@@ -220,6 +265,8 @@ impl SpirvBuilder {
         let mut b = Self { next_id: 1, ..Self::default() };
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_INT64]);
+        push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+        push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
         push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
         let ext = encode_string("SPV_KHR_physical_storage_buffer");
         push_inst(&mut b.extensions, OP_EXTENSION, &ext);
@@ -500,25 +547,54 @@ fn analyze_cfg_merges(program: &Program) -> CfgMerges {
     CfgMerges { loops, selections }
 }
 
+/// Shader stage for direct SPIR-V emission over `PhysicalStorageBuffer64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpirvStage {
+    Compute { local_size: [u32; 3] },
+    Vertex,
+    Pixel,
+}
+
 /// Emits a GFX10 compute [`Program`] directly to SPIR-V 1.5 using
 /// `PhysicalStorageBuffer64` for 64-bit memory accesses and push constants
 /// `[u32; 16]` for user SGPRs `s0..s15`.
-///
-/// Entry convention:
-/// - `s0..s15`: push constants (e.g., 64-bit buffer device addresses in pairs).
-/// - `v0..v2`: `LocalInvocationId.xyz`.
-/// - `s16..s18`: `WorkgroupId.xyz` (if read as entry inputs).
 pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<SpirvShader, ShaderError> {
+    emit_stage_bda(program, SpirvStage::Compute { local_size })
+}
+
+/// Emits a GFX10 vertex [`Program`] directly to SPIR-V 1.5 using
+/// `PhysicalStorageBuffer64`.
+pub fn emit_vertex_bda(program: &Program) -> Result<SpirvShader, ShaderError> {
+    emit_stage_bda(program, SpirvStage::Vertex)
+}
+
+/// Emits a GFX10 pixel/fragment [`Program`] directly to SPIR-V 1.5 using
+/// `PhysicalStorageBuffer64`.
+pub fn emit_pixel_bda(program: &Program) -> Result<SpirvShader, ShaderError> {
+    emit_stage_bda(program, SpirvStage::Pixel)
+}
+
+fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, ShaderError> {
     if program.blocks.is_empty() {
         return Err(ShaderError::Unsupported { offset: 0, what: "empty program" });
     }
-    const PUSH_DWORDS: u32 = 16;
+    const USER_DATA_DWORDS: u32 = 16;
+    const PUSH_DWORDS: u32 = 18; // 0..15: user data SGPRs, 16..17: 2^40 sparse BDA base
     const LDS_DWORDS: u32 = 16384; // 64 KiB workgroup LDS
 
-    let uses_lds = program
+    let local_size = match stage {
+        SpirvStage::Compute { local_size } => local_size,
+        SpirvStage::Vertex | SpirvStage::Pixel => [1, 1, 1],
+    };
+    let uses_lds = matches!(stage, SpirvStage::Compute { .. })
+        && program
+            .blocks
+            .iter()
+            .any(|blk| blk.insts.iter().any(|i| matches!(i.fields, Fields::Ds { .. })));
+    let uses_images = program
         .blocks
         .iter()
-        .any(|blk| blk.insts.iter().any(|i| matches!(i.fields, Fields::Ds { .. })));
+        .any(|blk| blk.insts.iter().any(|i| matches!(i.fields, Fields::Image { .. })));
 
     let mut b = SpirvBuilder::new();
     let t_void = b.t_void();
@@ -528,7 +604,13 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
     let t_u64 = b.t_u64();
     let t_f32 = b.t_f32();
     let t_v3u32 = b.t_v3u32();
+    let t_v2f32 = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_VECTOR, &[t_v2f32, t_f32, 2]);
     let t_ptr_bda_u32 = b.t_ptr_bda_u32();
+    let t_struct_u32x2 = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_STRUCT, &[t_struct_u32x2, t_u32, t_u32]);
+    let t_struct_i32x2 = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_STRUCT, &[t_struct_i32x2, t_i32, t_i32]);
     let glsl_ext = b.glsl_ext.unwrap();
 
     // Push constant struct { uint data[16]; }
@@ -563,31 +645,149 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
         None
     };
 
-    // Built-in inputs: LocalInvocationId, WorkgroupId.
+    // Built-in inputs & stage I/O variables.
     let t_ptr_in_v3 = b.alloc_id();
     push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_in_v3, SC_INPUT, t_v3u32]);
-    let v_lid = b.alloc_id();
-    push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v3, v_lid, SC_INPUT]);
-    push_inst(&mut b.decorations, OP_DECORATE, &[v_lid, DEC_BUILTIN, BUILTIN_LOCAL_INVOCATION_ID]);
-    let v_wgid = b.alloc_id();
-    push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v3, v_wgid, SC_INPUT]);
-    push_inst(&mut b.decorations, OP_DECORATE, &[v_wgid, DEC_BUILTIN, BUILTIN_WORKGROUP_ID]);
+    let t_ptr_in_u32 = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_in_u32, SC_INPUT, t_u32]);
+    let t_v4f32 = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
+    let t_v2i32 = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_VECTOR, &[t_v2i32, t_i32, 2]);
+    let img_info = if uses_images {
+        let t_img2d = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_IMAGE, &[t_img2d, t_f32, 1, 0, 0, 0, 1, 0]);
+        let t_sampler = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_SAMPLER, &[t_sampler]);
+        let t_sampled_img = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_SAMPLED_IMAGE, &[t_sampled_img, t_img2d]);
+        let t_storage_img = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_IMAGE, &[t_storage_img, t_f32, 1, 0, 0, 0, 2, 1]);
+
+        let t_ptr_img = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_img, SC_UNIFORM_CONSTANT, t_img2d]);
+        let t_ptr_samp = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_samp, SC_UNIFORM_CONSTANT, t_sampler]);
+        let t_ptr_simg = b.alloc_id();
+        push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_simg, SC_UNIFORM_CONSTANT, t_storage_img]);
+
+        let v_tex = b.alloc_id();
+        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_img, v_tex, SC_UNIFORM_CONSTANT]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_tex, DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_tex, DEC_BINDING, 0]);
+
+        let v_samp = b.alloc_id();
+        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_samp, v_samp, SC_UNIFORM_CONSTANT]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_BINDING, 1]);
+
+        let v_uav_img = b.alloc_id();
+        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_simg, v_uav_img, SC_UNIFORM_CONSTANT]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_DESCRIPTOR_SET, 0]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_BINDING, 2]);
+
+        Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img))
+    } else {
+        None
+    };
+    let t_ptr_in_v4f = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_in_v4f, SC_INPUT, t_v4f32]);
+    let t_ptr_out_v4f = b.alloc_id();
+    push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_out_v4f, SC_OUTPUT, t_v4f32]);
+
+    let v_lane_var = b.alloc_id();
+    push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_u32, v_lane_var, SC_INPUT]);
+    push_inst(&mut b.decorations, OP_DECORATE, &[v_lane_var, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID]);
+    if stage == SpirvStage::Pixel {
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_lane_var, DEC_FLAT]);
+    }
+
+    let mut v_lid = 0u32;
+    let mut v_wgid = 0u32;
+    let mut v_vtx_idx = 0u32;
+    let mut v_inst_idx = 0u32;
+    let mut v_frag_coord = 0u32;
+    let mut exp_vars: HashMap<u8, u32> = HashMap::new();
+    let mut attr_vars: HashMap<u8, u32> = HashMap::new();
 
     // Main function signature.
     let t_fn = b.alloc_id();
     push_inst(&mut b.types_consts, OP_TYPE_FUNCTION, &[t_fn, t_void]);
     let fn_main = b.alloc_id();
 
-    let mut ep_ops = vec![EXEC_GLCOMPUTE, fn_main];
+    let exec_model = match stage {
+        SpirvStage::Compute { .. } => EXEC_GLCOMPUTE,
+        SpirvStage::Vertex => EXEC_VERTEX,
+        SpirvStage::Pixel => EXEC_FRAGMENT,
+    };
+    let mut ep_ops = vec![exec_model, fn_main];
     ep_ops.extend(encode_string("main"));
     ep_ops.push(v_push);
-    ep_ops.push(v_lid);
-    ep_ops.push(v_wgid);
-    if let Some((v_lds, _)) = lds_info {
-        ep_ops.push(v_lds);
+    ep_ops.push(v_lane_var);
+
+    match stage {
+        SpirvStage::Compute { .. } => {
+            v_lid = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v3, v_lid, SC_INPUT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v_lid, DEC_BUILTIN, BUILTIN_LOCAL_INVOCATION_ID]);
+            v_wgid = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v3, v_wgid, SC_INPUT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v_wgid, DEC_BUILTIN, BUILTIN_WORKGROUP_ID]);
+            ep_ops.push(v_lid);
+            ep_ops.push(v_wgid);
+            if let Some((v_lds, _)) = lds_info {
+                ep_ops.push(v_lds);
+            }
+            push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_main, MODE_LOCAL_SIZE, local_size[0], local_size[1], local_size[2]]);
+        }
+        SpirvStage::Vertex => {
+            v_vtx_idx = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_u32, v_vtx_idx, SC_INPUT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v_vtx_idx, DEC_BUILTIN, BUILTIN_VERTEX_INDEX]);
+            v_inst_idx = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_u32, v_inst_idx, SC_INPUT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v_inst_idx, DEC_BUILTIN, BUILTIN_INSTANCE_INDEX]);
+            ep_ops.push(v_vtx_idx);
+            ep_ops.push(v_inst_idx);
+        }
+        SpirvStage::Pixel => {
+            v_frag_coord = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v4f, v_frag_coord, SC_INPUT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v_frag_coord, DEC_BUILTIN, BUILTIN_FRAG_COORD]);
+            ep_ops.push(v_frag_coord);
+            push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_main, MODE_ORIGIN_UPPER_LEFT]);
+        }
+    }
+    if matches!(stage, SpirvStage::Vertex | SpirvStage::Pixel) {
+        for blk in &program.blocks {
+            for inst in &blk.insts {
+                if let Fields::Exp { target, .. } = inst.fields {
+                    exp_vars.entry(target).or_insert_with(|| {
+                        let var = b.alloc_id();
+                        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_out_v4f, var, SC_OUTPUT]);
+                        if target == 12 {
+                            push_inst(&mut b.decorations, OP_DECORATE, &[var, DEC_BUILTIN, BUILTIN_POSITION]);
+                        } else if target >= 32 {
+                            push_inst(&mut b.decorations, OP_DECORATE, &[var, DEC_LOCATION, u32::from(target - 32)]);
+                        } else {
+                            push_inst(&mut b.decorations, OP_DECORATE, &[var, DEC_LOCATION, u32::from(target)]);
+                        }
+                        ep_ops.push(var);
+                        var
+                    });
+                } else if let Fields::Vintrp { attr: Operand::Attr { index, .. }, .. } = inst.fields {
+                    attr_vars.entry(index).or_insert_with(|| {
+                        let var = b.alloc_id();
+                        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v4f, var, SC_INPUT]);
+                        push_inst(&mut b.decorations, OP_DECORATE, &[var, DEC_LOCATION, u32::from(index)]);
+                        ep_ops.push(var);
+                        var
+                    });
+                }
+            }
+        }
     }
     push_inst(&mut b.entry_points, OP_ENTRY_POINT, &ep_ops);
-    push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_main, MODE_LOCAL_SIZE, local_size[0], local_size[1], local_size[2]]);
 
     // Pre-allocate SPIR-V labels: an entry prelude label + one per IR block.
     // Using a dedicated prelude label ensures block 0 can be a loop header
@@ -596,6 +796,9 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
     let prelude_label = b.alloc_id();
     let block_labels: Vec<u32> = (0..program.blocks.len()).map(|_| b.alloc_id()).collect();
     let merges = analyze_cfg_merges(program);
+    let mut claimed_merges: HashSet<usize> = merges.loops.values().map(|&(m, _)| m).collect();
+    let mut active_trampoline: Option<(usize, u32)> = None;
+    let mut extra_trampolines: Vec<(u32, u32)> = Vec::new();
 
     // Pre-allocate Phi result IDs and record whether a value is boolean (SCC or VCC compare).
     let mut vals: HashMap<Value, u32> = HashMap::new();
@@ -616,35 +819,80 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
 
     let c_zero = b.c_u32(0);
     let c_one = b.c_u32(1);
+    let c_zero_u64 = b.c_u64(0);
+    let c_va_limit_u64 = b.c_u64(1u64 << 40);
     let c_scope_dev = b.c_u32(SCOPE_DEVICE);
     let c_scope_wg = b.c_u32(SCOPE_WORKGROUP);
     let c_sem_none = b.c_u32(SEM_NONE);
     let c_sem_wg = b.c_u32(SEM_ACQ_REL_WORKGROUP);
 
-    let lid_vec = b.alloc_id();
-    push_inst(&mut b.functions, OP_LOAD, &[t_v3u32, lid_vec, v_lid]);
-    let wgid_vec = b.alloc_id();
-    push_inst(&mut b.functions, OP_LOAD, &[t_v3u32, wgid_vec, v_wgid]);
+    let (lid_vec, wgid_vec, vtx_id, inst_id, frag_vec) = match stage {
+        SpirvStage::Compute { .. } => {
+            let lid = b.alloc_id();
+            push_inst(&mut b.functions, OP_LOAD, &[t_v3u32, lid, v_lid]);
+            let wg = b.alloc_id();
+            push_inst(&mut b.functions, OP_LOAD, &[t_v3u32, wg, v_wgid]);
+            (lid, wg, c_zero, c_zero, c_zero)
+        }
+        SpirvStage::Vertex => {
+            let vi = b.alloc_id();
+            push_inst(&mut b.functions, OP_LOAD, &[t_u32, vi, v_vtx_idx]);
+            let ii = b.alloc_id();
+            push_inst(&mut b.functions, OP_LOAD, &[t_u32, ii, v_inst_idx]);
+            (c_zero, c_zero, vi, ii, c_zero)
+        }
+        SpirvStage::Pixel => {
+            let fc = b.alloc_id();
+            push_inst(&mut b.functions, OP_LOAD, &[t_v4f32, fc, v_frag_coord]);
+            (c_zero, c_zero, c_zero, c_zero, fc)
+        }
+    };
+
+    let load_push_u32 = |b: &mut SpirvBuilder, idx: u32| -> u32 {
+        let c_i = b.c_u32(idx);
+        let ptr = b.alloc_id();
+        push_inst(&mut b.functions, OP_ACCESS_CHAIN, &[t_ptr_push_u32, ptr, v_push, c_zero, c_i]);
+        let loaded = b.alloc_id();
+        push_inst(&mut b.functions, OP_LOAD, &[t_u32, loaded, ptr]);
+        loaded
+    };
+    let bda_lo = load_push_u32(&mut b, 16);
+    let bda_hi = load_push_u32(&mut b, 17);
+    let bda_lo64 = b.alloc_id();
+    push_inst(&mut b.functions, OP_U_CONVERT, &[t_u64, bda_lo64, bda_lo]);
+    let bda_hi64 = b.alloc_id();
+    push_inst(&mut b.functions, OP_U_CONVERT, &[t_u64, bda_hi64, bda_hi]);
+    let c32_u64 = b.c_u64(32);
+    let bda_hi_sh = b.alloc_id();
+    push_inst(&mut b.functions, OP_SHIFT_LEFT_LOGICAL, &[t_u64, bda_hi_sh, bda_hi64, c32_u64]);
+    let bda_base_u64 = b.alloc_id();
+    push_inst(&mut b.functions, OP_BITWISE_OR, &[t_u64, bda_base_u64, bda_lo64, bda_hi_sh]);
+    let has_bda_base = b.alloc_id();
+    push_inst(&mut b.functions, OP_I_NOT_EQUAL, &[t_bool, has_bda_base, bda_base_u64, c_zero_u64]);
 
     for &(reg, val) in &program.inputs {
         let spv_id = match reg {
-            Reg::S(idx) if u32::from(idx) < PUSH_DWORDS => {
-                let c_i = b.c_u32(u32::from(idx));
-                let ptr = b.alloc_id();
-                push_inst(&mut b.functions, OP_ACCESS_CHAIN, &[t_ptr_push_u32, ptr, v_push, c_zero, c_i]);
-                let loaded = b.alloc_id();
-                push_inst(&mut b.functions, OP_LOAD, &[t_u32, loaded, ptr]);
-                loaded
+            Reg::S(idx) if u32::from(idx) < USER_DATA_DWORDS => {
+                load_push_u32(&mut b, u32::from(idx))
             }
-            Reg::S(idx @ 16..=18) => {
+            Reg::S(idx @ 16..=18) if matches!(stage, SpirvStage::Compute { .. }) => {
                 let comp = b.alloc_id();
                 push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_u32, comp, wgid_vec, u32::from(idx - 16)]);
                 comp
             }
-            Reg::V(idx @ 0..=2) => {
+            Reg::V(idx @ 0..=2) if matches!(stage, SpirvStage::Compute { .. }) => {
                 let comp = b.alloc_id();
                 push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_u32, comp, lid_vec, u32::from(idx)]);
                 comp
+            }
+            Reg::V(0) if stage == SpirvStage::Vertex => vtx_id,
+            Reg::V(3) if stage == SpirvStage::Vertex => inst_id,
+            Reg::V(idx @ 0..=3) if stage == SpirvStage::Pixel => {
+                let comp = b.alloc_id();
+                push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_f32, comp, frag_vec, u32::from(idx)]);
+                let bits = b.alloc_id();
+                push_inst(&mut b.functions, OP_BITCAST, &[t_u32, bits, comp]);
+                bits
             }
             Reg::Scc => {
                 bool_vals.insert(val);
@@ -703,17 +951,31 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
         res
     };
 
+    let resolve_bda = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> u32 {
+        let is_title = b.alloc_id();
+        push_inst(body, OP_U_LESS_THAN, &[t_bool, is_title, addr, c_va_limit_u64]);
+        let use_base = b.alloc_id();
+        push_inst(body, OP_LOGICAL_AND, &[t_bool, use_base, has_bda_base, is_title]);
+        let shifted = b.alloc_id();
+        push_inst(body, OP_I_ADD, &[t_u64, shifted, bda_base_u64, addr]);
+        let out = b.alloc_id();
+        push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, addr]);
+        out
+    };
+
     let bda_load_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> u32 {
+        let phys = resolve_bda(b, body, addr);
         let ptr = b.alloc_id();
-        push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, addr]);
+        push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
         let out = b.alloc_id();
         push_inst(body, OP_LOAD, &[t_u32, out, ptr, MEM_OP_ALIGNED, 4]);
         out
     };
 
     let bda_store_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32, val: u32| {
+        let phys = resolve_bda(b, body, addr);
         let ptr = b.alloc_id();
-        push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, addr]);
+        push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
         push_inst(body, OP_STORE, &[ptr, val, MEM_OP_ALIGNED, 4]);
     };
 
@@ -736,10 +998,6 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
     for (bi, blk) in program.blocks.iter().enumerate() {
         let mut phis = Vec::new();
         for phi in &blk.phis {
-            // Skip EXEC/M0 phis (not materialized as lane values).
-            if matches!(phi.reg, Reg::S(EXEC) | Reg::S(127) | Reg::S(124)) {
-                continue;
-            }
             let result_ty = if matches!(phi.reg, Reg::Scc) { t_bool } else { t_u32 };
             let result_id = vals[&phi.value];
             phis.push(PhiSlot {
@@ -758,19 +1016,57 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
             let name = inst.name();
             match &inst.fields {
                 Fields::Sopp { .. } => match name {
-                    "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_branch" => {}
+                    "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_branch"
+                    | "s_nop" | "s_waitcnt" | "s_waitcnt_vscnt" | "s_waitcnt_depctr"
+                    | "s_clause" | "s_sendmsg" | "s_sethalt" => {}
+                    "s_cbranch_execz" | "s_cbranch_execnz" => {
+                        let exec_reg = inst.read(Reg::S(EXEC));
+                        let cond = match exec_reg.and_then(|v| vals.get(&v).copied()) {
+                            Some(id) if exec_reg.is_some_and(|v| bool_vals.contains(&v)) => {
+                                if name == "s_cbranch_execz" {
+                                    let inv = b.alloc_id();
+                                    push_inst(&mut body, OP_LOGICAL_NOT, &[t_bool, inv, id]);
+                                    inv
+                                } else {
+                                    id
+                                }
+                            }
+                            Some(id) => {
+                                let op = if name == "s_cbranch_execz" { OP_I_EQUAL } else { OP_I_NOT_EQUAL };
+                                let c = b.alloc_id();
+                                push_inst(&mut body, op, &[t_bool, c, id, c_zero]);
+                                c
+                            }
+                            None => {
+                                let c = b.alloc_id();
+                                if name == "s_cbranch_execz" {
+                                    push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
+                                } else {
+                                    push_inst(&mut body, OP_I_EQUAL, &[t_bool, c, c_zero, c_zero]);
+                                }
+                                c
+                            }
+                        };
+                        branch_cond = Some(cond);
+                    }
                     "s_barrier" => {
                         push_inst(&mut body, OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
                     }
                     "s_cbranch_scc0" | "s_cbranch_scc1" => {
-                        let scc = inst
-                            .read(Reg::Scc)
-                            .and_then(|v| vals.get(&v).copied())
-                            .unwrap_or_else(|| {
+                        let scc_reg = inst.read(Reg::Scc);
+                        let scc = match scc_reg.and_then(|v| vals.get(&v).copied()) {
+                            Some(id) if scc_reg.is_some_and(|v| bool_vals.contains(&v)) => id,
+                            Some(id) => {
+                                let c = b.alloc_id();
+                                push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, id, c_zero]);
+                                c
+                            }
+                            None => {
                                 let id = b.alloc_id();
                                 push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, id, c_zero, c_zero]);
                                 id
-                            });
+                            }
+                        };
                         let cond = if name == "s_cbranch_scc0" {
                             let inv = b.alloc_id();
                             push_inst(&mut body, OP_LOGICAL_NOT, &[t_bool, inv, scc]);
@@ -889,9 +1185,17 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                             push_inst(&mut body, OP_SHIFT_RIGHT_ARITHMETIC, &[t_u32, id, s0, s1]);
                             id
                         }
-                        "s_and_b32" => {
+                        "s_and_b32" | "s_andn2_b32" | "s_orn2_b32" => {
+                            let rhs = if name == "s_and_b32" {
+                                s1
+                            } else {
+                                let n = b.alloc_id();
+                                push_inst(&mut body, OP_NOT, &[t_u32, n, s1]);
+                                n
+                            };
+                            let op = if name == "s_orn2_b32" { OP_BITWISE_OR } else { OP_BITWISE_AND };
                             let id = b.alloc_id();
-                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, id, s0, s1]);
+                            push_inst(&mut body, op, &[t_u32, id, s0, rhs]);
                             if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
                                 let c = b.alloc_id();
                                 push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, id, c_zero]);
@@ -899,6 +1203,23 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                                 bool_vals.insert(scc);
                             }
                             id
+                        }
+                        "s_bitcmp0_b32" | "s_bitcmp1_b32" => {
+                            let c31 = b.c_u32(31);
+                            let sh_amt = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sh_amt, s1, c31]);
+                            let shifted = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, shifted, s0, sh_amt]);
+                            let bit = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, bit, shifted, c_one]);
+                            let op = if name == "s_bitcmp0_b32" { OP_I_EQUAL } else { OP_I_NOT_EQUAL };
+                            let cid = b.alloc_id();
+                            push_inst(&mut body, op, &[t_bool, cid, bit, c_zero]);
+                            if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
+                                vals.insert(scc, cid);
+                                bool_vals.insert(scc);
+                            }
+                            continue;
                         }
                         "s_or_b32" => {
                             let id = b.alloc_id();
@@ -973,10 +1294,294 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                             push_inst(&mut body, OP_SELECT, &[t_u32, id, cond, s0, s1]);
                             id
                         }
+                        "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                            let sh = match name {
+                                "s_lshl1_add_u32" => 1,
+                                "s_lshl2_add_u32" => 2,
+                                "s_lshl3_add_u32" => 3,
+                                _ => 4,
+                            };
+                            let c_sh = b.c_u32(sh);
+                            let sl = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sl, s0, c_sh]);
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, sl, s1]);
+                            sum
+                        }
+                        "s_abs_i32" => {
+                            let si = to_i32(&mut b, &mut body, s0);
+                            let res_i = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_i32, res_i, glsl_ext, GLSL_SABS, si]);
+                            to_u32(&mut b, &mut body, res_i)
+                        }
+                        "s_bfe_i32" => {
+                            let mask31 = b.c_u32(0x1f);
+                            let off = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, off, s1, mask31]);
+                            let c16 = b.c_u32(16);
+                            let c7f = b.c_u32(0x7f);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, sh, s1, c16]);
+                            let cnt = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, cnt, sh, c7f]);
+                            let si = to_i32(&mut b, &mut body, s0);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, id, si, off, cnt]);
+                            to_u32(&mut b, &mut body, id)
+                        }
+                        "s_ff1_i32_b32" | "s_flbit_i32_b32" | "s_flbit_i32" => {
+                            let glsl_op = match name {
+                                "s_ff1_i32_b32" => GLSL_FIND_LSB,
+                                "s_flbit_i32_b32" => GLSL_FIND_UMSB,
+                                _ => GLSL_FIND_SMSB,
+                            };
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, id, glsl_ext, glsl_op, s0]);
+                            id
+                        }
+                        "s_mul_hi_u32" => {
+                            let pair = b.alloc_id();
+                            push_inst(&mut body, OP_U_MUL_EXTENDED, &[t_struct_u32x2, pair, s0, s1]);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_u32, hi, pair, 1]);
+                            hi
+                        }
+                        "s_mul_hi_i32" => {
+                            let a = to_i32(&mut b, &mut body, s0);
+                            let c = to_i32(&mut b, &mut body, s1);
+                            let pair = b.alloc_id();
+                            push_inst(&mut body, OP_S_MUL_EXTENDED, &[t_struct_i32x2, pair, a, c]);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_i32, hi, pair, 1]);
+                            to_u32(&mut b, &mut body, hi)
+                        }
+                        "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_not_b64"
+                        | "s_andn2_b64" | "s_orn2_b64" | "s_wqm_b64" | "s_cselect_b64"
+                        | "s_and_saveexec_b64" | "s_or_saveexec_b64" | "s_xor_saveexec_b64"
+                        | "s_andn2_saveexec_b64" | "s_orn2_saveexec_b64" => {
+                            let a_lo = s0;
+                            let a_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let b_lo = s1;
+                            let b_hi = src.get(1).map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let (r_lo, r_hi) = match name {
+                                "s_mov_b64" | "s_wqm_b64" => (a_lo, a_hi),
+                                "s_not_b64" => {
+                                    let lo = b.alloc_id();
+                                    let hi = b.alloc_id();
+                                    push_inst(&mut body, OP_NOT, &[t_u32, lo, a_lo]);
+                                    push_inst(&mut body, OP_NOT, &[t_u32, hi, a_hi]);
+                                    (lo, hi)
+                                }
+                                "s_cselect_b64" => {
+                                    let cond = inst
+                                        .read(Reg::Scc)
+                                        .and_then(|v| vals.get(&v).copied())
+                                        .ok_or(ShaderError::Unsupported { offset: inst.machine.offset, what: "s_cselect without scc" })?;
+                                    let lo = b.alloc_id();
+                                    let hi = b.alloc_id();
+                                    push_inst(&mut body, OP_SELECT, &[t_u32, lo, cond, a_lo, b_lo]);
+                                    push_inst(&mut body, OP_SELECT, &[t_u32, hi, cond, a_hi, b_hi]);
+                                    (lo, hi)
+                                }
+                                "s_andn2_b64" | "s_orn2_b64" | "s_andn2_saveexec_b64" | "s_orn2_saveexec_b64" => {
+                                    let nb_lo = b.alloc_id();
+                                    let nb_hi = b.alloc_id();
+                                    push_inst(&mut body, OP_NOT, &[t_u32, nb_lo, b_lo]);
+                                    push_inst(&mut body, OP_NOT, &[t_u32, nb_hi, b_hi]);
+                                    let op = if name.starts_with("s_andn2") { OP_BITWISE_AND } else { OP_BITWISE_OR };
+                                    let lo = b.alloc_id();
+                                    let hi = b.alloc_id();
+                                    push_inst(&mut body, op, &[t_u32, lo, a_lo, nb_lo]);
+                                    push_inst(&mut body, op, &[t_u32, hi, a_hi, nb_hi]);
+                                    (lo, hi)
+                                }
+                                _ => {
+                                    let op = match name {
+                                        "s_or_b64" | "s_or_saveexec_b64" => OP_BITWISE_OR,
+                                        "s_xor_b64" | "s_xor_saveexec_b64" => OP_BITWISE_XOR,
+                                        _ => OP_BITWISE_AND,
+                                    };
+                                    let lo = b.alloc_id();
+                                    let hi = b.alloc_id();
+                                    push_inst(&mut body, op, &[t_u32, lo, a_lo, b_lo]);
+                                    push_inst(&mut body, op, &[t_u32, hi, a_hi, b_hi]);
+                                    (lo, hi)
+                                }
+                            };
+                            if let Some(Operand::Scalar { code, .. }) = *dst {
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(code)).map(|w| w.1) {
+                                    vals.insert(w, r_lo);
+                                }
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(code + 1)).map(|w| w.1) {
+                                    vals.insert(w, r_hi);
+                                }
+                            }
+                            if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
+                                let both = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_OR, &[t_u32, both, r_lo, r_hi]);
+                                let nz = b.alloc_id();
+                                push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, nz, both, c_zero]);
+                                vals.insert(scc, nz);
+                                bool_vals.insert(scc);
+                            }
+                            continue;
+                        }
+                        "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+                            let a_lo = s0;
+                            let a_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let a64 = make_u64(&mut b, &mut body, a_lo, a_hi);
+                            let sh_mask = b.c_u32(63);
+                            let sh32 = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sh32, s1, sh_mask]);
+                            let sh64 = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u64, sh64, sh32]);
+                            let op = match name {
+                                "s_lshl_b64" => OP_SHIFT_LEFT_LOGICAL,
+                                "s_lshr_b64" => OP_SHIFT_RIGHT_LOGICAL,
+                                _ => OP_SHIFT_RIGHT_ARITHMETIC,
+                            };
+                            let res64 = b.alloc_id();
+                            push_inst(&mut body, op, &[t_u64, res64, a64, sh64]);
+                            let r_lo = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u32, r_lo, res64]);
+                            let c32_64 = b.c_u64(32);
+                            let hi64 = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u64, hi64, res64, c32_64]);
+                            let r_hi = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u32, r_hi, hi64]);
+                            if let Some(Operand::Scalar { code, .. }) = *dst {
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(code)).map(|w| w.1) {
+                                    vals.insert(w, r_lo);
+                                }
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(code + 1)).map(|w| w.1) {
+                                    vals.insert(w, r_hi);
+                                }
+                            }
+                            if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
+                                let nz = b.alloc_id();
+                                push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, nz, res64, c_zero_u64]);
+                                vals.insert(scc, nz);
+                                bool_vals.insert(scc);
+                            }
+                            continue;
+                        }
+                        "s_cmp_eq_u64" | "s_cmp_lg_u64" => {
+                            let a_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let b_hi = src.get(1).map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let a64 = make_u64(&mut b, &mut body, s0, a_hi);
+                            let b64 = make_u64(&mut b, &mut body, s1, b_hi);
+                            let op = if name == "s_cmp_eq_u64" { OP_I_EQUAL } else { OP_I_NOT_EQUAL };
+                            let cid = b.alloc_id();
+                            push_inst(&mut body, op, &[t_bool, cid, a64, b64]);
+                            if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
+                                vals.insert(scc, cid);
+                                bool_vals.insert(scc);
+                            }
+                            continue;
+                        }
+                        "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
+                            let a_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let a64 = make_u64(&mut b, &mut body, s0, a_hi);
+                            let sh_mask = b.c_u32(63);
+                            let sh32 = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sh32, s1, sh_mask]);
+                            let sh64 = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u64, sh64, sh32]);
+                            let shifted = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u64, shifted, a64, sh64]);
+                            let c1_64 = b.c_u64(1);
+                            let bit = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u64, bit, shifted, c1_64]);
+                            let op = if name == "s_bitcmp0_b64" { OP_I_EQUAL } else { OP_I_NOT_EQUAL };
+                            let cid = b.alloc_id();
+                            push_inst(&mut body, op, &[t_bool, cid, bit, c_zero_u64]);
+                            if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
+                                vals.insert(scc, cid);
+                                bool_vals.insert(scc);
+                            }
+                            continue;
+                        }
+                        "s_subb_u32" => {
+                            let borrow = inst
+                                .read(Reg::Scc)
+                                .and_then(|v| vals.get(&v).copied())
+                                .map(|c| {
+                                    let id = b.alloc_id();
+                                    push_inst(&mut body, OP_SELECT, &[t_u32, id, c, c_one, c_zero]);
+                                    id
+                                })
+                                .unwrap_or(c_zero);
+                            let d1 = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_u32, d1, s0, s1]);
+                            let d2 = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_u32, d2, d1, borrow]);
+                            d2
+                        }
+                        "s_sext_i32_i8" | "s_sext_i32_i16" => {
+                            let si = to_i32(&mut b, &mut body, s0);
+                            let bits = if name == "s_sext_i32_i8" { b.c_u32(8) } else { b.c_u32(16) };
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, id, si, c_zero, bits]);
+                            to_u32(&mut b, &mut body, id)
+                        }
+                        "s_bcnt1_i32_b32" => {
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_COUNT, &[t_u32, id, s0]);
+                            id
+                        }
+                        "s_bcnt1_i32_b64" => {
+                            let a_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let c_lo = b.alloc_id();
+                            let c_hi = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_COUNT, &[t_u32, c_lo, s0]);
+                            push_inst(&mut body, OP_BIT_COUNT, &[t_u32, c_hi, a_hi]);
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, c_lo, c_hi]);
+                            sum
+                        }
+                        "s_brev_b32" => {
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_REVERSE, &[t_u32, id, s0]);
+                            id
+                        }
+                        "s_bitset0_b32" | "s_bitset1_b32" => {
+                            let old = dst
+                                .and_then(|d| match d {
+                                    Operand::Scalar { code, .. } => inst.read(Reg::S(code)).and_then(|v| vals.get(&v).copied()),
+                                    _ => None,
+                                })
+                                .unwrap_or(c_zero);
+                            let c31 = b.c_u32(31);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sh, s0, c31]);
+                            let bit = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, bit, c_one, sh]);
+                            if name == "s_bitset1_b32" {
+                                let out = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_OR, &[t_u32, out, old, bit]);
+                                out
+                            } else {
+                                let nbit = b.alloc_id();
+                                push_inst(&mut body, OP_NOT, &[t_u32, nbit, bit]);
+                                let out = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, out, old, nbit]);
+                                out
+                            }
+                        }
+                        "s_absdiff_i32" => {
+                            let a = to_i32(&mut b, &mut body, s0);
+                            let c = to_i32(&mut b, &mut body, s1);
+                            let d = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_i32, d, a, c]);
+                            let ad = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_i32, ad, glsl_ext, GLSL_SABS, d]);
+                            to_u32(&mut b, &mut body, ad)
+                        }
+                        "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version" => c_zero,
                         _ => {
                             return Err(ShaderError::Unsupported {
                                 offset: inst.machine.offset,
-                                what: "unsupported SALU opcode in SPIR-V emitter",
+                                what: name,
                             });
                         }
                     };
@@ -988,7 +1593,13 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                 }
                 Fields::Smem { data, base, offset, soffset, .. } => {
                     let slo = read_op(&mut b, &vals, inst, *base, 0);
-                    let shi = read_op(&mut b, &vals, inst, *base, 1);
+                    let mut shi = read_op(&mut b, &vals, inst, *base, 1);
+                    if name.starts_with("s_buffer_load_") {
+                        let mask16 = b.c_u32(0xffff);
+                        let masked = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u32, masked, shi, mask16]);
+                        shi = masked;
+                    }
                     let mut addr = make_u64(&mut b, &mut body, slo, shi);
                     let soff = read_op(&mut b, &vals, inst, *soffset, 0);
                     if soff != c_zero {
@@ -1005,11 +1616,11 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                         addr = sum;
                     }
                     let dwords: u8 = match name {
-                        "s_load_dword" => 1,
-                        "s_load_dwordx2" => 2,
-                        "s_load_dwordx4" => 4,
-                        "s_load_dwordx8" => 8,
-                        "s_load_dwordx16" => 16,
+                        "s_load_dword" | "s_buffer_load_dword" => 1,
+                        "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
+                        "s_load_dwordx4" | "s_buffer_load_dwordx4" => 4,
+                        "s_load_dwordx8" | "s_buffer_load_dwordx8" => 8,
+                        "s_load_dwordx16" | "s_buffer_load_dwordx16" => 16,
                         _ => {
                             return Err(ShaderError::Unsupported {
                                 offset: inst.machine.offset,
@@ -1090,10 +1701,103 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                                 push_inst(&mut body, OP_STORE, &[p, val]);
                             }
                         }
+                        "ds_read_b64" => {
+                            for k in 0..2u8 {
+                                let p = lds_ptr(&mut b, &mut body, u32::from(*offset0) + u32::from(k) * 4);
+                                let loaded = b.alloc_id();
+                                push_inst(&mut body, OP_LOAD, &[t_u32, loaded, p]);
+                                if let Some(Operand::Vector { reg, .. }) = *dst
+                                    && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg + k)).map(|w| w.1)
+                                {
+                                    vals.insert(w, loaded);
+                                }
+                            }
+                        }
+                        "ds_write_b64" => {
+                            for k in 0..2u8 {
+                                let p = lds_ptr(&mut b, &mut body, u32::from(*offset0) + u32::from(k) * 4);
+                                let val = data.first().map(|&d| read_op(&mut b, &vals, inst, d, k)).unwrap_or(c_zero);
+                                push_inst(&mut body, OP_STORE, &[p, val]);
+                            }
+                        }
+                        "ds_read_b128" => {
+                            for k in 0..4u8 {
+                                let p = lds_ptr(&mut b, &mut body, u32::from(*offset0) + u32::from(k) * 4);
+                                let loaded = b.alloc_id();
+                                push_inst(&mut body, OP_LOAD, &[t_u32, loaded, p]);
+                                if let Some(Operand::Vector { reg, .. }) = *dst
+                                    && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg + k)).map(|w| w.1)
+                                {
+                                    vals.insert(w, loaded);
+                                }
+                            }
+                        }
+                        "ds_write_b128" => {
+                            for k in 0..4u8 {
+                                let p = lds_ptr(&mut b, &mut body, u32::from(*offset0) + u32::from(k) * 4);
+                                let val = data.first().map(|&d| read_op(&mut b, &vals, inst, d, k)).unwrap_or(c_zero);
+                                push_inst(&mut body, OP_STORE, &[p, val]);
+                            }
+                        }
+                        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => {
+                            let byte_addr = if *offset0 != 0 {
+                                let co = b.c_u32(u32::from(*offset0));
+                                let s = b.alloc_id();
+                                push_inst(&mut body, OP_I_ADD, &[t_u32, s, base, co]);
+                                s
+                            } else {
+                                base
+                            };
+                            let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
+                            let word = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_u32, word, p]);
+                            let c3 = b.c_u32(3);
+                            let byte_off = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, byte_off, byte_addr, c3]);
+                            let bit_off = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, bit_off, byte_off, c3]);
+                            let bits = if name.ends_with('8') { b.c_u32(8) } else { b.c_u32(16) };
+                            let val = if name.contains("_i") {
+                                let wi = to_i32(&mut b, &mut body, word);
+                                let ex = b.alloc_id();
+                                push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, ex, wi, bit_off, bits]);
+                                to_u32(&mut b, &mut body, ex)
+                            } else {
+                                let ex = b.alloc_id();
+                                push_inst(&mut body, OP_BIT_FIELD_U_EXTRACT, &[t_u32, ex, word, bit_off, bits]);
+                                ex
+                            };
+                            if let Some(Operand::Vector { reg, .. }) = *dst
+                                && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                            {
+                                vals.insert(w, val);
+                            }
+                        }
+                        "ds_add_u32" | "ds_add_rtn_u32" | "ds_min_u32" | "ds_max_u32"
+                        | "ds_inc_u32" | "ds_dec_u32" => {
+                            let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
+                            let val = if name == "ds_inc_u32" || name == "ds_dec_u32" {
+                                c_one
+                            } else {
+                                data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero)
+                            };
+                            let atomic_op = match name {
+                                "ds_min_u32" => OP_ATOMIC_U_MIN,
+                                "ds_max_u32" => OP_ATOMIC_U_MAX,
+                                _ => OP_ATOMIC_I_ADD,
+                            };
+                            let old = b.alloc_id();
+                            push_inst(&mut body, atomic_op, &[t_u32, old, p, c_scope_wg, c_sem_none, val]);
+                            if let Some(Operand::Vector { reg, .. }) = *dst
+                                && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                            {
+                                vals.insert(w, old);
+                            }
+                        }
                         _ => {
                             return Err(ShaderError::Unsupported {
                                 offset: inst.machine.offset,
-                                what: "unsupported DS/LDS opcode in SPIR-V emitter",
+                                what: name,
                             });
                         }
                     }
@@ -1173,17 +1877,17 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
 
                     let res = match name {
                         "v_mov_b32" => s0,
-                        "v_add_nc_u32" | "v_add_co_u32" => {
+                        "v_add_nc_u32" | "v_add_co_u32" | "v_add_co_ci_u32" => {
                             let id = b.alloc_id();
                             push_inst(&mut body, OP_I_ADD, &[t_u32, id, s0, s1]);
                             id
                         }
-                        "v_sub_nc_u32" | "v_sub_co_u32" => {
+                        "v_sub_nc_u32" | "v_sub_co_u32" | "v_sub_co_ci_u32" => {
                             let id = b.alloc_id();
                             push_inst(&mut body, OP_I_SUB, &[t_u32, id, s0, s1]);
                             id
                         }
-                        "v_subrev_nc_u32" => {
+                        "v_subrev_nc_u32" | "v_subrev_co_u32" | "v_subrev_co_ci_u32" => {
                             let id = b.alloc_id();
                             push_inst(&mut body, OP_I_SUB, &[t_u32, id, s1, s0]);
                             id
@@ -1232,6 +1936,133 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                             let id = b.alloc_id();
                             push_inst(&mut body, OP_BIT_FIELD_U_EXTRACT, &[t_u32, id, s0, s1, s2]);
                             id
+                        }
+                        "v_bfe_i32" => {
+                            let si = to_i32(&mut b, &mut body, s0);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, id, si, s1, s2]);
+                            to_u32(&mut b, &mut body, id)
+                        }
+                        "v_alignbit_b32" => {
+                            let c31 = b.c_u32(31);
+                            let c32 = b.c_u32(32);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sh, s2, c31]);
+                            let lo = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, lo, s1, sh]);
+                            let rsh = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_u32, rsh, c32, sh]);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, hi, s0, rsh]);
+                            let nz = b.alloc_id();
+                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, nz, sh, c_zero]);
+                            let comb = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, comb, lo, hi]);
+                            let res = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, res, nz, comb, s1]);
+                            res
+                        }
+                        "v_alignbyte_b32" => {
+                            let c3 = b.c_u32(3);
+                            let c8 = b.c_u32(8);
+                            let c32 = b.c_u32(32);
+                            let b_idx = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, b_idx, s2, c3]);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_I_MUL, &[t_u32, sh, b_idx, c8]);
+                            let lo = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, lo, s1, sh]);
+                            let rsh = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_u32, rsh, c32, sh]);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, hi, s0, rsh]);
+                            let nz = b.alloc_id();
+                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, nz, sh, c_zero]);
+                            let comb = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, comb, lo, hi]);
+                            let res = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, res, nz, comb, s1]);
+                            res
+                        }
+                        "v_bcnt_u32_b32" => {
+                            let cnt = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_COUNT, &[t_u32, cnt, s0]);
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, cnt, s1]);
+                            sum
+                        }
+                        "v_ffbl_b32" | "v_ffbh_u32" => {
+                            let op = if name == "v_ffbl_b32" { GLSL_FIND_LSB } else { GLSL_FIND_UMSB };
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, id, glsl_ext, op, s0]);
+                            id
+                        }
+                        "v_min3_u32" | "v_min3_i32" | "v_max3_u32" | "v_max3_i32" => {
+                            let op = match name {
+                                "v_min3_u32" => GLSL_UMIN,
+                                "v_min3_i32" => GLSL_SMIN,
+                                "v_max3_u32" => GLSL_UMAX,
+                                _ => GLSL_SMAX,
+                            };
+                            let m1 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, m1, glsl_ext, op, s0, s1]);
+                            let m2 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, m2, glsl_ext, op, m1, s2]);
+                            m2
+                        }
+                        "v_min3_f32" | "v_max3_f32" => {
+                            let op = if name == "v_min3_f32" { GLSL_FMIN } else { GLSL_FMAX };
+                            let (a, c, d) = (to_f32(&mut b, &mut body, s0), to_f32(&mut b, &mut body, s1), to_f32(&mut b, &mut body, s2));
+                            let m1 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, m1, glsl_ext, op, a, c]);
+                            let m2 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, m2, glsl_ext, op, m1, d]);
+                            to_u32(&mut b, &mut body, m2)
+                        }
+                        "v_med3_f32" => {
+                            let (a, c, d) = (to_f32(&mut b, &mut body, s0), to_f32(&mut b, &mut body, s1), to_f32(&mut b, &mut body, s2));
+                            let mn1 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, mn1, glsl_ext, GLSL_FMIN, a, c]);
+                            let mx1 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, mx1, glsl_ext, GLSL_FMAX, a, c]);
+                            let mx2 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, mx2, glsl_ext, GLSL_FMAX, mn1, d]);
+                            let med = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, med, glsl_ext, GLSL_FMIN, mx1, mx2]);
+                            to_u32(&mut b, &mut body, med)
+                        }
+                        "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
+                            let v_lo = s1;
+                            let v_hi = v.src.get(1).map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
+                            let v64 = make_u64(&mut b, &mut body, v_lo, v_hi);
+                            let sh_mask = b.c_u32(63);
+                            let sh32 = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sh32, s0, sh_mask]);
+                            let sh64 = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u64, sh64, sh32]);
+                            let op = match name {
+                                "v_lshlrev_b64" => OP_SHIFT_LEFT_LOGICAL,
+                                "v_lshrrev_b64" => OP_SHIFT_RIGHT_LOGICAL,
+                                _ => OP_SHIFT_RIGHT_ARITHMETIC,
+                            };
+                            let res64 = b.alloc_id();
+                            push_inst(&mut body, op, &[t_u64, res64, v64, sh64]);
+                            let r_lo = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u32, r_lo, res64]);
+                            let c32_64 = b.c_u64(32);
+                            let hi64 = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u64, hi64, res64, c32_64]);
+                            let r_hi = b.alloc_id();
+                            push_inst(&mut body, OP_U_CONVERT, &[t_u32, r_hi, hi64]);
+                            if let Some(Operand::Vector { reg, .. }) = v.dst {
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1) {
+                                    vals.insert(w, r_lo);
+                                }
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg + 1)).map(|w| w.1) {
+                                    vals.insert(w, r_hi);
+                                }
+                            }
+                            continue;
                         }
                         "v_bfi_b32" => {
                             let n0 = b.alloc_id();
@@ -1297,6 +2128,12 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                             push_inst(&mut body, OP_F_SUB, &[t_f32, f, a, c]);
                             to_u32(&mut b, &mut body, f)
                         }
+                        "v_subrev_f32" => {
+                            let (a, c) = (to_f32(&mut b, &mut body, s0), to_f32(&mut b, &mut body, s1));
+                            let f = b.alloc_id();
+                            push_inst(&mut body, OP_F_SUB, &[t_f32, f, c, a]);
+                            to_u32(&mut b, &mut body, f)
+                        }
                         "v_mul_f32" | "v_mul_legacy_f32" => {
                             let (a, c) = (to_f32(&mut b, &mut body, s0), to_f32(&mut b, &mut body, s1));
                             let f = b.alloc_id();
@@ -1313,19 +2150,311 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
                             to_u32(&mut b, &mut body, f)
                         }
-                        "v_sqrt_f32" | "v_rsq_f32" | "v_floor_f32" | "v_fract_f32" => {
+                        "v_fmaak_f32" | "v_fmamk_f32" => {
+                            let (a, c, d) = (
+                                to_f32(&mut b, &mut body, s0),
+                                to_f32(&mut b, &mut body, s1),
+                                to_f32(&mut b, &mut body, s2),
+                            );
+                            let (m0, m1, add) = if name == "v_fmaak_f32" { (a, c, d) } else { (a, d, c) };
+                            let f = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, m0, m1, add]);
+                            to_u32(&mut b, &mut body, f)
+                        }
+                        "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                            let shift = match name {
+                                "v_cvt_f32_ubyte1" => 8,
+                                "v_cvt_f32_ubyte2" => 16,
+                                "v_cvt_f32_ubyte3" => 24,
+                                _ => 0,
+                            };
+                            let shifted = if shift == 0 {
+                                s0
+                            } else {
+                                let sh = b.c_u32(shift);
+                                let id = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, id, s0, sh]);
+                                id
+                            };
+                            let mask = b.c_u32(0xff);
+                            let byte = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, byte, shifted, mask]);
+                            let f = b.alloc_id();
+                            push_inst(&mut body, OP_CONVERT_U_TO_F, &[t_f32, f, byte]);
+                            to_u32(&mut b, &mut body, f)
+                        }
+                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                            let mut args = [0u32; 3];
+                            let raw = [s0, s1, s2];
+                            for i in 0..3 {
+                                let mut f = if (v.opsel_hi >> i) & 1 != 0 {
+                                    let vec2 = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, vec2, glsl_ext, GLSL_UNPACK_HALF_2X16, raw[i]]);
+                                    let comp = u32::from((v.opsel >> i) & 1);
+                                    let ex = b.alloc_id();
+                                    push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, ex, vec2, comp]);
+                                    ex
+                                } else {
+                                    to_f32(&mut b, &mut body, raw[i])
+                                };
+                                if (v.neg_hi >> i) & 1 != 0 {
+                                    let af = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_f32, af, glsl_ext, GLSL_FABS, f]);
+                                    f = af;
+                                }
+                                if (v.neg >> i) & 1 != 0 {
+                                    let nf = b.alloc_id();
+                                    push_inst(&mut body, OP_F_NEGATE, &[t_f32, nf, f]);
+                                    f = nf;
+                                }
+                                args[i] = f;
+                            }
+                            let f = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, args[0], args[1], args[2]]);
+                            if name == "v_fma_mix_f32" {
+                                to_u32(&mut b, &mut body, f)
+                            } else {
+                                let fzero = b.c_f32(0.0);
+                                let vec2 = b.alloc_id();
+                                push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2f32, vec2, f, fzero]);
+                                let pk = b.alloc_id();
+                                push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, vec2]);
+                                if name == "v_fma_mixhi_f16" {
+                                    let c16 = b.c_u32(16);
+                                    let sh = b.alloc_id();
+                                    push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, pk, c16]);
+                                    sh
+                                } else {
+                                    pk
+                                }
+                            }
+                        }
+                        "v_cvt_f32_f16" => {
+                            let vec2 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_v2f32, vec2, glsl_ext, GLSL_UNPACK_HALF_2X16, s0]);
+                            let f = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, f, vec2, 0]);
+                            to_u32(&mut b, &mut body, f)
+                        }
+                        "v_cvt_f16_f32" => {
+                            let a = to_f32(&mut b, &mut body, s0);
+                            let fzero = b.c_f32(0.0);
+                            let vec2 = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2f32, vec2, a, fzero]);
+                            let pk = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, vec2]);
+                            pk
+                        }
+                        "v_cvt_pkrtz_f16_f32" | "v_pack_b32_f16" => {
+                            let (a, c) = (to_f32(&mut b, &mut body, s0), to_f32(&mut b, &mut body, s1));
+                            let vec2 = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2f32, vec2, a, c]);
+                            let pk = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, vec2]);
+                            pk
+                        }
+                        "v_add_nc_u16" | "v_sub_nc_u16" | "v_mul_lo_u16" | "v_lshlrev_b16" | "v_lshrrev_b16" => {
+                            let mask16 = b.c_u32(0xffff);
+                            let a = b.alloc_id();
+                            let c = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, a, s0, mask16]);
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, c, s1, mask16]);
+                            let op = match name {
+                                "v_add_nc_u16" => OP_I_ADD,
+                                "v_sub_nc_u16" => OP_I_SUB,
+                                "v_mul_lo_u16" => OP_I_MUL,
+                                "v_lshlrev_b16" => OP_SHIFT_LEFT_LOGICAL,
+                                _ => OP_SHIFT_RIGHT_LOGICAL,
+                            };
+                            let (lhs, rhs) = if name.contains("rev") { (c, a) } else { (a, c) };
+                            let raw = b.alloc_id();
+                            push_inst(&mut body, op, &[t_u32, raw, lhs, rhs]);
+                            let masked = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, masked, raw, mask16]);
+                            masked
+                        }
+                        "v_fmac_f32" | "v_mac_f32" => {
+                            let dst_old = v
+                                .dst
+                                .and_then(|d| match d {
+                                    Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).and_then(|v| vals.get(&v).copied()),
+                                    _ => None,
+                                })
+                                .unwrap_or(c_zero);
+                            let (a, c, d) = (
+                                to_f32(&mut b, &mut body, s0),
+                                to_f32(&mut b, &mut body, s1),
+                                to_f32(&mut b, &mut body, dst_old),
+                            );
+                            let f = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
+                            to_u32(&mut b, &mut body, f)
+                        }
+                        "v_mul_u32_u24" | "v_mad_u32_u24" => {
+                            let mask24 = b.c_u32(0x00ff_ffff);
+                            let a = b.alloc_id();
+                            let c = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, a, s0, mask24]);
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, c, s1, mask24]);
+                            let p = b.alloc_id();
+                            push_inst(&mut body, OP_I_MUL, &[t_u32, p, a, c]);
+                            if name == "v_mad_u32_u24" {
+                                let sum = b.alloc_id();
+                                push_inst(&mut body, OP_I_ADD, &[t_u32, sum, p, s2]);
+                                sum
+                            } else {
+                                p
+                            }
+                        }
+                        "v_mul_i32_i24" | "v_mad_i32_i24" => {
+                            let c0 = b.c_u32(0);
+                            let c24 = b.c_u32(24);
+                            let sa = to_i32(&mut b, &mut body, s0);
+                            let sc = to_i32(&mut b, &mut body, s1);
+                            let a = b.alloc_id();
+                            let c = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, a, sa, c0, c24]);
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, c, sc, c0, c24]);
+                            let p = b.alloc_id();
+                            push_inst(&mut body, OP_I_MUL, &[t_i32, p, a, c]);
+                            let pu = to_u32(&mut b, &mut body, p);
+                            if name == "v_mad_i32_i24" {
+                                let sum = b.alloc_id();
+                                push_inst(&mut body, OP_I_ADD, &[t_u32, sum, pu, s2]);
+                                sum
+                            } else {
+                                pu
+                            }
+                        }
+                        "v_mul_hi_u32" => {
+                            let pair = b.alloc_id();
+                            push_inst(&mut body, OP_U_MUL_EXTENDED, &[t_struct_u32x2, pair, s0, s1]);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_u32, hi, pair, 1]);
+                            hi
+                        }
+                        "v_mul_hi_i32" => {
+                            let a = to_i32(&mut b, &mut body, s0);
+                            let c = to_i32(&mut b, &mut body, s1);
+                            let pair = b.alloc_id();
+                            push_inst(&mut body, OP_S_MUL_EXTENDED, &[t_struct_i32x2, pair, a, c]);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_i32, hi, pair, 1]);
+                            to_u32(&mut b, &mut body, hi)
+                        }
+                        "v_lshl_add_u32" => {
+                            let sl = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sl, s0, s1]);
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, sl, s2]);
+                            sum
+                        }
+                        "v_add_lshl_u32" => {
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, s0, s1]);
+                            let sl = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sl, sum, s2]);
+                            sl
+                        }
+                        "v_lshl_or_b32" => {
+                            let sl = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sl, s0, s1]);
+                            let or = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, or, sl, s2]);
+                            or
+                        }
+                        "v_and_or_b32" => {
+                            let and = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, and, s0, s1]);
+                            let or = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, or, and, s2]);
+                            or
+                        }
+                        "v_or3_b32" => {
+                            let t = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, t, s0, s1]);
+                            let or = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, or, t, s2]);
+                            or
+                        }
+                        "v_add3_u32" => {
+                            let t = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, t, s0, s1]);
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, t, s2]);
+                            sum
+                        }
+                        "v_readfirstlane_b32" => {
+                            let c_sub = b.c_u32(SCOPE_SUBGROUP);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, &[t_u32, id, c_sub, s0]);
+                            if let Some(Operand::Scalar { code, .. }) = v.dst
+                                && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::S(code)).map(|w| w.1)
+                            {
+                                vals.insert(w, id);
+                            }
+                            continue;
+                        }
+                        "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                            let lane = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_u32, lane, v_lane_var]);
+                            let c32 = b.c_u32(32);
+                            let c_all = b.c_u32(u32::MAX);
+                            let masked = if name == "v_mbcnt_lo_u32_b32" {
+                                let lt = b.alloc_id();
+                                push_inst(&mut body, OP_U_LESS_THAN, &[t_bool, lt, lane, c32]);
+                                let sh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, c_one, lane]);
+                                let m = b.alloc_id();
+                                push_inst(&mut body, OP_I_SUB, &[t_u32, m, sh, c_one]);
+                                let sel = b.alloc_id();
+                                push_inst(&mut body, OP_SELECT, &[t_u32, sel, lt, m, c_all]);
+                                let a = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, a, s0, sel]);
+                                a
+                            } else {
+                                let ge = b.alloc_id();
+                                push_inst(&mut body, OP_U_GREATER_THAN_EQUAL, &[t_bool, ge, lane, c32]);
+                                let lhi = b.alloc_id();
+                                push_inst(&mut body, OP_I_SUB, &[t_u32, lhi, lane, c32]);
+                                let sh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, c_one, lhi]);
+                                let m = b.alloc_id();
+                                push_inst(&mut body, OP_I_SUB, &[t_u32, m, sh, c_one]);
+                                let sel = b.alloc_id();
+                                push_inst(&mut body, OP_SELECT, &[t_u32, sel, ge, m, c_zero]);
+                                let a = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, a, s0, sel]);
+                                a
+                            };
+                            let cnt = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_COUNT, &[t_u32, cnt, masked]);
+                            let sum = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, sum, cnt, s1]);
+                            sum
+                        }
+                        "v_sqrt_f32" | "v_rsq_f32" | "v_floor_f32" | "v_fract_f32"
+                        | "v_log_f32" | "v_exp_f32" | "v_sin_f32" | "v_cos_f32"
+                        | "v_rndne_f32" | "v_trunc_f32" | "v_ceil_f32" => {
                             let a = to_f32(&mut b, &mut body, s0);
                             let op = match name {
                                 "v_sqrt_f32" => GLSL_SQRT,
                                 "v_rsq_f32" => GLSL_INVERSE_SQRT,
                                 "v_floor_f32" => GLSL_FLOOR,
-                                _ => GLSL_FRACT,
+                                "v_fract_f32" => GLSL_FRACT,
+                                "v_log_f32" => GLSL_LOG2,
+                                "v_exp_f32" => GLSL_EXP2,
+                                "v_sin_f32" => GLSL_SIN,
+                                "v_cos_f32" => GLSL_COS,
+                                "v_rndne_f32" => GLSL_ROUND_EVEN,
+                                "v_trunc_f32" => GLSL_TRUNC,
+                                _ => GLSL_CEIL,
                             };
                             let f = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, op, a]);
                             to_u32(&mut b, &mut body, f)
                         }
-                        "v_rcp_f32" => {
+                        "v_rcp_f32" | "v_rcp_iflag_f32" => {
                             let a = to_f32(&mut b, &mut body, s0);
                             let one = b.c_f32(1.0);
                             let f = b.alloc_id();
@@ -1358,7 +2487,7 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                         _ => {
                             return Err(ShaderError::Unsupported {
                                 offset: inst.machine.offset,
-                                what: "unsupported VALU opcode in SPIR-V emitter",
+                                what: name,
                             });
                         }
                     };
@@ -1366,6 +2495,169 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                         && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
                     {
                         vals.insert(w, res);
+                    }
+                }
+                Fields::Buffer { data, addr, rsrc, soffset, offset, offen, idxen, .. } => {
+                    let w0 = read_op(&mut b, &vals, inst, *rsrc, 0);
+                    let w1 = read_op(&mut b, &vals, inst, *rsrc, 1);
+                    let mask16 = b.c_u32(0xffff);
+                    let hi = b.alloc_id();
+                    push_inst(&mut body, OP_BITWISE_AND, &[t_u32, hi, w1, mask16]);
+                    let mut full_addr = make_u64(&mut b, &mut body, w0, hi);
+                    let mut byte_off = c_zero;
+                    if *idxen && *offen {
+                        let c16 = b.c_u32(16);
+                        let c3fff = b.c_u32(0x3fff);
+                        let sh = b.alloc_id();
+                        push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, sh, w1, c16]);
+                        let stride = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u32, stride, sh, c3fff]);
+                        let idx = read_op(&mut b, &vals, inst, *addr, 0);
+                        let voff = read_op(&mut b, &vals, inst, *addr, 1);
+                        let mul = b.alloc_id();
+                        push_inst(&mut body, OP_I_MUL, &[t_u32, mul, idx, stride]);
+                        let sum = b.alloc_id();
+                        push_inst(&mut body, OP_I_ADD, &[t_u32, sum, mul, voff]);
+                        byte_off = sum;
+                    } else if *idxen {
+                        let c16 = b.c_u32(16);
+                        let c3fff = b.c_u32(0x3fff);
+                        let sh = b.alloc_id();
+                        push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, sh, w1, c16]);
+                        let stride = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u32, stride, sh, c3fff]);
+                        let idx = read_op(&mut b, &vals, inst, *addr, 0);
+                        let mul = b.alloc_id();
+                        push_inst(&mut body, OP_I_MUL, &[t_u32, mul, idx, stride]);
+                        byte_off = mul;
+                    } else if *offen {
+                        byte_off = read_op(&mut b, &vals, inst, *addr, 0);
+                    }
+                    if byte_off != c_zero {
+                        let off64 = b.alloc_id();
+                        push_inst(&mut body, OP_U_CONVERT, &[t_u64, off64, byte_off]);
+                        let sum = b.alloc_id();
+                        push_inst(&mut body, OP_I_ADD, &[t_u64, sum, full_addr, off64]);
+                        full_addr = sum;
+                    }
+                    let soff = read_op(&mut b, &vals, inst, *soffset, 0);
+                    if soff != c_zero {
+                        let soff64 = b.alloc_id();
+                        push_inst(&mut body, OP_U_CONVERT, &[t_u64, soff64, soff]);
+                        let sum = b.alloc_id();
+                        push_inst(&mut body, OP_I_ADD, &[t_u64, sum, full_addr, soff64]);
+                        full_addr = sum;
+                    }
+                    if *offset != 0 {
+                        let c_off = b.c_u64(u64::from(*offset));
+                        let sum = b.alloc_id();
+                        push_inst(&mut body, OP_I_ADD, &[t_u64, sum, full_addr, c_off]);
+                        full_addr = sum;
+                    }
+                    if name.starts_with("buffer_atomic_") {
+                        let atomic_op = match name {
+                            "buffer_atomic_add" => OP_ATOMIC_I_ADD,
+                            "buffer_atomic_swap" => OP_ATOMIC_EXCHANGE,
+                            "buffer_atomic_umin" => OP_ATOMIC_U_MIN,
+                            "buffer_atomic_umax" => OP_ATOMIC_U_MAX,
+                            "buffer_atomic_smin" => OP_ATOMIC_S_MIN,
+                            "buffer_atomic_smax" => OP_ATOMIC_S_MAX,
+                            "buffer_atomic_and" => OP_ATOMIC_AND,
+                            "buffer_atomic_or" => OP_ATOMIC_OR,
+                            "buffer_atomic_xor" => OP_ATOMIC_XOR,
+                            _ => {
+                                return Err(ShaderError::Unsupported {
+                                    offset: inst.machine.offset,
+                                    what: name,
+                                });
+                            }
+                        };
+                        let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                        let phys = resolve_bda(&mut b, &mut body, full_addr);
+                        let ptr = b.alloc_id();
+                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
+                        let old = b.alloc_id();
+                        push_inst(&mut body, atomic_op, &[t_u32, old, ptr, c_scope_dev, c_sem_none, val]);
+                        if let Some(Operand::Vector { reg, .. }) = *data
+                            && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                        {
+                            vals.insert(w, old);
+                        }
+                        continue;
+                    }
+                    if matches!(name, "buffer_load_ubyte" | "buffer_load_sbyte" | "buffer_load_ushort" | "buffer_load_sshort") {
+                        let mask_align = b.c_u64(!3u64);
+                        let aligned_addr = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u64, aligned_addr, full_addr, mask_align]);
+                        let word = bda_load_u32(&mut b, &mut body, aligned_addr);
+                        let c3_64 = b.c_u64(3);
+                        let byte_off64 = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u64, byte_off64, full_addr, c3_64]);
+                        let byte_off_u = b.alloc_id();
+                        push_inst(&mut body, OP_U_CONVERT, &[t_u32, byte_off_u, byte_off64]);
+                        let c3 = b.c_u32(3);
+                        let bit_off = b.alloc_id();
+                        push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, bit_off, byte_off_u, c3]);
+                        let bits = if name.contains("byte") { b.c_u32(8) } else { b.c_u32(16) };
+                        let val = if name.contains("_sbyte") || name.contains("_sshort") {
+                            let wi = to_i32(&mut b, &mut body, word);
+                            let ex = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, ex, wi, bit_off, bits]);
+                            to_u32(&mut b, &mut body, ex)
+                        } else {
+                            let ex = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_U_EXTRACT, &[t_u32, ex, word, bit_off, bits]);
+                            ex
+                        };
+                        if let Some(Operand::Vector { reg, .. }) = *data
+                            && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                        {
+                            vals.insert(w, val);
+                        }
+                        continue;
+                    }
+                    let dwords: u8 = match name {
+                        "buffer_load_dword" | "buffer_store_dword" => 1,
+                        "buffer_load_dwordx2" | "buffer_store_dwordx2" => 2,
+                        "buffer_load_dwordx3" | "buffer_store_dwordx3" => 3,
+                        "buffer_load_dwordx4" | "buffer_store_dwordx4" => 4,
+                        _ => {
+                            return Err(ShaderError::Unsupported {
+                                offset: inst.machine.offset,
+                                what: name,
+                            });
+                        }
+                    };
+                    if name.contains("_load_") {
+                        if let Some(Operand::Vector { reg, .. }) = *data {
+                            for k in 0..dwords {
+                                let elem_addr = if k == 0 {
+                                    full_addr
+                                } else {
+                                    let c = b.c_u64(u64::from(k) * 4);
+                                    let a = b.alloc_id();
+                                    push_inst(&mut body, OP_I_ADD, &[t_u64, a, full_addr, c]);
+                                    a
+                                };
+                                let loaded = bda_load_u32(&mut b, &mut body, elem_addr);
+                                if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg + k)).map(|w| w.1) {
+                                    vals.insert(w, loaded);
+                                }
+                            }
+                        }
+                    } else if let Some(d) = *data {
+                        for k in 0..dwords {
+                            let elem_addr = if k == 0 {
+                                full_addr
+                            } else {
+                                let c = b.c_u64(u64::from(k) * 4);
+                                let a = b.alloc_id();
+                                push_inst(&mut body, OP_I_ADD, &[t_u64, a, full_addr, c]);
+                                a
+                            };
+                            let val = read_op(&mut b, &vals, inst, d, k);
+                            bda_store_u32(&mut b, &mut body, elem_addr, val);
+                        }
                     }
                 }
                 Fields::Flat { dst, addr, data, saddr, offset, .. } => {
@@ -1421,8 +2713,9 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                             }
                         };
                         let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                        let phys = resolve_bda(&mut b, &mut body, full_addr);
                         let ptr = b.alloc_id();
-                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, full_addr]);
+                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
                         let old = b.alloc_id();
                         push_inst(&mut body, atomic_op, &[t_u32, old, ptr, c_scope_dev, c_sem_none, val]);
                         if let Some(Operand::Vector { reg, .. }) = *dst
@@ -1433,9 +2726,52 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                         continue;
                     }
 
+                    if matches!(
+                        name,
+                        "global_load_ubyte"
+                            | "flat_load_ubyte"
+                            | "global_load_sbyte"
+                            | "flat_load_sbyte"
+                            | "global_load_ushort"
+                            | "flat_load_ushort"
+                            | "global_load_sshort"
+                            | "flat_load_sshort"
+                    ) {
+                        let mask_align = b.c_u64(!3u64);
+                        let aligned_addr = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u64, aligned_addr, full_addr, mask_align]);
+                        let word = bda_load_u32(&mut b, &mut body, aligned_addr);
+                        let c3_64 = b.c_u64(3);
+                        let byte_off64 = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u64, byte_off64, full_addr, c3_64]);
+                        let byte_off = b.alloc_id();
+                        push_inst(&mut body, OP_U_CONVERT, &[t_u32, byte_off, byte_off64]);
+                        let c3 = b.c_u32(3);
+                        let bit_off = b.alloc_id();
+                        push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, bit_off, byte_off, c3]);
+                        let bits = if name.contains("byte") { b.c_u32(8) } else { b.c_u32(16) };
+                        let val = if name.contains("_sbyte") || name.contains("_sshort") {
+                            let wi = to_i32(&mut b, &mut body, word);
+                            let ex = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, ex, wi, bit_off, bits]);
+                            to_u32(&mut b, &mut body, ex)
+                        } else {
+                            let ex = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_FIELD_U_EXTRACT, &[t_u32, ex, word, bit_off, bits]);
+                            ex
+                        };
+                        if let Some(Operand::Vector { reg, .. }) = *dst
+                            && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                        {
+                            vals.insert(w, val);
+                        }
+                        continue;
+                    }
+
                     let dwords: u8 = match name {
                         "global_load_dword" | "flat_load_dword" | "global_store_dword" | "flat_store_dword" => 1,
                         "global_load_dwordx2" | "flat_load_dwordx2" | "global_store_dwordx2" | "flat_store_dwordx2" => 2,
+                        "global_load_dwordx3" | "flat_load_dwordx3" | "global_store_dwordx3" | "flat_store_dwordx3" => 3,
                         "global_load_dwordx4" | "flat_load_dwordx4" | "global_store_dwordx4" | "flat_store_dwordx4" => 4,
                         _ => {
                             return Err(ShaderError::Unsupported {
@@ -1476,32 +2812,159 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
                         }
                     }
                 }
-                _ => {
-                    return Err(ShaderError::Unsupported {
-                        offset: inst.machine.offset,
-                        what: "unsupported instruction class in direct SPIR-V emitter",
-                    });
+                Fields::Image { data, addr, dmask, .. } => {
+                    let Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img)) = img_info else {
+                        return Err(ShaderError::Unsupported { offset: inst.machine.offset, what: "image unavailable" });
+                    };
+                    let get_addr = |b: &mut SpirvBuilder, idx: usize| -> u32 {
+                        match addr.as_slice() {
+                            [op] => read_op(b, &vals, inst, *op, idx as u8),
+                            many => many.get(idx).map_or(c_zero, |&op| read_op(b, &vals, inst, op, 0)),
+                        }
+                    };
+                    let a0 = get_addr(&mut b, 0);
+                    let a1 = get_addr(&mut b, 1);
+                    if name.starts_with("image_store") {
+                        let img = b.alloc_id();
+                        push_inst(&mut body, OP_LOAD, &[t_storage_img, img, v_uav_img]);
+                        let x = to_i32(&mut b, &mut body, a0);
+                        let y = to_i32(&mut b, &mut body, a1);
+                        let coord = b.alloc_id();
+                        push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2i32, coord, x, y]);
+                        let c_fzero = b.c_f32(0.0);
+                        let mut ch = [c_fzero; 4];
+                        let mut slot = 0u8;
+                        for c in 0..4 {
+                            if (*dmask >> c) & 1 != 0 {
+                                let u = read_op(&mut b, &vals, inst, *data, slot);
+                                ch[c] = to_f32(&mut b, &mut body, u);
+                                slot += 1;
+                            }
+                        }
+                        let texel = b.alloc_id();
+                        push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v4f32, texel, ch[0], ch[1], ch[2], ch[3]]);
+                        push_inst(&mut body, OP_IMAGE_WRITE, &[img, coord, texel]);
+                    } else {
+                        let texel = if name.starts_with("image_load") {
+                            let img = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_img2d, img, v_tex]);
+                            let x = to_i32(&mut b, &mut body, a0);
+                            let y = to_i32(&mut b, &mut body, a1);
+                            let coord = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2i32, coord, x, y]);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_IMAGE_FETCH, &[t_v4f32, out, img, coord]);
+                            out
+                        } else {
+                            let img = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_img2d, img, v_tex]);
+                            let samp = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_sampler, samp, v_samp]);
+                            let simg = b.alloc_id();
+                            push_inst(&mut body, OP_SAMPLED_IMAGE, &[t_sampled_img, simg, img, samp]);
+                            let u = to_f32(&mut b, &mut body, a0);
+                            let v_coord = to_f32(&mut b, &mut body, a1);
+                            let uv = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2f32, uv, u, v_coord]);
+                            let lod = b.c_f32(0.0);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_IMAGE_SAMPLE_EXPLICIT_LOD, &[t_v4f32, out, simg, uv, 0x2, lod]);
+                            out
+                        };
+                        if let Operand::Vector { reg, .. } = *data {
+                            let mut slot = 0u8;
+                            for c in 0..4 {
+                                if (*dmask >> c) & 1 != 0 {
+                                    let comp = b.alloc_id();
+                                    push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, comp, texel, c]);
+                                    let bits = to_u32(&mut b, &mut body, comp);
+                                    if let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg + slot)).map(|w| w.1) {
+                                        vals.insert(w, bits);
+                                    }
+                                    slot += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Fields::Vintrp { dst, attr, .. } => {
+                    let val = if let Operand::Attr { index, chan, .. } = *attr
+                        && let Some(&var) = attr_vars.get(&index)
+                    {
+                        let loaded = b.alloc_id();
+                        push_inst(&mut body, OP_LOAD, &[t_v4f32, loaded, var]);
+                        let comp = b.alloc_id();
+                        push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, comp, loaded, u32::from(chan)]);
+                        to_u32(&mut b, &mut body, comp)
+                    } else {
+                        c_zero
+                    };
+                    if let Operand::Vector { reg, .. } = *dst
+                        && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                    {
+                        vals.insert(w, val);
+                    }
+                }
+                Fields::Exp { target, src, .. } => {
+                    if let Some(&var) = exp_vars.get(target) {
+                        let c_fzero = b.c_f32(0.0);
+                        let ch = [0, 1, 2, 3].map(|i| {
+                            src[i].map_or(c_fzero, |op| {
+                                let u = read_op(&mut b, &vals, inst, op, 0);
+                                to_f32(&mut b, &mut body, u)
+                            })
+                        });
+                        let vec = b.alloc_id();
+                        push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v4f32, vec, ch[0], ch[1], ch[2], ch[3]]);
+                        push_inst(&mut body, OP_STORE, &[var, vec]);
+                    }
                 }
             }
         }
 
         // Emit structured merge + block terminator.
+        let target_label = |target: usize, tramp: Option<(usize, u32)>| -> u32 {
+            match tramp {
+                Some((m, tl)) if target == m => tl,
+                _ => block_labels[target],
+            }
+        };
+        if let Some((m, _)) = active_trampoline && bi >= m {
+            active_trampoline = None;
+        }
         match blk.exit {
             Exit::Jump(target) => {
-                push_inst(&mut body, OP_BRANCH, &[block_labels[target]]);
+                push_inst(&mut body, OP_BRANCH, &[target_label(target, active_trampoline)]);
             }
             Exit::Branch { taken, not_taken } => {
                 if let Some(&(merge, cont)) = merges.loops.get(&bi) {
                     push_inst(&mut body, OP_LOOP_MERGE, &[block_labels[merge], block_labels[cont], 0]);
                 } else if let Some(&merge) = merges.selections.get(&bi) {
-                    push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
+                    if claimed_merges.insert(merge) {
+                        push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
+                    } else if program.blocks[merge].phis.is_empty() {
+                        let tl = b.alloc_id();
+                        extra_trampolines.push((tl, block_labels[merge]));
+                        active_trampoline = Some((merge, tl));
+                        push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
+                    } else {
+                        push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[merge], 0]);
+                    }
                 }
                 let cond = branch_cond.unwrap_or_else(|| {
                     let c = b.alloc_id();
                     push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
                     c
                 });
-                push_inst(&mut body, OP_BRANCH_CONDITIONAL, &[cond, block_labels[taken], block_labels[not_taken]]);
+                push_inst(
+                    &mut body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[
+                        cond,
+                        target_label(taken, active_trampoline),
+                        target_label(not_taken, active_trampoline),
+                    ],
+                );
             }
             Exit::End | Exit::Indirect => {
                 push_inst(&mut body, OP_RETURN, &[]);
@@ -1533,6 +2996,10 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
             push_inst(&mut b.functions, OP_PHI, &ops);
         }
         b.functions.extend_from_slice(&body);
+    }
+    for (tl, target) in extra_trampolines {
+        push_inst(&mut b.functions, OP_LABEL, &[tl]);
+        push_inst(&mut b.functions, OP_BRANCH, &[target]);
     }
 
     push_inst(&mut b.functions, OP_FUNCTION_END, &[]);

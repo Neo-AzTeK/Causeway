@@ -87,11 +87,28 @@ pub trait GpuMemoryBackend: Send + Sync {
 pub struct TitleVmm {
     plan: MemoryBackendPlan,
     pages: Mutex<BTreeMap<u64, PageEntry>>,
+    backend: OnceLock<&'static dyn GpuMemoryBackend>,
 }
 
 impl TitleVmm {
     pub fn new(caps: &Caps) -> Self {
-        Self { plan: memory_backend(caps), pages: Mutex::new(BTreeMap::new()) }
+        Self {
+            plan: memory_backend(caps),
+            pages: Mutex::new(BTreeMap::new()),
+            backend: OnceLock::new(),
+        }
+    }
+
+    /// Attaches the Tier 1/Tier 2 [`GpuMemoryBackend`] (`VkSparseBackend` or
+    /// `ReservedBufferBackend`) so VMM page updates flush into hardware page tables.
+    pub fn attach_backend(&self, backend: &'static dyn GpuMemoryBackend) {
+        let _ = self.backend.set(backend);
+    }
+
+    pub fn flush_backend(&self) {
+        if let Some(b) = self.backend.get() {
+            b.flush_mappings();
+        }
     }
 
     pub fn plan(&self) -> MemoryBackendPlan {

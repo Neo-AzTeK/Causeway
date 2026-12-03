@@ -142,6 +142,15 @@ pub(crate) struct State {
     /// The thread counts of the dispatch being bound, where it is counted in
     /// threads ([`State::dispatch_threads`]).
     thread_totals: Option<[u32; 3]>,
+    /// Generation bumped whenever render targets, external state, or UAVs
+    /// invalidate cached `table_entry` / `readable` work within this list.
+    table_gen: u64,
+    /// Per-list cache of non-fresh table entries already mirrored & made
+    /// readable at `table_gen`: `(slot, table_addr, offset_dwords, kind)` ->
+    /// `(header_words, table_gen)`.
+    table_cache: std::collections::HashMap<(u8, u64, u32, u8), ([u32; 3], u64)>,
+    /// Per-list cache of `read_through_table` calls: `(slot, table_addr, n)` -> `table_gen`.
+    read_table_cache: std::collections::HashMap<(u8, u64, u32), u64>,
 }
 
 impl Drop for State {
@@ -412,6 +421,7 @@ impl State {
         // No title heaps (0) differ from what the host list has, too.
         (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
         self.heaps_bound = false;
+        self.table_gen = self.table_gen.wrapping_add(1);
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -475,6 +485,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.table_gen = self.table_gen.wrapping_add(1);
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -786,6 +797,10 @@ impl State {
             }
             crate::bindless::note_draw(writes);
         }
+        let writes_tables = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.host.heap_writes || t.used.iter().any(|u| u.kind == ResourceType::Uav)
+        });
         for stage in &p.stages {
             let t = stage.translated();
             self.table_failed = false;
@@ -1001,6 +1016,9 @@ impl State {
                     }
                 }
             }
+        }
+        if writes_tables {
+            self.table_gen = self.table_gen.wrapping_add(1);
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
@@ -1257,10 +1275,163 @@ impl State {
         self.thread_totals = None;
     }
 
+    /// Attempts to run a `Caps`-eligible compute dispatch directly on native
+    /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
+    fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> bool {
+        let Some(vk) = crate::vk::global() else {
+            return false;
+        };
+        if self.thread_totals.is_some() || p.stages.len() != 1 {
+            return false;
+        }
+        let shader = &p.stages[0].shader;
+        let Some(t) = shader.translated() else {
+            return false;
+        };
+        if !t
+            .host
+            .user_data
+            .iter()
+            .all(|u| matches!(u.root, RootType::Constants | RootType::Descriptor | RootType::Table))
+        {
+            once!(pipeline = p.name, "native Vulkan compute skipped: unsupported root type");
+            return false;
+        }
+        let Some(spv) = shader.spirv() else {
+            once!(pipeline = p.name, "native Vulkan compute skipped: SPIR-V unsupported");
+            return false;
+        };
+        let mut push = [0u32; 18];
+        let mut root_ranges: Vec<(u64, usize, bool)> = Vec::new();
+        for u in &t.host.user_data {
+            if u.root == RootType::Constants || u.root == RootType::Table {
+                if (u.index as usize) < 16 {
+                    push[u.index as usize] = self.user_value(true, u.slot, u.root, u.dword);
+                }
+            } else if u.root == RootType::Descriptor && u.dword < 2 {
+                let Some(Root::View(addr)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                    return false;
+                };
+                if (u.index as usize) < 16 {
+                    push[u.index as usize] = (*addr >> (32 * u.dword)) as u32;
+                }
+                if u.dword == 0 {
+                    let Some(shadow) = crate::shadow::find(*addr, 1) else {
+                        return false;
+                    };
+                    let uav = t.used.iter().any(|r| {
+                        r.slot == u.slot
+                            && r.root == RootType::Descriptor
+                            && r.kind == ResourceType::Uav
+                    });
+                    root_ranges.push((shadow.start, shadow.len as usize, uav));
+                }
+            }
+        }
+        for r in t.used.iter().filter(|r| r.root == RootType::Table) {
+            if r.kind == ResourceType::Sampler {
+                continue;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(r.slot)) else {
+                return false;
+            };
+            let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+            if let Some(desc_shadow) = crate::shadow::find(desc_addr, 32) {
+                root_ranges.push((desc_shadow.start, desc_shadow.len as usize, false));
+            }
+            let Some(view) = crate::descriptor::view(desc_addr) else {
+                return false;
+            };
+            let range = match view {
+                View::Constant(addr, size) => Some((addr, u64::from(size))),
+                ref v => crate::descriptor::host::buffer_range(v),
+            };
+            let Some((addr, _len)) = range else {
+                return false;
+            };
+            let Some(shadow) = crate::shadow::find(addr, 1) else {
+                return false;
+            };
+            root_ranges.push((shadow.start, shadow.len as usize, r.kind == ResourceType::Uav));
+        }
+        if !root_ranges.is_empty() {
+            let Some(sparse) = crate::vk::sparse() else {
+                return false;
+            };
+            push[16] = sparse.bda_base as u32;
+            push[17] = (sparse.bda_base >> 32) as u32;
+            for &(start, len, _) in &root_ranges {
+                if len == 0 || !sparse.ensure_mapped(start, len) {
+                    return false;
+                }
+                // SAFETY: `shadow::find` covers `[start, start + len)` in title memory.
+                let src = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+                if !sparse.write_mapped(start, src) {
+                    return false;
+                }
+            }
+        }
+        let uav_readbacks: Vec<(u64, usize)> = root_ranges
+            .iter()
+            .filter_map(|&(start, len, uav)| (uav && len > 0).then_some((start, len)))
+            .collect();
+        if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
+            let spv_dir = std::path::PathBuf::from(dir).join("spirv");
+            let path = spv_dir.join(format!("{}.spv", shader.hash));
+            if !path.exists() {
+                let _ = std::fs::create_dir_all(&spv_dir);
+                let bytes: Vec<u8> = spv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(&path, &bytes);
+            }
+        }
+        if vk.queue_compute_dispatch(
+            shader.container_hash,
+            &spv.words,
+            &push[..spv.push_constant_dwords as usize],
+            groups,
+            spv.required_subgroup_size,
+            &uav_readbacks,
+        ) {
+            once!(pipeline = p.name, "dispatched compute shader natively via Vulkan SPIR-V");
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
+    /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
+    #[allow(dead_code)]
+    fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline) -> Option<(u64, u64)> {
+        let vk = crate::vk::global()?;
+        if std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return None;
+        }
+        if p.compute || p.stages.len() != 2 {
+            return None;
+        }
+        let vs = &p.stages[0].shader;
+        let ps = &p.stages[1].shader;
+        let vs_spv = vs.spirv()?;
+        let ps_spv = ps.spirv()?;
+        vk.get_or_compile_graphics_pipeline(
+            vs.container_hash,
+            ps.container_hash,
+            &vs_spv.words,
+            &ps_spv.words,
+            18,
+            37, // VK_FORMAT_R8G8B8A8_UNORM
+        )
+    }
+
     /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.
     fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, [x, y, z]: [u32; 3]) {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            return;
+        }
+        if self.try_dispatch_native_vulkan(p, [x, y, z]) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -1564,11 +1735,26 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
+        let table = *table;
         let handle = table + u64::from(u.table_offset_dwords) * 4;
+        // SAFETY: descriptor slot in title memory; checking the 12-byte header
+        // avoids re-locking HEAPS/HostHeap/SHADOW when unchanged at `table_gen`.
+        let hdr = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let kind_key: u8 = match u.kind {
+            ResourceType::Cbv => 0,
+            ResourceType::Srv => 1,
+            ResourceType::Uav => 2,
+            ResourceType::Sampler => 3,
+            ResourceType::Other(n) => 4u8.saturating_add(n),
+        };
+        let key = (u.slot, table, u.table_offset_dwords, kind_key);
+        if self.table_cache.get(&key) == Some(&(hdr, self.table_gen)) {
+            return;
+        }
         let Some(heap) = self.heap_of(handle) else {
             return;
         };
@@ -1577,6 +1763,7 @@ impl State {
         };
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u, &view, true);
+            self.table_cache.insert(key, (hdr, self.table_gen));
         }
     }
 
@@ -1632,7 +1819,11 @@ impl State {
                     s.3 = true;
                     has_fresh = true;
                 } else if let Some(base) = heap.index(s.1) {
-                    host.read_through_table(base, s.2);
+                    let rkey = (s.0, s.1, s.2);
+                    if self.read_table_cache.get(&rkey) != Some(&self.table_gen) {
+                        host.read_through_table(base, s.2);
+                        self.read_table_cache.insert(rkey, self.table_gen);
+                    }
                 }
             }
         }

@@ -29,8 +29,8 @@ pub(crate) struct Shadow {
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
-    start: u64,
-    len: u64,
+    pub(crate) start: u64,
+    pub(crate) len: u64,
     /// Made for missed pages alone ([`cover`]): views of memory there find
     /// another copy ([`find`]), so page tables prefer any other.
     missed_pages: bool,
@@ -1240,11 +1240,15 @@ impl Shadow {
         const PIECE: usize = 256 << 10;
         let total: usize = bytes.iter().sum();
         let spread = crate::pool::threads() > 0 && total >= 2 * PIECE;
-        if spread {
-            let cut: Vec<(usize, usize, usize)> = copies
+        let cut: Vec<(usize, usize, usize)> = if spread {
+            copies
                 .iter()
                 .flat_map(|&(i, a, b)| (a..b).step_by(PIECE).map(move |x| (i, x, (x + PIECE).min(b))))
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if spread {
             crate::pool::for_each(cut.len(), &|k| {
                 let (i, a, b) = cut[k];
                 refreshes[i].0.copy(a, b);
@@ -1260,8 +1264,15 @@ impl Shadow {
         // ranges done with, which nothing compares).
         #[cfg(feature = "diagnostics")]
         let _snapshots = crate::watch::Timed::new(crate::copystat::C::UpdateBusyUs);
-        for &(i, a, b) in &copies {
-            refreshes[i].0.to_snapshot(a, b);
+        if spread {
+            crate::pool::for_each(cut.len(), &|k| {
+                let (i, a, b) = cut[k];
+                refreshes[i].0.to_snapshot(a, b);
+            });
+        } else {
+            for &(i, a, b) in &copies {
+                refreshes[i].0.to_snapshot(a, b);
+            }
         }
         bytes
     }

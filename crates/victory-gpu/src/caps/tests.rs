@@ -648,6 +648,7 @@ fn memory_backend_and_texture_storage_follow_caps_tiers() {
             subgroup64: true,
             memory_budget: true,
             native_swizzle: true,
+            external_memory_host: true,
         }),
         ..Caps::unknown()
     };

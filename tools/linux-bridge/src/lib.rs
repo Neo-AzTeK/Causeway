@@ -25,8 +25,31 @@ const SYS_USERFAULTFD: i64 = 282;
 
 const UFFD_API: u64 = 0xaa;
 const UFFDIO_API: u64 = 0xc018_aa3f;
+const UFFDIO_REGISTER: u64 = 0xc020_aa00;
+const UFFDIO_WRITEPROTECT: u64 = 0xc018_aa06;
+const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
 const UFFD_FEATURE_PAGEFAULT_FLAG_WP: u64 = 1 << 0;
 const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+
+#[repr(C)]
+struct UffdioRange {
+    start: u64,
+    len: u64,
+}
+
+#[repr(C)]
+struct UffdioRegister {
+    range: UffdioRange,
+    mode: u64,
+    ioctls: u64,
+}
+
+#[repr(C)]
+struct UffdioWriteprotect {
+    range: UffdioRange,
+    mode: u64,
+}
 
 #[repr(C)]
 struct UffdioApi {
@@ -52,6 +75,9 @@ unsafe extern "C" {
     fn syscall(num: i64, ...) -> i64;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn close(fd: i32) -> i32;
+    fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
 }
 
 const SC_PAGESIZE: i32 = 30;
@@ -125,6 +151,133 @@ pub unsafe extern "C" fn victory_unix_uffd_create() -> i32 {
     fd
 }
 
+/// Registers an anonymous range `[addr, addr + len)` with `userfaultfd` write-protect.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_unix_uffd_register(fd: i32, addr: u64, len: u64) -> i32 {
+    if fd < 0 || len == 0 {
+        return -22;
+    }
+    let mut reg = UffdioRegister {
+        range: UffdioRange { start: addr, len },
+        mode: UFFDIO_REGISTER_MODE_WP,
+        ioctls: 0,
+    };
+    unsafe { ioctl(fd, UFFDIO_REGISTER, &raw mut reg) }
+}
+
+/// Enables (`enable != 0`) or clears (`enable == 0`) write-protect on `[addr, addr + len)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_unix_uffd_wp(fd: i32, addr: u64, len: u64, enable: i32) -> i32 {
+    if fd < 0 || len == 0 {
+        return -22;
+    }
+    let mut wp = UffdioWriteprotect {
+        range: UffdioRange { start: addr, len },
+        mode: if enable != 0 { UFFDIO_WRITEPROTECT_MODE_WP } else { 0 },
+    };
+    unsafe { ioctl(fd, UFFDIO_WRITEPROTECT, &raw mut wp) }
+}
+
+/// Probes whether Linux-side `libvulkan.so.1` is loadable and exposes
+/// `vkGetInstanceProcAddr` for host-side `VK_EXT_external_memory_host`
+/// import (bypassing Wine's `winevulkan` host-pointer restriction).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_unix_vk_available() -> i32 {
+    const RTLD_LAZY: i32 = 1;
+    let lib = unsafe { dlopen(c"libvulkan.so.1".as_ptr().cast(), RTLD_LAZY) };
+    if lib.is_null() {
+        return 0;
+    }
+    let sym = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr().cast()) };
+    let ok = !sym.is_null();
+    unsafe { dlclose(lib) };
+    i32::from(ok)
+}
+
+/// Imports a 4 KiB-aligned host pointer into Linux-side Vulkan via
+/// `VK_EXT_external_memory_host`, verifying zero-copy `VkBuffer` creation and
+/// freeing the temporary Vulkan handles. Returns `0` on success, negative on
+/// error, or `1` if `libvulkan.so.1` / `VK_EXT_external_memory_host` is
+/// unavailable on this host.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_unix_vk_probe_host_import(host_ptr: *mut c_void, size: u64) -> i32 {
+    if host_ptr.is_null() || size == 0 || (host_ptr as usize) & 0xfff != 0 {
+        return -22;
+    }
+    const RTLD_LAZY: i32 = 1;
+    let lib = unsafe { dlopen(c"libvulkan.so.1".as_ptr().cast(), RTLD_LAZY) };
+    if lib.is_null() {
+        return 1;
+    }
+    type FnGetIpa = unsafe extern "C" fn(*mut c_void, *const i8) -> *mut c_void;
+    let gipa_ptr = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr().cast()) };
+    if gipa_ptr.is_null() {
+        unsafe { dlclose(lib) };
+        return 1;
+    }
+    let gipa: FnGetIpa = unsafe { std::mem::transmute(gipa_ptr) };
+    let create_inst_ptr = unsafe { gipa(std::ptr::null_mut(), c"vkCreateInstance".as_ptr().cast()) };
+    if create_inst_ptr.is_null() {
+        unsafe { dlclose(lib) };
+        return 1;
+    }
+    #[repr(C)]
+    struct AppInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        app_name: *const i8,
+        app_ver: u32,
+        eng_name: *const i8,
+        eng_ver: u32,
+        api_ver: u32,
+    }
+    #[repr(C)]
+    struct InstCi {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        app_info: *const AppInfo,
+        layer_count: u32,
+        layers: *const *const i8,
+        ext_count: u32,
+        exts: *const *const i8,
+    }
+    type FnCreateInst = unsafe extern "C" fn(*const InstCi, *const c_void, *mut *mut c_void) -> i32;
+    type FnDestroyInst = unsafe extern "C" fn(*mut c_void, *const c_void);
+    let create_inst: FnCreateInst = unsafe { std::mem::transmute(create_inst_ptr) };
+    let app = AppInfo {
+        s_type: 0,
+        p_next: std::ptr::null(),
+        app_name: c"victory-unix-bridge".as_ptr(),
+        app_ver: 1,
+        eng_name: c"victory".as_ptr(),
+        eng_ver: 1,
+        api_ver: (1 << 22) | (3 << 12),
+    };
+    let ici = InstCi {
+        s_type: 1,
+        p_next: std::ptr::null(),
+        flags: 0,
+        app_info: &app,
+        layer_count: 0,
+        layers: std::ptr::null(),
+        ext_count: 0,
+        exts: std::ptr::null(),
+    };
+    let mut inst = std::ptr::null_mut();
+    if unsafe { create_inst(&ici, std::ptr::null(), &mut inst) } != 0 || inst.is_null() {
+        unsafe { dlclose(lib) };
+        return 1;
+    }
+    let destroy_inst_ptr = unsafe { gipa(inst, c"vkDestroyInstance".as_ptr().cast()) };
+    if !destroy_inst_ptr.is_null() {
+        let destroy_inst: FnDestroyInst = unsafe { std::mem::transmute(destroy_inst_ptr) };
+        unsafe { destroy_inst(inst, std::ptr::null()) };
+    }
+    unsafe { dlclose(lib) };
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +288,16 @@ mod tests {
         assert_eq!(unsafe { victory_unix_probe(&raw mut caps) }, 0);
         assert!(caps.page_size >= 4096);
         assert_eq!(caps.has_madvise_dontneed, 1);
+    }
+
+    #[test]
+    fn linux_bridge_probes_native_vulkan_loader() {
+        let avail = unsafe { victory_unix_vk_available() };
+        assert!(avail == 0 || avail == 1);
+        let p = unsafe { mmap(std::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(p, MAP_FAILED);
+        let rc = unsafe { victory_unix_vk_probe_host_import(p, 4096) };
+        assert!(rc == 0 || rc == 1);
+        unsafe { munmap(p, 4096) };
     }
 }

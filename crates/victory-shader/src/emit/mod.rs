@@ -565,6 +565,69 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
 }
 
+/// Translates a compute shader container directly to SPIR-V 1.5 with
+/// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
+pub fn translate_compute_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Cs)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a compute program",
+        })?;
+    let crate::native::StageIo::Cs(cs) = &native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "compute program without StageIo::Cs",
+        });
+    };
+    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    spirv::emit_compute_bda(&p, cs.threads)
+}
+
+/// Translates a vertex shader container directly to SPIR-V 1.5 with
+/// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
+pub fn translate_vertex_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Vs)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex program",
+        })?;
+    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    spirv::emit_vertex_bda(&p)
+}
+
+/// Translates a pixel shader container directly to SPIR-V 1.5 with
+/// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
+pub fn translate_pixel_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a pixel program",
+        })?;
+    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    spirv::emit_pixel_bda(&p)
+}
+
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;

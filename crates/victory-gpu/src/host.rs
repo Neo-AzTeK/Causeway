@@ -349,7 +349,10 @@ fn create() -> windows::core::Result<Host> {
             "title VMM initialized"
         );
         crate::vram::init(adapter.clone(), &caps);
-        crate::reserved_va::init(&device, &queue, &caps);
+        crate::vk::init(&caps);
+        if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
+            vmm.attach_backend(rb);
+        }
         // An adapter that did not describe itself has no name.
         if !caps.adapter.name.is_empty() {
             tracing::info!(
@@ -2103,6 +2106,12 @@ impl Host {
         // And the GPU way's detiling on our compute queue, after them.
         let detiles = uploads.as_ref().and_then(|u| u.detiles());
         let queued = copies.is_some() || detiles.is_some();
+        if let Some(vmm) = crate::vmm::global() {
+            vmm.flush_backend();
+        }
+        if let Some(vk) = crate::vk::global() {
+            vk.flush_compute_batch(crate::vk::sparse());
+        }
         for (i, group) in groups.iter().enumerate() {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
