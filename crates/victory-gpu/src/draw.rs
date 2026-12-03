@@ -1366,13 +1366,19 @@ impl State {
                 View::Constant(addr, size) => Some((addr, u64::from(size))),
                 ref v => crate::descriptor::host::buffer_range(v),
             };
-            let Some((addr, _len)) = range else {
+            let Some((addr, len)) = range else {
                 return false;
             };
             let Some(shadow) = crate::shadow::find(addr, 1) else {
                 return false;
             };
             root_ranges.push((shadow.start, shadow.len as usize, r.kind == ResourceType::Uav));
+            if r.kind == ResourceType::Uav
+                && let View::Unordered(res, _, _) = view
+                && crate::queue::is_shown_plane(res)
+            {
+                crate::queue::record_compute_plane_write(res, addr, len as usize);
+            }
         }
         if !root_ranges.is_empty() {
             let Some(sparse) = crate::vk::sparse() else {

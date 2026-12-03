@@ -51,6 +51,76 @@ pub(crate) fn is_shown_host(host_raw: usize) -> bool {
     host_raw != 0 && SHOWN_HOSTS.iter().any(|s| s.load(Ordering::Relaxed) == host_raw)
 }
 
+/// Swapchain planes written by a native Vulkan compute dispatch this frame:
+/// `(plane This, title VA, byte length)`. `present()` reads the title memory
+/// and uploads it to the host texture, since compute writes go to title memory
+/// (via the sparse BDA readback) rather than a graphics `VkRenderTarget`.
+static COMPUTE_PLANE_WRITES: std::sync::Mutex<Vec<(usize, u64, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn record_compute_plane_write(res: usize, addr: u64, len: usize) {
+    if res == 0 || len == 0 {
+        return;
+    }
+    let mut w = COMPUTE_PLANE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.iter().any(|&(r, a, _)| r == res && a == addr) {
+        w.push((res, addr, len));
+    }
+}
+
+/// Copies `[addr, addr + len)` from title memory into a fresh `Vec`, reading
+/// only committed, readable pages (holes read as zero) so a partially
+/// committed or guarded allocation cannot fault.
+fn read_title_memory(addr: u64, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len as u64)?;
+    let mut out = vec![0u8; len];
+    let mut p = addr as usize;
+    let endp = end as usize;
+    while p < endp {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            break;
+        }
+        let next = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(endp);
+        if next <= p {
+            break;
+        }
+        let readable = info.State == MEM_COMMIT
+            && info.Protect != 0
+            && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+        if readable {
+            let chunk = next - p;
+            let off = p - addr as usize;
+            // SAFETY: `VirtualQuery` confirmed `[p, p + chunk)` is committed/readable;
+            // `out` has room for the whole range.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    p as *const u8,
+                    out.as_mut_ptr().add(off),
+                    chunk,
+                );
+            }
+        }
+        p = next;
+    }
+    Some(out)
+}
+
+/// Takes (clears) the recorded compute-written swapchain planes.
+pub(crate) fn take_compute_plane_writes() -> Vec<(usize, u64, usize)> {
+    let mut w = COMPUTE_PLANE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *w)
+}
+
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
@@ -430,6 +500,7 @@ extern "system" fn present(
                 let active_log = frame_drawn > 100
                     && WORLD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
                 let _ = vk.flush_graphics_batch();
+                let compute_writes = take_compute_plane_writes();
                 for &(r, texture, state) in &shown {
                     use windows::core::Interface;
                     record_shown_plane(r as usize, texture.as_raw() as usize);
@@ -442,6 +513,26 @@ extern "system" fn present(
                         }
                         if lit > 0 {
                             let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                        }
+                    } else if let Some(&(_, addr, len)) =
+                        compute_writes.iter().find(|&&(res, _, _)| res == r as usize)
+                    {
+                        // Written by a native Vulkan compute pass into title memory:
+                        // read it back and upload, mirroring the graphics path.
+                        let w = unsafe { texture.GetDesc() }.Width as u32;
+                        let h = unsafe { texture.GetDesc() }.Height as u32;
+                        if let Some(rgba) = read_title_memory(addr, len)
+                            && rgba.len() >= (w as usize) * (h as usize) * 4
+                        {
+                            let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                            if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
+                                tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
+                            }
+                            if lit > 0 {
+                                let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                            }
+                        } else if active_log {
+                            tracing::info!(frame, plane = r as usize, len, w, h, "native Vulkan compute plane: short title memory");
                         }
                     } else if active_log {
                         tracing::info!(frame, frame_drawn, plane = r as usize, "native Vulkan plane: no render target");
