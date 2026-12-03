@@ -638,6 +638,7 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
+        let _ = self.try_prepare_native_vulkan_graphics(p);
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
@@ -1406,7 +1407,6 @@ impl State {
 
     /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
-    #[allow(dead_code)]
     fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline) -> Option<(u64, u64)> {
         let vk = crate::vk::global()?;
         if std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -1419,6 +1419,7 @@ impl State {
         let ps = &p.stages[1].shader;
         let vs_spv = vs.spirv()?;
         let ps_spv = ps.spirv()?;
+        let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
         vk.get_or_compile_graphics_pipeline(
             vs.container_hash,
             ps.container_hash,
@@ -1427,6 +1428,43 @@ impl State {
             18,
             37, // VK_FORMAT_R8G8B8A8_UNORM
         )
+    }
+
+    /// Executes a graphics draw natively via `execute_graphics_pass` on a sparse
+    /// 2D `VkImageView` when `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
+    fn try_execute_native_vulkan_graphics(&self, p: &HostPipeline, vertices: u32, instances: u32) -> bool {
+        let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p) else {
+            return false;
+        };
+        let Some(vk) = crate::vk::global() else {
+            return false;
+        };
+        let Some(&rt_key) = self.targets.first() else {
+            return false;
+        };
+        let (w, h) = crate::resource::host_resource(rt_key as crate::object::This)
+            .map(|r| {
+                // SAFETY: valid D3D12 resource handle.
+                let d = unsafe { r.GetDesc() };
+                (d.Width.max(1) as u32, d.Height.max(1))
+            })
+            .unwrap_or((1280, 720));
+        let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, 37) else {
+            return false;
+        };
+        let mut push = [0u32; 18];
+        if let Some(t) = p.stages[0].shader.translated() {
+            for u in &t.host.user_data {
+                if (u.index as usize) < 16 {
+                    push[u.index as usize] = self.user_value(false, u.slot, u.root, u.dword);
+                }
+            }
+        }
+        if let Some(sparse) = crate::vk::sparse() {
+            push[16] = sparse.bda_base as u32;
+            push[17] = (sparse.bda_base >> 32) as u32;
+        }
+        vk.execute_graphics_pass(layout, pso, view, vw, vh, &push, vertices, instances)
     }
 
     /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.
@@ -2521,6 +2559,12 @@ impl State {
             } else {
                 (vertices, first)
             };
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && self.try_execute_native_vulkan_graphics(p, count, instances)
+            {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let _part = crate::copystat::rec(crate::copystat::Rec::Probes);
@@ -2624,6 +2668,12 @@ impl State {
         }
         let ran = !rects && self.prepare(list, true);
         if ran {
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && self.try_execute_native_vulkan_graphics(p, indices, instances)
+            {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let _part = crate::copystat::rec(crate::copystat::Rec::Probes);

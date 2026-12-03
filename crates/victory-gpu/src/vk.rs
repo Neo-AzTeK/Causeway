@@ -1015,6 +1015,8 @@ pub struct VkContext {
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32), (u64, u64)>>,
+    render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
+    descriptor_heap_buf: Mutex<Option<VkBdaBuffer>>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub caps: VulkanCaps,
 }
@@ -1225,6 +1227,8 @@ impl VkContext {
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
             graphics_cache: Mutex::new(HashMap::new()),
+            render_targets: Mutex::new(HashMap::new()),
+            descriptor_heap_buf: Mutex::new(None),
             mem_props,
             caps,
         })
@@ -1417,6 +1421,63 @@ impl VkContext {
 
     /// Records and executes a Vulkan 1.3 dynamic-rendering draw pass into
     /// `color_view` using a compiled graphics pipeline.
+    /// Returns or creates a sparse 2D render-target `VkImageView` + `(width, height)`
+    /// keyed by the title's render-target resource handle.
+    pub fn get_or_create_render_target(
+        &self,
+        key: usize,
+        width: u32,
+        height: u32,
+        vk_format: u32,
+    ) -> Option<(u64, u32, u32)> {
+        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+            return None;
+        }
+        let mut rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, _, view, w, h, fmt)) = rts.get(&key)
+            && w == width
+            && h == height
+            && fmt == vk_format
+        {
+            return Some((view, w, h));
+        }
+        let (img, reqs) = self.create_sparse_image_2d(width, height, 1, vk_format)?;
+        let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
+            self.destroy_image(img);
+            return None;
+        };
+        let Some(view) = self.create_image_view_2d(img, vk_format) else {
+            self.destroy_image(img);
+            self.free_memory(mem);
+            return None;
+        };
+        if let Some((old_img, old_mem, old_view, _, _, _)) = rts.insert(key, (img, mem, view, width, height, vk_format)) {
+            self.destroy_image_view(old_view);
+            self.destroy_image(old_img);
+            self.free_memory(old_mem);
+        }
+        Some((view, width, height))
+    }
+
+    /// Ensures the live `VK_EXT_descriptor_buffer` is allocated and returns its BDA.
+    pub fn ensure_descriptor_heap_bda(&self, size: u64) -> Option<u64> {
+        if !self.caps.descriptor_buffer {
+            return None;
+        }
+        let mut guard = self.descriptor_heap_buf.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = guard.as_ref()
+            && buf.size >= size
+        {
+            return Some(buf.bda);
+        }
+        let buf = self.alloc_descriptor_buffer(size)?;
+        let bda = buf.bda;
+        if let Some(old) = guard.replace(buf) {
+            self.free_buffer(old);
+        }
+        Some(bda)
+    }
+
     pub fn execute_graphics_pass(
         &self,
         layout: u64,
@@ -2367,6 +2428,18 @@ impl Drop for VkContext {
                     (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
                 }
             }
+        }
+        if let Ok(mut rts) = self.render_targets.lock() {
+            for (_, (img, mem, view, _, _, _)) in rts.drain() {
+                self.destroy_image_view(view);
+                self.destroy_image(img);
+                self.free_memory(mem);
+            }
+        }
+        if let Ok(mut dbuf) = self.descriptor_heap_buf.lock()
+            && let Some(buf) = dbuf.take()
+        {
+            self.free_buffer(buf);
         }
         unsafe {
             (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());

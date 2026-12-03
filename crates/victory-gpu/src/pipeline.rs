@@ -98,9 +98,18 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
         let full = blake3::hash(bytes);
+        let hash = full.to_hex()[..16].to_owned();
+        if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
+            let gfx_dir = std::path::PathBuf::from(dir).join("gfx10");
+            let path = gfx_dir.join(format!("{stage}_{hash}.bin"));
+            if !path.exists() {
+                let _ = std::fs::create_dir_all(&gfx_dir);
+                let _ = std::fs::write(&path, bytes);
+            }
+        }
         Shader {
             stage,
-            hash: full.to_hex()[..16].to_owned(),
+            hash,
             container_hash: *full.as_bytes(),
             container: bytes.to_vec(),
             #[cfg(windows)]

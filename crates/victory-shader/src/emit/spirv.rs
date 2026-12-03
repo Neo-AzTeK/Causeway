@@ -202,8 +202,8 @@ const GLSL_FMAX: u32 = 40;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FMA: u32 = 50;
-const GLSL_PACK_HALF_2X16: u32 = 55;
-const GLSL_UNPACK_HALF_2X16: u32 = 58;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_LSB: u32 = 73;
 const GLSL_FIND_SMSB: u32 = 74;
 const GLSL_FIND_UMSB: u32 = 75;
@@ -768,6 +768,11 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     ep_ops.extend(encode_string("main"));
     ep_ops.push(v_push);
     ep_ops.push(v_lane_var);
+    if let Some((_, _, _, _, v_tex, v_samp, v_uav_img)) = img_info {
+        ep_ops.push(v_tex);
+        ep_ops.push(v_samp);
+        ep_ops.push(v_uav_img);
+    }
 
     match stage {
         SpirvStage::Compute { .. } => {
@@ -846,6 +851,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     let mut extra_trampolines: Vec<(u32, usize)> = Vec::new();
     let mut redirected_preds: HashMap<(usize, usize), u32> = HashMap::new();
     let mut tramp_preds: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut spv_edges: HashMap<u32, Vec<u32>> = HashMap::new();
 
     // Pre-allocate Phi result IDs and record whether a value is boolean (SCC or VCC compare).
     let mut vals: HashMap<Value, u32> = HashMap::new();
@@ -1244,15 +1250,22 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             push_inst(&mut body, OP_SHIFT_RIGHT_ARITHMETIC, &[t_u32, id, s0, s1]);
                             id
                         }
-                        "s_and_b32" | "s_andn2_b32" | "s_orn2_b32" => {
-                            let rhs = if name == "s_and_b32" {
-                                s1
-                            } else {
+                        "s_wqm_b32" => s0,
+                        "s_and_b32" | "s_andn2_b32" | "s_orn2_b32"
+                        | "s_and_saveexec_b32" | "s_or_saveexec_b32" | "s_xor_saveexec_b32"
+                        | "s_andn2_saveexec_b32" | "s_orn2_saveexec_b32" | "s_andn2_wrexec_b32" => {
+                            let rhs = if matches!(name, "s_andn2_b32" | "s_orn2_b32" | "s_andn2_saveexec_b32" | "s_orn2_saveexec_b32" | "s_andn2_wrexec_b32") {
                                 let n = b.alloc_id();
                                 push_inst(&mut body, OP_NOT, &[t_u32, n, s1]);
                                 n
+                            } else {
+                                s1
                             };
-                            let op = if name == "s_orn2_b32" { OP_BITWISE_OR } else { OP_BITWISE_AND };
+                            let op = match name {
+                                "s_orn2_b32" | "s_or_saveexec_b32" | "s_orn2_saveexec_b32" => OP_BITWISE_OR,
+                                "s_xor_saveexec_b32" => OP_BITWISE_XOR,
+                                _ => OP_BITWISE_AND,
+                            };
                             let id = b.alloc_id();
                             push_inst(&mut body, op, &[t_u32, id, s0, rhs]);
                             if let Some(scc) = inst.writes.iter().find(|w| w.0 == Reg::Scc).map(|w| w.1) {
@@ -1345,10 +1358,20 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             continue;
                         }
                         "s_cselect_b32" => {
-                            let cond = inst
-                                .read(Reg::Scc)
-                                .and_then(|v| vals.get(&v).copied())
-                                .ok_or(ShaderError::Unsupported { offset: inst.machine.offset, what: "s_cselect without scc" })?;
+                            let scc_reg = inst.read(Reg::Scc);
+                            let cond = match scc_reg.and_then(|v| vals.get(&v).copied()) {
+                                Some(id) if scc_reg.is_some_and(|v| bool_vals.contains(&v)) => id,
+                                Some(id) => {
+                                    let c = b.alloc_id();
+                                    push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, id, c_zero]);
+                                    c
+                                }
+                                None => {
+                                    let c = b.alloc_id();
+                                    push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
+                                    c
+                                }
+                            };
                             let id = b.alloc_id();
                             push_inst(&mut body, OP_SELECT, &[t_u32, id, cond, s0, s1]);
                             id
@@ -1437,12 +1460,14 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_not_b64"
                         | "s_andn2_b64" | "s_orn2_b64" | "s_wqm_b64" | "s_cselect_b64"
                         | "s_and_saveexec_b64" | "s_or_saveexec_b64" | "s_xor_saveexec_b64"
-                        | "s_andn2_saveexec_b64" | "s_orn2_saveexec_b64" => {
+                        | "s_andn2_saveexec_b64" | "s_orn2_saveexec_b64" | "s_andn2_wrexec_b64"
+                        | "s_getpc_b64" => {
                             let a_lo = s0;
                             let a_hi = src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
                             let b_lo = s1;
                             let b_hi = src.get(1).map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
                             let (r_lo, r_hi) = match name {
+                                "s_getpc_b64" => (c_zero, c_zero),
                                 "s_mov_b64" | "s_wqm_b64" => (a_lo, a_hi),
                                 "s_not_b64" => {
                                     let lo = b.alloc_id();
@@ -1452,17 +1477,27 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                     (lo, hi)
                                 }
                                 "s_cselect_b64" => {
-                                    let cond = inst
-                                        .read(Reg::Scc)
-                                        .and_then(|v| vals.get(&v).copied())
-                                        .ok_or(ShaderError::Unsupported { offset: inst.machine.offset, what: "s_cselect without scc" })?;
+                                    let scc_reg = inst.read(Reg::Scc);
+                                    let cond = match scc_reg.and_then(|v| vals.get(&v).copied()) {
+                                        Some(id) if scc_reg.is_some_and(|v| bool_vals.contains(&v)) => id,
+                                        Some(id) => {
+                                            let c = b.alloc_id();
+                                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, id, c_zero]);
+                                            c
+                                        }
+                                        None => {
+                                            let c = b.alloc_id();
+                                            push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
+                                            c
+                                        }
+                                    };
                                     let lo = b.alloc_id();
                                     let hi = b.alloc_id();
                                     push_inst(&mut body, OP_SELECT, &[t_u32, lo, cond, a_lo, b_lo]);
                                     push_inst(&mut body, OP_SELECT, &[t_u32, hi, cond, a_hi, b_hi]);
                                     (lo, hi)
                                 }
-                                "s_andn2_b64" | "s_orn2_b64" | "s_andn2_saveexec_b64" | "s_orn2_saveexec_b64" => {
+                                "s_andn2_b64" | "s_orn2_b64" | "s_andn2_saveexec_b64" | "s_orn2_saveexec_b64" | "s_andn2_wrexec_b64" => {
                                     let nb_lo = b.alloc_id();
                                     let nb_hi = b.alloc_id();
                                     push_inst(&mut body, OP_NOT, &[t_u32, nb_lo, b_lo]);
@@ -1647,6 +1682,20 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 out
                             }
                         }
+                        "s_bfm_b32" => {
+                            let c31 = b.c_u32(31);
+                            let w = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, w, s0, c31]);
+                            let o = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, o, s1, c31]);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, c_one, w]);
+                            let m = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_u32, m, sh, c_one]);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, id, m, o]);
+                            id
+                        }
                         "s_absdiff_i32" => {
                             let a = to_i32(&mut b, &mut body, s0);
                             let c = to_i32(&mut b, &mut body, s1);
@@ -1725,6 +1774,50 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                     }
                 }
                 Fields::Ds { dst, addr, data, offset0, offset1, .. } => {
+                    if name == "ds_swizzle_b32" {
+                        let x = addr.map(|a| read_op(&mut b, &vals, inst, a, 0)).unwrap_or(c_zero);
+                        let off = (u32::from(*offset1) << 8) | u32::from(*offset0);
+                        let c_sub = b.c_u32(SCOPE_SUBGROUP);
+                        let lane = b.alloc_id();
+                        push_inst(&mut body, OP_LOAD, &[t_u32, lane, v_lane_var]);
+                        let src_lane = if off & 0x8000 != 0 {
+                            let c3 = b.c_u32(3);
+                            let sel = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, sel, lane, c3]);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, sel, c_one]);
+                            let pat = b.c_u32(off & 0xff);
+                            let p_sh = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, p_sh, pat, sh]);
+                            let pick = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, pick, p_sh, c3]);
+                            let c_not3 = b.c_u32(!3u32);
+                            let base = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, base, lane, c_not3]);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, out, base, pick]);
+                            out
+                        } else {
+                            let c_and = b.c_u32((off & 0x1f) | !0x1fu32);
+                            let c_or = b.c_u32((off >> 5) & 0x1f);
+                            let c_xor = b.c_u32((off >> 10) & 0x1f);
+                            let t1 = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, t1, lane, c_and]);
+                            let t2 = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, t2, t1, c_or]);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_XOR, &[t_u32, out, t2, c_xor]);
+                            out
+                        };
+                        let val = b.alloc_id();
+                        push_inst(&mut body, OP_GROUP_NON_UNIFORM_SHUFFLE, &[t_u32, val, c_sub, x, src_lane]);
+                        if let Some(Operand::Vector { reg, .. }) = *dst
+                            && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                        {
+                            vals.insert(w, val);
+                        }
+                        continue;
+                    }
                     let Some((v_lds, t_ptr_lds_u32)) = lds_info else {
                         return Err(ShaderError::Unsupported { offset: inst.machine.offset, what: "LDS unavailable" });
                     };
@@ -1920,7 +2013,19 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 vals.insert(w, old);
                             }
                         }
+                        "ds_wrxchg_rtn_b32" | "ds_wrxchg_b32" => {
+                            let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
+                            let val = data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let old = b.alloc_id();
+                            push_inst(&mut body, OP_ATOMIC_EXCHANGE, &[t_u32, old, p, c_scope_wg, c_sem_none, val]);
+                            if let Some(Operand::Vector { reg, .. }) = *dst
+                                && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                            {
+                                vals.insert(w, old);
+                            }
+                        }
                         "ds_add_u32" | "ds_add_rtn_u32" | "ds_min_u32" | "ds_max_u32"
+                        | "ds_min_i32" | "ds_max_i32"
                         | "ds_inc_u32" | "ds_dec_u32"
                         | "ds_or_b32" | "ds_or_rtn_b32" | "ds_and_b32" | "ds_and_rtn_b32"
                         | "ds_xor_b32" | "ds_xor_rtn_b32" => {
@@ -1933,6 +2038,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let atomic_op = match name {
                                 "ds_min_u32" => OP_ATOMIC_U_MIN,
                                 "ds_max_u32" => OP_ATOMIC_U_MAX,
+                                "ds_min_i32" => OP_ATOMIC_S_MIN,
+                                "ds_max_i32" => OP_ATOMIC_S_MAX,
                                 "ds_or_b32" | "ds_or_rtn_b32" => OP_ATOMIC_OR,
                                 "ds_and_b32" | "ds_and_rtn_b32" => OP_ATOMIC_AND,
                                 "ds_xor_b32" | "ds_xor_rtn_b32" => OP_ATOMIC_XOR,
@@ -2305,16 +2412,199 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
                             to_u32(&mut b, &mut body, f)
                         }
-                        "v_fmaak_f32" | "v_fmamk_f32" | "v_mad_legacy_f32" => {
+                        "v_fmaak_f32" | "v_fmamk_f32" | "v_mad_legacy_f32"
+                        | "v_madak_f32" | "v_madmk_f32" => {
                             let (a, c, d) = (
                                 to_f32(&mut b, &mut body, s0),
                                 to_f32(&mut b, &mut body, s1),
                                 to_f32(&mut b, &mut body, s2),
                             );
-                            let (m0, m1, add) = if name == "v_fmamk_f32" { (a, d, c) } else { (a, c, d) };
+                            let (m0, m1, add) = if matches!(name, "v_fmamk_f32" | "v_madmk_f32") {
+                                (a, d, c)
+                            } else {
+                                (a, c, d)
+                            };
                             let f = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, m0, m1, add]);
                             to_u32(&mut b, &mut body, f)
+                        }
+                        "v_cubema_f32" | "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" => {
+                            let (x, y, z) = (
+                                to_f32(&mut b, &mut body, s0),
+                                to_f32(&mut b, &mut body, s1),
+                                to_f32(&mut b, &mut body, s2),
+                            );
+                            let ax = b.alloc_id();
+                            let ay = b.alloc_id();
+                            let az = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, ax, glsl_ext, GLSL_FABS, x]);
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, ay, glsl_ext, GLSL_FABS, y]);
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, az, glsl_ext, GLSL_FABS, z]);
+                            let zx = b.alloc_id();
+                            let zy = b.alloc_id();
+                            let zmaj = b.alloc_id();
+                            let ymaj = b.alloc_id();
+                            push_inst(&mut body, OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, zx, az, ax]);
+                            push_inst(&mut body, OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, zy, az, ay]);
+                            push_inst(&mut body, OP_LOGICAL_AND, &[t_bool, zmaj, zx, zy]);
+                            push_inst(&mut body, OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, ymaj, ay, ax]);
+                            let res = if name == "v_cubema_f32" {
+                                let mxy = b.alloc_id();
+                                push_inst(&mut body, OP_EXT_INST, &[t_f32, mxy, glsl_ext, GLSL_FMAX, ax, ay]);
+                                let m = b.alloc_id();
+                                push_inst(&mut body, OP_EXT_INST, &[t_f32, m, glsl_ext, GLSL_FMAX, mxy, az]);
+                                let c2 = b.c_f32(2.0);
+                                let out = b.alloc_id();
+                                push_inst(&mut body, OP_F_MUL, &[t_f32, out, m, c2]);
+                                out
+                            } else {
+                                let fz = b.c_f32(0.0);
+                                let neg_f = |b: &mut SpirvBuilder, body: &mut Vec<u32>, v: u32| -> u32 {
+                                    let r = b.alloc_id();
+                                    push_inst(body, OP_F_ORD_LESS_THAN, &[t_bool, r, v, fz]);
+                                    r
+                                };
+                                let minus_f = |b: &mut SpirvBuilder, body: &mut Vec<u32>, v: u32| -> u32 {
+                                    let r = b.alloc_id();
+                                    push_inst(body, OP_F_NEGATE, &[t_f32, r, v]);
+                                    r
+                                };
+                                let sel_f = |b: &mut SpirvBuilder, body: &mut Vec<u32>, cond: u32, t_v: u32, f_v: u32| -> u32 {
+                                    let r = b.alloc_id();
+                                    push_inst(body, OP_SELECT, &[t_f32, r, cond, t_v, f_v]);
+                                    r
+                                };
+                                let (zv, yv, xv) = match name {
+                                    "v_cubeid_f32" => {
+                                        let (nz, ny, nx) = (neg_f(&mut b, &mut body, z), neg_f(&mut b, &mut body, y), neg_f(&mut b, &mut body, x));
+                                        let (f0, f1, f2, f3, f4, f5) = (b.c_f32(0.0), b.c_f32(1.0), b.c_f32(2.0), b.c_f32(3.0), b.c_f32(4.0), b.c_f32(5.0));
+                                        (sel_f(&mut b, &mut body, nz, f5, f4), sel_f(&mut b, &mut body, ny, f3, f2), sel_f(&mut b, &mut body, nx, f1, f0))
+                                    }
+                                    "v_cubesc_f32" => {
+                                        let (nz, nx) = (neg_f(&mut b, &mut body, z), neg_f(&mut b, &mut body, x));
+                                        let (mx, mz) = (minus_f(&mut b, &mut body, x), minus_f(&mut b, &mut body, z));
+                                        (sel_f(&mut b, &mut body, nz, mx, x), x, sel_f(&mut b, &mut body, nx, z, mz))
+                                    }
+                                    _ => {
+                                        let ny = neg_f(&mut b, &mut body, y);
+                                        let (my, mz) = (minus_f(&mut b, &mut body, y), minus_f(&mut b, &mut body, z));
+                                        (my, sel_f(&mut b, &mut body, ny, mz, z), my)
+                                    }
+                                };
+                                let t = sel_f(&mut b, &mut body, ymaj, yv, xv);
+                                sel_f(&mut b, &mut body, zmaj, zv, t)
+                            };
+                            to_u32(&mut b, &mut body, res)
+                        }
+                        "v_xnor_b32" => {
+                            let xr = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_XOR, &[t_u32, xr, s0, s1]);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_NOT, &[t_u32, id, xr]);
+                            id
+                        }
+                        "v_bfm_b32" => {
+                            let c31 = b.c_u32(31);
+                            let w = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, w, s0, c31]);
+                            let o = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, o, s1, c31]);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, c_one, w]);
+                            let m = b.alloc_id();
+                            push_inst(&mut body, OP_I_SUB, &[t_u32, m, sh, c_one]);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, id, m, o]);
+                            id
+                        }
+                        "v_cvt_pk_u8_f32" => {
+                            let f = to_f32(&mut b, &mut body, s0);
+                            let rnd = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, rnd, glsl_ext, GLSL_ROUND_EVEN, f]);
+                            let fz = b.c_f32(0.0);
+                            let f255 = b.c_f32(255.0);
+                            let cl0 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, cl0, glsl_ext, GLSL_FMAX, rnd, fz]);
+                            let cl = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_f32, cl, glsl_ext, GLSL_FMIN, cl0, f255]);
+                            let byte = b.alloc_id();
+                            push_inst(&mut body, OP_CONVERT_F_TO_U, &[t_u32, byte, cl]);
+                            let c3 = b.c_u32(3);
+                            let c8 = b.c_u32(8);
+                            let cff = b.c_u32(0xff);
+                            let bidx = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, bidx, s1, c3]);
+                            let sh = b.alloc_id();
+                            push_inst(&mut body, OP_I_MUL, &[t_u32, sh, bidx, c8]);
+                            let mask = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, mask, cff, sh]);
+                            let inv_mask = b.alloc_id();
+                            push_inst(&mut body, OP_NOT, &[t_u32, inv_mask, mask]);
+                            let cleared = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, cleared, s2, inv_mask]);
+                            let placed = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, placed, byte, sh]);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, out, cleared, placed]);
+                            out
+                        }
+                        "v_writelane_b32" => {
+                            let lane = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_u32, lane, v_lane_var]);
+                            let c63 = b.c_u32(63);
+                            let target_lane = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, target_lane, s1, c63]);
+                            let is_hit = b.alloc_id();
+                            push_inst(&mut body, OP_I_EQUAL, &[t_bool, is_hit, lane, target_lane]);
+                            let dst_old = v
+                                .dst
+                                .and_then(|d| match d {
+                                    Operand::Vector { reg, .. } => inst.read(Reg::V(reg)).and_then(|v| vals.get(&v).copied()),
+                                    _ => None,
+                                })
+                                .unwrap_or(c_zero);
+                            let out = b.alloc_id();
+                            push_inst(&mut body, OP_SELECT, &[t_u32, out, is_hit, s0, dst_old]);
+                            out
+                        }
+                        "v_bfrev_b32" => {
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_BIT_REVERSE, &[t_u32, id, s0]);
+                            id
+                        }
+                        "v_xad_u32" => {
+                            let x = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_XOR, &[t_u32, x, s0, s1]);
+                            let id = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, id, x, s2]);
+                            id
+                        }
+                        "v_med3_i32" => {
+                            let (a, c, d) = (
+                                to_i32(&mut b, &mut body, s0),
+                                to_i32(&mut b, &mut body, s1),
+                                to_i32(&mut b, &mut body, s2),
+                            );
+                            let mn = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_i32, mn, glsl_ext, GLSL_SMIN, a, c]);
+                            let mx = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_i32, mx, glsl_ext, GLSL_SMAX, a, c]);
+                            let mn2 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_i32, mn2, glsl_ext, GLSL_SMIN, mx, d]);
+                            let med = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_i32, med, glsl_ext, GLSL_SMAX, mn, mn2]);
+                            to_u32(&mut b, &mut body, med)
+                        }
+                        "v_med3_u32" => {
+                            let mn = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, mn, glsl_ext, GLSL_UMIN, s0, s1]);
+                            let mx = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, mx, glsl_ext, GLSL_UMAX, s0, s1]);
+                            let mn2 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, mn2, glsl_ext, GLSL_UMIN, mx, s2]);
+                            let med = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, med, glsl_ext, GLSL_UMAX, mn, mn2]);
+                            med
                         }
                         "v_permlanex16_b32" => {
                             let c_sub = b.c_u32(SCOPE_SUBGROUP);
@@ -2879,10 +3169,10 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         continue;
                     }
                     let dwords: u8 = match name {
-                        "buffer_load_dword" | "buffer_store_dword" | "buffer_load_format_x" | "buffer_store_format_x" => 1,
-                        "buffer_load_dwordx2" | "buffer_store_dwordx2" | "buffer_load_format_xy" | "buffer_store_format_xy" => 2,
-                        "buffer_load_dwordx3" | "buffer_store_dwordx3" | "buffer_load_format_xyz" | "buffer_store_format_xyz" => 3,
-                        "buffer_load_dwordx4" | "buffer_store_dwordx4" | "buffer_load_format_xyzw" | "buffer_store_format_xyzw" => 4,
+                        "buffer_load_dword" | "buffer_store_dword" | "buffer_load_format_x" | "buffer_store_format_x" | "tbuffer_load_format_x" | "tbuffer_store_format_x" | "buffer_load_format_d16_x" | "buffer_load_format_d16_xy" | "buffer_store_format_d16_x" | "buffer_store_format_d16_xy" => 1,
+                        "buffer_load_dwordx2" | "buffer_store_dwordx2" | "buffer_load_format_xy" | "buffer_store_format_xy" | "tbuffer_load_format_xy" | "tbuffer_store_format_xy" | "buffer_load_format_d16_xyz" | "buffer_load_format_d16_xyzw" | "buffer_store_format_d16_xyz" | "buffer_store_format_d16_xyzw" => 2,
+                        "buffer_load_dwordx3" | "buffer_store_dwordx3" | "buffer_load_format_xyz" | "buffer_store_format_xyz" | "tbuffer_load_format_xyz" | "tbuffer_store_format_xyz" => 3,
+                        "buffer_load_dwordx4" | "buffer_store_dwordx4" | "buffer_load_format_xyzw" | "buffer_store_format_xyzw" | "tbuffer_load_format_xyzw" | "tbuffer_store_format_xyzw" => 4,
                         _ => {
                             return Err(ShaderError::Unsupported {
                                 offset: inst.machine.offset,
@@ -3202,6 +3492,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         match blk.exit {
             Exit::Jump(target) => {
                 let lbl = target_label(target, &active_trampolines);
+                spv_edges.entry(lbl).or_default().push(block_labels[bi]);
                 push_inst(&mut body, OP_BRANCH, &[lbl]);
             }
             Exit::Branch { taken, not_taken } => {
@@ -3231,6 +3522,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 });
                 let taken_lbl = target_label(taken, &active_trampolines);
                 let not_taken_lbl = target_label(not_taken, &active_trampolines);
+                spv_edges.entry(taken_lbl).or_default().push(block_labels[bi]);
+                spv_edges.entry(not_taken_lbl).or_default().push(block_labels[bi]);
                 push_inst(
                     &mut body,
                     OP_BRANCH_CONDITIONAL,
@@ -3276,24 +3569,22 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             }
         }
         push_inst(&mut tinsts, OP_BRANCH, &[block_labels[merge_bi]]);
+        spv_edges.entry(block_labels[merge_bi]).or_default().push(tl);
         tramp_blocks.entry(merge_bi).or_default().push((tl, tinsts));
     }
 
     // Assemble blocks in RPO order with resolved Phi incoming operands.
     for &bi in &rpo {
-        let mut bi_tramps: Vec<u32> = Vec::new();
         if let Some(tlist) = tramp_blocks.remove(&bi) {
-            for (tl, tinsts) in tlist {
-                if tramp_preds.get(&tl).is_some_and(|p| !p.is_empty()) {
-                    bi_tramps.push(tl);
-                    b.functions.extend_from_slice(&tinsts);
-                }
+            for (_tl, tinsts) in tlist {
+                b.functions.extend_from_slice(&tinsts);
             }
         }
         let Some((label, phis, body)) = block_bodies[bi].take() else {
             continue;
         };
         push_inst(&mut b.functions, OP_LABEL, &[label]);
+        let preds_for_bi = spv_edges.get(&label).cloned().unwrap_or_default();
         for (pi, phi) in phis.into_iter().enumerate() {
             let mut ops = vec![phi.result_ty, phi.result_id];
             // Block 0 also has the synthetic `prelude_label` predecessor for
@@ -3310,31 +3601,23 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 ops.push(in_val);
                 ops.push(prelude_label);
             }
-            let mut seen_tramps: HashSet<u32> = HashSet::new();
-            for (&pred, &arg) in phi.preds.iter().zip(&phi.args) {
-                if rpo_pos[pred] == usize::MAX {
-                    continue;
-                }
-                if let Some(&tl) = redirected_preds.get(&(bi, pred)) {
-                    if seen_tramps.insert(tl) {
-                        let tid = tramp_phi_ids.get(&(bi, tl, pi)).copied().unwrap_or(c_zero);
-                        ops.push(tid);
-                        ops.push(tl);
-                    }
+            for &pred_lbl in &preds_for_bi {
+                if let Some(&tid) = tramp_phi_ids.get(&(bi, pred_lbl, pi)) {
+                    ops.push(tid);
+                    ops.push(pred_lbl);
                 } else {
-                    let mut spv_val = vals.get(&arg).copied().unwrap_or(c_zero);
+                    let mut spv_val = phi
+                        .preds
+                        .iter()
+                        .zip(&phi.args)
+                        .find(|&(&pp, _)| block_labels[pp] == pred_lbl)
+                        .and_then(|(_, &arg)| vals.get(&arg).copied())
+                        .unwrap_or(c_zero);
                     if phi.result_ty == t_u32 {
                         spv_val = b.bool_as_u32.get(&spv_val).copied().unwrap_or(spv_val);
                     }
                     ops.push(spv_val);
-                    ops.push(block_labels[pred]);
-                }
-            }
-            for &tl in &bi_tramps {
-                if seen_tramps.insert(tl) {
-                    let tid = tramp_phi_ids.get(&(bi, tl, pi)).copied().unwrap_or(c_zero);
-                    ops.push(tid);
-                    ops.push(tl);
+                    ops.push(pred_lbl);
                 }
             }
             push_inst(&mut b.functions, OP_PHI, &ops);
