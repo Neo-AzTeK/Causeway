@@ -2153,6 +2153,25 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         }
                         continue;
                     }
+                    if name == "ds_bpermute_b32" {
+                        let base = addr.map(|a| read_op(&mut b, &vals, inst, a, 0)).unwrap_or(c_zero);
+                        let x = data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                        let c2 = b.c_u32(2);
+                        let c_mask = b.c_u32(63);
+                        let c_sub = b.c_u32(SCOPE_SUBGROUP);
+                        let shifted = b.alloc_id();
+                        push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, shifted, base, c2]);
+                        let src_lane = b.alloc_id();
+                        push_inst(&mut body, OP_BITWISE_AND, &[t_u32, src_lane, shifted, c_mask]);
+                        let val = b.alloc_id();
+                        push_inst(&mut body, OP_GROUP_NON_UNIFORM_SHUFFLE, &[t_u32, val, c_sub, x, src_lane]);
+                        if let Some(Operand::Vector { reg, .. }) = *dst
+                            && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
+                        {
+                            vals.insert(w, val);
+                        }
+                        continue;
+                    }
                     let Some((v_lds, t_ptr_lds_u32)) = lds_info else {
                         return Err(ShaderError::Unsupported { offset: inst.machine.offset, what: "LDS unavailable" });
                     };
@@ -2201,6 +2220,35 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
                             let val = data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
                             push_inst(&mut body, OP_STORE, &[p, val]);
+                        }
+                        "ds_write_b16" => {
+                            let p = lds_ptr(&mut b, &mut body, u32::from(*offset0));
+                            let val = data.first().map(|&d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
+                            let co = b.c_u32(u32::from(*offset0));
+                            let full_off = b.alloc_id();
+                            push_inst(&mut body, OP_I_ADD, &[t_u32, full_off, base, co]);
+                            let c2 = b.c_u32(2);
+                            let c8 = b.c_u32(8);
+                            let c_ffff = b.c_u32(0xffff);
+                            let half_sel = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, half_sel, full_off, c2]);
+                            let shift = b.alloc_id();
+                            push_inst(&mut body, OP_I_MUL, &[t_u32, shift, half_sel, c8]);
+                            let low16 = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, low16, val, c_ffff]);
+                            let shifted_val = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, shifted_val, low16, shift]);
+                            let shifted_mask = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, shifted_mask, c_ffff, shift]);
+                            let keep_mask = b.alloc_id();
+                            push_inst(&mut body, OP_NOT, &[t_u32, keep_mask, shifted_mask]);
+                            let old = b.alloc_id();
+                            push_inst(&mut body, OP_LOAD, &[t_u32, old, p]);
+                            let kept = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_AND, &[t_u32, kept, old, keep_mask]);
+                            let merged = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, merged, kept, shifted_val]);
+                            push_inst(&mut body, OP_STORE, &[p, merged]);
                         }
                         "ds_write2_b32" => {
                             for (k, off) in [u32::from(*offset0) * 4, u32::from(*offset1) * 4].into_iter().enumerate() {
@@ -2468,6 +2516,21 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let u = b.alloc_id();
                             push_inst(&mut body, OP_SELECT, &[t_u32, u, cid, c_one, c_zero]);
                             b.bool_as_u32.insert(cid, u);
+                        }
+                        continue;
+                    }
+
+                    if name == "v_swap_b32" {
+                        if let (Some(Operand::Vector { reg: dreg, .. }), Some(Operand::Vector { reg: sreg, .. })) =
+                            (v.dst, v.src.first().copied())
+                        {
+                            let old_dst = inst.read(Reg::V(dreg)).and_then(|v| vals.get(&v).copied()).unwrap_or(c_zero);
+                            if let Some(wd) = inst.write(Reg::V(dreg)) {
+                                vals.insert(wd, s0);
+                            }
+                            if let Some(ws) = inst.write(Reg::V(sreg)) {
+                                vals.insert(ws, old_dst);
+                            }
                         }
                         continue;
                     }
@@ -2746,6 +2809,95 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let f = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
                             to_u32(&mut b, &mut body, f)
+                        }
+                        "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
+                        | "v_min_f16" | "v_max_f16" | "v_fma_f16" | "v_fmac_f16"
+                        | "v_min3_f16" | "v_max3_f16" | "v_rcp_f16" | "v_exp_f16"
+                        | "v_log_f16" | "v_sqrt_f16" | "v_rsq_f16" => {
+                            let u0 = b.alloc_id();
+                            let u1 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u0, glsl_ext, GLSL_UNPACK_HALF_2X16, s0]);
+                            push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u1, glsl_ext, GLSL_UNPACK_HALF_2X16, s1]);
+                            let a = b.alloc_id();
+                            let c = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, a, u0, 0]);
+                            push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, c, u1, 0]);
+                            let f = b.alloc_id();
+                            match name {
+                                "v_add_f16" => push_inst(&mut body, OP_F_ADD, &[t_f32, f, a, c]),
+                                "v_sub_f16" => push_inst(&mut body, OP_F_SUB, &[t_f32, f, a, c]),
+                                "v_subrev_f16" => push_inst(&mut body, OP_F_SUB, &[t_f32, f, c, a]),
+                                "v_mul_f16" => push_inst(&mut body, OP_F_MUL, &[t_f32, f, a, c]),
+                                "v_min_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMIN, a, c]),
+                                "v_max_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMAX, a, c]),
+                                "v_rcp_f16" => {
+                                    let one = b.c_f32(1.0);
+                                    push_inst(&mut body, OP_F_DIV, &[t_f32, f, one, a]);
+                                }
+                                "v_exp_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_EXP2, a]),
+                                "v_log_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_LOG2, a]),
+                                "v_sqrt_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_SQRT, a]),
+                                "v_rsq_f16" => push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_INVERSE_SQRT, a]),
+                                "v_min3_f16" | "v_max3_f16" => {
+                                    let op = if name == "v_min3_f16" { GLSL_FMIN } else { GLSL_FMAX };
+                                    let u2 = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u2, glsl_ext, GLSL_UNPACK_HALF_2X16, s2]);
+                                    let d = b.alloc_id();
+                                    push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, d, u2, 0]);
+                                    let t = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_f32, t, glsl_ext, op, a, c]);
+                                    push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, op, t, d]);
+                                }
+                                "v_fmac_f16" => {
+                                    let old_dst = v
+                                        .dst
+                                        .and_then(|o| match o {
+                                            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                                            _ => None,
+                                        })
+                                        .and_then(|val| vals.get(&val).copied())
+                                        .unwrap_or(c_zero);
+                                    let u2 = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u2, glsl_ext, GLSL_UNPACK_HALF_2X16, old_dst]);
+                                    let d = b.alloc_id();
+                                    push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, d, u2, 0]);
+                                    push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
+                                }
+                                _ => {
+                                    let u2 = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u2, glsl_ext, GLSL_UNPACK_HALF_2X16, s2]);
+                                    let d = b.alloc_id();
+                                    push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, d, u2, 0]);
+                                    push_inst(&mut body, OP_EXT_INST, &[t_f32, f, glsl_ext, GLSL_FMA, a, c, d]);
+                                }
+                            }
+                            let fz = b.c_f32(0.0);
+                            let v2 = b.alloc_id();
+                            push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2f32, v2, f, fz]);
+                            let pk = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, v2]);
+                            pk
+                        }
+                        "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_min_f16" | "v_pk_max_f16" => {
+                            let u0 = b.alloc_id();
+                            let u1 = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u0, glsl_ext, GLSL_UNPACK_HALF_2X16, s0]);
+                            push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u1, glsl_ext, GLSL_UNPACK_HALF_2X16, s1]);
+                            let v2 = b.alloc_id();
+                            match name {
+                                "v_pk_add_f16" => push_inst(&mut body, OP_F_ADD, &[t_v2f32, v2, u0, u1]),
+                                "v_pk_mul_f16" => push_inst(&mut body, OP_F_MUL, &[t_v2f32, v2, u0, u1]),
+                                "v_pk_min_f16" => push_inst(&mut body, OP_EXT_INST, &[t_v2f32, v2, glsl_ext, GLSL_FMIN, u0, u1]),
+                                "v_pk_max_f16" => push_inst(&mut body, OP_EXT_INST, &[t_v2f32, v2, glsl_ext, GLSL_FMAX, u0, u1]),
+                                _ => {
+                                    let u2 = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, u2, glsl_ext, GLSL_UNPACK_HALF_2X16, s2]);
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, v2, glsl_ext, GLSL_FMA, u0, u1, u2]);
+                                }
+                            }
+                            let pk = b.alloc_id();
+                            push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, v2]);
+                            pk
                         }
                         "v_fmaak_f32" | "v_fmamk_f32" | "v_mad_legacy_f32"
                         | "v_madak_f32" | "v_madmk_f32" => {
