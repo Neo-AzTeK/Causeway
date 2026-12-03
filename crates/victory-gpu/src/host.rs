@@ -350,7 +350,9 @@ fn create() -> windows::core::Result<Host> {
         );
         crate::vram::init(adapter.clone(), &caps);
         crate::vk::init(&caps);
-        if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
+        if let Some(sparse) = crate::vk::sparse() {
+            vmm.attach_backend(sparse);
+        } else if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
             vmm.attach_backend(rb);
         }
         // An adapter that did not describe itself has no name.

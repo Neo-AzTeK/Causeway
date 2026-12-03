@@ -1279,6 +1279,9 @@ impl State {
     /// Attempts to run a `Caps`-eligible compute dispatch directly on native
     /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
     fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> bool {
+        if std::env::var_os("VICTORY_NATIVE_VK_COMPUTE").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            return false;
+        }
         let Some(vk) = crate::vk::global() else {
             return false;
         };
