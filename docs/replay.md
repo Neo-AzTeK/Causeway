@@ -241,7 +241,7 @@ relative to the manifest. `xtask/src/scenes.rs` holds the format:
     capture = "<capture folder>"
     presented = "<the title's picture>"               # for the reader; PSNR is the replay's own
     ref_scene = "window"                              # the scene of <refs>/regions.toml
-    floor_psnr = 70.0                                 # PSNR against the presented picture, worst loop
+    floor_psnr = 70.0                                 # PSNR against the presented picture, median loop
     [wrec-12.regions]                                 # allowed refcmp stops per region, [low, high]
     wall = [-6.0, -3.0]                               # `whole` is the whole frame
     [w95]
@@ -252,8 +252,13 @@ relative to the manifest. `xtask/src/scenes.rs` holds the format:
 
 Each recorded scene runs `victory replay` under `cargo xtask alone` (the GPU
 queue, one at a time), its log and picture in `runs/<time>` beside the
-manifest (`--out`). The table has load time, ms on the card, PSNR (the worst
-loop; loops of one replay differ by up to 4 dB), the closest reference and
+manifest (`--out`). The table has load time, ms on the card, PSNR (the median
+loop: loops of one replay differ by the card's own variation, and on wrec-19
+one loop of three fell to 68.0 dB where the others were 73-74; `--check-restore`
+finds every subresource restored, and `--compare --diff-targets` of the frame
+against itself names what varies: buffers of the culling's atomics, a 640x360
+target of unordered UAV writes from converted mesh draws' pixel shaders, and
+two 2048x1824 targets of the culling chain's compute; 2026-12-03), the closest reference and
 the whole-frame stops, and ok/FAIL; below it, per scene, the reference
 picture, every region's stops and tint, and each floor missed. The command
 exits non-zero when a scene misses a floor, a replay fails, or a region of a

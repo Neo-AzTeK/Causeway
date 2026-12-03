@@ -11,7 +11,7 @@
 //! capture = "<capture folder>"             # what `victory replay` takes
 //! presented = "<picture>"                  # the frame the title showed
 //! ref_scene = "window"                     # the scene of <refs>/regions.toml
-//! floor_psnr = 70.0                        # lowest PSNR against the presented picture
+//! floor_psnr = 70.0                        # lowest PSNR against the presented picture (median loop)
 //! [w12.regions]
 //! wall = [-6.0, -3.0]                      # allowed stops (ours over the reference)
 //! whole = [-5.0, -2.0]
@@ -25,6 +25,11 @@
 //! time; the replay's report gives load time, ms on the card and PSNR, and its
 //! picture goes through `refcmp`. A number outside its floor fails the scene
 //! and the command.
+//!
+//! PSNR is judged on the median loop: the loops of one replay differ by the
+//! card's own variation (writes whose order the card picks: atomics, unordered
+//! UAV writes from pixel shaders), and one loop of three can fall several dB
+//! under the others. A change that breaks the frame moves every loop.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -56,7 +61,7 @@ pub struct Scenes {
     /// on all scenes.
     #[arg(long)]
     shaders: Option<PathBuf>,
-    /// Loops of each replay; PSNR is the worst of them.
+    /// Loops of each replay; PSNR is the median of them.
     #[arg(long, default_value_t = 3)]
     loops: u32,
     /// Where each scene's log and picture go (default: `runs/<time>` beside
@@ -192,8 +197,11 @@ fn parse_scene(name: &str, t: &toml::Table, base: &Path) -> Result<Scene> {
 struct Facts {
     load_s: Option<f64>,
     gpu_ms: Option<f64>,
-    /// Worst loop; infinite when the bytes are the presented ones.
+    /// The median loop (the one judged); infinite when the bytes are the
+    /// presented ones.
     psnr: Option<f64>,
+    /// Every loop's PSNR, in the order they ran (empty when not listed).
+    loops: Vec<f64>,
 }
 
 /// The number that stands before `marker` in `line`.
@@ -203,7 +211,6 @@ fn before(line: &str, marker: &str) -> Option<f64> {
 
 fn parse_log(log: &str) -> Facts {
     let mut facts = Facts::default();
-    let mut loops: Vec<f64> = Vec::new();
     for line in log.lines() {
         if facts.gpu_ms.is_none() && line.contains(" ms on the card (median of ") {
             facts.gpu_ms = before(line, " ms on the card");
@@ -221,16 +228,23 @@ fn parse_log(log: &str) -> Facts {
         if let Some((_, list)) = line.split_once("pictures of the loops:")
             && let Some((_, list)) = list.split_once(": ")
         {
-            loops = list
+            facts.loops = list
                 .split(", ")
                 .filter_map(|p| p.split(' ').next()?.parse().ok())
                 .collect();
         }
     }
-    if let Some(worst) = loops.iter().copied().reduce(f64::min) {
-        facts.psnr = Some(facts.psnr.map_or(worst, |p| p.min(worst)));
+    if let Some(median) = median(&facts.loops) {
+        facts.psnr = Some(median);
     }
     facts
+}
+
+/// The middle value; of an even count the lower of the two middle ones.
+fn median(values: &[f64]) -> Option<f64> {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    v.get(v.len().saturating_sub(1) / 2).copied()
 }
 
 /// One judged number.
@@ -260,7 +274,11 @@ fn checks(scene: &Scene, facts: &Facts, judged: Option<&std::result::Result<Judg
     let mut out = Vec::new();
     if let Some(floor) = scene.floor_psnr {
         let (shown, ok) = match facts.psnr {
-            Some(p) => (format!("{} dB (floor {floor:.1})", fmt_db(p)), p >= floor),
+            Some(p) => {
+                let loops = facts.loops.iter().map(|&l| fmt_db(l)).collect::<Vec<_>>().join("/");
+                let of = if facts.loops.len() > 1 { format!(" median of {loops}") } else { String::new() };
+                (format!("{} dB{of} (floor {floor:.1})", fmt_db(p)), p >= floor)
+            }
             None => ("not reported".to_owned(), false),
         };
         out.push(Check {
@@ -546,11 +564,17 @@ replay: 665.20 ms on the card (median of 3)
     }
 
     #[test]
-    fn log_gives_load_time_frame_time_and_worst_loop() {
+    fn log_gives_load_time_frame_time_and_median_loop() {
         let f = parse_log(LOG);
         assert_eq!(f.load_s, Some(72.4));
         assert_eq!(f.gpu_ms, Some(665.2));
-        assert_eq!(f.psnr, Some(71.6));
+        assert_eq!(f.psnr, Some(75.4));
+        assert_eq!(f.loops, [71.6, 75.4, 75.6]);
+        // One loop of three far under the others does not decide.
+        let dip = LOG.replace("71.6 dB aaaaaaaa", "68.0 dB aaaaaaaa");
+        assert_eq!(parse_log(&dip).psnr, Some(75.4));
+        assert_eq!(median(&[3.0, 1.0, 2.0, 4.0]), Some(2.0));
+        assert_eq!(median(&[]), None);
         assert_eq!(parse_log("x: 2.5 ms on the card (median of 1)\n  picture: the same bytes as presented\n").psnr, Some(f64::INFINITY));
         assert_eq!(parse_log("nothing"), Facts::default());
     }
@@ -586,7 +610,7 @@ replay: 665.20 ms on the card (median of 3)
         ];
         let (text, ok) = table(&rows);
         assert!(ok, "{text}");
-        assert!(text.contains("w12") && text.contains("71.6") && text.contains("665.2") && text.contains("72.4"), "{text}");
+        assert!(text.contains("w12") && text.contains("75.4") && text.contains("665.2") && text.contains("72.4"), "{text}");
         assert!(text.contains("missing; record it: record at w95"), "{text}");
         let rows = vec![
             (by("w12"), Outcome::Ran { facts: parse_log(LOG), refcmp: Some(Ok(judged(-1.0))) }),
