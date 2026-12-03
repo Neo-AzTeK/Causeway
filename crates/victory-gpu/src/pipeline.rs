@@ -154,6 +154,7 @@ impl Shader {
                     "compute" => victory_shader::emit::translate_compute_spirv(&self.container),
                     "vertex" => victory_shader::emit::translate_vertex_spirv(&self.container),
                     "pixel" => victory_shader::emit::translate_pixel_spirv(&self.container),
+                    "mesh" => victory_shader::emit::translate_mesh_spirv(&self.container),
                     _ => return None,
                 };
                 match res {
