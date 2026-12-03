@@ -350,7 +350,9 @@ fn create() -> windows::core::Result<Host> {
         );
         crate::vram::init(adapter.clone(), &caps);
         crate::vk::init(&caps);
-        if let Some(sparse) = crate::vk::sparse() {
+        let use_vk_vmm =
+            std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"));
+        if use_vk_vmm && let Some(sparse) = crate::vk::sparse() {
             vmm.attach_backend(sparse);
         } else if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
             vmm.attach_backend(rb);
