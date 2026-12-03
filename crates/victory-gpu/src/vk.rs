@@ -56,6 +56,11 @@ const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1_000_044_001;
 const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
 const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
+const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
+const VK_SHADER_STAGE_ALL: u32 = 0x7fff_ffff;
 const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
 const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
@@ -648,6 +653,24 @@ struct VkGraphicsPipelineCreateInfo {
 }
 
 #[repr(C)]
+struct VkDescriptorSetLayoutBinding {
+    binding: u32,
+    descriptor_type: u32,
+    descriptor_count: u32,
+    stage_flags: u32,
+    immutable_samplers: *const u64,
+}
+
+#[repr(C)]
+struct VkDescriptorSetLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    binding_count: u32,
+    bindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
 struct VkFenceCreateInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -695,6 +718,8 @@ type FnWaitForFences = unsafe extern "system" fn(*mut c_void, u32, *const u64, u
 type FnResetFences = unsafe extern "system" fn(*mut c_void, u32, *const u64) -> i32;
 type FnCreateShaderModule = unsafe extern "system" fn(*mut c_void, *const VkShaderModuleCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyShaderModule = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+type FnCreateDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, *const VkDescriptorSetLayoutCreateInfo, *const c_void, *mut u64) -> i32;
+type FnDestroyDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreatePipelineLayout = unsafe extern "system" fn(*mut c_void, *const VkPipelineLayoutCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyPipelineLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateComputePipelines = unsafe extern "system" fn(*mut c_void, u64, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut u64) -> i32;
@@ -754,6 +779,8 @@ struct VkLoader {
     reset_fences: FnResetFences,
     create_shader_module: FnCreateShaderModule,
     destroy_shader_module: FnDestroyShaderModule,
+    create_descriptor_set_layout: FnCreateDescriptorSetLayout,
+    destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
     create_pipeline_layout: FnCreatePipelineLayout,
     destroy_pipeline_layout: FnDestroyPipelineLayout,
     create_compute_pipelines: FnCreateComputePipelines,
@@ -817,6 +844,8 @@ impl VkLoader {
                 reset_fences: sym(lib, c"vkResetFences")?,
                 create_shader_module: sym(lib, c"vkCreateShaderModule")?,
                 destroy_shader_module: sym(lib, c"vkDestroyShaderModule")?,
+                create_descriptor_set_layout: sym(lib, c"vkCreateDescriptorSetLayout")?,
+                destroy_descriptor_set_layout: sym(lib, c"vkDestroyDescriptorSetLayout")?,
                 create_pipeline_layout: sym(lib, c"vkCreatePipelineLayout")?,
                 destroy_pipeline_layout: sym(lib, c"vkDestroyPipelineLayout")?,
                 create_compute_pipelines: sym(lib, c"vkCreateComputePipelines")?,
@@ -1011,6 +1040,7 @@ pub struct VkContext {
     queue: *mut c_void,
     cmd_pool: u64,
     batch_fence: u64,
+    default_set_layout: u64,
     reusable_cmd: Mutex<*mut c_void>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
@@ -1216,6 +1246,50 @@ impl VkContext {
             }
             return None;
         }
+        let dsl_bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_ALL,
+                immutable_samplers: std::ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_ALL,
+                immutable_samplers: std::ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 2,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_ALL,
+                immutable_samplers: std::ptr::null(),
+            },
+        ];
+        let dslci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            binding_count: dsl_bindings.len() as u32,
+            bindings: dsl_bindings.as_ptr(),
+        };
+        let mut default_set_layout = 0u64;
+        let dsl_rc = unsafe {
+            (vk.create_descriptor_set_layout)(device, &dslci, std::ptr::null(), &mut default_set_layout)
+        };
+        if dsl_rc != VK_SUCCESS {
+            tracing::warn!(rc = dsl_rc, "VkContext::new: vkCreateDescriptorSetLayout failed");
+            unsafe {
+                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
+                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
+                (vk.destroy_device)(device, std::ptr::null());
+                (vk.destroy_instance)(instance, std::ptr::null());
+            }
+            return None;
+        }
         Some(Self {
             vk,
             instance,
@@ -1223,6 +1297,7 @@ impl VkContext {
             queue,
             cmd_pool,
             batch_fence,
+            default_set_layout,
             reusable_cmd: Mutex::new(reusable_cmd),
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
@@ -1569,6 +1644,29 @@ impl VkContext {
         }
     }
 
+    fn create_pipeline_layout(&self, stage_flags: u32, push_dwords: u32) -> Option<u64> {
+        let pc_range = VkPushConstantRange {
+            stage_flags,
+            offset: 0,
+            size: push_dwords * 4,
+        };
+        let plci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            set_layouts: &self.default_set_layout,
+            push_constant_range_count: if push_dwords == 0 { 0 } else { 1 },
+            push_constant_ranges: &pc_range,
+        };
+        let mut layout = 0u64;
+        if unsafe { (self.vk.create_pipeline_layout)(self.device, &plci, std::ptr::null(), &mut layout) } == VK_SUCCESS {
+            Some(layout)
+        } else {
+            None
+        }
+    }
+
     /// Compiles a native Vulkan 1.3 dynamic-rendering graphics pipeline from
     /// direct Vertex + Pixel SPIR-V shaders.
     pub fn compile_graphics_pipeline(
@@ -1598,28 +1696,13 @@ impl VkContext {
             unsafe { (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null()) };
             return None;
         };
-        let pc_range = VkPushConstantRange {
-            stage_flags: VK_SHADER_STAGE_ALL_GRAPHICS,
-            offset: 0,
-            size: push_dwords * 4,
-        };
-        let plci = VkPipelineLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            set_layout_count: 0,
-            set_layouts: std::ptr::null(),
-            push_constant_range_count: if push_dwords == 0 { 0 } else { 1 },
-            push_constant_ranges: &pc_range,
-        };
-        let mut layout = 0u64;
-        if unsafe { (self.vk.create_pipeline_layout)(self.device, &plci, std::ptr::null(), &mut layout) } != VK_SUCCESS {
+        let Some(layout) = self.create_pipeline_layout(VK_SHADER_STAGE_ALL_GRAPHICS, push_dwords) else {
             unsafe {
                 (self.vk.destroy_shader_module)(self.device, ps_mod, std::ptr::null());
                 (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null());
             }
             return None;
-        }
+        };
         let stages = [
             VkPipelineShaderStageCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1656,14 +1739,26 @@ impl VkContext {
             topology: 3, // TRIANGLE_LIST
             primitive_restart_enable: 0,
         };
+        let dummy_vp = VkViewport {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let dummy_sc = VkRect2D {
+            offset: [0, 0],
+            extent: [1, 1],
+        };
         let vp = VkPipelineViewportStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
             viewport_count: 1,
-            viewports: std::ptr::null(),
+            viewports: (&raw const dummy_vp).cast(),
             scissor_count: 1,
-            scissors: std::ptr::null(),
+            scissors: (&raw const dummy_sc).cast(),
         };
         let rs = VkPipelineRasterizationStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
@@ -2037,25 +2132,10 @@ impl VkContext {
         if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut module) } != VK_SUCCESS {
             return None;
         }
-        let pc_range = VkPushConstantRange {
-            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: push_dwords * 4,
-        };
-        let plci = VkPipelineLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            set_layout_count: 0,
-            set_layouts: std::ptr::null(),
-            push_constant_range_count: if push_dwords == 0 { 0 } else { 1 },
-            push_constant_ranges: &pc_range,
-        };
-        let mut layout = 0u64;
-        if unsafe { (self.vk.create_pipeline_layout)(self.device, &plci, std::ptr::null(), &mut layout) } != VK_SUCCESS {
+        let Some(layout) = self.create_pipeline_layout(VK_SHADER_STAGE_COMPUTE_BIT, push_dwords) else {
             unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
             return None;
-        }
+        };
         let sg_info = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -2284,25 +2364,10 @@ impl VkContext {
         if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut module) } != VK_SUCCESS {
             return false;
         }
-        let pc_range = VkPushConstantRange {
-            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: (push_constants.len() * 4) as u32,
-        };
-        let plci = VkPipelineLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            set_layout_count: 0,
-            set_layouts: std::ptr::null(),
-            push_constant_range_count: if push_constants.is_empty() { 0 } else { 1 },
-            push_constant_ranges: &pc_range,
-        };
-        let mut layout = 0u64;
-        if unsafe { (self.vk.create_pipeline_layout)(self.device, &plci, std::ptr::null(), &mut layout) } != VK_SUCCESS {
+        let Some(layout) = self.create_pipeline_layout(VK_SHADER_STAGE_COMPUTE_BIT, push_constants.len() as u32) else {
             unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
             return false;
-        }
+        };
         let sg_info = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -2442,6 +2507,7 @@ impl Drop for VkContext {
             self.free_buffer(buf);
         }
         unsafe {
+            (self.vk.destroy_descriptor_set_layout)(self.device, self.default_set_layout, std::ptr::null());
             (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());
             (self.vk.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
             (self.vk.destroy_device)(self.device, std::ptr::null());
@@ -3118,7 +3184,6 @@ mod tests {
 
     #[test]
     fn native_vulkan_creates_sparse_image_2d_and_graphics_pipeline() {
-        use victory_shader::emit::spirv::{emit_pixel_bda, emit_vertex_bda};
         let Some(ctx) = VkContext::new() else {
             return;
         };
@@ -3149,8 +3214,8 @@ mod tests {
         };
         let vs_prog = victory_shader::ir::build(&to_bytes(vs_words), true, 8).expect("VS IR");
         let ps_prog = victory_shader::ir::build(&to_bytes(ps_words), true, 8).expect("PS IR");
-        let vs_spv = emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
-        let ps_spv = emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
+        let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
+        let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
         let (layout, pso) = ctx
             .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
             .expect("dynamic rendering graphics pipeline");
@@ -3161,7 +3226,6 @@ mod tests {
 
     #[test]
     fn native_vulkan_executes_dynamic_rendering_draw_on_sparse_image() {
-        use victory_shader::emit::spirv::{emit_pixel_bda, emit_vertex_bda};
         let Some(ctx) = VkContext::new() else {
             return;
         };
@@ -3193,8 +3257,8 @@ mod tests {
         };
         let vs_prog = victory_shader::ir::build(&to_bytes(vs_words), true, 8).expect("VS IR");
         let ps_prog = victory_shader::ir::build(&to_bytes(ps_words), true, 8).expect("PS IR");
-        let vs_spv = emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
-        let ps_spv = emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
+        let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
+        let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
         let (layout, pso) = ctx
             .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
             .expect("dynamic rendering graphics pipeline");
@@ -3227,5 +3291,41 @@ mod tests {
             assert!(sparse.ensure_mapped(addr, 65536));
         }
         unsafe { VirtualFree(host_ptr, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn native_vulkan_compiles_graphics_pipeline_with_descriptor_set_0() {
+        let Some(ctx) = VkContext::new() else {
+            return;
+        };
+        let to_bytes = |ws: &[u32]| {
+            let mut out = Vec::with_capacity(ws.len() * 4);
+            for &w in ws {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vs_words: &[u32] = &[
+            (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,
+            (0b111110 << 26) | (1 << 11) | (12 << 4) | 0xf,
+            (1 << 24) | (1 << 16) | (1 << 8) | 1,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        // PS with MIMG image_sample so SPIR-V declares DescriptorSet 0 bindings 0/1/2.
+        let ps_words: &[u32] = &[
+            (0b111100 << 26) | (0x20 << 18) | (0xf << 8),
+            0,
+            (0b111110 << 26) | (1 << 11) | (0 << 4) | 0xf,
+            0,
+            (0b1011_1111_1 << 23) | (0x01 << 16),
+        ];
+        let vs_prog = victory_shader::ir::build(&to_bytes(vs_words), true, 8).expect("VS IR");
+        let ps_prog = victory_shader::ir::build(&to_bytes(ps_words), true, 8).expect("PS IR");
+        let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
+        let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
+        let (layout, pso) = ctx
+            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
+            .expect("graphics pipeline with DescriptorSet 0");
+        ctx.destroy_graphics_pipeline(layout, pso);
     }
 }
