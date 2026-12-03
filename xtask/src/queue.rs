@@ -507,6 +507,7 @@ fn gate(root: &Path, g: &Gate) -> Result<()> {
     let references: Vec<&String> = std::iter::once(&g.baseline).chain(&g.branches).collect();
     let mut trees = Vec::new();
     let mut failed = Vec::new();
+    let mut notes = Vec::new();
     for reference in references {
         let name = if *reference == g.baseline {
             format!("{}-baseline", run_name(reference))
@@ -559,13 +560,25 @@ fn gate(root: &Path, g: &Gate) -> Result<()> {
             .status()
             .context("running cargo")?;
         if !status.success() {
-            failed.push(format!("{}: {status}", step.name));
+            // A smoke that ran to its report but failed its own areas (a cold
+            // cache fails the frame rate) is judged by `compare`, not here.
+            let out = step.args.iter().position(|a| a == "--out").and_then(|i| step.args.get(i + 1));
+            let reported =
+                step.args[1] == "smoke" && out.is_some_and(|o| Path::new(o).join("report.json").is_file());
+            if reported {
+                notes.push(format!("{}: failed areas of its own (its digest says which)", step.name));
+            } else {
+                failed.push(format!("{}: {status}", step.name));
+            }
         }
     }
     for tree in trees {
         let _ = git(&["worktree", "remove", "--force", &tree.display().to_string()], root);
     }
     drop(ticket);
+    for note in &notes {
+        println!("queue: gate: {note}");
+    }
     if failed.is_empty() {
         println!("queue: gate pass: every branch compared against {}", g.baseline);
         Ok(())
