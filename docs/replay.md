@@ -347,13 +347,17 @@ answers that took hours of replays by hand:
   zero). Missing memory caused wrec-11, wrec-14 and c42a.
 - **CPU writes `card.bin` took for the card's**: writes the look after a
   submission found that the card cannot have made: in memory it cannot
-  write (an upload heap), or after a submission none of whose commands
-  writes (barriers alone). They are the CPU's, made from other threads
-  while the submission ran (the host's own tables, the title's memory).
-  The replay, `--missing` and `--check-card` put them in as the CPU's,
-  before that submission (wrec-19: `0x25000` bytes of the view-slot remap
-  table and the view marks, in submission 5; wrec-22: 55 MB over 199 title
-  memory sections after submission 1, two UAV barriers). The recorder no
+  write (an upload heap), after a submission none of whose commands
+  writes (barriers alone), or in a 4 KiB page of a resource no command of
+  the submission may write (by heap memory, as `--check-card` judges it;
+  work that writes by title address or through views its data picks may
+  write anything). They are the CPU's, made from other threads while the
+  submission ran (the host's own tables, the title's memory). The replay,
+  `--missing` and `--check-card` put them in as the CPU's, before that
+  submission (wrec-19: `0x25000` bytes of the view-slot remap table and the
+  view marks, in submission 5; wrec-22: 55 MB over 199 title memory
+  sections after submission 1, two UAV barriers; wrec-27: 45K words in
+  submissions 9 and 14, which run work, 5.2 MB in all). The recorder no
   longer looks after a submission that runs no shader, beyond its copies,
   clears and resolves: what the CPU writes then comes with the next look,
   to the word.

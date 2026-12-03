@@ -283,23 +283,72 @@ pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, usize)> {
 }
 
 /// Of a capture with `card.bin`: what it puts down to the card that the card
-/// cannot have written: in memory it cannot write (an upload heap), or after
-/// a submission none of whose commands writes (barriers alone). Writes of
-/// the CPU made while a submission ran (the host's own tables, other title
-/// threads), which the look after the submission took for the card's. By
-/// submission: the writes.
+/// cannot have written: in memory it cannot write (an upload heap), after
+/// a submission none of whose commands writes (barriers alone), or in pages
+/// no command of the submission may write (`card::writable`: by heap
+/// memory; work that writes by title address may write anything). Writes
+/// of the CPU made while a submission ran (the host's own tables, other
+/// title threads), which the look after the submission took for the card's.
+/// By submission: the writes.
 pub fn cpu_as_card(frame: &Frame, card: &wire::CardWrites) -> Result<Vec<(usize, Vec<Delta>)>> {
-    let (upload, idle) = (upload_buffers(frame), idle_submits(frame)?);
-    Ok(card
-        .submits
-        .iter()
+    let mut card = card.clone();
+    Ok(split_card(&mut card, &CpuOnly::new(frame)?)
+        .into_iter()
         .enumerate()
-        .map(|(i, all)| {
-            let cpu = all.iter().filter(|d| idle.contains(&i) || upload.contains(&d.res));
-            (i, cpu.cloned().collect::<Vec<_>>())
-        })
         .filter(|(_, all)| !all.is_empty())
         .collect())
+}
+
+/// What decides which of card.bin's writes are the CPU's.
+struct CpuOnly {
+    upload: HashSet<u32>,
+    idle: HashSet<usize>,
+    may: super::card::Writable,
+    /// Where each resource's bytes lie.
+    memory: HashMap<u32, (super::card::Mem, u64, u64)>,
+}
+
+impl CpuOnly {
+    fn new(frame: &Frame) -> Result<CpuOnly> {
+        Ok(CpuOnly {
+            upload: upload_buffers(frame),
+            idle: idle_submits(frame)?,
+            may: super::card::writable(frame)?,
+            memory: frame.resources.iter().map(|r| (r.id, super::card::memory_of(r))).collect(),
+        })
+    }
+
+    /// Of a write card.bin holds after submission `i`: the CPU's parts and
+    /// the card's.
+    fn split(&self, i: usize, d: Delta) -> (Vec<Delta>, Vec<Delta>) {
+        if self.idle.contains(&i) || self.upload.contains(&d.res) {
+            return (vec![d], Vec::new());
+        }
+        let Some(&memory) = self.memory.get(&d.res) else {
+            return (Vec::new(), vec![d]);
+        };
+        by_page(d, |from, to| super::card::may_write_in(&self.may, i, memory, from, to))
+    }
+}
+
+/// Bytes of a part of card.bin judged at a time.
+const CARD_PAGE: u64 = 4 << 10;
+
+/// Splits `d` by 4 KiB page of its resource into the pages no command may
+/// write (`may` of a byte range of the resource) and the others.
+fn by_page(d: Delta, may: impl Fn(u64, u64) -> bool) -> (Vec<Delta>, Vec<Delta>) {
+    let (mut cpu, mut card): (Vec<Delta>, Vec<Delta>) = (Vec::new(), Vec::new());
+    let mut at = d.at;
+    while at < d.at + d.len {
+        let to = ((at / CARD_PAGE + 1) * CARD_PAGE).min(d.at + d.len);
+        let side = if may(at, to) { &mut card } else { &mut cpu };
+        match side.last_mut() {
+            Some(last) if last.at + last.len == at => last.len += to - at,
+            _ => side.push(Delta { res: d.res, at, len: to - at, file: d.file + (at - d.at) }),
+        }
+        at = to;
+    }
+    (cpu, card)
 }
 
 /// The submissions none of whose commands writes memory: no draw, dispatch,
@@ -323,8 +372,8 @@ pub fn idle_submits(frame: &Frame) -> Result<HashSet<usize>> {
 /// of views made for it (live, the submission read them). The bytes moved.
 pub fn take_cpu_writes(frame: &mut Frame, card: &mut wire::CardWrites) -> Result<u64> {
     let mut moved = 0;
-    let (upload, idle) = (upload_buffers(frame), idle_submits(frame)?);
-    for (i, cpu) in split_card(card, &upload, &idle).into_iter().enumerate() {
+    let only = CpuOnly::new(frame)?;
+    for (i, cpu) in split_card(card, &only).into_iter().enumerate() {
         moved += cpu.iter().map(|d| d.len).sum::<u64>();
         if let Some(s) = frame.submits.get_mut(i) {
             s.deltas.extend(cpu);
@@ -333,16 +382,19 @@ pub fn take_cpu_writes(frame: &mut Frame, card: &mut wire::CardWrites) -> Result
     Ok(moved)
 }
 
-/// Takes out of `card`, per submission, its writes of the `upload` buffers,
-/// and all writes of the `idle` submissions.
-fn split_card(card: &mut wire::CardWrites, upload: &HashSet<u32>, idle: &HashSet<usize>) -> Vec<Vec<Delta>> {
+/// Takes out of `card`, per submission, the writes [`CpuOnly`] calls the
+/// CPU's.
+fn split_card(card: &mut wire::CardWrites, only: &CpuOnly) -> Vec<Vec<Delta>> {
     card.submits
         .iter_mut()
         .enumerate()
         .map(|(i, all)| {
-            let (cpu, rest): (Vec<Delta>, Vec<Delta>) = std::mem::take(all)
-                .into_iter()
-                .partition(|d| idle.contains(&i) || upload.contains(&d.res));
+            let (mut cpu, mut rest) = (Vec::new(), Vec::new());
+            for d in std::mem::take(all) {
+                let (c, r) = only.split(i, d);
+                cpu.extend(c);
+                rest.extend(r);
+            }
             *all = rest;
             cpu
         })
@@ -527,14 +579,29 @@ mod tests {
     fn the_cpu_writes_card_bin_holds_are_taken_out() {
         let d = |res, at| Delta { res, at, len: 4, file: at };
         let mut card = wire::CardWrites { submits: vec![vec![d(1, 0), d(2, 8)], vec![], vec![d(2, 16)]], missed: vec![] };
-        let cpu = split_card(&mut card, &HashSet::from([2]), &HashSet::new());
+        let only = |upload, idle| CpuOnly { upload, idle, may: Default::default(), memory: HashMap::new() };
+        let cpu = split_card(&mut card, &only(HashSet::from([2]), HashSet::new()));
         assert_eq!(cpu, [vec![d(2, 8)], vec![], vec![d(2, 16)]]);
         assert_eq!(card.submits, [vec![d(1, 0)], vec![], vec![]]);
         // After a submission that writes nothing, all of it is the CPU's.
         let mut card = wire::CardWrites { submits: vec![vec![d(1, 0), d(2, 8)], vec![d(1, 4)]], missed: vec![] };
-        let cpu = split_card(&mut card, &HashSet::new(), &HashSet::from([1]));
+        let cpu = split_card(&mut card, &only(HashSet::new(), HashSet::from([1])));
         assert_eq!(cpu, [vec![], vec![d(1, 4)]]);
         assert_eq!(card.submits, [vec![d(1, 0), d(2, 8)], vec![]]);
+    }
+
+    #[test]
+    fn card_writes_split_by_the_pages_a_command_may_write() {
+        // Bytes 0x800..0x3800 of a resource; only its second page may be
+        // written by a command.
+        let d = Delta { res: 7, at: 0x800, len: 0x3000, file: 0x100 };
+        let (cpu, card) = by_page(d.clone(), |from, to| from < 0x2000 && 0x1000 < to);
+        let part = |at, len| Delta { res: 7, at, len, file: 0x100 + at - 0x800 };
+        assert_eq!(card, [part(0x1000, 0x1000)]);
+        assert_eq!(cpu, [part(0x800, 0x800), part(0x2000, 0x1800)]);
+        // Pages next to each other on one side stay one write.
+        let (cpu, card) = by_page(d.clone(), |_, _| false);
+        assert_eq!((cpu, card), (vec![d], vec![]));
     }
 
     #[test]

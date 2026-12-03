@@ -103,11 +103,16 @@ pub(super) fn writable(frame: &Frame) -> Result<Writable> {
 
 /// Whether a command of submission `i` may write byte `at` of `r`.
 pub(super) fn may_write(w: &Writable, i: usize, r: &wire::Resource, at: u64) -> bool {
-    let (mem, base, _) = memory_of(r);
+    may_write_in(w, i, memory_of(r), at, at + 1)
+}
+
+/// Whether a command of submission `i` may write a byte of `[from, to)` of
+/// the resource at `(memory, base)`.
+pub(super) fn may_write_in(w: &Writable, i: usize, (mem, base, _): (Mem, u64, u64), from: u64, to: u64) -> bool {
     w.by_address.contains(&i)
         || w.ranges
             .get(&(i, mem))
-            .is_some_and(|ranges| ranges.iter().any(|&(from, to)| (from..to).contains(&(base + at))))
+            .is_some_and(|ranges| ranges.iter().any(|&(a, b)| a < base + to && base + from < b))
 }
 
 impl Player {
