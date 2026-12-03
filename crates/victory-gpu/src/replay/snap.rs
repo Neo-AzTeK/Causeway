@@ -921,10 +921,21 @@ impl Capture {
                 // a copy hangs the card, the file names what it read.
                 progress(&r.folder, sent, end.load(Ordering::Relaxed), &pieces, &self.states);
                 sent += 1;
-                let value = self
+                // The host makes textures not resident (resident when a draw
+                // first reaches them, evicted when idle), and a copy that
+                // reads one hangs the card: resident for the copy. Residency
+                // is counted per call, so the eviction after gives back only
+                // this one and the host's own count stays as it was.
+                let pageables = pageables(&pieces)?;
+                // SAFETY: live resources (held by `r.held`).
+                unsafe { device.MakeResident(&pageables)? };
+                let ran = self
                     .worker
-                    .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))?;
-                self.worker.wait(value)?;
+                    .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))
+                    .and_then(|value| self.worker.wait(value));
+                // SAFETY: as above; the copy has run (or the device is gone).
+                let _ = unsafe { device.Evict(&pageables) };
+                ran?;
                 todo.send((i, pieces))?;
             }
             Ok(())
@@ -1543,6 +1554,16 @@ struct Piece {
     count: u32,
     len: u64,
     at: u64,
+}
+
+/// The resources `pieces` read, once each, as pageables.
+fn pageables(pieces: &[Piece]) -> Result<Vec<Option<ID3D12Pageable>>, Fault> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in pieces.iter().filter(|p| seen.insert(p.res.id)) {
+        out.push(Some(p.res.object().cast::<ID3D12Pageable>()?));
+    }
+    Ok(out)
 }
 
 /// Writes `contents-progress.txt`: the copy list about to be sent of the
