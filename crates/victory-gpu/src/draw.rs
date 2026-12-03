@@ -1420,6 +1420,9 @@ impl State {
         }
         let vs = &p.stages[0].shader;
         let ps = &p.stages[1].shader;
+        if vs.stage != "vertex" || ps.stage != "pixel" {
+            return None;
+        }
         let vs_spv = vs.spirv()?;
         let ps_spv = ps.spirv()?;
         let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
