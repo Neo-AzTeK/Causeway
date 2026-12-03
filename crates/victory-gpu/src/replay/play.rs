@@ -3760,7 +3760,17 @@ impl Player {
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
         self.restore(o.restore)?;
         self.fresh = false;
-        let stamps = self.send(built, o)?;
+        // A card lost between submissions (a wait inside) is reported as
+        // one lost at the end is: page fault and breadcrumbs.
+        let stamps = self.send(built, o).map_err(|e| {
+            // SAFETY: a plain query of a live device.
+            let said = format!("{e:#}").contains("the card was lost");
+            if !said && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                e.context(format!("the card was lost running the frame{}", self.lost_report()))
+            } else {
+                e
+            }
+        })?;
         if let Some((db, _, hash, _)) = self.picture_now()? {
             report.pictures.push((db, hash));
         }

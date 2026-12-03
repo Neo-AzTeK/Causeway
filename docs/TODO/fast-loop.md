@@ -24,6 +24,25 @@ in seconds, then make sessions use them. Most useful first.
        Left elsewhere: the window shot (w95) and the intake scene are past a
        300 s run (`scene-library-gaps.md`); what the card writes still
        differs from the recorded run in places (`frame-replay.md`).
+   - [ ] The final test, the window shot live and replayed (2026-12-03): the
+       shot is recorded (`wrec-19`, presents ~1469, 38041 resources, 5.7 GB
+       of the card's memory, 0 submissions not waited for; picked by its
+       picture: a watcher scores each saved world frame against an earlier
+       window frame and writes the recorder's `go` file), but it does not
+       replay. Recording it needed the capture to make what its copies read
+       resident: the host makes textures not resident until a draw reaches
+       them, and copying one hung the card (wrec-16 to 18, 0x887A0006). The
+       replay hangs the card at `3:63`, a host detile dispatch (pipeline 8781,
+       breadcrumb 33 of 144, no page fault), with or without restore copies
+       and with buffers in the PC's memory; without that list
+       (`--skip-submission 3`) it plays but draws 6.5 dB from the presented
+       picture: at the left wall (`--pixel 400,900`) the G-buffer has the
+       wall (albedo .12, draw `112:1292`) but the depth is 0 (far) after
+       `105:8`, so the lighting gives it sky light. Next: why `3:63` hangs
+       (its tables in buffer 73574 are CPU writes before submission 3; a root
+       view has no bounds), then the depth (`--pixel ... --depth`). The
+       replay does not fit the card with restore copies (17127 refused):
+       `--no-restore`.
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture
