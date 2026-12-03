@@ -494,6 +494,8 @@ struct CfgMerges {
     selections: HashMap<usize, usize>,
     /// Immediate dominator per block (`usize::MAX` for unreachable).
     idom: Vec<usize>,
+    /// Immediate post-dominator per block in the forward CFG (`n` = virtual exit).
+    ipdom: Vec<usize>,
 }
 
 fn dominates(idom: &[usize], rpo_pos: &[usize], a: usize, mut b: usize) -> bool {
@@ -544,6 +546,7 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             loops,
             selections,
             idom: vec![0; n],
+            ipdom: vec![n; n + 1],
         };
     }
 
@@ -731,7 +734,7 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             }
         }
     }
-    CfgMerges { loops, selections, idom }
+    CfgMerges { loops, selections, idom, ipdom }
 }
 
 /// Shader stage for direct SPIR-V emission over `PhysicalStorageBuffer64`.
@@ -865,11 +868,13 @@ fn structurize_selection_tails(input: &Program) -> Program {
         let merges = analyze_cfg_merges(&prog, &rpo, &rpo_pos);
         let mut edit: Option<(usize, usize)> = None;
         'outer: for &h in &rpo {
-            let Some(&merge) = merges.selections.get(&h) else {
+            if merges.loops.contains_key(&h) || !matches!(prog.blocks[h].exit, Exit::Branch { .. }) {
                 continue;
-            };
+            }
+            let merge = merges.selections.get(&h).copied().unwrap_or(usize::MAX);
+            let merge_pos = if merge < prog.blocks.len() { rpo_pos[merge] } else { usize::MAX };
             for &x in &rpo {
-                if rpo_pos[x] < rpo_pos[h] || rpo_pos[x] >= rpo_pos[merge] {
+                if rpo_pos[x] < rpo_pos[h] || rpo_pos[x] >= merge_pos {
                     continue;
                 }
                 if !dominates(&merges.idom, &rpo_pos, h, x) {
@@ -878,7 +883,7 @@ fn structurize_selection_tails(input: &Program) -> Program {
                 for succ in prog.blocks[x].exit.successors() {
                     if succ == merge
                         || rpo_pos[succ] <= rpo_pos[x]
-                        || rpo_pos[succ] >= rpo_pos[merge]
+                        || rpo_pos[succ] >= merge_pos
                         || dominates(&merges.idom, &rpo_pos, h, succ)
                         || merges.loops.contains_key(&succ)
                     {
@@ -1194,6 +1199,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     // entry block!).
     let prelude_label = b.alloc_id();
     let block_labels: Vec<u32> = (0..program.blocks.len()).map(|_| b.alloc_id()).collect();
+    let mut block_exit_labels: Vec<u32> = block_labels.clone();
     let (rpo, rpo_pos) = compute_rpo(program);
     let merges = analyze_cfg_merges(program, &rpo, &rpo_pos);
     let mut claimed_merges: HashSet<usize> = HashSet::new();
@@ -4001,6 +4007,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         // Emit structured merge + block terminator.
         active_trampolines.retain(|&(_, m, _)| rpo_pos[bi] < rpo_pos[m]);
         let mut target_label = |target: usize,
+                                plbl: u32,
                                 tramps: &[(usize, usize, u32)],
                                 b: &mut SpirvBuilder,
                                 tramp_preds: &mut HashMap<u32, Vec<u32>>|
@@ -4013,7 +4020,6 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 Some(&(_, m, tl)) => {
                     redirected_preds.insert((m, bi), tl);
                     let list = tramp_preds.entry(tl).or_default();
-                    let plbl = block_labels[bi];
                     if !list.contains(&plbl) {
                         list.push(plbl);
                     }
@@ -4037,12 +4043,15 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         };
         let merge_escapes_enclosing_loop = |merge: usize| -> bool {
             let n = program.blocks.len();
-            merges.loops.iter().any(|(&lh, &(lm, _))| {
+            merges.loops.iter().any(|(&lh, &(lm, cont))| {
                 lh != bi
                     && dominates(&merges.idom, &rpo_pos, lh, bi)
                     && (lm >= n || (rpo_pos[bi] < rpo_pos[lm] && !dominates(&merges.idom, &rpo_pos, lm, bi)))
-                    && lm < n
-                    && (rpo_pos[merge] >= rpo_pos[lm] || dominates(&merges.idom, &rpo_pos, lm, merge))
+                    && (merge == cont
+                        || dominates(&merges.idom, &rpo_pos, cont, merge)
+                        || (lm < n
+                            && (rpo_pos[merge] >= rpo_pos[lm]
+                                || dominates(&merges.idom, &rpo_pos, lm, merge))))
             })
         };
         let mut emit_loop_merge = |merge: usize, cont: usize, body: &mut Vec<u32>, active_trampolines: &mut Vec<(usize, usize, u32)>| {
@@ -4077,13 +4086,54 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 if let Some(&(merge, cont)) = merges.loops.get(&bi) {
                     emit_loop_merge(merge, cont, &mut body, &mut active_trampolines);
                 }
-                let lbl = target_label(target, &active_trampolines, &mut b, &mut tramp_preds);
-                spv_edges.entry(lbl).or_default().push(block_labels[bi]);
+                let exit_lbl = block_exit_labels[bi];
+                let lbl = target_label(target, exit_lbl, &active_trampolines, &mut b, &mut tramp_preds);
+                spv_edges.entry(lbl).or_default().push(exit_lbl);
                 push_inst(&mut body, OP_BRANCH, &[lbl]);
             }
             Exit::Branch { taken, not_taken } => {
+                let mut exit_lbl = block_labels[bi];
                 if let Some(&(merge, cont)) = merges.loops.get(&bi) {
                     emit_loop_merge(merge, cont, &mut body, &mut active_trampolines);
+                    // A loop header whose conditional branch stays inside the loop
+                    // on both arms must split out a body block for its selection merge.
+                    if taken != merge && not_taken != merge && taken != cont && not_taken != cont {
+                        let body_hdr = b.alloc_id();
+                        exit_lbl = body_hdr;
+                        block_exit_labels[bi] = body_hdr;
+                        push_inst(&mut body, OP_BRANCH, &[body_hdr]);
+                        push_inst(&mut body, OP_LABEL, &[body_hdr]);
+                        let sel_merge = merges.ipdom[bi];
+                        if sel_merge < program.blocks.len() && sel_merge != bi {
+                            if dominates(&merges.idom, &rpo_pos, bi, sel_merge)
+                                && !merge_escapes_enclosing_loop(sel_merge)
+                                && sel_merge != merge
+                                && sel_merge != cont
+                                && claimed_merges.insert(sel_merge)
+                            {
+                                push_inst(&mut body, OP_SELECTION_MERGE, &[block_labels[sel_merge], 0]);
+                            } else {
+                                let tl = b.alloc_id();
+                                let next_lbl = if let Some(&(_, _, outer_tl)) = active_trampolines
+                                    .iter()
+                                    .rev()
+                                    .find(|&&(hdr, m, _)| m == sel_merge && dominates(&merges.idom, &rpo_pos, hdr, bi))
+                                {
+                                    tramp_preds.entry(outer_tl).or_default().push(tl);
+                                    outer_tl
+                                } else {
+                                    block_labels[sel_merge]
+                                };
+                                extra_trampolines.push((tl, sel_merge, next_lbl));
+                                active_trampolines.push((bi, sel_merge, tl));
+                                push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
+                            }
+                        } else {
+                            let ul = b.alloc_id();
+                            unreachable_merges.push(ul);
+                            push_inst(&mut body, OP_SELECTION_MERGE, &[ul, 0]);
+                        }
+                    }
                 } else if let Some(&merge) = merges.selections.get(&bi) {
                     if dominates(&merges.idom, &rpo_pos, bi, merge)
                         && !merge_escapes_enclosing_loop(merge)
@@ -4121,10 +4171,10 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                     push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, c, c_zero, c_zero]);
                     c
                 });
-                let taken_lbl = target_label(taken, &active_trampolines, &mut b, &mut tramp_preds);
-                let not_taken_lbl = target_label(not_taken, &active_trampolines, &mut b, &mut tramp_preds);
-                spv_edges.entry(taken_lbl).or_default().push(block_labels[bi]);
-                spv_edges.entry(not_taken_lbl).or_default().push(block_labels[bi]);
+                let taken_lbl = target_label(taken, exit_lbl, &active_trampolines, &mut b, &mut tramp_preds);
+                let not_taken_lbl = target_label(not_taken, exit_lbl, &active_trampolines, &mut b, &mut tramp_preds);
+                spv_edges.entry(taken_lbl).or_default().push(exit_lbl);
+                spv_edges.entry(not_taken_lbl).or_default().push(exit_lbl);
                 push_inst(
                     &mut body,
                     OP_BRANCH_CONDITIONAL,
@@ -4158,7 +4208,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         phi.preds
                             .iter()
                             .zip(&phi.args)
-                            .find(|&(&pp, _)| block_labels[pp] == pred_lbl)
+                            .find(|&(&pp, _)| block_exit_labels[pp] == pred_lbl)
                             .and_then(|(_, &a)| vals.get(&a).copied())
                             .unwrap_or(c_zero)
                     };
@@ -4214,7 +4264,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         .preds
                         .iter()
                         .zip(&phi.args)
-                        .find(|&(&pp, _)| block_labels[pp] == pred_lbl)
+                        .find(|&(&pp, _)| block_exit_labels[pp] == pred_lbl)
                         .and_then(|(_, &arg)| vals.get(&arg).copied())
                         .unwrap_or(c_zero);
                     if phi.result_ty == t_u32 {
