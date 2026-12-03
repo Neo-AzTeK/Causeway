@@ -1094,8 +1094,11 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     }
     let structurized = structurize_selection_tails(program);
     let program = &structurized;
-    const USER_DATA_DWORDS: u32 = 16;
-    const PUSH_DWORDS: u32 = 18; // 0..15: user data SGPRs, 16..17: 2^40 sparse BDA base
+    let (user_data_base, user_data_dwords, bda_base_slot, push_dwords): (u32, u32, u32, u32) = match stage {
+        SpirvStage::Vertex => (0, 15, 30, 32),
+        SpirvStage::Pixel => (15, 15, 30, 32),
+        SpirvStage::Compute { .. } | SpirvStage::Mesh { .. } => (0, 16, 16, 18),
+    };
     const LDS_DWORDS: u32 = 16384; // 64 KiB workgroup LDS
 
     let local_size = match stage {
@@ -1129,8 +1132,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     push_inst(&mut b.types_consts, OP_TYPE_STRUCT, &[t_struct_i32x2, t_i32, t_i32]);
     let glsl_ext = b.glsl_ext.unwrap();
 
-    // Push constant struct { uint data[16]; }
-    let c_push_len = b.c_u32(PUSH_DWORDS);
+    // Push constant struct { uint data[push_dwords]; }
+    let c_push_len = b.c_u32(push_dwords);
     let t_push_arr = b.alloc_id();
     push_inst(&mut b.types_consts, OP_TYPE_ARRAY, &[t_push_arr, t_u32, c_push_len]);
     push_inst(&mut b.decorations, OP_DECORATE, &[t_push_arr, DEC_ARRAY_STRIDE, 4]);
@@ -1393,8 +1396,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
         push_inst(&mut b.functions, OP_LOAD, &[t_u32, loaded, ptr]);
         loaded
     };
-    let bda_lo = load_push_u32(&mut b, 16);
-    let bda_hi = load_push_u32(&mut b, 17);
+    let bda_lo = load_push_u32(&mut b, bda_base_slot);
+    let bda_hi = load_push_u32(&mut b, bda_base_slot + 1);
     let bda_lo64 = b.alloc_id();
     push_inst(&mut b.functions, OP_U_CONVERT, &[t_u64, bda_lo64, bda_lo]);
     let bda_hi64 = b.alloc_id();
@@ -1409,8 +1412,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
 
     for &(reg, val) in &program.inputs {
         let spv_id = match reg {
-            Reg::S(idx) if u32::from(idx) < USER_DATA_DWORDS => {
-                load_push_u32(&mut b, u32::from(idx))
+            Reg::S(idx) if u32::from(idx) < user_data_dwords => {
+                load_push_u32(&mut b, user_data_base + u32::from(idx))
             }
             Reg::S(idx @ 16..=18) if matches!(stage, SpirvStage::Compute { .. } | SpirvStage::Mesh { .. }) => {
                 let comp = b.alloc_id();
@@ -4559,7 +4562,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     Ok(SpirvShader {
         words: b.finish(),
         local_size,
-        push_constant_dwords: PUSH_DWORDS,
+        push_constant_dwords: push_dwords,
         required_subgroup_size: if program.wave64 { Some(64) } else { Some(32) },
     })
 }

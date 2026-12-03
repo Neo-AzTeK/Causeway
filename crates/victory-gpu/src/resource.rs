@@ -227,6 +227,36 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
+/// Safely detiles mip 0 of a 2D title texture into linear bytes for Vulkan SRV
+/// upload, returning `(width, height, vk_format, linear_bytes)`.
+#[cfg(windows)]
+pub(crate) fn detile_mip0(resource: This) -> Option<(u32, u32, u32, Vec<u8>)> {
+    let (ptr, desc) = texture_memory(resource)?;
+    let (vk_fmt, block_dim, block_bytes) = crate::vk::VkContext::dxgi_to_vk_format(pc_format(desc.format))?;
+    let tex = texture_layout(&desc)?;
+    let plane = tex.planes.first()?;
+    let tiled_len = usize::try_from(plane.layout.size).ok()?;
+    if tiled_len == 0 || !crate::texture::committed(ptr as *const u8, tiled_len) {
+        return None;
+    }
+    let (tw, th) = (desc.width as u32, desc.height);
+    let blocks_x = tw.div_ceil(block_dim) as usize;
+    let blocks_y = th.div_ceil(block_dim) as usize;
+    let row_pitch = blocks_x.saturating_mul(block_bytes as usize);
+    let lin_len = row_pitch.saturating_mul(blocks_y);
+    if lin_len == 0 {
+        return None;
+    }
+    let mut linear = vec![0u8; lin_len];
+    // SAFETY: `committed(ptr, tiled_len)` verified readable memory.
+    let tiled = unsafe { std::slice::from_raw_parts(ptr as *const u8, tiled_len) };
+    plane
+        .layout
+        .detile(tiled, 0, 0, &mut linear, row_pitch, lin_len)
+        .ok()?;
+    Some((tw, th, vk_fmt, linear))
+}
+
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,

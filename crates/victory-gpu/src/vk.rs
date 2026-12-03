@@ -1974,19 +1974,64 @@ impl VkContext {
         }
     }
 
-    /// Uploads linear RGBA8 texture data into a cached sparse 2D `VkImage` and
+/// Maps common DXGI_FORMAT values to `(VkFormat, block_dim, block_bytes)`.
+pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
+    Some(match dxgi {
+        2 => (109, 1, 16),  // R32G32B32A32_FLOAT
+        10 => (97, 1, 8),   // R16G16B16A16_FLOAT
+        11 => (91, 1, 8),   // R16G16B16A16_UNORM
+        24 => (64, 1, 4),   // R10G10B10A2_UNORM
+        28 => (37, 1, 4),   // R8G8B8A8_UNORM
+        29 => (43, 1, 4),   // R8G8B8A8_UNORM_SRGB
+        41 => (100, 1, 4),  // R32_FLOAT
+        49 => (16, 1, 2),   // R8G8_UNORM
+        54 => (76, 1, 2),   // R16_FLOAT
+        56 => (70, 1, 2),   // R16_UNORM
+        61 => (9, 1, 1),    // R8_UNORM
+        71 => (133, 4, 8),  // BC1_UNORM -> BC1_RGBA_UNORM_BLOCK
+        72 => (134, 4, 8),  // BC1_UNORM_SRGB -> BC1_RGBA_SRGB_BLOCK
+        74 => (135, 4, 16), // BC2_UNORM
+        75 => (136, 4, 16), // BC2_UNORM_SRGB
+        77 => (137, 4, 16), // BC3_UNORM
+        78 => (138, 4, 16), // BC3_UNORM_SRGB
+        80 => (139, 4, 8),  // BC4_UNORM
+        81 => (140, 4, 8),  // BC4_SNORM
+        83 => (141, 4, 16), // BC5_UNORM
+        84 => (142, 4, 16), // BC5_SNORM
+        87 => (44, 1, 4),   // B8G8R8A8_UNORM
+        91 => (50, 1, 4),   // B8G8R8A8_UNORM_SRGB
+        95 => (143, 4, 16), // BC6H_UF16
+        96 => (144, 4, 16), // BC6H_SF16
+        98 => (145, 4, 16), // BC7_UNORM
+        99 => (146, 4, 16), // BC7_UNORM_SRGB
+        _ => return None,
+    })
+}
+
+/// Uploads linear RGBA8 texture data into a cached sparse 2D `VkImage` and
     /// returns its `VkImageView` in `SHADER_READ_ONLY_OPTIMAL` layout.
     pub fn get_or_upload_sampled_image(&self, key: usize, width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
+        self.get_or_upload_sampled_image_fmt(key, width, height, 37, rgba)
+    }
+
+    /// Uploads detiled linear texture data with `vk_format` into a cached
+    /// sparse 2D `VkImage` and returns its `VkImageView` in
+    /// `SHADER_READ_ONLY_OPTIMAL` layout.
+    pub fn get_or_upload_sampled_image_fmt(
+        &self,
+        key: usize,
+        width: u32,
+        height: u32,
+        vk_format: u32,
+        data: &[u8],
+    ) -> Option<u64> {
         if let Some(rt_view) = self.render_target_view(key) {
             return Some(rt_view);
         }
-        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 || data.is_empty() {
             return None;
         }
-        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-        if rgba.len() < byte_len {
-            return None;
-        }
+        let byte_len = data.len();
         {
             let cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&(_, _, view, w, h)) = cache.get(&key)
@@ -2000,14 +2045,14 @@ impl VkContext {
             width,
             height,
             1,
-            37, // VK_FORMAT_R8G8B8A8_UNORM
+            vk_format,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         )?;
         let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
             self.destroy_image(img);
             return None;
         };
-        let Some(view) = self.create_image_view_2d(img, 37) else {
+        let Some(view) = self.create_image_view_2d(img, vk_format) else {
             self.destroy_image(img);
             self.free_memory(mem);
             return None;
@@ -2023,7 +2068,7 @@ impl VkContext {
             && !ptr.is_null();
         if mapped {
             unsafe {
-                std::ptr::copy_nonoverlapping(rgba.as_ptr(), ptr.cast::<u8>(), byte_len);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), byte_len);
                 (self.vk.unmap_mem)(self.device, staging.memory);
             }
         }
@@ -4301,7 +4346,7 @@ mod tests {
         let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
         let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
         let (layout, pso) = ctx
-            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
+            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 32, 37)
             .expect("dynamic rendering graphics pipeline");
         assert_ne!(layout, 0);
         assert_ne!(pso, 0);
@@ -4344,7 +4389,7 @@ mod tests {
         let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
         let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
         let (layout, pso) = ctx
-            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
+            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 32, 37)
             .expect("dynamic rendering graphics pipeline");
 
         let push = [0u32; 18];
@@ -4408,7 +4453,7 @@ mod tests {
         let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
         let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
         let (layout, pso) = ctx
-            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 18, 37)
+            .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 32, 37)
             .expect("graphics pipeline with DescriptorSet 0");
         ctx.destroy_graphics_pipeline(layout, pso);
     }
@@ -4457,10 +4502,10 @@ mod tests {
         let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
         let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
         let (layout, pso) = ctx
-            .compile_graphics_pipeline_with_depth(&vs_spv.words, &ps_spv.words, 18, 37, 126)
+            .compile_graphics_pipeline_with_depth(&vs_spv.words, &ps_spv.words, 32, 37, 126)
             .expect("graphics pipeline with D32_SFLOAT depth");
 
-        let push = [0u32; 18];
+        let push = [0u32; 32];
         assert!(ctx.execute_graphics_pass_with_depth(layout, pso, color_view, Some(depth_view), 64, 64, &push, 3, 1));
         assert!(ctx.has_render_target(1));
         let (rgba, rw, rh) = ctx.readback_render_target(1).expect("readback RGBA8 render target");

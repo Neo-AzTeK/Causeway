@@ -1431,7 +1431,7 @@ impl State {
             ps.container_hash,
             &vs_spv.words,
             &ps_spv.words,
-            18,
+            32,
             37, // VK_FORMAT_R8G8B8A8_UNORM
             depth_format,
         )
@@ -1471,27 +1471,40 @@ impl State {
         let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, depth_format) else {
             return false;
         };
-        // Bind the first live SRV render-target texture from the graphics root
-        // tables into DescriptorSet 0 binding 0. (Swizzled/BCn title textures
-        // need GFX10 detiling before raw CPU upload; avoid dereferencing guarded
-        // title memory directly here.)
+        // Bind the first live SRV texture from the graphics root tables into
+        // DescriptorSet 0 binding 0, detiling GFX10-tiled memory safely via
+        // `texture::committed` + `victory_formats::texture`.
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..8u64 {
                 if let Some(crate::descriptor::View::Shader(res_key, _)) =
                     crate::descriptor::view(base.wrapping_add(offset * 32))
-                    && let Some(rt_view) = vk.render_target_view(res_key)
                 {
-                    vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
-                    break 'bind_srv;
+                    if let Some(rt_view) = vk.render_target_view(res_key) {
+                        vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
+                        break 'bind_srv;
+                    }
+                    if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
+                        && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt(res_key, tw, th, vk_fmt, &linear)
+                    {
+                        vk.update_descriptor_set_image(0, 0, srv_view, 0, 5);
+                        break 'bind_srv;
+                    }
                 }
             }
         }
-        let mut push = [0u32; 18];
+        let mut push = [0u32; 32];
         if let Some(t) = p.stages[0].shader.translated() {
             for u in &t.host.user_data {
-                if (u.index as usize) < 16 {
+                if (u.index as usize) < 15 {
                     push[u.index as usize] = self.user_value(false, u.slot, u.root, u.dword);
+                }
+            }
+        }
+        if let Some(t) = p.stages[1].shader.translated() {
+            for u in &t.host.user_data {
+                if (u.index as usize) < 15 {
+                    push[15 + u.index as usize] = self.user_value(false, u.slot, u.root, u.dword);
                 }
             }
         }
@@ -1516,8 +1529,8 @@ impl State {
         };
         let mut vbufs: Vec<(u64, u64)> = Vec::new();
         if let Some(sparse) = crate::vk::sparse() {
-            push[16] = sparse.bda_base as u32;
-            push[17] = (sparse.bda_base >> 32) as u32;
+            push[30] = sparse.bda_base as u32;
+            push[31] = (sparse.bda_base >> 32) as u32;
             for v in &self.vertex {
                 if v.address != 0 && v.size != 0 && sparse.ensure_mapped(v.address, v.size as usize) {
                     vbufs.push((sparse.buffer, v.address));
