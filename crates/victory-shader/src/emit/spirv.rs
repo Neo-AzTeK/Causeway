@@ -2452,7 +2452,8 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 push_inst(&mut body, OP_STORE, &[p, val]);
                             }
                         }
-                        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => {
+                        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16"
+                        | "ds_read_u16_d16" | "ds_read_u16_d16_hi" | "ds_read_i16_d16" => {
                             let byte_addr = if *offset0 != 0 {
                                 let co = b.c_u32(u32::from(*offset0));
                                 let s = b.alloc_id();
@@ -2470,7 +2471,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             let bit_off = b.alloc_id();
                             push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, bit_off, byte_off, c3]);
                             let bits = if name.ends_with('8') { b.c_u32(8) } else { b.c_u32(16) };
-                            let val = if name.contains("_i") {
+                            let raw = if name.contains("_i") {
                                 let wi = to_i32(&mut b, &mut body, word);
                                 let ex = b.alloc_id();
                                 push_inst(&mut body, OP_BIT_FIELD_S_EXTRACT, &[t_i32, ex, wi, bit_off, bits]);
@@ -2479,6 +2480,14 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                                 let ex = b.alloc_id();
                                 push_inst(&mut body, OP_BIT_FIELD_U_EXTRACT, &[t_u32, ex, word, bit_off, bits]);
                                 ex
+                            };
+                            let val = if name == "ds_read_u16_d16_hi" {
+                                let c16 = b.c_u32(16);
+                                let sh = b.alloc_id();
+                                push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, sh, raw, c16]);
+                                sh
+                            } else {
+                                raw
                             };
                             if let Some(Operand::Vector { reg, .. }) = *dst
                                 && let Some(w) = inst.writes.iter().find(|w| w.0 == Reg::V(reg)).map(|w| w.1)
@@ -2920,7 +2929,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             val.unwrap_or(s0)
                         }
                         "v_movrels_b32" | "v_movreld_b32" => s0,
-                        "v_add_f64" | "v_mul_f64" | "v_fma_f64" => {
+                        "v_add_f64" | "v_mul_f64" | "v_fma_f64" | "v_cvt_f64_f32" | "v_cvt_f64_i32" | "v_cvt_f64_u32" => {
                             let s0_hi = v.src.first().map(|&o| read_op(&mut b, &vals, inst, o, 1)).unwrap_or(c_zero);
                             if let Some(Operand::Vector { reg, .. }) = v.dst
                                 && let Some(w_hi) = inst.writes.iter().find(|w| w.0 == Reg::V(reg + 1)).map(|w| w.1)
@@ -2929,6 +2938,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                             }
                             s0
                         }
+                        "v_cvt_f32_f64" => s0,
                         "v_mad_u64_u32" | "v_mad_i64_i32" => {
                             let pair = b.alloc_id();
                             push_inst(&mut body, OP_U_MUL_EXTENDED, &[t_struct_u32x2, pair, s0, s1]);
