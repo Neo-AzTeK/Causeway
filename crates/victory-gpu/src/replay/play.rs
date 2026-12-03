@@ -3763,8 +3763,8 @@ impl Player {
         // A card lost between submissions (a wait inside) is reported as
         // one lost at the end is: page fault and breadcrumbs.
         let stamps = self.send(built, o).map_err(|e| {
-            // SAFETY: a plain query of a live device.
             let said = format!("{e:#}").contains("the card was lost");
+            // SAFETY: a plain query of a live device.
             if !said && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                 e.context(format!("the card was lost running the frame{}", self.lost_report()))
             } else {
