@@ -141,7 +141,7 @@ impl Player {
     pub fn upcopies(&mut self, o: &Options, say: &mut dyn FnMut(String)) -> Result<()> {
         let mut report = Report::default();
         self.set_merging(true)?;
-        let submits = self.edited(o, &mut report, &[]);
+        let submits = self.edited(o, &mut report, &[])?;
         let built = self.build(&submits, o)?;
         let ids: Vec<u32> = self
             .masters

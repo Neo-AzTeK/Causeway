@@ -259,7 +259,7 @@ impl Player {
         let picture = self.picture_size().context("no picture was presented")?;
         self.set_merging(self.merges(o))?;
         let mut report = Report::default();
-        let submits = self.edited(o, &mut report, &[]);
+        let submits = self.edited(o, &mut report, &[])?;
         let counts = self.counts_of(o, p, &submits)?;
         let mut samples: Vec<Sample> = Vec::new();
         let made = self.sampled(p, &submits, picture, &counts, &mut samples)?;

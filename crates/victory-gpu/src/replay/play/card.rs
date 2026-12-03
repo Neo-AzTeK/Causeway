@@ -136,7 +136,7 @@ impl Player {
             self.frame.resources.iter().map(|r| (r.id, r.clone())).collect();
         let mut report = Report::default();
         self.set_merging(false)?;
-        let submits = self.edited(o, &mut report, &[]);
+        let submits = self.edited(o, &mut report, &[])?;
         let built = self.build(&submits, o)?;
         self.restore(true)?;
         self.fresh = false;

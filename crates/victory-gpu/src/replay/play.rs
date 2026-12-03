@@ -124,6 +124,8 @@ pub struct Options {
     /// With `compare`: what each texture the frame writes holds after each
     /// run, as a difference.
     pub diff_targets: bool,
+    /// Root arguments set for some draws or dispatches alone (`--arg`).
+    pub args: Vec<edit::ArgEdit>,
     /// The software adapter (WARP) instead of the card.
     pub warp: bool,
     /// Our detiling dispatches that would reach outside their buffers
@@ -164,6 +166,7 @@ impl Default for Options {
             breadcrumbs: false,
             tweaks: Tweaks::default(),
             diff_targets: false,
+            args: Vec::new(),
             warp: false,
             keep_outside: false,
             all_resources: false,
@@ -184,6 +187,7 @@ impl Options {
             || !self.skip_shaders.is_empty()
             || !self.skip_submissions.is_empty()
             || !self.tweaks.is_empty()
+            || !self.args.is_empty()
     }
 
     /// The same without the experiments.
@@ -200,6 +204,7 @@ impl Options {
             skip_shaders: Vec::new(),
             skip_submissions: Vec::new(),
             tweaks: Tweaks::default(),
+            args: Vec::new(),
             ..self.clone()
         }
     }
@@ -686,8 +691,15 @@ pub struct Player {
     at: States,
     /// The state experiments the objects were made with.
     tweaks: Tweaks,
+    /// Of each `--pso` edit for some draws alone (by its place in
+    /// `tweaks.pso`): the edited copy of each pipeline it names.
+    copies: HashMap<usize, HashMap<u32, u32>>,
     notes: Vec<String>,
 }
+
+/// The ids of pipelines made as edited copies (`--pso ...@<list>:...`) start
+/// here: above the capture's, below [`COPY_TO`].
+const COPIES: u32 = 1 << 30;
 
 /// What a command of a list is timed as.
 type Stamp = (usize, &'static str, u32);
@@ -762,6 +774,7 @@ impl Player {
             fresh: true,
             at: States::default(),
             tweaks: Tweaks::default(),
+            copies: HashMap::new(),
             notes: frame
                 .notes
                 .iter()
@@ -1256,7 +1269,16 @@ impl Player {
         }
         // Pipeline state changed by `--pso`: the parts the pipelines are made from.
         let mut edited: HashMap<u32, Vec<wire::Part>> = HashMap::new();
-        for e in &tweaks.pso {
+        // Those for some draws alone come after: copies of the pipelines as
+        // the others leave them.
+        let order: Vec<usize> = (0..tweaks.pso.len())
+            .filter(|&k| tweaks.pso[k].at.is_none())
+            .chain((0..tweaks.pso.len()).filter(|&k| tweaks.pso[k].at.is_some()))
+            .collect();
+        let mut copied: Vec<(u32, u32, Vec<wire::Part>)> = Vec::new();
+        self.copies.clear();
+        for e in order.iter().map(|&k| (k, &tweaks.pso[k])) {
+            let (k, e) = e;
             let (mut done, mut skipped) = (0u32, 0u32);
             let mut changes: BTreeMap<String, u32> = BTreeMap::new();
             let mut why = String::new();
@@ -1271,7 +1293,13 @@ impl Player {
                         for c in c {
                             *changes.entry(c).or_default() += 1;
                         }
-                        edited.insert(p.id, parts);
+                        if e.at.is_some() {
+                            let id = COPIES + copied.len() as u32;
+                            self.copies.entry(k).or_default().insert(p.id, id);
+                            copied.push((id, p.id, parts));
+                        } else {
+                            edited.insert(p.id, parts);
+                        }
                     }
                     Err(w) => {
                         skipped += 1;
@@ -1292,6 +1320,18 @@ impl Player {
             ));
         }
         let edited = &edited;
+        // What is made: the capture's pipelines, then the edited copies.
+        let todo: Vec<(u32, &wire::Pipeline, &[wire::Part])> = self
+            .frame
+            .pipelines
+            .iter()
+            .map(|p| (p.id, p, edited.get(&p.id).map_or(&p.parts[..], |v| &v[..])))
+            .chain(copied.iter().filter_map(|(id, of, parts)| {
+                let p = self.frame.pipelines.iter().find(|p| p.id == *of)?;
+                Some((*id, p, &parts[..]))
+            }))
+            .collect();
+        let todo = &todo;
         let file = File::open(self.folder.join("shaders.bin"))?;
         let device: ID3D12Device2 = self.device.cast()?;
         // The pipelines as the driver made them, kept beside the capture:
@@ -1330,7 +1370,7 @@ impl Player {
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some(&(id, p, parts)) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let recorded = |i: u32| {
                             let c = frame.codes.get(i as usize)?;
                             let mut bytes = vec![0; c.len as usize];
@@ -1339,8 +1379,7 @@ impl Player {
                         };
                         let root = |id: u32| roots.get(&id).cloned();
                         let taken = std::cell::Cell::new(false);
-                        let parts = edited.get(&p.id).map_or(&p.parts[..], |v| &v[..]);
-                        let name = windows::core::HSTRING::from(format!("pipeline {}", p.id));
+                        let name = windows::core::HSTRING::from(format!("pipeline {id}"));
                         let library = library_ref.map(|l| (l, &name, stored_ref));
                         let mut m = super::pso::make(&device, parts, root, |i| {
                             let other = shaders.and_then(|dir| {
@@ -1360,7 +1399,7 @@ impl Player {
                         }
                         made.lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .push((p.id, m));
+                            .push((id, m));
                     }
                 });
             }
@@ -2784,7 +2823,7 @@ impl Player {
         o: &Options,
         report: &mut Report,
         clamps: &[Vec<Clamp>],
-    ) -> Vec<Vec<Vec<Cmd>>> {
+    ) -> Result<Vec<Vec<Vec<Cmd>>>> {
         let skip: HashSet<u32> = self
             .frame
             .pipelines
@@ -2850,6 +2889,7 @@ impl Player {
         // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
         let skip_lists: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
         let mut left_out = 0;
+        let mut set_args = 0;
         for (number, s) in self.frame.submits.iter().enumerate() {
             let mut lists = Vec::new();
             let whole = o.skip_submissions.contains(&(number as u32));
@@ -2879,10 +2919,35 @@ impl Player {
                     let rest = cmds.split_off(from);
                     cmds.extend(edit::barriers_only(rest));
                 }
+                // Before the edits that leave commands out: they are named by
+                // their recorded numbers, which `--until` keeps.
+                let mut moved = None;
+                let args: Vec<&edit::ArgEdit> = o.args.iter().filter(|e| e.list == here).collect();
+                let swaps: Vec<edit::PsoSwap> = o
+                    .tweaks
+                    .pso
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, e)| {
+                        let (list, from, to) = e.at?;
+                        let to_pso = self.copies.get(&k).filter(|_| list == here)?;
+                        Some(edit::PsoSwap { from, to, to_pso })
+                    })
+                    .collect();
+                if !args.is_empty() || !swaps.is_empty() {
+                    let (edited, n, map) = edit::set_args(cmds, &args, &swaps)
+                        .map_err(|e| anyhow::anyhow!("--arg or --pso ...@ on list {here}: {e}"))?;
+                    (cmds, moved) = (edited, Some(map));
+                    set_args += n;
+                }
                 if o.skip_clamps
                     && let Some(c) = clamps.get(here as usize)
                 {
-                    cmds = edit::skip_clamps(cmds, c);
+                    let c: Vec<Clamp> = c
+                        .iter()
+                        .map(|c| Clamp { at: moved.as_ref().map_or(c.at, |m| m[c.at]), ..*c })
+                        .collect();
+                    cmds = edit::skip_clamps(cmds, &c);
                 }
                 let mut n;
                 if !skip.is_empty() {
@@ -2904,6 +2969,11 @@ impl Player {
                 lists.push(cmds);
             }
             out.push(lists);
+        }
+        if !o.args.is_empty() || o.tweaks.pso.iter().any(|e| e.at.is_some()) {
+            report.notes.push(format!(
+                "--arg, --pso ...@: {set_args} draws and dispatches got other root arguments or an edited pipeline"
+            ));
         }
         if rebased > 0 {
             report
@@ -2936,7 +3006,7 @@ impl Player {
                 "--merge-barriers joined {merged} barrier calls to ones before them"
             ));
         }
-        out
+        Ok(out)
     }
 
     /// The clamp passes of each list of the frame, in order, and their
@@ -4003,7 +4073,7 @@ impl Player {
         } else {
             Vec::new()
         };
-        let submits = self.edited(o, &mut report, &clamps);
+        let submits = self.edited(o, &mut report, &clamps)?;
         Ok((self.build(&submits, o)?, report))
     }
 

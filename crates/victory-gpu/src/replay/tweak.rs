@@ -10,7 +10,7 @@
 //!
 //! | switch | selector | fields |
 //! |---|---|---|
-//! | `--pso` | `*`, a pipeline's number, or text in its name or DXIL hash | `depth.enable`, `depth.write`, `depth.func`, `stencil.enable`, `stencil.read_mask`, `stencil.write_mask`, `stencil.{front.,back.}{fail,depth_fail,pass,func}`, `blend[N].{enable,src,dst,op,src_alpha,dst_alpha,op_alpha,logic,logic_op,write_mask}` (without `[N]`: all targets), `blend.independent`, `blend.alpha_to_coverage`, `raster.{fill,cull,front_ccw,depth_bias,depth_bias_clamp,slope_bias,depth_clip,multisample,line_aa,forced_samples,conservative}`, `sample_mask`, `dsv_format` |
+//! | `--pso` | `*`, a pipeline's number, or text in its name or DXIL hash; `@<list>:<from>[..<to>]` after it: those draws alone | `depth.enable`, `depth.write`, `depth.func`, `stencil.enable`, `stencil.read_mask`, `stencil.write_mask`, `stencil.{front.,back.}{fail,depth_fail,pass,func}`, `blend[N].{enable,src,dst,op,src_alpha,dst_alpha,op_alpha,logic,logic_op,write_mask}` (without `[N]`: all targets), `blend.independent`, `blend.alpha_to_coverage`, `raster.{fill,cull,front_ccw,depth_bias,depth_bias_clamp,slope_bias,depth_clip,multisample,line_aa,forced_samples,conservative}`, `sample_mask`, `dsv_format` |
 //! | `--root` | `*`, a root signature's number, or text as for `--pso` (its pipelines' root signatures) | `flags` (`flags+`, `flags-`: names joined by `\|`, or a number), `sampler[N].<sampler field>` (without `[N]`: all static samplers) |
 //! | `--sampler` | `*`, a slot of the sampler heap, or `a..b` | `filter`, `address`, `address_u/v/w`, `bias`, `aniso`, `compare`, `border`, `min_lod`, `max_lod` |
 
@@ -362,6 +362,21 @@ fn resolve(field: &str) -> Result<Def, String> {
     })
 }
 
+/// `<list>:<from>[..<to>]`.
+fn scope(text: &str) -> Result<(u32, usize, usize), String> {
+    let bad = || format!("@{text}: expected @<list>:<from>[..<to>]");
+    let (list, range) = text.split_once(':').ok_or_else(bad)?;
+    let n = |t: &str| t.trim().parse::<usize>().map_err(|_| bad());
+    let (from, to) = match range.split_once("..") {
+        Some((a, b)) => (n(a)?, n(b)?),
+        None => (n(range)?, n(range)?),
+    };
+    if to < from {
+        return Err(bad());
+    }
+    Ok((n(list)? as u32, from, to))
+}
+
 /// A field to set and its value.
 #[derive(Clone, Debug)]
 struct Set {
@@ -376,11 +391,19 @@ pub struct PsoEdit {
     pub select: Select,
     sets: Vec<Set>,
     pub text: String,
+    /// With `<selector>@<list>:<from>[..<to>]`: only for the draws and
+    /// dispatches of that list in that range (their recorded numbers), which
+    /// bind an edited copy of the pipeline; every other draw keeps it.
+    pub at: Option<(u32, usize, usize)>,
 }
 
 impl PsoEdit {
     pub fn parse(text: &str) -> Result<PsoEdit, String> {
         let (select, pairs) = split(text)?;
+        let (select, at) = match select.rsplit_once('@') {
+            Some((select, at)) => (select, Some(scope(at)?)),
+            None => (select, None),
+        };
         let mut sets = Vec::new();
         for (name, value) in pairs {
             let def = resolve(&name)?;
@@ -391,6 +414,7 @@ impl PsoEdit {
             select: Select::parse(select),
             sets,
             text: text.to_owned(),
+            at,
         })
     }
 
@@ -849,6 +873,15 @@ mod tests {
         assert!(Select::parse("glass").matches_pipeline(1, "the glass pass", &[]));
         assert!(Select::parse("b2c3").matches_pipeline(1, "x", &hashes));
         assert!(Select::parse("name=12").matches_pipeline(1, "pass 12", &[]));
+    }
+
+    #[test]
+    fn an_edit_may_be_for_some_draws_alone() {
+        let e = PsoEdit::parse("glass@193:18..20:depth.func=always").unwrap();
+        assert_eq!((e.select, e.at), (Select::Text("glass".into()), Some((193, 18, 20))));
+        assert_eq!(PsoEdit::parse("12@7:3:depth.func=never").unwrap().at, Some((7, 3, 3)));
+        assert_eq!(PsoEdit::parse("12:depth.func=never").unwrap().at, None);
+        assert!(PsoEdit::parse("12@7:5..3:depth.func=never").is_err());
     }
 
     #[test]

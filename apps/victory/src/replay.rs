@@ -263,6 +263,12 @@ pub(crate) struct Replay {
     /// (repeatable).
     #[arg(long)]
     sampler: Vec<String>,
+    /// Root arguments of some draws or dispatches alone:
+    /// `<list>:<command>[..<command>]:c<param>[<offset>]=<value>` (a root
+    /// constant) or `t<param>=<slot>` (where a table starts), joined by `,`;
+    /// put back after each (repeatable).
+    #[arg(long = "arg")]
+    args: Vec<String>,
     /// With --compare: what each texture and buffer the frame writes holds after
     /// each run, as a difference per target (the `--top` largest are listed).
     #[arg(long)]
@@ -415,6 +421,12 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         None => None,
     };
     let tweaks = victory_gpu::replay::tweak::Tweaks::parse(&r.pso, &r.root, &r.sampler).map_err(|e| anyhow::anyhow!(e))?;
+    let args = r
+        .args
+        .iter()
+        .map(|a| victory_gpu::replay::edit::ArgEdit::parse(a))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!(e))?;
     let options = Options {
         loops: r.loops.max(1),
         restore: !r.no_restore,
@@ -446,6 +458,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
         tweaks,
+        args,
         diff_targets: r.diff_targets,
         warp: r.warp,
         keep_outside: r.keep_outside,

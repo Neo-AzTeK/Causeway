@@ -65,7 +65,7 @@ impl Player {
         } else {
             Vec::new()
         };
-        let submits = self.edited(&s.options, &mut report, &clamps);
+        let submits = self.edited(&s.options, &mut report, &clamps)?;
         self.restore(true)?;
         self.fresh = false;
         let ids: Vec<u32> = self.masters.iter().map(|m| m.0).collect();
@@ -168,7 +168,7 @@ impl Player {
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
         let mut report = Report::default();
-        let submits = self.edited(&s.options, &mut report, &[]);
+        let submits = self.edited(&s.options, &mut report, &[])?;
         let flat: Vec<(usize, usize, &Vec<Cmd>)> = submits
             .iter()
             .enumerate()
@@ -799,7 +799,7 @@ impl Player {
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
         let mut report = Report::default();
-        let submits = self.edited(&s.options, &mut report, &[]);
+        let submits = self.edited(&s.options, &mut report, &[])?;
         self.restore(true)?;
         self.fresh = false;
         let words = |p: &mut Player| -> Result<Vec<Vec<u32>>> {
@@ -887,7 +887,7 @@ impl Player {
         say: &mut dyn FnMut(String),
     ) -> Result<()> {
         let mut report = Report::default();
-        let submits = self.edited(&s.options, &mut report, &[]);
+        let submits = self.edited(&s.options, &mut report, &[])?;
         let flat: Vec<(usize, usize, &Vec<Cmd>)> = submits
             .iter()
             .enumerate()

@@ -398,6 +398,16 @@ sampler fix or a depth fix is tried in one replay: `<selector>:<field>=<value>[,
 | `--root` | `*`, a root signature's number, or text as for `--pso` (the root signatures of those pipelines) | `flags` (`flags+`, `flags-`: names such as `sampler_heap_directly_indexed` joined by `\|`, or a number), `sampler[N].<field>` (no `[N]`: all static samplers) |
 | `--sampler` | `*`, a slot of the sampler heap, or `a..b` | `filter` (`point`, `linear`, `anisotropic`, `comparison_*`, or a number), `address`, `address_u`/`v`/`w` (`wrap`, `mirror`, `clamp`, `border`, `mirror_once`), `bias`, `aniso`, `compare`, `border` (`transparent`, `black`, `white`), `min_lod`, `max_lod` |
 
+A `--pso` selector may end in `@<list>:<from>[..<to>]`: then only the draws
+and dispatches of that list in that range (their recorded numbers,
+`--listing`) bind an edited copy of the pipelines it names, made beside them,
+and the next command binds the pipeline as recorded again; every other draw
+keeps it (the notes count the draws). On wrec-19 (2026-12-03)
+`8338@277:48:blend.write_mask=0` (one of two full-screen draws of that
+pipeline) gave 57.1 dB, `8338:blend.write_mask=0` (both) 66.4 dB, and
+`8338@277:39:...` (a draw of another pipeline: none edited) 73.5 dB, the
+unchanged picture.
+
 Numbers are decimal or `0x`. A pipeline whose state a field is not in (another
 form of the structure, or a compute pipeline) is skipped and counted; a
 selector that edits nothing is an error. A pipeline that lacks the structure
@@ -421,6 +431,23 @@ builds on one recording**: each build's `victory replay <capture> --retranslate
 `replay <capture> --compare --shaders <A> --shaders-b <B> --diff-targets`:
 both runs use this exe's host layer and each build's shaders. Command
 translation differences need a new recording.
+
+### Root arguments of one draw
+
+    victory replay <folder> --arg <list>:<command>[..<command>]:c<param>[<offset>]=<value>,t<param>=<slot>
+
+sets root constants (`c`; no `[<offset>]`: 0) or the heap slot a descriptor
+table starts at (`t`, in the heap it was bound from) for the draws and
+dispatches of that list in the range alone, by their recorded numbers
+(`--listing`): each value goes in right before each such command and the
+list's own value right after, so the rest of the list runs as recorded. A
+field the list sets nowhere before the command is refused. The side
+(graphics or compute) is the command's; an indirect call takes the side of
+the list's one root signature. Repeatable; it counts as an experiment for
+`--compare`. Root views (addresses) are not edited. Checked on wrec-19
+(2026-12-03): `182:8:c0[1]=720` (its own value) left the picture at 73.9 dB
+against 74.0 unchanged (the loops' spread), `=360` (half the rows) brought it
+to 68.3 dB.
 
 ## Runs that differ
 

@@ -10,7 +10,7 @@
 // A tool's tables of what it found: named types would not say more.
 #![allow(clippy::type_complexity)]
 
-mod edit;
+pub mod edit;
 mod gpu;
 mod hook;
 pub mod play;

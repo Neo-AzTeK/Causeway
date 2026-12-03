@@ -231,11 +231,19 @@ translation.
 - [ ] Limits of the replay's tools, each worth fixing when a question hits it:
       `--writers`/`--readers` answer a whole buffer bound as a root view by
       the view's range (`--measured` says which bytes changed; reading the
-      DXIL's handle indices would narrow bindless access); experiments
-      cannot edit root parameters, and an edit applies to every draw of a
-      pipeline; `--extract` takes what bindless shaders may pick by slot
+      DXIL's handle indices would narrow bindless access); `--extract` takes what bindless shaders may pick by slot
       distance (`--reach`; a lighting dispatch needs 490 MB) and one command
       per folder; no per-primitive debugging of a draw; `--missing` is
       dominated by root views reaching to their buffer's end, and only the
       detiling pass has a bounds check (`detile::outside`): give our other
       passes one next to their shader.
+      Done (2026-12-03): experiments for some draws alone. `--arg
+      <list>:<from>[..<to>]:c<param>[<offset>]=<v>,t<param>=<slot>` sets root
+      constants or a table's slot for those commands and puts the list's back
+      after; `--pso <sel>@<list>:<from>[..<to>]:...` binds an edited copy of
+      the pipeline for those draws. Checked on wrec-19 (docs/replay.md). Root
+      views (addresses) are still not editable.
+      Seen meanwhile: `cargo xtask scenes` failed wrec-19 once on its floor
+      (loops 74.6 / 68.3 / 74.1 dB); 5 loops on the build before the change
+      gave 71.7 to 74.1, after it 73.5 to 74.4: the loops' spread, which
+      can reach under the 70 dB floor.
