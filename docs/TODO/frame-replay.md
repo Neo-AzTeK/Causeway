@@ -203,6 +203,16 @@ translation.
       them all, as a control). Left: with restore copies 18,365 resources are
       read from the capture's files each loop (restore only what a loop
       changes, if loop time matters).
+- [x] Loops of one replay differed: wrec-27 83.7 / 61.5 / 61.5 dB, loops
+      2 on always 61.5. `--check-restore` (2026-12-03) named 765
+      subresources that a run and the restore did not put back, all of
+      committed textures made during the frame, with no contents in the
+      capture, written by the frame's copies, and restored from the
+      capture's files (172 resources had no room for copies): the files
+      put back what they hold and left the rest as the first loop wrote
+      it. Fixed: such subresources are zeroed, as made. 0 differ on
+      wrec-27, wrec-12, wrec-19; wrec-27 loops 82.9 / 84.6 / 84.5 / 80.5 /
+      83.3 dB.
 - [ ] Limits of the replay's tools, each worth fixing when a question hits it:
       `--writers`/`--readers` answer a whole buffer bound as a root view by
       the view's range (`--measured` says which bytes changed; reading the
