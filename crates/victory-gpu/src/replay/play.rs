@@ -778,7 +778,7 @@ impl Player {
             let moved = missing::take_cpu_writes(&mut player.frame, card)?;
             if moved > 0 {
                 player.notes.push(format!(
-                    "{moved:#x} bytes card.bin put down to the card it cannot have written (memory it cannot write, or a submission of barriers alone): CPU writes made while a submission ran, put in before that submission"
+                    "{moved:#x} bytes card.bin put down to the card it cannot have written (memory it cannot write, a submission of barriers alone, or pages no command of the submission may write): CPU writes made while a submission ran, put in before that submission"
                 ));
             }
         }

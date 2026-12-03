@@ -166,9 +166,10 @@ translation.
       Seen there, not from the hashes: 45K words no command of their
       submission may write (submissions 9 and 14, which run work), left as
       before by the replay's card: CPU writes the look after took for the
-      card's. The replay moves such writes only after a submission that
-      writes nothing; moving any card write no command may write (by heap
-      memory, `card::writable`) would take them too.
+      card's. Done: the replay moves any page of a card write no command of
+      its submission may write (by heap memory, `card::writable`); wrec-27
+      `--check-card`: no command may write 45.5K → 0 words, left as before
+      222K → 180K; replay 83.7 / 61.5 / 61.5 dB; load time unchanged.
 - [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
       of title memory before each of 224 submissions; 2 of 5 captures had the
       title end itself (+0x23cf683, its watchdog) though the capture runs
