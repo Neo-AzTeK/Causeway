@@ -341,7 +341,15 @@ answers that took hours of replays by hand:
   what their arguments and tables name (`[view's range only]`): a root view
   reaches to its buffer's end, so most of those lines are over-estimates;
   the exact ones (copies, index, vertex and indirect buffers) are counted
-  apart in the head line. Missing memory caused wrec-11, wrec-14 and c42a.
+  apart in the head line. A buffer the CPU writes counts as held whole from
+  its first write (the recorder's first look keeps only pages that are not
+  zero). Missing memory caused wrec-11, wrec-14 and c42a.
+- **CPU writes `card.bin` took for the card's**: writes in memory the card
+  cannot write (an upload heap) that the look after a submission found
+  (the host's own tables, written from other threads while the submission
+  ran). The replay, `--missing` and `--check-card` put them in as the CPU's,
+  before that submission (wrec-19: `0x25000` bytes of the view-slot remap
+  table and the view marks, in submission 5).
 - **Our detiling dispatches** (`crate::detile`): the shader checks nothing
   and reads where its tables say, so a bad table word hangs the card. Each
   dispatch is checked against the bytes the capture gives its tables at its

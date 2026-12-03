@@ -5,7 +5,9 @@
 //!
 //! A read is missing where the bytes it names had no contents at the frame's
 //! start, no CPU write before its submission and no earlier write by a
-//! command of the frame. What a draw or dispatch reads is what its arguments
+//! command of the frame. A buffer the CPU writes counts as held whole from
+//! its first write: the recorder's first look keeps only the pages that are
+//! not zero. What a draw or dispatch reads is what its arguments
 //! and tables name (`query`): a view's range, not what the shader touched, so
 //! those lines say so.
 //!
@@ -14,7 +16,7 @@
 //! gives its tables at their submission ([`crate::detile::outside`]); the
 //! replay dispatches none of a failing one ([`outside`]).
 
-use super::query::{self, Access, How};
+use super::query::{self, Access, At, How};
 use super::*;
 
 /// Merged byte ranges.
@@ -111,6 +113,13 @@ pub fn misses(frame: &Frame) -> Result<(Vec<Miss>, Vec<u32>)> {
         let buffer = buffers.contains_key(&a.res);
         if a.write {
             match (buffer, a.range) {
+                // The recorder's first look at a buffer the CPU sees takes
+                // the pages a submission reads that are not zero: from the
+                // CPU's first write on, what it did not write was zero.
+                (true, _) if matches!(a.at, At::Cpu(_)) => {
+                    let w = buffers[&a.res].desc.width;
+                    held.entry(a.res).or_default().add((0, w));
+                }
                 (true, Some(r)) => held.entry(a.res).or_default().add(r),
                 (true, None) => {
                     let w = buffers[&a.res].desc.width;
@@ -273,9 +282,70 @@ pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, usize)> {
     Ok((out, count))
 }
 
+/// Of a capture with `card.bin`: what it puts down to the card in memory the
+/// card cannot write (an upload heap): writes of the CPU made while a
+/// submission ran (the host's own tables, written from other threads), which
+/// the look after the submission took for the card's. By submission: the
+/// writes.
+pub fn cpu_as_card(frame: &Frame, card: &wire::CardWrites) -> Vec<(usize, Vec<Delta>)> {
+    let upload = upload_buffers(frame);
+    card.submits
+        .iter()
+        .enumerate()
+        .map(|(i, all)| (i, all.iter().filter(|d| upload.contains(&d.res)).cloned().collect::<Vec<_>>()))
+        .filter(|(_, all)| !all.is_empty())
+        .collect()
+}
+
+/// Moves [`cpu_as_card`] writes from `card` to the CPU's writes of the
+/// submission they were seen after, after its own: the tables they fill are
+/// of views made for it (live, the submission read them). The bytes moved.
+pub fn take_cpu_writes(frame: &mut Frame, card: &mut wire::CardWrites) -> u64 {
+    let mut moved = 0;
+    for (i, cpu) in split_card(card, &upload_buffers(frame)).into_iter().enumerate() {
+        moved += cpu.iter().map(|d| d.len).sum::<u64>();
+        if let Some(s) = frame.submits.get_mut(i) {
+            s.deltas.extend(cpu);
+        }
+    }
+    moved
+}
+
+/// Takes out of `card`, per submission, its writes of the `upload` buffers.
+fn split_card(card: &mut wire::CardWrites, upload: &HashSet<u32>) -> Vec<Vec<Delta>> {
+    card.submits
+        .iter_mut()
+        .map(|all| {
+            let (cpu, rest): (Vec<Delta>, Vec<Delta>) =
+                std::mem::take(all).into_iter().partition(|d| upload.contains(&d.res));
+            *all = rest;
+            cpu
+        })
+        .collect()
+}
+
+/// The buffers in memory the card cannot write.
+pub fn upload_buffers(frame: &Frame) -> HashSet<u32> {
+    frame
+        .resources
+        .iter()
+        .filter(|r| matches!(&r.place, Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0))
+        .map(|r| r.id)
+        .collect()
+}
+
 /// The report of `--missing`: at most `lines` lines of reads.
 pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result<()> {
-    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let mut frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    // CPU writes card.bin took for the card's are the CPU's here too.
+    let moved = match wire::CardWrites::read(&find(folder)?.join("card.bin"))? {
+        Some(mut card) => {
+            let moved = cpu_as_card(&frame, &card);
+            take_cpu_writes(&mut frame, &mut card);
+            moved
+        }
+        None => Vec::new(),
+    };
     let (all, firsts) = misses(&frame)?;
     let pipelines: HashMap<u32, &wire::Pipeline> = frame.pipelines.iter().map(|p| (p.id, p)).collect();
     let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();
@@ -321,6 +391,22 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
             m.access.res
         ));
     }
+    let total: u64 = moved.iter().flat_map(|(_, all)| all).map(|d| d.len).sum();
+    line(&format!(
+        "CPU writes made while a submission ran, which card.bin puts down to the card (memory the card cannot write; the replay and this report put them in before that submission): {total:#x} bytes in {} submissions",
+        moved.len()
+    ));
+    for (i, all) in &moved {
+        let mut by: BTreeMap<u32, u64> = BTreeMap::new();
+        for d in all {
+            *by.entry(d.res).or_default() += d.len;
+        }
+        let each: Vec<String> = by
+            .iter()
+            .map(|(res, n)| format!("{} {n:#x} bytes", resources.get(res).map_or_else(|| format!("#{res}"), |r| query::called(r))))
+            .collect();
+        line(&format!("  submission {i}: {}", each.join("; ")));
+    }
     let (bad, count) = outside(folder, &frame)?;
     let mut psos: Vec<u32> = detiling(&frame).into_iter().collect();
     psos.sort_unstable();
@@ -346,6 +432,17 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes card.bin holds of memory the card cannot write leave it, by
+    /// submission; the card's own stay.
+    #[test]
+    fn the_cpu_writes_card_bin_holds_are_taken_out() {
+        let d = |res, at| Delta { res, at, len: 4, file: at };
+        let mut card = wire::CardWrites { submits: vec![vec![d(1, 0), d(2, 8)], vec![], vec![d(2, 16)]], missed: vec![] };
+        let cpu = split_card(&mut card, &HashSet::from([2]));
+        assert_eq!(cpu, [vec![d(2, 8)], vec![], vec![d(2, 16)]]);
+        assert_eq!(card.submits, [vec![d(1, 0)], vec![], vec![]]);
+    }
 
     #[test]
     fn ranges_merge_and_say_what_they_lack() {

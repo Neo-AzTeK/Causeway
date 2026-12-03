@@ -55,10 +55,26 @@ in seconds, then make sessions use them. Most useful first.
        dispatch run with no groups. The picture is still 6.5 dB, as with
        `--skip-submission 3`: the walls and the ceiling are not there (the
        sky shows through them), the hair and the back are in pieces, the
-       window and the posters are right. Next: the depth at the wall
-       (`--pixel 400,900 --depth`), and what `--missing` says the frame
-       reads without the capture holding it (#2646: 10,933 view reads, the
-       title memory page table `0x1000..0x4000`).
+       window and the posters are right. Narrowed the same day (5 more
+       card replays): the depth target `#2667` (f19, 1280x720) is cleared
+       at `21:1540` and the depth prepass then writes only the yard, the
+       people outside and spiky pieces of the girl (after list 21, 86%
+       still zero; before `105:8`, 77%): no wall, no bunk, no body. `105:8`
+       copies it to `#8005`, so the wall reads as sky. The wall's G-buffer
+       draw `112:1292` does draw it. The prepass of list 21 is 463 indirect
+       mesh draws (pso 11944, mesh `2cdb0c5a958f7384`, our mesh emulation:
+       a converter dispatch, pso 15565, then ExecuteIndirect); lists 73-108
+       are direct ones. Not the cause: missing memory (`--missing` finds
+       nothing the prepass reads unrecorded once CPU-seen zero pages count),
+       the replay's residency (it makes every resource resident), the CPU
+       writes `card.bin` took for the card's (fixed, still 6.5 dB), this
+       branch (wrec-12 replays at 72.6 dB with it). `--check-card` against
+       wrec-15 as a baseline (ordering noise in the big title buffer):
+       divergences proper to wrec-19 are at submission 23 (`#2806`, `#2807`,
+       30,668 words), and maybe 19 (`#2686`). Next: why the indirect mesh
+       prepass skips the walls: `--pixel <wall> --depth --split 21:<n>` on
+       its indirect draws near the wall, or `--watch` the indirect arguments
+       the converter reads against `card.bin`.
 2. [x] Replay queries (`docs/replay.md`, "What writes it, what reads it"):
        `--writers <res>[.<sub>][:<from>..<to>]` and `--readers`, `--before
        <list>:<command>` for the last one before a command, from the capture

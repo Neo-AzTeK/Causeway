@@ -765,11 +765,17 @@ impl Player {
         };
         player.check()?;
         player.card = wire::CardWrites::read(&player.folder.join("card.bin"))?;
-        if player.card.is_some() {
+        if let Some(card) = &mut player.card {
             player.notes.push(
                 "the CPU's changes are kept apart from the card's (card.bin): put as recorded, without the merge"
                     .into(),
             );
+            let moved = missing::take_cpu_writes(&mut player.frame, card);
+            if moved > 0 {
+                player.notes.push(format!(
+                    "{moved:#x} bytes card.bin put down to the card are in memory it cannot write: CPU writes made while a submission ran, put in before that submission"
+                ));
+            }
         }
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
