@@ -194,9 +194,11 @@ translation.
       (62.4 to 65.4 s, sleeps lengthened 56.6 to 59.8 s), each starting
       with 0 holds 0.0 s after a present. Which path sends that first
       submission is not known: in wrec-31 it is one recorded list of one
-      global UAV barrier (`--listing 0..1`), sent outside `Host::submit`;
-      the swap chain's `Present` right after `record::present` is a guess.
-      The "capture starts" line now names the submitting thread.
+      global UAV barrier (`--listing 0..1`), sent outside `Host::submit`.
+      Found (2026-12-03): the swap chain's `Present` sends it. The "capture
+      starts" line now carries our frames of the stack; on pre-1 (f900) and
+      wrec-32 (w12), both whole: `snap::submit < record::execute <
+      Host::present < queue::present`, the rest D3D and driver frames.
       `VICTORY_RECORD_LIMIT_S` now has no limit when unset (was 20 s, to beat
       the watchdog); smoke's disk check runs only when it is set.
 - [x] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a

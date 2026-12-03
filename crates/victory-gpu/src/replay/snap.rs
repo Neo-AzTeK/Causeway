@@ -176,10 +176,20 @@ pub(super) fn submit(
         let _ours = Ours::new();
         let first = !c.started;
         if first {
+            // The title's threads have no names: our own frames of the stack
+            // say which path submits.
+            let stack = std::backtrace::Backtrace::force_capture().to_string();
+            let ours: Vec<&str> = stack
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains("victory") && !l.starts_with("at ") && !l.contains("backtrace"))
+                .take(12)
+                .collect();
             tracing::info!(
                 kind,
-                thread = std::thread::current().name().unwrap_or("unnamed"),
+                thread = ?std::thread::current().id(),
                 hold = crate::pause::state(),
+                stack = ours.join(" < "),
                 "frame recorder: the capture starts at this submission"
             );
         }
