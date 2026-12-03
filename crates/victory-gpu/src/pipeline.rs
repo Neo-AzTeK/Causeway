@@ -99,7 +99,9 @@ impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
         let full = blake3::hash(bytes);
         let hash = full.to_hex()[..16].to_owned();
-        if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
+        if std::env::var_os("VICTORY_DUMP_GFX10").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && let Some(dir) = std::env::var_os("VICTORY_CAPTURE")
+        {
             let gfx_dir = std::path::PathBuf::from(dir).join("gfx10");
             let path = gfx_dir.join(format!("{stage}_{hash}.bin"));
             if !path.exists() {
