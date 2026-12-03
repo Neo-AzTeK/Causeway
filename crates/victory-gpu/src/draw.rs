@@ -1471,34 +1471,19 @@ impl State {
         let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, depth_format) else {
             return false;
         };
-        // Bind the first live SRV texture from the graphics root tables into
-        // DescriptorSet 0 binding 0 so 2D/3D pixel shaders sample real pixels.
+        // Bind the first live SRV render-target texture from the graphics root
+        // tables into DescriptorSet 0 binding 0. (Swizzled/BCn title textures
+        // need GFX10 detiling before raw CPU upload; avoid dereferencing guarded
+        // title memory directly here.)
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..8u64 {
                 if let Some(crate::descriptor::View::Shader(res_key, _)) =
                     crate::descriptor::view(base.wrapping_add(offset * 32))
+                    && let Some(rt_view) = vk.render_target_view(res_key)
                 {
-                    if let Some(rt_view) = vk.render_target_view(res_key) {
-                        vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
-                        break 'bind_srv;
-                    }
-                    if let Some((ptr, _)) = crate::resource::texture_memory(res_key as This)
-                        && let Some(r) = crate::resource::host_resource(res_key as This)
-                    {
-                        // SAFETY: valid D3D12 resource handle & title texture memory.
-                        let d = unsafe { r.GetDesc() };
-                        let (tw, th) = (d.Width as u32, d.Height);
-                        let need = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
-                        if need > 0 && crate::shadow::find(ptr as u64, need as u64).is_some() {
-                            // SAFETY: verified mapped range of `need` bytes in title memory.
-                            let rgba = unsafe { std::slice::from_raw_parts(ptr as *const u8, need) };
-                            if let Some(srv_view) = vk.get_or_upload_sampled_image(res_key, tw, th, rgba) {
-                                vk.update_descriptor_set_image(0, 0, srv_view, 0, 5);
-                                break 'bind_srv;
-                            }
-                        }
-                    }
+                    vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
+                    break 'bind_srv;
                 }
             }
         }
