@@ -721,6 +721,62 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
 
     let loop_continues: HashSet<usize> = loops.values().map(|&(_, cont)| cont).collect();
 
+    // Innermost-loop-only selection post-dominator: inside a loop `lh` whose
+    // merge `lm` is directly dominated by `lh`, a branch to `lm` (break) or
+    // `cont` (continue) is a structured loop exit of that innermost loop and
+    // does not force an enclosing in-loop selection to merge outside the loop.
+    let sel_ipdom = if loops.is_empty() {
+        ipdom.clone()
+    } else {
+        let mut sel_succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for &b in rpo {
+            let innermost = loops
+                .iter()
+                .filter(|&(&lh, &(lm, _))| {
+                    lh != b
+                        && dominates(&idom, rpo_pos, lh, b)
+                        && (lm >= n || (rpo_pos[b] < rpo_pos[lm] && !dominates(&idom, rpo_pos, lm, b)))
+                })
+                .max_by_key(|&(&lh, _)| rpo_pos[lh])
+                .map(|(&lh, &(lm, cont))| (lh, lm, cont));
+            for &s in &fwd_succs[b] {
+                if s < n
+                    && let Some((lh, lm, cont)) = innermost
+                    && (s == cont || (s == lm && lm < n && dominates(&idom, rpo_pos, lh, lm)))
+                {
+                    continue;
+                }
+                sel_succs[b].push(s);
+            }
+            if sel_succs[b].is_empty() {
+                sel_succs[b].push(n);
+            }
+        }
+        let mut sipdom = vec![usize::MAX; n + 1];
+        sipdom[n] = n;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &rev_rpo[1..] {
+                let mut new_ipdom = usize::MAX;
+                for &s in &sel_succs[b] {
+                    if sipdom[s] != usize::MAX {
+                        new_ipdom = if new_ipdom == usize::MAX {
+                            s
+                        } else {
+                            intersect_pdom(s, new_ipdom, &sipdom)
+                        };
+                    }
+                }
+                if new_ipdom != usize::MAX && sipdom[b] != new_ipdom {
+                    sipdom[b] = new_ipdom;
+                    changed = true;
+                }
+            }
+        }
+        sipdom
+    };
+
     // Identify selection headers: conditional branch blocks that are not loop headers
     // or loop back-edge continue blocks.
     for &bi in rpo {
@@ -728,7 +784,12 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             continue;
         }
         if let Exit::Branch { .. } = program.blocks[bi].exit {
-            let merge = ipdom[bi];
+            let sm = sel_ipdom[bi];
+            let merge = if sm < n && sm != bi && dominates(&idom, rpo_pos, bi, sm) {
+                sm
+            } else {
+                ipdom[bi]
+            };
             if merge < n && merge != bi {
                 selections.insert(bi, merge);
             }
@@ -896,7 +957,26 @@ fn structurize_selection_tails(input: &Program) -> Program {
                     let ok_tail = match prog.blocks[succ].exit {
                         Exit::Jump(ts) => rpo_pos[ts] > rpo_pos[succ],
                         Exit::End | Exit::Indirect => true,
-                        Exit::Branch { .. } => false,
+                        Exit::Branch { taken, not_taken } => {
+                            prog.blocks.len() < 2048
+                                && prog.blocks[succ].insts.len() <= 64
+                                && rpo_pos[taken] > rpo_pos[succ]
+                                && rpo_pos[not_taken] > rpo_pos[succ]
+                                && {
+                                    let defs: HashSet<crate::ir::Value> = prog.blocks[succ]
+                                        .phis
+                                        .iter()
+                                        .map(|p| p.value)
+                                        .chain(prog.blocks[succ].insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)))
+                                        .collect();
+                                    !prog.blocks.iter().enumerate().any(|(bi, b)| {
+                                        bi != succ
+                                            && b.insts
+                                                .iter()
+                                                .any(|i| i.reads.iter().any(|(_, v)| defs.contains(v)))
+                                    })
+                                }
+                        }
                     };
                     if ok_tail && prog.blocks[succ].preds.len() > 1 {
                         edit = Some((x, succ));
@@ -947,7 +1027,12 @@ fn structurize_selection_tails(input: &Program) -> Program {
         }
 
         let new_idx = prog.blocks.len();
-        if let Exit::Jump(ts) = t_clone.exit {
+        let mut seen_succs = Vec::new();
+        for ts in t_clone.exit.successors() {
+            if seen_succs.contains(&ts) {
+                continue;
+            }
+            seen_succs.push(ts);
             let tpos = prog.blocks[ts].preds.iter().position(|&p| p == t);
             prog.blocks[ts].preds.push(new_idx);
             if let Some(tp) = tpos {
