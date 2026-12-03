@@ -162,16 +162,38 @@ items are not explained.
         depth the lookup reads is **what the recording run had built before
         this frame**, not something list 130 draws; nothing in the replay
         of this frame can be wrong for it except the lookup.
-      - The 256x16 asset (#16524, BGRA8, 22.7% zero) is not a colour grade
-        (not close to identity under any channel order): a palette of warm
-        oranges and dark reds in its rows (tile 8, row 0: 229,79,2 as bytes).
-        It is sampled with the three channels of the image at 0x920
-        (0.578, 0.609, 0.598 at the bunk) as x, y and tile, gives (0, 0.026,
-        0.026) at the bunk and, divided by pi, the albedo that multiplies
-        every light of the loop. So the bunk's reflectance is nearly black
-        and has no red whatever the light is. Which of the byte order or the
-        lookup coordinates is wrong is **not** established (the texel at the
-        sampled place is dark in both channel orders).
+      - **The 256x16 asset (#16524) is a 16x16x16 colour lookup of the
+        base colour, and its content is non-neutral** (measured 2026-12-03,
+        207:583 at 0x07fc and 0x0814, 207:43 at 0x07d8 and 0x07ec). The
+        input is the image at table offset 0x920 (`image_load` at 0x00d0):
+        **#7830, the base-colour target (f27), through its sRGB view**
+        (bunk (1066,533): 0.784, 0.804, 0.796 stored, 0.578, 0.609, 0.598
+        loaded; alpha 5/255 as stored). The coordinates are plain: tile =
+        floor(16 * blue), x in the strip = tile/16 + red * 15/256 + 1/512,
+        y = green * 15/16 + 1/32, blended with the next tile by fract(16 *
+        blue): a trilinear 3D lookup, so the coordinates are right. The
+        result times 1/pi is v34-v36, and **it is read only after the light
+        loop ends (0x3bec on): it multiplies the later terms (the sun's
+        #2931 among them), not the cluster-light loop**.
+        The asset has no writer (created once, "recorded contents at the
+        frame's start"; 22.7% zero), the picture of it is smooth and
+        structured, and no byte permutation or R10G10B10A2/R11G11B10 reading
+        makes its neutral diagonal grey, so it is not a plain decode slip.
+        Along r = g = b: black up to 0.5, then green-blue, white (255,255,
+        255) -> (0, 205, 227) with red 0 all along. So **a neutral base
+        colour gives (nearly) black through it: bunk, and the wall variant
+        (207:43: (0, 0, 0) and (0, 0.003, 0.004))**, while the orange shirt
+        base (0.61, 0.10, 0.03 linear) gives about (0.16, 0.025, 0.01). With
+        any sun term present, a grey wall or bunk would stay black here,
+        which the reference's warm sunlit wall contradicts. Either the
+        lookup is not an albedo (its other use is not found), or its input
+        (the base colour of these surfaces: blue-grey in the target, orange
+        in the reference, `reference-differences` 14) is wrong: the LUT's
+        orange-red lies at high blue and low green, so a base-colour defect
+        of the bunk (item 3: texture decode, a red/blue swap would turn
+        orange into blue-grey) is the cheapest explanation. **Not
+        established**; test: swap or correct the base colour of the bunk in
+        the replay and see the LUT's output.
       Measured on the pixel's own threads (2026-12-03; thread index of a
       4x8 group is Morton order: x0,y0,x1,y1,y2; a thread's pixel is x =
       2*(4*gx+tx)+parity, y = 8*gy+ty; the bunk pixel is thread 19 of group
