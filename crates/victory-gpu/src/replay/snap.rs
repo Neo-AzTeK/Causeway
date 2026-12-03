@@ -517,14 +517,10 @@ struct CpuBuffer {
     /// A bit per page looked at once: there `kept` is what it held, not
     /// zeros.
     looked: Vec<u64>,
-    /// Of a mapping the system watches writes to, or of the title's memory
-    /// that `tracked` watches: a bit per page that may differ from `kept`.
-    /// Pages without it are not looked at again.
+    /// Of a mapping the system watches writes to (the title's memory): a
+    /// bit per page that may differ from `kept`. Pages without it are not
+    /// looked at again.
     dirty: Option<Vec<u64>>,
-    /// Of the title's memory: the CPU's writes to it since the last look,
-    /// by 64 KiB block (`crate::watch`: a write to a block taken faults
-    /// once and marks it; the card's do not).
-    tracked: Option<crate::watch::Tracked>,
 }
 
 /// Starts the system's write watch of `len` bytes at `at` over: false if
@@ -1042,7 +1038,7 @@ impl Capture {
             }
             let object = res.object();
             let size = res.desc.width as usize;
-            let (mut dirty, mut tracked) = (None, None);
+            let mut dirty = None;
             let (live, through) = if res.seen == Seen::Cached {
                 let mut data = std::ptr::null_mut();
                 // SAFETY: a live buffer in memory the CPU sees.
@@ -1053,12 +1049,6 @@ impl Capture {
                 // Not while the host's copies reset the watch themselves.
                 // SAFETY: the mapping just made, of `size` bytes.
                 if !crate::watch::write_watch() && unsafe { watch_reset(live, size) } {
-                    dirty = Some(vec![u64::MAX; size.div_ceil(PAGE).div_ceil(64)]);
-                } else if let Some(t) = crate::watch::track(live as usize, size, true) {
-                    // Taken before any look reads it: a write from now on
-                    // is seen by the look after it.
-                    t.take(live as usize, live as usize + size);
-                    tracked = Some(t);
                     dirty = Some(vec![u64::MAX; size.div_ceil(PAGE).div_ceil(64)]);
                 }
                 (live, None)
@@ -1092,7 +1082,6 @@ impl Capture {
                 kept: vec![0; size],
                 looked: vec![0; size.div_ceil(PAGE).div_ceil(64)],
                 dirty,
-                tracked,
             });
         }
         Ok(())
@@ -1220,14 +1209,7 @@ impl Capture {
         // this is seen by the next).
         if !card {
             for b in &mut self.buffers {
-                if let (Some(t), Some(dirty)) = (&b.tracked, &mut b.dirty) {
-                    let live = b.live as usize;
-                    for (from, to) in t.take(live, live + b.size) {
-                        for p in (from - live) / PAGE..(to - live).div_ceil(PAGE) {
-                            dirty[p / 64] |= 1 << (p % 64);
-                        }
-                    }
-                } else if let Some(dirty) = &mut b.dirty {
+                if let Some(dirty) = &mut b.dirty {
                     // SAFETY: the buffer's mapping.
                     if !unsafe { watch_take(b.live, b.size, dirty, &mut self.found) } {
                         // No longer watched: all of it is compared from now on.
