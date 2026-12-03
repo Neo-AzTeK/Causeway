@@ -504,8 +504,8 @@ fn preflight(root: &Path, args: &Smoke) -> Result<Checked> {
         println!("preflight: {} --env switches, all known ({from})", args.envs.len());
     }
 
-    // The recorder gives its capture up after VICTORY_RECORD_LIMIT_S: a disk
-    // too slow for that makes a run that cannot answer.
+    // With VICTORY_RECORD_LIMIT_S the recorder gives its capture up after
+    // that long: a disk too slow for it makes a run that cannot answer.
     let env = |name: &str| args.envs.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
     if let Some(folder) = env("VICTORY_RECORD").filter(|v| !v.is_empty())
         && let Some(need) = preflight::disk_need(env("VICTORY_RECORD_LIMIT_S"))

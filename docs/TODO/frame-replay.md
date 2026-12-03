@@ -188,9 +188,9 @@ translation.
       submission is not known: in wrec-31 it is one recorded list of one
       global UAV barrier (`--listing 0..1`), sent outside `Host::submit`;
       the swap chain's `Present` right after `record::present` is a guess.
-      The "capture starts" line now names the submitting thread. Left:
-      `VICTORY_RECORD_LIMIT_S` (20 s) still gives up a slow capture of the
-      card's memory, though the title no longer needs it to.
+      The "capture starts" line now names the submitting thread.
+      `VICTORY_RECORD_LIMIT_S` now has no limit when unset (was 20 s, to beat
+      the watchdog); smoke's disk check runs only when it is set.
 - [x] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a
       world frame; 11 in wrec-12). Known limit, not a defect (2026-12-03):
       the recorder makes every reserved resource again as a committed one

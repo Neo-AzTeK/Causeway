@@ -121,11 +121,11 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The MB/s a capture folder's disk needs to write what the recorder keeps
-/// within `VICTORY_RECORD_LIMIT_S` (20 when unset; 0: no limit, none needed).
+/// within `VICTORY_RECORD_LIMIT_S` (unset or 0: no limit, none needed).
 pub fn disk_need(limit_s: Option<&str>) -> Option<f64> {
     let limit: u64 = match limit_s {
         Some(v) => v.trim().parse().ok()?,
-        None => 20,
+        None => 0,
     };
     (limit > 0).then(|| CAPTURE_MB / limit as f64)
 }
@@ -257,7 +257,8 @@ mod tests {
 
     #[test]
     fn the_disk_must_keep_up_with_the_record_limit() {
-        assert_eq!(disk_need(None), Some(75.0));
+        assert_eq!(disk_need(None), None, "no limit when unset");
+        assert_eq!(disk_need(Some("20")), Some(75.0));
         assert_eq!(disk_need(Some("25")), Some(60.0));
         assert_eq!(disk_need(Some("0")), None, "no limit: nothing is given up");
         assert_eq!(disk_need(Some("x")), None);

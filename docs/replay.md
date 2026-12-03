@@ -50,11 +50,13 @@ memory both sides see that the frame reads, and 1 GB or more of read-back
 buffers, until it is done.
 
 In a real frame of the title the capture can be much slower (foxhound #18:
-1.27 GB written in 30 s on an RTX 5060 Ti with `VICTORY_RELAY=2`), and the
-title ends itself when one of its threads has not moved for 30 s. So the
-capture of the card's memory is given up after `VICTORY_RECORD_LIMIT_S`
-seconds (20 when unset; 0: no limit): `failed.txt` says how far it got, the
-recorder stops, and the title goes on.
+1.27 GB written in 30 s on an RTX 5060 Ti with `VICTORY_RELAY=2`). The
+title's threads stand still meanwhile, and the recorder's work is held time
+for the title's watchdog (`pause`), so the title waits for it. To bound a
+run's wait on a slow disk, `VICTORY_RECORD_LIMIT_S=<seconds>` gives the
+capture of the card's memory up after that long (unset or 0: no limit):
+`failed.txt` says how far it got, the recorder stops, and the title goes
+on.
 
 ## Record when a condition holds
 
@@ -151,17 +153,17 @@ stairs and railing behind it elsewhere and darker (`docs/TODO/frame-replay.md`).
     cargo xtask smoke --why "record a world frame" --exe <title exe> --out E:/Causeway-tools/runs/wrec-10 \
       --seconds 200 --console series-s --data-from <data folder> --quiet \
       --exe-victory target/diag/victory.exe --env VICTORY_CACHE_DIR=<warm cache> \
-      --env VICTORY_RECORD=C:/Users/theod/causeway-captures/wrec-10 --env VICTORY_RECORD_AT=w12 \
-      --env VICTORY_RECORD_LIMIT_S=25
+      --env VICTORY_RECORD=C:/Users/theod/causeway-captures/wrec-10 --env VICTORY_RECORD_AT=w12
     # then, as often as wanted:
     cargo xtask alone -- target/diag/victory.exe replay C:/Users/theod/causeway-captures/wrec-10/capture-1 --loops 3
 
 Record to a fast disk (C: is NVMe there; on E:, a hard disk at 87 MB/s, the
-card-memory part was given up after `VICTORY_RECORD_LIMIT_S`); a capture
+card-memory part was given up after the 20 s limit of then); a capture
 replays from either. The world there reaches only ~w74 within a 300 s run
 (it slows to 7 s a frame from ~120 s in), so later shots cannot be recorded
 yet. 2 of 5 world captures had the title end itself during the capture
-(`docs/TODO/frame-replay.md`).
+until the recorder's work was held (4 of 4 whole since;
+`docs/TODO/frame-replay.md`).
 
 `VICTORY_REPLAY_WHERE=<res>,...` on a replay prints where those resources'
 bytes lie in the capture and how each was made; `VICTORY_REPLAY_WHERE=all`
