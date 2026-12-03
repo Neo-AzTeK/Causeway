@@ -56,7 +56,11 @@ const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1_000_044_001;
 const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
 const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 const VK_DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
 const VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
 const VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
@@ -671,6 +675,52 @@ struct VkDescriptorSetLayoutCreateInfo {
 }
 
 #[repr(C)]
+struct VkDescriptorPoolSize {
+    descriptor_type: u32,
+    descriptor_count: u32,
+}
+
+#[repr(C)]
+struct VkDescriptorPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    pool_sizes: *const VkDescriptorPoolSize,
+}
+
+#[repr(C)]
+struct VkDescriptorSetAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    descriptor_pool: u64,
+    descriptor_set_count: u32,
+    set_layouts: *const u64,
+}
+
+#[repr(C)]
+struct VkDescriptorImageInfo {
+    sampler: u64,
+    image_view: u64,
+    image_layout: u32,
+}
+
+#[repr(C)]
+struct VkWriteDescriptorSet {
+    s_type: u32,
+    p_next: *const c_void,
+    dst_set: u64,
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: u32,
+    image_info: *const VkDescriptorImageInfo,
+    buffer_info: *const c_void,
+    texel_buffer_view: *const u64,
+}
+
+#[repr(C)]
 struct VkFenceCreateInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -720,6 +770,11 @@ type FnCreateShaderModule = unsafe extern "system" fn(*mut c_void, *const VkShad
 type FnDestroyShaderModule = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, *const VkDescriptorSetLayoutCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+type FnCreateDescriptorPool = unsafe extern "system" fn(*mut c_void, *const VkDescriptorPoolCreateInfo, *const c_void, *mut u64) -> i32;
+type FnDestroyDescriptorPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
+type FnAllocateDescriptorSets = unsafe extern "system" fn(*mut c_void, *const VkDescriptorSetAllocateInfo, *mut u64) -> i32;
+type FnUpdateDescriptorSets = unsafe extern "system" fn(*mut c_void, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+type FnCmdBindDescriptorSets = unsafe extern "system" fn(*mut c_void, u32, u64, u32, u32, *const u64, u32, *const u32);
 type FnCreatePipelineLayout = unsafe extern "system" fn(*mut c_void, *const VkPipelineLayoutCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyPipelineLayout = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnCreateComputePipelines = unsafe extern "system" fn(*mut c_void, u64, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut u64) -> i32;
@@ -781,6 +836,11 @@ struct VkLoader {
     destroy_shader_module: FnDestroyShaderModule,
     create_descriptor_set_layout: FnCreateDescriptorSetLayout,
     destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
+    create_descriptor_pool: FnCreateDescriptorPool,
+    destroy_descriptor_pool: FnDestroyDescriptorPool,
+    alloc_descriptor_sets: FnAllocateDescriptorSets,
+    update_descriptor_sets: FnUpdateDescriptorSets,
+    cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
     create_pipeline_layout: FnCreatePipelineLayout,
     destroy_pipeline_layout: FnDestroyPipelineLayout,
     create_compute_pipelines: FnCreateComputePipelines,
@@ -846,6 +906,11 @@ impl VkLoader {
                 destroy_shader_module: sym(lib, c"vkDestroyShaderModule")?,
                 create_descriptor_set_layout: sym(lib, c"vkCreateDescriptorSetLayout")?,
                 destroy_descriptor_set_layout: sym(lib, c"vkDestroyDescriptorSetLayout")?,
+                create_descriptor_pool: sym(lib, c"vkCreateDescriptorPool")?,
+                destroy_descriptor_pool: sym(lib, c"vkDestroyDescriptorPool")?,
+                alloc_descriptor_sets: sym(lib, c"vkAllocateDescriptorSets")?,
+                update_descriptor_sets: sym(lib, c"vkUpdateDescriptorSets")?,
+                cmd_bind_descriptor_sets: sym(lib, c"vkCmdBindDescriptorSets")?,
                 create_pipeline_layout: sym(lib, c"vkCreatePipelineLayout")?,
                 destroy_pipeline_layout: sym(lib, c"vkDestroyPipelineLayout")?,
                 create_compute_pipelines: sym(lib, c"vkCreateComputePipelines")?,
@@ -1041,6 +1106,8 @@ pub struct VkContext {
     cmd_pool: u64,
     batch_fence: u64,
     default_set_layout: u64,
+    default_desc_pool: u64,
+    default_desc_set: u64,
     reusable_cmd: Mutex<*mut c_void>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
@@ -1290,6 +1357,62 @@ impl VkContext {
             }
             return None;
         }
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1,
+            },
+            VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1,
+            },
+            VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: 1,
+            },
+        ];
+        let dpci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: pool_sizes.len() as u32,
+            pool_sizes: pool_sizes.as_ptr(),
+        };
+        let mut default_desc_pool = 0u64;
+        let dp_rc = unsafe { (vk.create_descriptor_pool)(device, &dpci, std::ptr::null(), &mut default_desc_pool) };
+        if dp_rc != VK_SUCCESS {
+            tracing::warn!(rc = dp_rc, "VkContext::new: vkCreateDescriptorPool failed");
+            unsafe {
+                (vk.destroy_descriptor_set_layout)(device, default_set_layout, std::ptr::null());
+                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
+                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
+                (vk.destroy_device)(device, std::ptr::null());
+                (vk.destroy_instance)(instance, std::ptr::null());
+            }
+            return None;
+        }
+        let dsai = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            descriptor_pool: default_desc_pool,
+            descriptor_set_count: 1,
+            set_layouts: &default_set_layout,
+        };
+        let mut default_desc_set = 0u64;
+        let ds_rc = unsafe { (vk.alloc_descriptor_sets)(device, &dsai, &mut default_desc_set) };
+        if ds_rc != VK_SUCCESS {
+            tracing::warn!(rc = ds_rc, "VkContext::new: vkAllocateDescriptorSets failed");
+            unsafe {
+                (vk.destroy_descriptor_pool)(device, default_desc_pool, std::ptr::null());
+                (vk.destroy_descriptor_set_layout)(device, default_set_layout, std::ptr::null());
+                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
+                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
+                (vk.destroy_device)(device, std::ptr::null());
+                (vk.destroy_instance)(instance, std::ptr::null());
+            }
+            return None;
+        }
         Some(Self {
             vk,
             instance,
@@ -1298,6 +1421,8 @@ impl VkContext {
             cmd_pool,
             batch_fence,
             default_set_layout,
+            default_desc_pool,
+            default_desc_set,
             reusable_cmd: Mutex::new(reusable_cmd),
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
@@ -1553,11 +1678,69 @@ impl VkContext {
         Some(bda)
     }
 
+    /// Updates binding `binding` (`0` = sampled image, `1` = sampler, `2` = storage image)
+    /// on the shared `DescriptorSet 0`.
+    pub fn update_descriptor_set_image(
+        &self,
+        binding: u32,
+        descriptor_type: u32,
+        image_view: u64,
+        sampler: u64,
+        image_layout: u32,
+    ) {
+        let info = VkDescriptorImageInfo {
+            sampler,
+            image_view,
+            image_layout,
+        };
+        let write = VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: self.default_desc_set,
+            dst_binding: binding,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type,
+            image_info: &info,
+            buffer_info: std::ptr::null(),
+            texel_buffer_view: std::ptr::null(),
+        };
+        unsafe {
+            (self.vk.update_descriptor_sets)(self.device, 1, &write, 0, std::ptr::null());
+        }
+    }
+
     pub fn execute_graphics_pass(
         &self,
         layout: u64,
         pipeline: u64,
         color_view: u64,
+        width: u32,
+        height: u32,
+        push_constants: &[u32],
+        vertex_count: u32,
+        instance_count: u32,
+    ) -> bool {
+        self.execute_graphics_pass_with_depth(
+            layout,
+            pipeline,
+            color_view,
+            None,
+            width,
+            height,
+            push_constants,
+            vertex_count,
+            instance_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_graphics_pass_with_depth(
+        &self,
+        layout: u64,
+        pipeline: u64,
+        color_view: u64,
+        depth_view: Option<u64>,
         width: u32,
         height: u32,
         push_constants: &[u32],
@@ -1588,6 +1771,18 @@ impl VkContext {
                 store_op: 0, // STORE
                 clear_value: [0.0, 0.0, 0.0, 1.0],
             };
+            let depth_att = VkRenderingAttachmentInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                p_next: std::ptr::null(),
+                image_view: depth_view.unwrap_or(0),
+                image_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                resolve_mode: 0,
+                resolve_image_view: 0,
+                resolve_image_layout: 0,
+                load_op: 1,  // CLEAR
+                store_op: 0, // STORE
+                clear_value: [1.0, 0.0, 0.0, 0.0],
+            };
             let ri = VkRenderingInfo {
                 s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
                 p_next: std::ptr::null(),
@@ -1597,11 +1792,21 @@ impl VkContext {
                 view_mask: 0,
                 color_attachment_count: 1,
                 color_attachments: &att,
-                depth_attachment: std::ptr::null(),
+                depth_attachment: if depth_view.is_some() { (&raw const depth_att).cast() } else { std::ptr::null() },
                 stencil_attachment: std::ptr::null(),
             };
             (self.vk.cmd_begin_rendering)(cmd, &ri);
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            (self.vk.cmd_bind_descriptor_sets)(
+                cmd,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                layout,
+                0,
+                1,
+                &self.default_desc_set,
+                0,
+                std::ptr::null(),
+            );
             let vp = VkViewport {
                 x: 0.0,
                 y: 0.0,
@@ -2507,6 +2712,7 @@ impl Drop for VkContext {
             self.free_buffer(buf);
         }
         unsafe {
+            (self.vk.destroy_descriptor_pool)(self.device, self.default_desc_pool, std::ptr::null());
             (self.vk.destroy_descriptor_set_layout)(self.device, self.default_set_layout, std::ptr::null());
             (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());
             (self.vk.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
