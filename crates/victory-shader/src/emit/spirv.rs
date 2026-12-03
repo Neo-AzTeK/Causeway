@@ -489,6 +489,9 @@ fn inline_const(code: u8) -> Option<u32> {
 struct CfgMerges {
     /// Loop headers: block -> `(merge_block, continue_block)`.
     loops: HashMap<usize, (usize, usize)>,
+    /// Loop continue/latch blocks that branch back to their loop header
+    /// (SPIR-V forbids `OpSelectionMerge` on a loop's back-edge branch).
+    loop_continues: HashSet<usize>,
     /// Selection headers: block -> `merge_block`.
     selections: HashMap<usize, usize>,
     /// Immediate dominator per block (`usize::MAX` for unreachable).
@@ -539,7 +542,12 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
     let mut loops = HashMap::new();
     let mut selections = HashMap::new();
     if n <= 1 {
-        return CfgMerges { loops, selections, idom: vec![0; n] };
+        return CfgMerges {
+            loops,
+            loop_continues: HashSet::new(),
+            selections,
+            idom: vec![0; n],
+        };
     }
 
     // Compute immediate dominators (Cooper-Harvey-Kennedy) from block 0.
@@ -702,9 +710,12 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
         }
     }
 
-    // Identify selection headers: conditional branch blocks that are not loop headers.
+    let loop_continues: HashSet<usize> = loops.values().map(|&(_, cont)| cont).collect();
+
+    // Identify selection headers: conditional branch blocks that are not loop headers
+    // or loop back-edge continue blocks.
     for &bi in rpo {
-        if loops.contains_key(&bi) {
+        if loops.contains_key(&bi) || loop_continues.contains(&bi) {
             continue;
         }
         if let Exit::Branch { .. } = program.blocks[bi].exit {
@@ -714,7 +725,7 @@ fn analyze_cfg_merges(program: &Program, rpo: &[usize], rpo_pos: &[usize]) -> Cf
             }
         }
     }
-    CfgMerges { loops, selections, idom }
+    CfgMerges { loops, loop_continues, selections, idom }
 }
 
 /// Shader stage for direct SPIR-V emission over `PhysicalStorageBuffer64`.
@@ -4053,7 +4064,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                         active_trampolines.push((bi, merge, tl));
                         push_inst(&mut body, OP_SELECTION_MERGE, &[tl, 0]);
                     }
-                } else {
+                } else if !merges.loop_continues.contains(&bi) {
                     let ul = b.alloc_id();
                     unreachable_merges.push(ul);
                     push_inst(&mut body, OP_SELECTION_MERGE, &[ul, 0]);
