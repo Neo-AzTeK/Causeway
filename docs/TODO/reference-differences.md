@@ -76,8 +76,13 @@ is left, most damaging first:
         three dumped frames had them, so which pass writes the blue is still
         open. The per-tile light list is dumped (`scene-blocker`): the
         corner's tiles are 0 because both point lights' own shadow maps hide
-        it, so the list is right and the loss is an ambient or bounce term
-        that never enters the lighting sum.
+        it. Offline replay of 207:583 (2026-12-03, `scene-blocker`) shows the
+        lighting program has **no ambient or bounce term at all** (cluster
+        light loop, sun via #2931, #16519): the room is lit by the two point
+        lights only, so the loss is in their shadow test (205:51 reads the
+        cached cube map at depth 0.51/0.43 where the receiver is 0.71/0.60,
+        a smooth surface, ratio 0.72 at both lights), not a missing input.
+        Unverified: whether the cache (list 130) or the lookup is wrong.
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. The barycentric-reading programs once suspected are
         bloom and grid resampling, not the hair: no lead now.
