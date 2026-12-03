@@ -138,6 +138,10 @@ pub(crate) struct Replay {
     /// with `card.bin`): the first submission that differs.
     #[arg(long)]
     check_card: bool,
+    /// Hash what a loop may change as loaded, run the frame once, restore,
+    /// and say which resources differ: where a later loop starts elsewhere.
+    #[arg(long)]
+    check_restore: bool,
     /// Name what the heap slots hold that a command's constants name:
     /// `<list>:<command>`.
     #[arg(long)]
@@ -538,6 +542,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if r.upcopies {
         let mut player = play::Player::load(&r.folder, &options)?;
         return player.upcopies(&options, &mut |line| println!("{line}"));
+    }
+    if r.check_restore {
+        let mut player = play::Player::load(&r.folder, &options)?;
+        return player.check_restore(&options, &mut |line| println!("{line}"));
     }
     if r.check_card {
         let mut player = play::Player::load(&r.folder, &options)?;

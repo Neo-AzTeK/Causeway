@@ -1802,6 +1802,13 @@ fn a_frame_is_recorded_and_replayed() {
             assert!(lean.contents_of(id, 0).unwrap().is_none(), "{} is made", still.name);
         }
     }
+    // A run and the restore leave what a loop may change as loaded.
+    {
+        let mut fresh = Player::load(dir.path(), &plain).unwrap();
+        let mut said = Vec::new();
+        fresh.check_restore(&plain, &mut |l| said.push(l)).unwrap();
+        assert!(said.iter().any(|l| l.starts_with("0 of them differ")), "{said:?}");
+    }
     let mut player = Player::load(dir.path(), &plain).unwrap();
     check(&mut player, &plain, &expected, "unchanged");
     // What the card wrote to memory the CPU sees was kept apart (the copy

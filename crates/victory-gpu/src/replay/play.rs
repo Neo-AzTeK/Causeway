@@ -39,6 +39,7 @@ pub mod missing;
 pub mod pixel;
 pub mod query;
 mod rebase;
+mod restored;
 pub mod sim;
 mod upcopies;
 
@@ -2632,6 +2633,36 @@ impl Player {
             .map(|c| (c.clone(), c.len, c.file))
             .collect();
         let with: HashSet<u32> = parts.iter().map(|p| p.0.res).collect();
+        // A committed texture's subresources the capture holds nothing of
+        // were as made when the frame started (zero; one made during the
+        // frame is made anew in the replay): a run may have written them. A
+        // placed one shares its heap's bytes with others, which put it back.
+        let mut held: HashMap<u32, HashSet<u32>> = HashMap::new();
+        for (c, _, _) in &parts {
+            held.entry(c.res).or_default().extend(c.first as u32..c.first as u32 + c.count);
+        }
+        for &id in ids {
+            let Some(o) = self.objects.get(&id) else {
+                continue;
+            };
+            let r = &self.frame.resources[o.index];
+            let committed = matches!(r.place, Place::Committed { .. });
+            if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 || r.idle || !committed {
+                continue;
+            }
+            let desc = gpu::to_desc(&r.desc);
+            for sub in (0..o.subs).filter(|s| !held.get(&id).is_some_and(|h| h.contains(s))) {
+                let (_, len) = gpu::footprints(&self.device, &desc, sub, 1);
+                let c = Content {
+                    res: id,
+                    first: u64::from(sub),
+                    count: 1,
+                    len,
+                    file: ZERO,
+                };
+                parts.push((c, len, ZERO));
+            }
+        }
         for &id in ids.iter().filter(|id| !with.contains(id)) {
             let Some(o) = self.objects.get(&id) else {
                 continue;
