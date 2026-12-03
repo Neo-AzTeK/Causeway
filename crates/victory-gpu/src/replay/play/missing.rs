@@ -335,6 +335,62 @@ pub fn upload_buffers(frame: &Frame) -> HashSet<u32> {
 }
 
 /// The report of `--missing`: at most `lines` lines of reads.
+/// Committed textures nothing of the frame names: no command, no view in a
+/// descriptor heap at the start or written during the frame, no present. A
+/// shader reaches a texture only through a view, so none of the frame's
+/// work can touch them; the live run need not have had them resident
+/// (the host makes big ones resident when a draw first reaches them). With
+/// an estimate of their bytes.
+pub fn unnamed_textures(frame: &Frame) -> Result<(Vec<u32>, u64)> {
+    let mut named: HashSet<u32> = HashSet::new();
+    for l in &frame.lists {
+        for c in Cmd::all(&l.commands.0)? {
+            c.resources(&mut |r| {
+                named.insert(r);
+            });
+        }
+    }
+    for h in &frame.descriptor_heaps {
+        for (_, _, slot) in &h.runs {
+            named.insert(slot.res);
+            named.insert(slot.counter);
+        }
+    }
+    for s in &frame.submits {
+        for (_, _, slot) in &s.views {
+            named.insert(slot.res);
+            named.insert(slot.counter);
+        }
+    }
+    named.extend(frame.presents.iter().map(|p| p.res));
+    let mut bytes = 0;
+    let unnamed: Vec<u32> = frame
+        .resources
+        .iter()
+        .filter(|r| {
+            r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0
+                && matches!(r.place, wire::Place::Committed { .. })
+                && !named.contains(&r.id)
+        })
+        .inspect(|r| bytes += texture_bytes(&r.desc))
+        .map(|r| r.id)
+        .collect();
+    Ok((unnamed, bytes))
+}
+
+/// About the bytes a texture takes: its top level times its layers (or
+/// depth), a third more with smaller levels.
+fn texture_bytes(d: &wire::Desc) -> u64 {
+    let (w, h, layers) = (d.width, u64::from(d.height), u64::from(d.depth.max(1)));
+    let top = match (super::sim::block(d.format), super::look::texel_bytes(d.format)) {
+        (Some((side, block)), _) => w.div_ceil(u64::from(side)) * h.div_ceil(u64::from(side)) * block as u64,
+        (None, Some(texel)) => w * h * texel as u64,
+        (None, None) => w * h * 4,
+    } * layers
+        * u64::from(d.samples[0].max(1));
+    if d.mips > 1 { top + top / 3 } else { top }
+}
+
 pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result<()> {
     let mut frame = Frame::read(&find(folder)?.join("frame.bin"))?;
     // CPU writes card.bin took for the card's are the CPU's here too.
@@ -346,6 +402,12 @@ pub fn report(folder: &Path, lines: usize, line: &mut dyn FnMut(&str)) -> Result
         }
         None => Vec::new(),
     };
+    let (unnamed, unnamed_bytes) = unnamed_textures(&frame)?;
+    line(&format!(
+        "{} committed textures (~{} MB) nothing of the frame names (no command, view or present): a replay does not make them",
+        unnamed.len(),
+        unnamed_bytes >> 20
+    ));
     let (all, firsts) = misses(&frame)?;
     let pipelines: HashMap<u32, &wire::Pipeline> = frame.pipelines.iter().map(|p| (p.id, p)).collect();
     let resources: HashMap<u32, &wire::Resource> = frame.resources.iter().map(|r| (r.id, r)).collect();

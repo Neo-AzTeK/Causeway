@@ -214,6 +214,7 @@ library below does both in one command.
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build, with write and read marks as the runtime makes them and this host's other choices at their defaults |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--keep-outside` | our detiling dispatches that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
+| `--all-resources` | also makes the committed textures nothing of the frame names (no command, no view in a descriptor heap, no present): by default a replay leaves them out (`missing::unnamed_textures`; wrec-19: 6977 textures, ~3.2 GB, which brought it from 8.1 GB of the card's memory to 6.6 GB, under the budget) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
@@ -526,6 +527,7 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
   shading rate, newer creation methods (`CreateCommittedResource1`, `2`,
   `CreatePlacedResource1`, `2`, `CreateReservedResource1`),
   the queue's `UpdateTileMappings` (a world frame calls it 19 times).
+- Not made: committed textures nothing of the frame names (`--all-resources` makes them), so a look at one of those needs that switch.
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB.
 - Lists of a compute or copy queue are recorded as submissions of their own

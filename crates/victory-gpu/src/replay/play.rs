@@ -128,6 +128,9 @@ pub struct Options {
     /// Our detiling dispatches that would reach outside their buffers
     /// ([`missing::outside`]) run as recorded, not with no groups.
     pub keep_outside: bool,
+    /// Also the committed textures nothing of the frame names
+    /// ([`missing::unnamed_textures`]); by default they are not made.
+    pub all_resources: bool,
 }
 
 impl Default for Options {
@@ -162,6 +165,7 @@ impl Default for Options {
             diff_targets: false,
             warp: false,
             keep_outside: false,
+            all_resources: false,
         }
     }
 }
@@ -784,7 +788,7 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        let r = player.make_resources(options.buffers, &options.only_buffers);
+        let r = player.make_resources(options.buffers, &options.only_buffers, options.all_resources);
         player.loading(r, "making the resources")?;
         step("resources", &mut at);
         // (A comparison starts with the objects as recorded.)
@@ -905,7 +909,7 @@ impl Player {
         }
     }
 
-    fn make_resources(&mut self, buffers: Buffers, only: &[String]) -> Result<()> {
+    fn make_resources(&mut self, buffers: Buffers, only: &[String], all: bool) -> Result<()> {
         // A heap of memory the CPU sees becomes one the card may write too:
         // what the CPU wrote is put back by the card.
         let props = |p: &wire::HeapProps, buffer: bool| -> D3D12_HEAP_PROPERTIES {
@@ -1008,10 +1012,25 @@ impl Player {
                 })?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
+        // What nothing of the frame names takes the card's memory for
+        // nothing (a live run need not have had it resident).
+        let unnamed: HashSet<u32> = if all || lean.is_some() {
+            HashSet::new()
+        } else {
+            let (ids, bytes) = missing::unnamed_textures(&self.frame)?;
+            if !ids.is_empty() {
+                self.notes.push(format!(
+                    "{} committed textures (~{} MB) nothing of the frame names are not made (--all-resources makes them)",
+                    ids.len(),
+                    bytes >> 20
+                ));
+            }
+            ids.into_iter().collect()
+        };
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
-            if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) {
+            if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) || unnamed.contains(&r.id) {
                 continue;
             }
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
