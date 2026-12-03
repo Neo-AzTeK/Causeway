@@ -509,6 +509,22 @@ impl State {
                 continue;
             }
             self.targets.push(record.resource as usize);
+            {
+                use windows::core::Interface;
+                let raw = texture.as_raw() as usize;
+                if crate::queue::is_shown_plane(record.resource as usize) || crate::queue::is_shown_host(raw) {
+                    static SET_TARGET_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if SET_TARGET_PLANE.fetch_add(1, Ordering::Relaxed) < 10 {
+                        tracing::info!(
+                            rt = record.resource as usize,
+                            same_this = crate::queue::is_shown_plane(record.resource as usize),
+                            same_host = crate::queue::is_shown_host(raw),
+                            raw,
+                            "swapchain plane bound via set_targets"
+                        );
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(list, record.resource);
             rtvs.push(host.rtv(texture, record.desc().as_ref()));
@@ -1776,6 +1792,26 @@ impl State {
         if self.try_dispatch_native_vulkan(p, [x, y, z]) {
             return;
         }
+        // Diagnostic: identified the swapchain plane writer as compute pipeline
+        // [compute 4763147331717b20] (dispatch 480x270, the FSR upscale/composite).
+        // Disabled: `view()` dereferences the descriptor-table GPU VA, which can fault.
+        // for root in &self.compute {
+        //     if let Root::Table(table) = *root {
+        //         for off in 0..8u64 {
+        //             if let Some(crate::descriptor::View::Unordered(res, _, _)) =
+        //                 crate::descriptor::view(table.wrapping_add(off * 32))
+        //             {
+        //                 if crate::queue::is_shown_plane(res as usize) {
+        //                     static COMPUTE_PLANE: std::sync::atomic::AtomicUsize =
+        //                         std::sync::atomic::AtomicUsize::new(0);
+        //                     if COMPUTE_PLANE.fetch_add(1, Ordering::Relaxed) < 10 {
+        //                         tracing::info!(res = res as usize, pipeline = %p.name, x, y, z, "swapchain plane bound as compute UAV");
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //     }
+        // }
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text(&format!("dispatch {x}x{y}x{z}")));
         if !self.bind(list, p, true) {
@@ -1939,6 +1975,15 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if let Some(&rt) = self.targets.first()
+            && crate::queue::is_shown_plane(rt)
+        {
+            static MESH_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if MESH_PLANE.fetch_add(1, Ordering::Relaxed) < 10 {
+                let pname = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                tracing::info!(rt, x, ?pname, "swapchain plane drawn via dispatch_mesh");
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         #[cfg(feature = "diagnostics")]
@@ -2855,6 +2900,15 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if let Some(&rt) = self.targets.first()
+            && crate::queue::is_shown_plane(rt)
+        {
+            static PLANE_FALLBACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if PLANE_FALLBACK.fetch_add(1, Ordering::Relaxed) < 10 {
+                let pname = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                tracing::info!(rt, rects, topology = self.topology, ?pname, indexed = false, "swapchain plane drawn via D3D12 fallback");
+            }
+        }
         let ran = self.prepare(list, false)
             && (!rects || self.rectangles(list, vertices, first) || {
                 not_run("rectangle vertices outside their buffer");
@@ -2975,6 +3029,15 @@ impl State {
         {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        if let Some(&rt) = self.targets.first()
+            && crate::queue::is_shown_plane(rt)
+        {
+            static PLANE_FALLBACK_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if PLANE_FALLBACK_IDX.fetch_add(1, Ordering::Relaxed) < 10 {
+                let pname = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                tracing::info!(rt, rects, topology = self.topology, ?pname, indexed = true, "swapchain plane drawn via D3D12 fallback");
+            }
         }
         let ran = !rects && self.prepare(list, true);
         if ran {

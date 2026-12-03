@@ -2,7 +2,54 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static SHOWN_PLANES: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+static SHOWN_HOSTS: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+fn record_shown_plane(r: usize, host_raw: usize) {
+    for (arr, val) in [(&SHOWN_PLANES, r), (&SHOWN_HOSTS, host_raw)] {
+        if val == 0 {
+            continue;
+        }
+        for slot in arr {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur == val {
+                break;
+            }
+            if cur == 0 && slot.compare_exchange(0, val, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn is_shown_plane(r: usize) -> bool {
+    r != 0 && SHOWN_PLANES.iter().any(|s| s.load(Ordering::Relaxed) == r)
+}
+
+pub(crate) fn is_shown_host(host_raw: usize) -> bool {
+    host_raw != 0 && SHOWN_HOSTS.iter().any(|s| s.load(Ordering::Relaxed) == host_raw)
+}
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -373,20 +420,31 @@ extern "system" fn present(
             if let Some(vk) = crate::vk::global()
                 && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
             {
+                static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+                static WORLD_LOGS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                static LIT_LOGS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let now_drawn = crate::draw::drawn();
+                let frame_drawn = now_drawn.saturating_sub(LAST_DRAWN.swap(now_drawn, Ordering::Relaxed));
+                let active_log = frame_drawn > 100
+                    && WORLD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
                 let _ = vk.flush_graphics_batch();
                 for &(r, texture, state) in &shown {
+                    use windows::core::Interface;
+                    record_shown_plane(r as usize, texture.as_raw() as usize);
                     if vk.has_render_target(r as usize)
                         && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
                     {
                         let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
-                        if frame < 40 || frame % 128 == 0 {
-                            tracing::info!(frame, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
+                        if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
+                            tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
                         if lit > 0 {
                             let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                         }
-                    } else if frame < 40 || frame % 128 == 0 {
-                        tracing::info!(frame, plane = r as usize, "native Vulkan plane: no render target");
+                    } else if active_log {
+                        tracing::info!(frame, frame_drawn, plane = r as usize, "native Vulkan plane: no render target");
                     }
                 }
             }

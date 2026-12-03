@@ -523,6 +523,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             crate::texture::host_written_by(list, dst, None);
+            if crate::queue::is_shown_plane(dst as usize) {
+                static COPY_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if COPY_PLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    let src_vk = crate::vk::global().is_some_and(|v| v.has_render_target(src as usize));
+                    tracing::info!(dst = dst as usize, src = src as usize, src_vk, "swapchain plane written by copy_resource");
+                }
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -609,6 +616,19 @@ extern "system" fn copy_texture_region(
         // SAFETY: a live resource.
         if from_format.is_some_and(|f| refused_copy(unsafe { to.GetDesc() }.Format.0 as u32, f)) {
             return;
+        }
+        if crate::queue::is_shown_plane(dst.resource as usize) {
+            static COPY_REGION_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if COPY_REGION_PLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                let src_vk = crate::vk::global().is_some_and(|v| v.has_render_target(src.resource as usize));
+                tracing::info!(
+                    dst = dst.resource as usize,
+                    src = src.resource as usize,
+                    src_kind = src.kind,
+                    src_vk,
+                    "swapchain plane written by copy_texture_region"
+                );
+            }
         }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it

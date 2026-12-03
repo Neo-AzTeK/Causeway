@@ -968,6 +968,34 @@ fn structurize_selection_tails(input: &Program) -> Program {
     for _ in 0..512 {
         let (rpo, rpo_pos) = compute_rpo(&prog);
         let merges = analyze_cfg_merges(&prog, &rpo, &rpo_pos);
+        // Precompute per-block whether any value defined in block `b` is read
+        // by an instruction in a different block, avoiding an O(B^3) scan per candidate.
+        let used_outside: Vec<bool> = {
+            let mut def_block: HashMap<crate::ir::Value, usize> = HashMap::new();
+            for (bi, blk) in prog.blocks.iter().enumerate() {
+                for phi in &blk.phis {
+                    def_block.insert(phi.value, bi);
+                }
+                for inst in &blk.insts {
+                    for &(_, v) in &inst.writes {
+                        def_block.insert(v, bi);
+                    }
+                }
+            }
+            let mut flags = vec![false; prog.blocks.len()];
+            for (bi, blk) in prog.blocks.iter().enumerate() {
+                for inst in &blk.insts {
+                    for &(_, v) in &inst.reads {
+                        if let Some(&db) = def_block.get(&v)
+                            && db != bi
+                        {
+                            flags[db] = true;
+                        }
+                    }
+                }
+            }
+            flags
+        };
         let mut edit: Option<(usize, usize)> = None;
         'outer: for &h in &rpo {
             if merges.loops.contains_key(&h) || !matches!(prog.blocks[h].exit, Exit::Branch { .. }) {
@@ -983,7 +1011,8 @@ fn structurize_selection_tails(input: &Program) -> Program {
                     continue;
                 }
                 for succ in prog.blocks[x].exit.successors() {
-                    if succ == merge
+                    if prog.blocks[succ].preds.len() <= 1
+                        || succ == merge
                         || rpo_pos[succ] <= rpo_pos[x]
                         || rpo_pos[succ] >= merge_pos
                         || dominates(&merges.idom, &rpo_pos, h, succ)
@@ -999,23 +1028,10 @@ fn structurize_selection_tails(input: &Program) -> Program {
                                 && prog.blocks[succ].insts.len() <= 64
                                 && rpo_pos[taken] > rpo_pos[succ]
                                 && rpo_pos[not_taken] > rpo_pos[succ]
-                                && {
-                                    let defs: HashSet<crate::ir::Value> = prog.blocks[succ]
-                                        .phis
-                                        .iter()
-                                        .map(|p| p.value)
-                                        .chain(prog.blocks[succ].insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)))
-                                        .collect();
-                                    !prog.blocks.iter().enumerate().any(|(bi, b)| {
-                                        bi != succ
-                                            && b.insts
-                                                .iter()
-                                                .any(|i| i.reads.iter().any(|(_, v)| defs.contains(v)))
-                                    })
-                                }
+                                && !used_outside[succ]
                         }
                     };
-                    if ok_tail && prog.blocks[succ].preds.len() > 1 {
+                    if ok_tail {
                         edit = Some((x, succ));
                         break 'outer;
                     }
