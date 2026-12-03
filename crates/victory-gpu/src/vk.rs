@@ -1254,7 +1254,7 @@ pub struct VkContext {
     reusable_cmd: Mutex<*mut c_void>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
-    graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32), (u64, u64)>>,
+    graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
     render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
     depth_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
     sampled_images: Mutex<HashMap<usize, (u64, u64, u64, u32, u32)>>,
@@ -1266,6 +1266,23 @@ pub struct VkContext {
 // SAFETY: Vulkan handles are thread-safe when queue submissions are synchronized.
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct VkVertexInputBindingDescription {
+    pub binding: u32,
+    pub stride: u32,
+    pub input_rate: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct VkVertexInputAttributeDescription {
+    pub location: u32,
+    pub binding: u32,
+    pub format: u32,
+    pub offset: u32,
+}
 
 /// Index-buffer binding parameters for [`VkContext::execute_graphics_pass_full`].
 #[derive(Copy, Clone, Debug)]
@@ -1978,12 +1995,19 @@ impl VkContext {
 pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
     Some(match dxgi {
         2 => (109, 1, 16),  // R32G32B32A32_FLOAT
+        3 => (107, 1, 16),  // R32G32B32A32_UINT
+        6 => (106, 1, 12),  // R32G32B32_FLOAT
         10 => (97, 1, 8),   // R16G16B16A16_FLOAT
         11 => (91, 1, 8),   // R16G16B16A16_UNORM
+        16 => (103, 1, 8),  // R32G32_FLOAT
         24 => (64, 1, 4),   // R10G10B10A2_UNORM
         28 => (37, 1, 4),   // R8G8B8A8_UNORM
         29 => (43, 1, 4),   // R8G8B8A8_UNORM_SRGB
+        30 => (41, 1, 4),   // R8G8B8A8_UINT
+        34 => (83, 1, 4),   // R16G16_FLOAT
+        35 => (77, 1, 4),   // R16G16_UNORM
         41 => (100, 1, 4),  // R32_FLOAT
+        42 => (98, 1, 4),   // R32_UINT
         49 => (16, 1, 2),   // R8G8_UNORM
         54 => (76, 1, 2),   // R16_FLOAT
         56 => (70, 1, 2),   // R16_UNORM
@@ -2569,7 +2593,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         vertex_count: u32,
         instance_count: u32,
         indexed: Option<VkIndexedDraw>,
-        vertex_buffers: &[(u64, u64)],
+        vertex_buffers: &[(u32, u64, u64)],
     ) -> bool {
         let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
@@ -2652,10 +2676,8 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                     push_constants.as_ptr().cast(),
                 );
             }
-            if !vertex_buffers.is_empty() {
-                let bufs: Vec<u64> = vertex_buffers.iter().map(|&(b, _)| b).collect();
-                let offs: Vec<u64> = vertex_buffers.iter().map(|&(_, o)| o).collect();
-                (self.vk.cmd_bind_vertex_buffers)(cmd, 0, bufs.len() as u32, bufs.as_ptr(), offs.as_ptr());
+            for &(slot, buf, off) in vertex_buffers {
+                (self.vk.cmd_bind_vertex_buffers)(cmd, slot, 1, &buf, &off);
             }
             if let Some(idx) = indexed {
                 (self.vk.cmd_bind_index_buffer)(cmd, idx.buffer, idx.offset, idx.index_type);
@@ -2735,6 +2757,21 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         color_format: u32,
         depth_format: u32,
     ) -> Option<(u64, u64)> {
+        self.compile_graphics_pipeline_full(vs_words, ps_words, push_dwords, color_format, depth_format, 3, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_graphics_pipeline_full(
+        &self,
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+        depth_format: u32,
+        topology: u32,
+        bindings: &[VkVertexInputBindingDescription],
+        attrs: &[VkVertexInputAttributeDescription],
+    ) -> Option<(u64, u64)> {
         let make_mod = |words: &[u32]| -> Option<u64> {
             let smci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -2786,16 +2823,24 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
-            vertex_binding_description_count: 0,
-            vertex_binding_descriptions: std::ptr::null(),
-            vertex_attribute_description_count: 0,
-            vertex_attribute_descriptions: std::ptr::null(),
+            vertex_binding_description_count: bindings.len() as u32,
+            vertex_binding_descriptions: if bindings.is_empty() {
+                std::ptr::null()
+            } else {
+                bindings.as_ptr().cast()
+            },
+            vertex_attribute_description_count: attrs.len() as u32,
+            vertex_attribute_descriptions: if attrs.is_empty() {
+                std::ptr::null()
+            } else {
+                attrs.as_ptr().cast()
+            },
         };
         let ia = VkPipelineInputAssemblyStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
-            topology: 3, // TRIANGLE_LIST
+            topology,
             primitive_restart_enable: 0,
         };
         let dummy_vp = VkViewport {
@@ -2979,19 +3024,55 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         color_format: u32,
         depth_format: u32,
     ) -> Option<(u64, u64)> {
-        let key = (vs_key, ps_key, color_format, depth_format);
+        self.get_or_compile_graphics_pipeline_full(
+            vs_key,
+            ps_key,
+            vs_words,
+            ps_words,
+            push_dwords,
+            color_format,
+            depth_format,
+            3,
+            &[],
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compile_graphics_pipeline_full(
+        &self,
+        vs_key: [u8; 32],
+        ps_key: [u8; 32],
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+        depth_format: u32,
+        topology: u32,
+        bindings: &[VkVertexInputBindingDescription],
+        attrs: &[VkVertexInputAttributeDescription],
+    ) -> Option<(u64, u64)> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bindings.hash(&mut h);
+        attrs.hash(&mut h);
+        let vi_hash = h.finish();
+        let key = (vs_key, ps_key, color_format, depth_format, topology, vi_hash);
         {
             let cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&entry) = cache.get(&key) {
                 return Some(entry);
             }
         }
-        let compiled = self.compile_graphics_pipeline_with_depth(
+        let compiled = self.compile_graphics_pipeline_full(
             vs_words,
             ps_words,
             push_dwords,
             color_format,
             depth_format,
+            topology,
+            bindings,
+            attrs,
         )?;
         let mut cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(key, compiled);

@@ -1426,7 +1426,32 @@ impl State {
         let vs_spv = vs.spirv()?;
         let ps_spv = ps.spirv()?;
         let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
-        vk.get_or_compile_graphics_pipeline_with_depth(
+        let mut attrs = Vec::with_capacity(p.inputs.len());
+        let mut bindings: Vec<crate::vk::VkVertexInputBindingDescription> = Vec::new();
+        for (loc, inp) in p.inputs.iter().enumerate() {
+            let vk_fmt = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
+                .map_or(109, |(f, _, _)| f);
+            attrs.push(crate::vk::VkVertexInputAttributeDescription {
+                location: loc as u32,
+                binding: inp.slot,
+                format: vk_fmt,
+                offset: inp.offset,
+            });
+            if !bindings.iter().any(|b| b.binding == inp.slot) {
+                let stride = self
+                    .vertex
+                    .get(inp.slot as usize)
+                    .map_or(0, |v| v.stride);
+                bindings.push(crate::vk::VkVertexInputBindingDescription {
+                    binding: inp.slot,
+                    stride,
+                    input_rate: u32::from(inp.per_instance),
+                });
+            }
+        }
+        // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5 -> VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4.
+        let vk_topology = if self.topology == 5 { 4 } else { 3 };
+        vk.get_or_compile_graphics_pipeline_full(
             vs.container_hash,
             ps.container_hash,
             &vs_spv.words,
@@ -1434,6 +1459,9 @@ impl State {
             32,
             37, // VK_FORMAT_R8G8B8A8_UNORM
             depth_format,
+            vk_topology,
+            &bindings,
+            &attrs,
         )
     }
 
@@ -1527,7 +1555,7 @@ impl State {
         } else {
             None
         };
-        let mut vbufs: Vec<(u64, u64)> = Vec::new();
+        let mut vbufs: Vec<(u32, u64, u64)> = Vec::new();
         if let Some(sparse) = crate::vk::sparse() {
             push[30] = sparse.bda_base as u32;
             push[31] = (sparse.bda_base >> 32) as u32;
@@ -1538,11 +1566,9 @@ impl State {
                     let _ = sparse.ensure_mapped(addr, 65536);
                 }
             }
-            for v in &self.vertex {
+            for (slot, v) in self.vertex.iter().enumerate() {
                 if v.address != 0 && v.size != 0 && sparse.ensure_mapped(v.address, v.size as usize) {
-                    vbufs.push((sparse.buffer, v.address));
-                } else {
-                    break;
+                    vbufs.push((slot as u32, sparse.buffer, v.address));
                 }
             }
         }

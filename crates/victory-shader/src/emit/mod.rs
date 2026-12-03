@@ -605,8 +605,12 @@ pub fn translate_vertex_spirv(container: &[u8]) -> Result<spirv::SpirvShader, Sh
             offset: 0,
             what: "a container without a vertex program",
         })?;
+    let vs_inputs = match &native.io {
+        crate::native::StageIo::Vs { inputs, .. } => inputs.as_slice(),
+        _ => &[],
+    };
     let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    spirv::emit_vertex_bda(&p)
+    spirv::emit_vertex_bda_with_inputs(&p, vs_inputs)
 }
 
 /// Translates a pixel shader container directly to SPIR-V 1.5 with

@@ -826,7 +826,16 @@ pub fn emit_compute_bda(program: &Program, local_size: [u32; 3]) -> Result<Spirv
 /// Emits a GFX10 vertex [`Program`] directly to SPIR-V 1.5 using
 /// `PhysicalStorageBuffer64`.
 pub fn emit_vertex_bda(program: &Program) -> Result<SpirvShader, ShaderError> {
-    emit_stage_bda(program, SpirvStage::Vertex)
+    emit_vertex_bda_with_inputs(program, &[])
+}
+
+/// Emits a GFX10 vertex [`Program`] with `StageIo::Vs` vertex attribute inputs
+/// mapped to Vulkan `Location` inputs.
+pub fn emit_vertex_bda_with_inputs(
+    program: &Program,
+    vs_inputs: &[crate::native::VsInput],
+) -> Result<SpirvShader, ShaderError> {
+    emit_stage_bda_with_vs(program, SpirvStage::Vertex, vs_inputs)
 }
 
 /// Emits a GFX10 pixel/fragment [`Program`] directly to SPIR-V 1.5 using
@@ -1089,6 +1098,14 @@ fn structurize_selection_tails(input: &Program) -> Program {
 }
 
 fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, ShaderError> {
+    emit_stage_bda_with_vs(program, stage, &[])
+}
+
+fn emit_stage_bda_with_vs(
+    program: &Program,
+    stage: SpirvStage,
+    vs_inputs: &[crate::native::VsInput],
+) -> Result<SpirvShader, ShaderError> {
     if program.blocks.is_empty() {
         return Err(ShaderError::Unsupported { offset: 0, what: "empty program" });
     }
@@ -1226,6 +1243,7 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     let mut v_vtx_idx = 0u32;
     let mut v_inst_idx = 0u32;
     let mut v_frag_coord = 0u32;
+    let mut vs_in_vars: Vec<(u8, u8, u8, u32)> = Vec::new();
     let mut exp_vars: HashMap<u8, u32> = HashMap::new();
     let mut attr_vars: HashMap<u8, u32> = HashMap::new();
 
@@ -1282,6 +1300,17 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
             push_inst(&mut b.decorations, OP_DECORATE, &[v_inst_idx, DEC_BUILTIN, BUILTIN_INSTANCE_INDEX]);
             ep_ops.push(v_vtx_idx);
             ep_ops.push(v_inst_idx);
+            let mut seen_rows: HashMap<u8, u32> = HashMap::new();
+            for inp in vs_inputs {
+                let var = *seen_rows.entry(inp.row).or_insert_with(|| {
+                    let v = b.alloc_id();
+                    push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_in_v4f, v, SC_INPUT]);
+                    push_inst(&mut b.decorations, OP_DECORATE, &[v, DEC_LOCATION, u32::from(inp.row)]);
+                    ep_ops.push(v);
+                    v
+                });
+                vs_in_vars.push((inp.row, inp.mask, inp.vgpr, var));
+            }
         }
         SpirvStage::Pixel => {
             v_frag_coord = b.alloc_id();
@@ -1410,6 +1439,27 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
     let has_bda_base = b.alloc_id();
     push_inst(&mut b.functions, OP_I_NOT_EQUAL, &[t_bool, has_bda_base, bda_base_u64, c_zero_u64]);
 
+    let mut vs_attr_vgprs: HashMap<u8, u32> = HashMap::new();
+    if stage == SpirvStage::Vertex && !vs_in_vars.is_empty() {
+        let mut loaded_rows: HashMap<u8, u32> = HashMap::new();
+        for &(row, mask, vgpr, var) in &vs_in_vars {
+            let vec_id = *loaded_rows.entry(row).or_insert_with(|| {
+                let id = b.alloc_id();
+                push_inst(&mut b.functions, OP_LOAD, &[t_v4f32, id, var]);
+                id
+            });
+            for ch in 0..4u8 {
+                if (mask >> ch) & 1 != 0 {
+                    let comp = b.alloc_id();
+                    push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_f32, comp, vec_id, u32::from(ch)]);
+                    let u = b.alloc_id();
+                    push_inst(&mut b.functions, OP_BITCAST, &[t_u32, u, comp]);
+                    vs_attr_vgprs.insert(vgpr.saturating_add(ch), u);
+                }
+            }
+        }
+    }
+
     for &(reg, val) in &program.inputs {
         let spv_id = match reg {
             Reg::S(idx) if u32::from(idx) < user_data_dwords => {
@@ -1424,6 +1474,9 @@ fn emit_stage_bda(program: &Program, stage: SpirvStage) -> Result<SpirvShader, S
                 let comp = b.alloc_id();
                 push_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &[t_u32, comp, lid_vec, u32::from(idx)]);
                 comp
+            }
+            Reg::V(idx) if stage == SpirvStage::Vertex && vs_attr_vgprs.contains_key(&idx) => {
+                vs_attr_vgprs[&idx]
             }
             Reg::V(0) if stage == SpirvStage::Vertex => vtx_id,
             Reg::V(3) if stage == SpirvStage::Vertex => inst_id,
