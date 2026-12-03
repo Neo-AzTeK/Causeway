@@ -27,6 +27,10 @@ const STAGING: u64 = 256 << 20;
 const STAGINGS: usize = 4;
 /// The most of a buffer in one piece.
 const PIECE: u64 = 32 << 20;
+/// The most one copy list of the card's memory reads (a piece over it goes
+/// alone): short lists, so that one never runs long on a card that is
+/// already busy for seconds a frame.
+const BATCH: u64 = 32 << 20;
 
 /// How long the capture of the card's memory may take before it is given up
 /// (`VICTORY_RECORD_LIMIT_S`, 20 when unset; 0: no limit). The title's
@@ -45,9 +49,20 @@ const PAGE: usize = 4096;
 const CHUNK: usize = 1 << 20;
 /// Frames waited, at the most, for one whose lists are all recorded.
 const PATIENCE: u64 = 100;
-/// How long the look after a submission waits for its work to run: a queue
-/// may wait for a fence the title signals only later.
+/// How long the look after a submission waits for its work to run, at the
+/// least: a queue may wait for a fence the title signals only later.
 const CARD_WAIT_MS: u32 = 5000;
+
+/// How long the look after a submission waits for its work to run: past the
+/// system's GPU timeout, by which a list has either run or the device is
+/// removed (a world list can take seconds), and at least [`CARD_WAIT_MS`].
+fn card_wait_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let timeout_s = crate::tdr::Tdr::read().delay.unwrap_or(2);
+        CARD_WAIT_MS.max(timeout_s.saturating_add(2).saturating_mul(1000))
+    })
+}
 
 #[derive(Default)]
 enum Stage {
@@ -518,7 +533,7 @@ struct Capture {
     card: Vec<Vec<Delta>>,
     /// Bytes of `deltas.bin` that are the card's.
     card_bytes: u64,
-    /// Submissions whose work had not run within [`CARD_WAIT_MS`]: what
+    /// Submissions whose work had not run within [`card_wait_ms`]: what
     /// their card wrote is counted as the CPU's.
     card_missed: Vec<u32>,
     /// The parts the last submission's look compared: buffer (in
@@ -770,12 +785,12 @@ impl Capture {
             }
         }
         room(r, pieces.iter().map(|p| p.len).sum())?;
-        // Into batches, one read-back buffer each.
+        // Into batches, one read-back buffer and one copy list each.
         let mut batches: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut at = 0u64;
         for mut p in pieces {
             at = at.next_multiple_of(512);
-            if at + p.len > STAGING {
+            if at > 0 && at + p.len > BATCH {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -1013,7 +1028,7 @@ impl Capture {
                 None => return Ok(()),
             }
         };
-        let ran = worker.idle_within(CARD_WAIT_MS)?;
+        let ran = worker.idle_within(card_wait_ms())?;
         let parts = std::mem::take(&mut self.parts);
         let card = if ran {
             self.scan(&parts, true)?
