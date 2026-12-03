@@ -110,7 +110,7 @@ mod wsfaults;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use inplace::{release as title_memory_release, title_memory_section};
+pub use inplace::{release as title_memory_release, title_memory_section, title_memory_section_holds};
 
 /// Reads title memory at `src` into `dst` without faulting: false if a page
 /// of it is not readable (pages disk loads left without bytes are read from
