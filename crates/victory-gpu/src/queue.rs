@@ -65,6 +65,7 @@ pub(crate) fn record_compute_plane_write(res: usize, addr: u64, len: usize) {
     let mut w = COMPUTE_PLANE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     if !w.iter().any(|&(r, a, _)| r == res && a == addr) {
         w.push((res, addr, len));
+        tracing::info!(res, addr, len, "compute dispatch writes a shown swapchain plane");
     }
 }
 
