@@ -285,7 +285,7 @@ resolves and clears. `--of` is the size of the picture the point was read from
 | `--depth` | depth targets too: the whole target is copied after each draw |
 | `--targets-only` | no textures of unordered access: fewer copies |
 | `--split <list>:<command>` | the draws of that indirect call one by one, each named |
-| `--primitives <list>:<command>[:<n>]` | that direct draw in pieces of n primitives (1 when not given), each named by its first primitive; list topologies only, at most 65536 pieces |
+| `--primitives <list>:<command>[:<n>]` | that draw in pieces of n primitives (1 when not given), each named by its first primitive, at most 65536 pieces: list topologies, triangle strips (n even, so each piece keeps its winding; not an indexed strip with cuts), and the records of an indirect call (patched records, `<i>` of the record); a draw without indices is drawn by indices of ours (SV_VertexID does not count the start vertex), and an indirect one of several pieces is refused for that reason. Checked on wrec-19: the strip 115:13 by 2 gives pieces 30..31, 38..39 and 42..43 at 7792:400,300 |
 | `--lists 40..80` | only these lists are looked into |
 
 A texture that was changed by what is not looked into is reported as "changed
@@ -472,17 +472,21 @@ translation differences need a new recording.
 
 ### Root arguments of one draw
 
-    victory replay <folder> --arg <list>:<command>[..<command>]:c<param>[<offset>]=<value>,t<param>=<slot>
+    victory replay <folder> --arg <list>:<command>[..<command>]:c<param>[<offset>]=<value>,t<param>=<slot>,v<param>+=<n>
 
-sets root constants (`c`; no `[<offset>]`: 0) or the heap slot a descriptor
-table starts at (`t`, in the heap it was bound from) for the draws and
+sets root constants (`c`; no `[<offset>]`: 0), the heap slot a descriptor
+table starts at (`t`, in the heap it was bound from) or a root view (`v`:
+`v<param>=<resource>[+<offset>]` binds another resource by its capture id,
+`v<param>+=<n>` and `-=<n>` move the bound address by bytes) for the draws and
 dispatches of that list in the range alone, by their recorded numbers
 (`--listing`): each value goes in right before each such command and the
 list's own value right after, so the rest of the list runs as recorded. A
 field the list sets nowhere before the command is refused. The side
 (graphics or compute) is the command's; an indirect call takes the side of
 the list's one root signature. Repeatable; it counts as an experiment for
-`--compare`. Root views (addresses) are not edited. Checked on wrec-19
+`--compare`. A root view edit was checked with `--extract` (2026-12-03):
+the same command's outputs differ from the unedited extract's with the same
+inputs. Checked on wrec-19
 (2026-12-03): `182:8:c0[1]=720` (its own value) left the picture at 73.9 dB
 against 74.0 unchanged (the loops' spread), `=360` (half the rows) brought it
 to 68.3 dB.

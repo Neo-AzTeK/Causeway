@@ -8,8 +8,12 @@
 use super::edit::{PROBE, SCRATCH};
 
 /// The upload buffer of patched indirect records `--primitives` runs the
-/// pieces of an indirect call's draws from.
+/// pieces of an indirect call's draws from, and the indices a draw
+/// without its own is cut into pieces by.
 const PATCHED: u32 = u32::MAX - 5;
+
+/// DXGI_FORMAT_R32_UINT.
+const R32_UINT: i32 = 42;
 use super::*;
 
 /// What to look at.
@@ -781,12 +785,16 @@ impl Player {
                 let mut out = Vec::with_capacity(cmds.len());
                 let mut pso = NONE;
                 let mut topology = 0;
+                // The list's index buffer, put back after pieces drawn by
+                // indices of ours.
+                let mut indices: Option<Cmd> = None;
                 let mut targets: Vec<Slot> = Vec::new();
                 let mut view: Option<[f32; 4]> = None;
                 for (n, c) in cmds.iter().enumerate() {
                     match c {
                         Cmd::Pipeline { pso: id } => pso = *id,
                         Cmd::Topology { kind } => topology = *kind,
+                        Cmd::IndexBuffer { .. } => indices = Some(c.clone()),
                         Cmd::Targets { colors, depth } => {
                             targets = colors.iter().chain(depth).copied().collect();
                         }
@@ -912,7 +920,14 @@ impl Player {
                             for i in 0..count.copied().unwrap_or(0) {
                                 let mine = &record[i as usize * stride..][..stride];
                                 let draw = draw_of(mine, at, indexed).ok_or_else(|| wrong(format!("record {i} is short")))?;
-                                for (first, piece) in pieces(&draw, topology, per.unwrap_or(1), cut).map_err(wrong)? {
+                                let all = pieces(&draw, topology, per.unwrap_or(1), cut).map_err(wrong)?;
+                                if !indexed && all.len() > 1 {
+                                    return Err(wrong(
+                                        "a draw of an indirect call without indices: SV_VertexID does not count the start vertex, so a piece past the first would draw the first primitives again; give it whole (--split names its draws)"
+                                            .into(),
+                                    ));
+                                }
+                                for (first, piece) in all {
                                     let place = upload.len() as u64;
                                     upload.extend(patched(mine, at, &piece));
                                     out.push(Cmd::Indirect { signature: *signature, most: 1, args: PATCHED, at: place, count: NONE, count_at: 0 });
@@ -923,9 +938,30 @@ impl Player {
                         _ if per.is_some() => {
                             let all = pieces(c, topology, per.unwrap_or(1), cut)
                                 .map_err(|e| anyhow!("--primitives {here}:{n}: {e}"))?;
+                            // SV_VertexID does not count the start vertex: a
+                            // draw without indices is drawn by indices of
+                            // ours, each its vertex's number.
+                            let ours = match c {
+                                Cmd::Draw { vertices, first, .. } => {
+                                    let place = upload.len() as u64;
+                                    let n = first + vertices;
+                                    upload.extend((0..n).flat_map(u32::to_le_bytes));
+                                    out.push(Cmd::IndexBuffer { view: Some((Va::At { res: PATCHED, offset: place }, n * 4, R32_UINT)) });
+                                    true
+                                }
+                                _ => false,
+                            };
                             for (first, piece) in all {
-                                out.push(piece);
+                                out.push(match piece {
+                                    Cmd::Draw { vertices, instances, first, first_instance } => {
+                                        Cmd::DrawIndexed { indices: vertices, instances, first, base: 0, first_instance }
+                                    }
+                                    other => other,
+                                });
                                 take(false, (0, first), &spots, &mut out);
+                            }
+                            if ours {
+                                out.push(indices.clone().unwrap_or(Cmd::IndexBuffer { view: None }));
                             }
                         }
                         (Some(&count), Cmd::Indirect { signature, .. }) => {

@@ -946,7 +946,12 @@ impl Player {
 
     fn va(&self, va: &Va) -> u64 {
         match va {
-            Va::At { res, offset } => self.objects.get(res).map_or(0, |o| o.va + offset),
+            Va::At { res, offset } => match self.objects.get(res) {
+                Some(o) => o.va + offset,
+                // A buffer of the replay's own (`extra`).
+                // SAFETY: a live resource.
+                None => self.extra.get(res).map_or(0, |b| unsafe { b.GetGPUVirtualAddress() } + offset),
+            },
             _ => 0,
         }
     }
