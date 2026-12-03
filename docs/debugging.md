@@ -33,7 +33,7 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_PROFILE=<file>` | writes a CSV line of times and draw counts for each presented frame (outside the repository) |
 | `VICTORY_KEYS=30:Enter,12-280/4:Enter,285-300:W` | presses keys at those seconds, every 4 s in a range, or holds them through one, focus or not |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
-| `VICTORY_RECORD=<dir>` | records one frame's host D3D12 work and the card memory it reads (`VICTORY_RECORD_AT=w<n>`: `n` frames after the world's first), to run again without the title: `victory replay <dir>` (`docs/replay.md`) |
+| `VICTORY_RECORD=<dir>` | records one frame's host D3D12 work and the card memory it reads (`VICTORY_RECORD_AT=w<n>`: `n` frames after the world's first; `<s>`: seconds since start, which pins a shot of the opening cinematic, as it follows wall time and the world's first frame moves from run to run; the frame taken is the one after the trigger), to run again without the title: `victory replay <dir>` (`docs/replay.md`) |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_CAPTURE_WORLD=<n>,...` | with `VICTORY_CAPTURE`, lists the frames `n` after the world's first (the first frame with 500 draws), whatever its number: frame numbers at world entry change with how fast the menus and loading ran (captures before it slow them); `n` from 1 |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames; read them with `cargo xtask dumps <run> --frame <n>` (list, `--only <part of a name>`), or measure one dump split by another under masks (`--measure <part> --by <part> --mask <part>:<min>`) |
