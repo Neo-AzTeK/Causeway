@@ -864,6 +864,7 @@ type FnGetBufMemReqs = unsafe extern "system" fn(*mut c_void, u64, *mut VkMemory
 type FnAllocMem = unsafe extern "system" fn(*mut c_void, *const VkMemoryAllocateInfo, *const c_void, *mut u64) -> i32;
 type FnFreeMem = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnBindBufMem = unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> i32;
+type FnBindImgMem = unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> i32;
 type FnMapMem = unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32, *mut *mut c_void) -> i32;
 type FnUnmapMem = unsafe extern "system" fn(*mut c_void, u64);
 type FnGetBda = unsafe extern "system" fn(*mut c_void, *const VkBufferDeviceAddressInfo) -> u64;
@@ -949,6 +950,7 @@ struct VkLoader {
     alloc_mem: FnAllocMem,
     free_mem: FnFreeMem,
     bind_buf_mem: FnBindBufMem,
+    bind_img_mem: FnBindImgMem,
     map_mem: FnMapMem,
     unmap_mem: FnUnmapMem,
     get_bda: FnGetBda,
@@ -1027,6 +1029,7 @@ impl VkLoader {
                 alloc_mem: sym(lib, c"vkAllocateMemory")?,
                 free_mem: sym(lib, c"vkFreeMemory")?,
                 bind_buf_mem: sym(lib, c"vkBindBufferMemory")?,
+                bind_img_mem: sym(lib, c"vkBindImageMemory")?,
                 map_mem: sym(lib, c"vkMapMemory")?,
                 unmap_mem: sym(lib, c"vkUnmapMemory")?,
                 get_bda: sym(lib, c"vkGetBufferDeviceAddress")?,
@@ -1772,21 +1775,22 @@ impl VkContext {
         )
     }
 
-    fn create_sparse_image_2d_with_usage(
+    fn create_image_2d_with_flags(
         &self,
         width: u32,
         height: u32,
         mip_levels: u32,
         vk_format: u32,
         usage: u32,
+        flags: u32,
     ) -> Option<(u64, VkMemoryRequirements)> {
-        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
             return None;
         }
         let ici = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: std::ptr::null(),
-            flags: VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+            flags,
             image_type: VK_IMAGE_TYPE_2D,
             format: vk_format,
             extent: [width, height, 1],
@@ -1807,6 +1811,78 @@ impl VkContext {
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.vk.get_img_mem_reqs)(self.device, image, &mut reqs) };
         Some((image, reqs))
+    }
+
+    fn create_sparse_image_2d_with_usage(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        vk_format: u32,
+        usage: u32,
+    ) -> Option<(u64, VkMemoryRequirements)> {
+        if !self.caps.sparse_residency_image_2d {
+            return None;
+        }
+        self.create_image_2d_with_flags(
+            width,
+            height,
+            mip_levels,
+            vk_format,
+            usage,
+            VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+        )
+    }
+
+    /// Allocates and binds a regular (non-sparse) 2D `VkImage` when sparse
+    /// residency is unsupported for `vk_format` or on the host GPU.
+    fn create_bound_image_2d_with_usage(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        vk_format: u32,
+        usage: u32,
+    ) -> Option<(u64, u64)> {
+        let (img, reqs) = self.create_image_2d_with_flags(width, height, mip_levels, vk_format, usage, 0)?;
+        let Some(mem_type) = self.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) else {
+            self.destroy_image(img);
+            return None;
+        };
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_type,
+        };
+        let mut memory = 0u64;
+        if unsafe { (self.vk.alloc_mem)(self.device, &mai, std::ptr::null(), &mut memory) } != VK_SUCCESS {
+            self.destroy_image(img);
+            return None;
+        }
+        if unsafe { (self.vk.bind_img_mem)(self.device, img, memory, 0) } != VK_SUCCESS {
+            self.destroy_image(img);
+            self.free_memory(memory);
+            return None;
+        }
+        Some((img, memory))
+    }
+
+    fn alloc_image_2d_with_usage(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        vk_format: u32,
+        usage: u32,
+    ) -> Option<(u64, u64)> {
+        if let Some((img, reqs)) = self.create_sparse_image_2d_with_usage(width, height, mip_levels, vk_format, usage) {
+            if let Some(mem) = self.bind_sparse_image_2d(img, &reqs) {
+                return Some((img, mem));
+            }
+            self.destroy_image(img);
+        }
+        self.create_bound_image_2d_with_usage(width, height, mip_levels, vk_format, usage)
     }
 
     pub fn destroy_image(&self, image: u64) {
@@ -1915,7 +1991,7 @@ impl VkContext {
         height: u32,
         vk_format: u32,
     ) -> Option<(u64, u32, u32)> {
-        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
             return None;
         }
         let mut rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -1926,11 +2002,16 @@ impl VkContext {
         {
             return Some((view, w, h));
         }
-        let (img, reqs) = self.create_sparse_image_2d(width, height, 1, vk_format)?;
-        let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
-            self.destroy_image(img);
-            return None;
-        };
+        let (img, mem) = self.alloc_image_2d_with_usage(
+            width,
+            height,
+            1,
+            vk_format,
+            VK_IMAGE_USAGE_SAMPLED_BIT
+                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        )?;
         let Some(view) = self.create_image_view_2d(img, vk_format) else {
             self.destroy_image(img);
             self.free_memory(mem);
@@ -2080,7 +2161,10 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         if let Some(rt_view) = self.render_target_view(key) {
             return Some(rt_view);
         }
-        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 || data.is_empty() {
+        if !self.caps.sparse_residency_image_2d && width == 0 {
+            return None;
+        }
+        if width == 0 || height == 0 || data.is_empty() {
             return None;
         }
         let byte_len = data.len();
@@ -2093,17 +2177,13 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                 return Some(view);
             }
         }
-        let (img, reqs) = self.create_sparse_image_2d_with_usage(
+        let (img, mem) = self.alloc_image_2d_with_usage(
             width,
             height,
             1,
             vk_format,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         )?;
-        let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
-            self.destroy_image(img);
-            return None;
-        };
         let Some(view) = self.create_image_view_2d(img, vk_format) else {
             self.destroy_image(img);
             self.free_memory(mem);
@@ -2477,7 +2557,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         height: u32,
         vk_format: u32,
     ) -> Option<(u64, u32, u32)> {
-        if !self.caps.sparse_residency_image_2d || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
             return None;
         }
         let mut dts = self.depth_targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -2488,11 +2568,13 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         {
             return Some((view, w, h));
         }
-        let (img, reqs) = self.create_sparse_depth_image_2d(width, height, vk_format)?;
-        let Some(mem) = self.bind_sparse_image_2d(img, &reqs) else {
-            self.destroy_image(img);
-            return None;
-        };
+        let (img, mem) = self.alloc_image_2d_with_usage(
+            width,
+            height,
+            1,
+            vk_format,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        )?;
         let Some(view) = self.create_depth_image_view_2d(img, vk_format) else {
             self.destroy_image(img);
             self.free_memory(mem);
