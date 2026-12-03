@@ -119,6 +119,20 @@ pub(crate) fn holding() -> bool {
     clock().holds > 0
 }
 
+/// Holds in force, held time counted so far and time since the last
+/// present, for a log line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn state() -> String {
+    let clock = clock();
+    let now = Instant::now();
+    format!(
+        "{} holds, {:.1} s held, last present {:.1} s ago",
+        clock.holds,
+        clock.held(now).as_secs_f64(),
+        now.saturating_duration_since(clock.presented).as_secs_f64()
+    )
+}
+
 /// The title presented a frame.
 pub(crate) fn presented() {
     let mut clock = clock();
@@ -155,6 +169,7 @@ fn lengthened(ms: u32, held: impl Fn() -> Duration, host: impl Fn(u32)) -> Durat
     }
     let before = held();
     let mut given = before;
+    let mut told = false;
     host(ms);
     loop {
         let now = held();
@@ -163,6 +178,16 @@ fn lengthened(ms: u32, held: impl Fn() -> Duration, host: impl Fn(u32)) -> Durat
             return given - before;
         }
         given = now;
+        // Told as it starts too: a title that ends itself meanwhile never
+        // logs the sleep's end.
+        if !told && given - before >= LOGGED {
+            told = true;
+            tracing::info!(
+                ms,
+                thread = ?std::thread::current().id(),
+                "a title sleep is being lengthened: the host holds the title"
+            );
+        }
         // Rounded up: the asked time must have passed besides.
         let owed_ms = owed.as_micros().div_ceil(1000);
         host(owed_ms.min(u128::from(u32::MAX - 1)) as u32);

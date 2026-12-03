@@ -170,15 +170,22 @@ translation.
       its submission may write (by heap memory, `card::writable`); wrec-27
       `--check-card`: no command may write 45.5K → 0 words, left as before
       222K → 180K; replay 83.7 / 61.5 / 61.5 dB; load time unchanged.
-- [ ] The capture of a world frame takes ~52 s, 44 s of it comparing 4.2 GB
-      of title memory before each of 224 submissions; 2 of 5 captures had the
-      title end itself (+0x23cf683, its watchdog) though the capture runs
-      under the host's hold (`pause`): in those two no title sleep was
-      lengthened. The recorder uses the system's write watch where title
-      memory has it (runtime pools opened in place with
-      `VICTORY_IN_PLACE_POOLS=1`; not tried); the views opened in place by
-      default do not. Next: why the hold did not count in those two, or
-      compare only pages the frame's tables can reach.
+- [x] 2 of 5 captures (wrec-7, wrec-9; also wrec-13, wrec-24..26) had the
+      title end itself (+0x23cf683, its watchdog) ~30 s after the capture
+      began. Found (2026-12-03): the capture's first submission (card
+      contents and the first look, 9 to 12 s on good runs, over 20 s on the
+      failed ones) came with no hold in force: wrec-28 logged "0 holds" as
+      it started, right at the present, not through `Host::submit`. On the
+      good runs the one lengthened sleep began exactly when that first look
+      ended. "No sleep lengthened" was no evidence: a sleep is logged when
+      it ends, and the title ended mid-sleep. Fixed: the recorder's own work
+      (`snap::submit`, its look after, `present`) holds, whoever submits;
+      a sleep is logged as it starts being lengthened too. wrec-28 (w12):
+      the sleep lengthened from 6 s in (the 5 s grace), 59.6 s in all,
+      capture whole in 65.3 s. One run: the failure rate (2 of 5) is not
+      re-measured. Which path submits the first lists at the present is not
+      known. `VICTORY_RECORD_LIMIT_S` (20 s) still gives up a slow capture
+      of the card's memory, though the title no longer needs it to.
 - [x] `UpdateTileMappings` on the queue is not recorded (6 to 19 calls in a
       world frame; 11 in wrec-12). Known limit, not a defect (2026-12-03):
       the recorder makes every reserved resource again as a committed one

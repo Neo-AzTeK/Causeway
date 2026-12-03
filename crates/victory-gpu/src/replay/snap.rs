@@ -174,15 +174,34 @@ pub(super) fn submit(
             .map(|c| c.as_ref().and_then(|c| c.0.clone()))
             .collect();
         let _ours = Ours::new();
+        let first = !c.started;
+        if first {
+            tracing::info!(
+                kind,
+                hold = crate::pause::state(),
+                "frame recorder: the capture starts at this submission"
+            );
+        }
+        // The recorder's own time is the host's, whoever submits: kept out
+        // of the title's long sleeps (`pause`).
+        let held = crate::pause::hold();
         if let Err(e) = c.submit(r, queue, kind, &commands) {
             stop(r, &mut phase, &*e);
         }
+        if first {
+            tracing::info!(
+                hold = crate::pause::state(),
+                "frame recorder: the card's contents and the first look are taken"
+            );
+        }
+        drop(held);
     }
     go();
     if let Stage::Capturing(c) = &mut phase.stage
         && c.started
     {
         let _ours = Ours::new();
+        let _held = crate::pause::hold();
         if let Err(e) = c.after(queue) {
             stop(r, &mut phase, &*e);
         }
@@ -249,6 +268,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
         }
         Stage::Capturing(c) if c.started => {
             let _ours = Ours::new();
+            let _held = crate::pause::hold();
             let done = c.present(r, texture, state).and_then(|()| {
                 if c.frame < r.settings.frames {
                     return Ok(false);
