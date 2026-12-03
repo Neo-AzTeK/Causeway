@@ -233,8 +233,13 @@ translation.
       the view's range (`--measured` says which bytes changed; reading the
       DXIL's handle indices would narrow bindless access); `--extract` takes what bindless shaders may pick by slot
       distance (`--reach`; a lighting dispatch needs 490 MB) and one command
-      per folder; no per-primitive debugging of a draw; `--missing` is
+      per folder; `--missing` is
       dominated by root views reaching to their buffer's end.
+      Done (2026-12-03): `--pixel ... --primitives <list>:<command>[:<n>]`
+      runs a direct draw of a list topology in pieces of n primitives, each
+      named. wrec-19 point 640,400 of 1280x720: 244:957 changes it through
+      primitive 423 alone, 241:135 through primitives 256..511; the values
+      are those of the uncut run.
       Done (2026-12-03): experiments for some draws alone. `--arg
       <list>:<from>[..<to>]:c<param>[<offset>]=<v>,t<param>=<slot>` sets root
       constants or a table's slot for those commands and puts the list's back

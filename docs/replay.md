@@ -285,6 +285,7 @@ resolves and clears. `--of` is the size of the picture the point was read from
 | `--depth` | depth targets too: the whole target is copied after each draw |
 | `--targets-only` | no textures of unordered access: fewer copies |
 | `--split <list>:<command>` | the draws of that indirect call one by one, each named |
+| `--primitives <list>:<command>[:<n>]` | that direct draw in pieces of n primitives (1 when not given), each named by its first primitive; list topologies only, at most 65536 pieces |
 | `--lists 40..80` | only these lists are looked into |
 
 A texture that was changed by what is not looked into is reported as "changed

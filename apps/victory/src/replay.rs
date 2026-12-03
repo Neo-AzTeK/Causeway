@@ -242,6 +242,11 @@ pub(crate) struct Replay {
     /// `<list>:<command>` (repeatable).
     #[arg(long)]
     split: Vec<String>,
+    /// With --pixel: a direct draw run in pieces of some primitives each,
+    /// each named: `<list>:<command>[:<primitives a piece>]` (1 when not
+    /// given; a list topology; repeatable).
+    #[arg(long)]
+    primitives: Vec<String>,
     /// Take shaders from this folder where it has them (`<hash>.dxil`, by the
     /// hash the runtime names the title's shader by).
     #[arg(long)]
@@ -545,6 +550,16 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             pixels
                 .split
                 .push(pair(text, ':').with_context(|| format!("--split {text}"))?);
+        }
+        for text in &r.primitives {
+            let (at, per) = match text.matches(':').count() {
+                2 => text.rsplit_once(':').map(|(at, per)| (at, per.trim().parse().ok())).unwrap_or((text, None)),
+                _ => (text.as_str(), Some(1)),
+            };
+            let ((list, command), per) = pair(at, ':')
+                .zip(per)
+                .with_context(|| format!("--primitives {text}: expected <list>:<command>[:<primitives a piece>]"))?;
+            pixels.primitives.push((list, command, per));
         }
         return player.pixel(&options, &pixels, &mut |line| println!("{line}"));
     }

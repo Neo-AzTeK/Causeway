@@ -23,6 +23,55 @@ pub struct Pixels {
     pub written: bool,
     /// Indirect draws that are run one by one: list, command.
     pub split: Vec<(u32, u32)>,
+    /// Direct draws run in pieces of some primitives each: list, command,
+    /// primitives a piece.
+    pub primitives: Vec<(u32, u32, u32)>,
+}
+
+/// The most pieces one draw is cut into (`--primitives`).
+const MOST_PIECES: u32 = 1 << 16;
+
+/// A direct draw of a list topology cut into draws of `per` primitives each
+/// (the last may have fewer), with the first primitive of each.
+fn pieces(c: &Cmd, topology: i32, per: u32) -> std::result::Result<Vec<(u32, Cmd)>, String> {
+    // D3D_PRIMITIVE_TOPOLOGY: point, line and triangle lists, and patch
+    // lists of 1 to 32 control points (33 to 64).
+    let corners = match topology {
+        1 => 1,
+        2 => 4 / 2,
+        4 => 3,
+        33..=64 => (topology - 32) as u32,
+        _ => return Err(format!("topology {topology} is not a list: its primitives share vertices")),
+    };
+    let per = per.max(1);
+    let (count, first) = match c {
+        Cmd::Draw { vertices, first, .. } => (*vertices, *first),
+        Cmd::DrawIndexed { indices, first, .. } => (*indices, *first),
+        _ => return Err("not a direct draw (Draw or DrawIndexed)".into()),
+    };
+    let primitives = count / corners;
+    let n = primitives.div_ceil(per);
+    if n > MOST_PIECES {
+        return Err(format!(
+            "{primitives} primitives make {n} pieces of {per}: over {MOST_PIECES}; give more a piece"
+        ));
+    }
+    Ok((0..n)
+        .map(|i| {
+            let (at, take) = (i * per, per.min(primitives - i * per));
+            let (count, start) = (take * corners, first + at * corners);
+            let piece = match c.clone() {
+                Cmd::Draw { instances, first_instance, .. } => {
+                    Cmd::Draw { vertices: count, instances, first: start, first_instance }
+                }
+                Cmd::DrawIndexed { instances, base, first_instance, .. } => {
+                    Cmd::DrawIndexed { indices: count, instances, first: start, base, first_instance }
+                }
+                c => c,
+            };
+            (at, piece)
+        })
+        .collect())
 }
 
 /// Bytes a sample has.
@@ -304,9 +353,12 @@ impl Player {
             }
             if said != Some((s.list, s.command, s.part)) {
                 said = Some((s.list, s.command, s.part));
-                let part = match p.split.contains(&(s.list, s.command as u32)) {
-                    true => format!(" draw {}", s.part),
-                    false => String::new(),
+                let piece = p.primitives.iter().find(|q| (q.0, q.1) == (s.list, s.command as u32));
+                let part = match (p.split.contains(&(s.list, s.command as u32)), piece) {
+                    (true, _) => format!(" draw {}", s.part),
+                    (_, Some(&(_, _, per))) if per > 1 => format!(" primitives {}..{}", s.part, s.part + per - 1),
+                    (_, Some(_)) => format!(" primitive {}", s.part),
+                    _ => String::new(),
                 };
                 let of = match s.pso {
                     NONE => String::new(),
@@ -619,11 +671,13 @@ impl Player {
                 let wanted = p.lists.is_none_or(|(a, b)| (a..=b).contains(&here));
                 let mut out = Vec::with_capacity(cmds.len());
                 let mut pso = NONE;
+                let mut topology = 0;
                 let mut targets: Vec<Slot> = Vec::new();
                 let mut view: Option<[f32; 4]> = None;
                 for (n, c) in cmds.iter().enumerate() {
                     match c {
                         Cmd::Pipeline { pso: id } => pso = *id,
+                        Cmd::Topology { kind } => topology = *kind,
                         Cmd::Targets { colors, depth } => {
                             targets = colors.iter().chain(depth).copied().collect();
                         }
@@ -737,7 +791,16 @@ impl Player {
                     if !new.is_empty() {
                         take(true, 0, &new, &mut out);
                     }
+                    let per = p.primitives.iter().find(|q| (q.0, q.1) == (here, n as u32)).map(|q| q.2);
                     match (counts.get(&(here, n as u32)), c) {
+                        _ if per.is_some() => {
+                            let all = pieces(c, topology, per.unwrap_or(1))
+                                .map_err(|e| anyhow!("--primitives {here}:{n}: {e}"))?;
+                            for (first, piece) in all {
+                                out.push(piece);
+                                take(false, first, &spots, &mut out);
+                            }
+                        }
                         (Some(&count), Cmd::Indirect { signature, .. }) => {
                             let stride = strides.get(signature).copied().unwrap_or(0);
                             for i in 0..count {
@@ -778,6 +841,19 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draw_is_cut_into_pieces_of_its_primitives() {
+        let draw = Cmd::DrawIndexed { indices: 21, instances: 2, first: 6, base: -1, first_instance: 3 };
+        let all = pieces(&draw, 4, 3).unwrap();
+        assert_eq!(all.len(), 3, "7 triangles in pieces of 3");
+        assert_eq!(all[0], (0, Cmd::DrawIndexed { indices: 9, instances: 2, first: 6, base: -1, first_instance: 3 }));
+        assert_eq!(all[2], (6, Cmd::DrawIndexed { indices: 3, instances: 2, first: 24, base: -1, first_instance: 3 }));
+        let lines = pieces(&Cmd::Draw { vertices: 4, instances: 1, first: 0, first_instance: 0 }, 2, 1).unwrap();
+        assert_eq!(lines[1], (1, Cmd::Draw { vertices: 2, instances: 1, first: 2, first_instance: 0 }));
+        assert!(pieces(&draw, 5, 1).unwrap_err().contains("not a list"), "a strip");
+        assert!(pieces(&Cmd::Dispatch { groups: [1, 1, 1] }, 4, 1).is_err());
+    }
 
     #[test]
     fn points_lie_in_viewports_of_the_pictures_shape() {
