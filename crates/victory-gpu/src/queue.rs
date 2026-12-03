@@ -373,9 +373,11 @@ extern "system" fn present(
             if let Some(vk) = crate::vk::global()
                 && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
             {
+                let _ = vk.flush_graphics_batch();
                 for &(r, texture, state) in &shown {
                     if vk.has_render_target(r as usize)
                         && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
+                        && rgba.chunks_exact(4).any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                     {
                         let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                     }

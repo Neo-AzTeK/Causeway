@@ -4612,10 +4612,209 @@ fn emit_stage_bda_with_vs(
 
     push_inst(&mut b.functions, OP_FUNCTION_END, &[]);
 
+    if !validate_emitted_cfg(&b.functions) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "unstructured SPIR-V CFG",
+        });
+    }
+
     Ok(SpirvShader {
         words: b.finish(),
         local_size,
         push_constant_dwords: push_dwords,
         required_subgroup_size: if program.wave64 { Some(64) } else { Some(32) },
     })
+}
+
+/// Fast in-process SPIR-V structured-CFG validator that rejects modules whose
+/// selection/loop constructs have unstructured exits before handing them to
+/// Vulkan drivers (which may segfault on invalid CFG).
+fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
+    let mut lbl_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut succ_lbls: Vec<Vec<u32>> = Vec::new();
+    let mut sel_merge_lbl: Vec<Option<u32>> = Vec::new();
+    let mut loop_merge_lbl: Vec<Option<(u32, u32)>> = Vec::new();
+    let mut is_cond: Vec<bool> = Vec::new();
+
+    let mut cur: Option<usize> = None;
+    let mut i = 0usize;
+    while i < fn_words.len() {
+        let w0 = fn_words[i];
+        let wc = (w0 >> 16) as usize;
+        let op = (w0 & 0xffff) as u16;
+        if wc == 0 || i + wc > fn_words.len() {
+            return false;
+        }
+        let ops = &fn_words[i + 1..i + wc];
+        match op {
+            OP_LABEL if !ops.is_empty() => {
+                let idx = succ_lbls.len();
+                lbl_to_idx.insert(ops[0], idx);
+                succ_lbls.push(Vec::new());
+                sel_merge_lbl.push(None);
+                loop_merge_lbl.push(None);
+                is_cond.push(false);
+                cur = Some(idx);
+            }
+            OP_SELECTION_MERGE if ops.len() >= 1 => {
+                if let Some(c) = cur {
+                    sel_merge_lbl[c] = Some(ops[0]);
+                }
+            }
+            OP_LOOP_MERGE if ops.len() >= 2 => {
+                if let Some(c) = cur {
+                    loop_merge_lbl[c] = Some((ops[0], ops[1]));
+                }
+            }
+            OP_BRANCH if !ops.is_empty() => {
+                if let Some(c) = cur {
+                    succ_lbls[c].push(ops[0]);
+                }
+            }
+            OP_BRANCH_CONDITIONAL if ops.len() >= 3 => {
+                if let Some(c) = cur {
+                    is_cond[c] = true;
+                    succ_lbls[c].push(ops[1]);
+                    succ_lbls[c].push(ops[2]);
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    let n = succ_lbls.len();
+    if n == 0 {
+        return false;
+    }
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, sl) in succ_lbls.iter().enumerate() {
+        for &l in sl {
+            let Some(&v) = lbl_to_idx.get(&l) else {
+                return false;
+            };
+            succs[u].push(v);
+            preds[v].push(u);
+        }
+    }
+
+    // RPO from block 0.
+    let mut visited = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    fn dfs(u: usize, succs: &[Vec<usize>], vis: &mut [bool], post: &mut Vec<usize>) {
+        vis[u] = true;
+        for &v in &succs[u] {
+            if !vis[v] {
+                dfs(v, succs, vis, post);
+            }
+        }
+        post.push(u);
+    }
+    dfs(0, &succs, &mut visited, &mut post);
+    post.reverse();
+    let rpo = post;
+    let mut rpo_pos = vec![usize::MAX; n];
+    for (pos, &b) in rpo.iter().enumerate() {
+        rpo_pos[b] = pos;
+    }
+
+    // Immediate dominators (Cooper-Harvey-Kennedy).
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &rpo[1..] {
+            let mut new_idom = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        p
+                    } else {
+                        let (mut a, mut c) = (p, new_idom);
+                        while a != c {
+                            while rpo_pos[a] > rpo_pos[c] {
+                                a = idom[a];
+                            }
+                            while rpo_pos[c] > rpo_pos[a] {
+                                c = idom[c];
+                            }
+                        }
+                        a
+                    };
+                }
+            }
+            if new_idom != usize::MAX && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    let loops: Vec<(usize, usize, usize)> = loop_merge_lbl
+        .iter()
+        .enumerate()
+        .filter_map(|(h, lm)| {
+            let (ml, cl) = (*lm)?;
+            if rpo_pos[h] == usize::MAX {
+                return None;
+            }
+            Some((h, *lbl_to_idx.get(&ml)?, *lbl_to_idx.get(&cl)?))
+        })
+        .collect();
+
+    // Check back-edges only target loop headers.
+    let loop_hdrs: HashSet<usize> = loops.iter().map(|&(h, _, _)| h).collect();
+    for &u in &rpo {
+        for &v in &succs[u] {
+            if rpo_pos[v] <= rpo_pos[u] && !loop_hdrs.contains(&v) {
+                return false;
+            }
+        }
+    }
+
+    // Check every selection construct has only structured exits.
+    for &h in &rpo {
+        let Some(ml) = sel_merge_lbl[h] else {
+            continue;
+        };
+        let Some(&m) = lbl_to_idx.get(&ml) else {
+            return false;
+        };
+        if rpo_pos[m] != usize::MAX && !dominates(&idom, &rpo_pos, h, m) {
+            return false;
+        }
+        // Innermost enclosing loop (if any) gives legal break/continue exits.
+        let inner_loop = loops
+            .iter()
+            .filter(|&&(lh, lm, _)| {
+                lh != h
+                    && dominates(&idom, &rpo_pos, lh, h)
+                    && (rpo_pos[lm] == usize::MAX || !dominates(&idom, &rpo_pos, lm, h))
+            })
+            .max_by_key(|&&(lh, _, _)| rpo_pos[lh])
+            .copied();
+        for &b in &rpo {
+            if !dominates(&idom, &rpo_pos, h, b) {
+                continue;
+            }
+            if rpo_pos[m] != usize::MAX && dominates(&idom, &rpo_pos, m, b) {
+                continue;
+            }
+            for &s in &succs[b] {
+                if dominates(&idom, &rpo_pos, h, s) || s == m {
+                    continue;
+                }
+                if let Some((_, lm, lc)) = inner_loop
+                    && (s == lm || s == lc)
+                {
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    true
 }

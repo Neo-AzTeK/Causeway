@@ -638,7 +638,7 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
-        let _ = self.try_prepare_native_vulkan_graphics(p, if self.depth != 0 { 126 } else { 0 });
+        let _ = self.try_prepare_native_vulkan_graphics(p, 37, if self.depth != 0 { 126 } else { 0 });
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
@@ -1408,9 +1408,19 @@ impl State {
         }
     }
 
+    fn user_value_vk(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
+        if root == RootType::Table
+            && let Some(Root::Table(handle)) = self.roots_ref(compute).get(usize::from(slot))
+            && dword < 2
+        {
+            return (*handle >> (32 * dword)) as u32;
+        }
+        self.user_value(compute, slot, root, dword)
+    }
+
     /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
-    fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, depth_format: u32) -> Option<(u64, u64)> {
+    fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, color_format: u32, depth_format: u32) -> Option<(u64, u64)> {
         let vk = crate::vk::global()?;
         if std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return None;
@@ -1457,7 +1467,7 @@ impl State {
             &vs_spv.words,
             &ps_spv.words,
             32,
-            37, // VK_FORMAT_R8G8B8A8_UNORM
+            color_format,
             depth_format,
             vk_topology,
             &bindings,
@@ -1480,14 +1490,16 @@ impl State {
         let Some(&rt_key) = self.targets.first() else {
             return false;
         };
-        let (w, h) = crate::resource::host_resource(rt_key as crate::object::This)
+        let (w, h, color_fmt) = crate::resource::host_resource(rt_key as crate::object::This)
             .map(|r| {
                 // SAFETY: valid D3D12 resource handle.
                 let d = unsafe { r.GetDesc() };
-                (d.Width.max(1) as u32, d.Height.max(1))
+                let vk_fmt = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32))
+                    .map_or(37, |(f, _, _)| f);
+                (d.Width.max(1) as u32, d.Height.max(1), vk_fmt)
             })
-            .unwrap_or((1280, 720));
-        let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, 37) else {
+            .unwrap_or((1280, 720, 37));
+        let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, color_fmt) else {
             return false;
         };
         let depth_view = if self.depth != 0 {
@@ -1496,7 +1508,7 @@ impl State {
             None
         };
         let depth_format = if depth_view.is_some() { 126 } else { 0 };
-        let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, depth_format) else {
+        let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, color_fmt, depth_format) else {
             return false;
         };
         // Bind the first live SRV texture from the graphics root tables into
@@ -1525,14 +1537,14 @@ impl State {
         if let Some(t) = p.stages[0].shader.translated() {
             for u in &t.host.user_data {
                 if (u.index as usize) < 15 {
-                    push[u.index as usize] = self.user_value(false, u.slot, u.root, u.dword);
+                    push[u.index as usize] = self.user_value_vk(false, u.slot, u.root, u.dword);
                 }
             }
         }
         if let Some(t) = p.stages[1].shader.translated() {
             for u in &t.host.user_data {
                 if (u.index as usize) < 15 {
-                    push[15 + u.index as usize] = self.user_value(false, u.slot, u.root, u.dword);
+                    push[15 + u.index as usize] = self.user_value_vk(false, u.slot, u.root, u.dword);
                 }
             }
         }
@@ -1560,10 +1572,11 @@ impl State {
             push[30] = sparse.bda_base as u32;
             push[31] = (sparse.bda_base >> 32) as u32;
             for root in &self.graphics {
-                if let Root::View(addr) = *root
-                    && addr != 0
-                {
-                    let _ = sparse.ensure_mapped(addr, 65536);
+                match *root {
+                    Root::View(addr) | Root::Table(addr) if addr != 0 => {
+                        let _ = sparse.ensure_mapped(addr, 65536);
+                    }
+                    _ => {}
                 }
             }
             for (slot, v) in self.vertex.iter().enumerate() {

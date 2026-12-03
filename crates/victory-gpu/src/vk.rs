@@ -1252,6 +1252,8 @@ pub struct VkContext {
     default_desc_set: u64,
     default_sampler: u64,
     reusable_cmd: Mutex<*mut c_void>,
+    graphics_cmd: Mutex<*mut c_void>,
+    pending_graphics: Mutex<bool>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
@@ -1460,8 +1462,10 @@ impl VkContext {
             command_buffer_count: 1,
         };
         let mut reusable_cmd = std::ptr::null_mut();
+        let mut graphics_cmd = std::ptr::null_mut();
         let cb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &cbai, &mut reusable_cmd) };
-        if cb_rc != VK_SUCCESS {
+        let gcb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &cbai, &mut graphics_cmd) };
+        if cb_rc != VK_SUCCESS || gcb_rc != VK_SUCCESS {
             tracing::warn!(rc = cb_rc, "VkContext::new: vkAllocateCommandBuffers failed");
             unsafe {
                 (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
@@ -1639,6 +1643,8 @@ impl VkContext {
             default_desc_set,
             default_sampler,
             reusable_cmd: Mutex::new(reusable_cmd),
+            graphics_cmd: Mutex::new(graphics_cmd),
+            pending_graphics: Mutex::new(false),
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
             graphics_cache: Mutex::new(HashMap::new()),
@@ -1928,6 +1934,7 @@ impl VkContext {
 
     /// Clears a native Vulkan render target to `color` using dynamic rendering.
     pub fn clear_render_target(&self, key: usize, color: [f32; 4]) -> bool {
+        let _ = self.flush_graphics_batch();
         let Some((view, width, height)) = ({
             let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
             rts.get(&key).map(|&(_, _, view, w, h, _)| (view, w, h))
@@ -2299,6 +2306,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
     /// Reads back RGBA8 pixel data from a native Vulkan render target into a
     /// CPU `Vec<u8>` for presentation or capture.
     pub fn readback_render_target(&self, key: usize) -> Option<(Vec<u8>, u32, u32)> {
+        let _ = self.flush_graphics_batch();
         let (image, width, height) = {
             let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
             let &(img, _, _, w, h, _) = rts.get(&key)?;
@@ -2580,6 +2588,35 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         )
     }
 
+    /// Submits and waits on all batched native Vulkan graphics draws.
+    pub fn flush_graphics_batch(&self) -> bool {
+        let mut pending = self.pending_graphics.lock().unwrap_or_else(|e| e.into_inner());
+        if !*pending {
+            return true;
+        }
+        let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        *pending = false;
+        unsafe {
+            if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                return false;
+            }
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                command_buffers: &cmd,
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn execute_graphics_pass_full(
         &self,
@@ -2595,17 +2632,21 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         indexed: Option<VkIndexedDraw>,
         vertex_buffers: &[(u32, u64, u64)],
     ) -> bool {
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_graphics.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
         unsafe {
-            let bi = VkCommandBufferBeginInfo {
-                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: std::ptr::null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                inheritance_info: std::ptr::null(),
-            };
-            if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
-                return false;
+            if !*pending {
+                let bi = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: std::ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    inheritance_info: std::ptr::null(),
+                };
+                if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                    return false;
+                }
+                *pending = true;
             }
             let att = VkRenderingAttachmentInfo {
                 s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -2655,11 +2696,12 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                 0,
                 std::ptr::null(),
             );
+            // Negative-height viewport flips Y so D3D12/Xbox (+Y up) NDC matches Vulkan.
             let vp = VkViewport {
                 x: 0.0,
-                y: 0.0,
+                y: height as f32,
                 width: width as f32,
-                height: height as f32,
+                height: -(height as f32),
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
@@ -2693,22 +2735,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                 (self.vk.cmd_draw)(cmd, vertex_count, instance_count, 0, 0);
             }
             (self.vk.cmd_end_rendering)(cmd);
-            if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
-                return false;
-            }
-            let si = VkSubmitInfo {
-                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                p_next: std::ptr::null(),
-                wait_sem_count: 0,
-                wait_sems: std::ptr::null(),
-                wait_dst_stage_mask: std::ptr::null(),
-                command_buffer_count: 1,
-                command_buffers: &cmd,
-                signal_sem_count: 0,
-                signal_sems: std::ptr::null(),
-            };
-            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+            true
         }
     }
 
@@ -2891,12 +2918,12 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             alpha_to_one_enable: 0,
         };
         let cba = VkPipelineColorBlendAttachmentState {
-            blend_enable: 0,
-            src_color_blend_factor: 1,
-            dst_color_blend_factor: 0,
+            blend_enable: 1,
+            src_color_blend_factor: 6, // VK_BLEND_FACTOR_SRC_ALPHA
+            dst_color_blend_factor: 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
             color_blend_op: 0,
-            src_alpha_blend_factor: 1,
-            dst_alpha_blend_factor: 0,
+            src_alpha_blend_factor: 1, // VK_BLEND_FACTOR_ONE
+            dst_alpha_blend_factor: 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
             alpha_blend_op: 0,
             color_write_mask: 0xf,
         };
