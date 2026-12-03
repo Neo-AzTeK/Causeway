@@ -147,7 +147,9 @@ the loops of one replay differ from each other as much (71-73.5 dB): the
 card's own run-to-run variation. A frame takes ~665 ms on the card in the
 replay. A second recording of the same command (`wrec-11`, presents 1442,
 5.7 GB) does not replay equal: PSNR 27.8 dB, the character right but the
-stairs and railing behind it elsewhere and darker (`docs/TODO/frame-replay.md`). Recorded and replayed with (Git Bash):
+stairs and railing behind it elsewhere and darker (from before the recorder
+kept the card's writes apart: a later capture of a shot like it, wrec-15,
+replays at 73.6 to 86.8 dB). Recorded and replayed with (Git Bash):
 
     # once, ~4 min; a world frame's capture takes ~1 min (wrec-27: 62.9 s)
     cargo xtask smoke --why "record a world frame" --exe <title exe> --out E:/Causeway-tools/runs/wrec-10 \
@@ -162,8 +164,7 @@ card-memory part was given up after the 20 s limit of then); a capture
 replays from either. The world there reaches only ~w74 within a 300 s run
 (it slows to 7 s a frame from ~120 s in), so later shots cannot be recorded
 yet. 2 of 5 world captures had the title end itself during the capture
-until the recorder's work was held (4 of 4 whole since;
-`docs/TODO/frame-replay.md`).
+until the recorder's work was held (4 of 4 whole since).
 
 `VICTORY_REPLAY_WHERE=<res>,...` on a replay prints where those resources'
 bytes lie in the capture and how each was made; `VICTORY_REPLAY_WHERE=all`
