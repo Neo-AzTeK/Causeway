@@ -35,6 +35,10 @@ pub struct Smoke {
     /// the "steady world lines" area.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=100000))]
     world_lines: Option<u64>,
+    /// Stop early if no world line appears this many seconds after the story
+    /// pack opens (0 disables the early stop).
+    #[arg(long, default_value_t = NO_WORLD_CAP as u64, value_parser = clap::value_parser!(u64).range(0..=86400))]
+    no_world_cap: u64,
     /// Before the title starts, waits at most this long for a quiet machine
     /// (no compiler running, under 30% of the CPU and enough free memory, see
     /// --quiet-commit-gb and --quiet-ram-gb, for 20 s); 0 starts at
@@ -144,8 +148,9 @@ pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     create(&args.out)?;
     // A crash or a removed device is a failure, not a run to repeat.
     if matches!(end, Some((End::NoWorld, _))) && !log.broke() {
+        let cap = args.no_world_cap;
         println!(
-            "smoke: no world line {NO_WORLD_CAP:.0} s after the story000 pack opened: stopped \
+            "smoke: no world line {cap} s after the story000 pack opened: stopped \
              early; rerun if the digest says STARVED, else read the log"
         );
     }
@@ -411,9 +416,10 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         .stdout(file.try_clone()?)
         .stderr(file);
     let mut watch = Watch::new(&log, args.world_lines.map(|asked| asked as usize));
+    watch.no_world_cap = args.no_world_cap as f64;
     // A run played by hand, or through the first-start screens, may sit in the
     // menus for long: only a run on the default keys is stopped for no world.
-    watch.no_world_stop = args.keys.is_none() && !args.accept_terms;
+    watch.no_world_stop = args.keys.is_none() && !args.accept_terms && args.no_world_cap > 0;
     let mut meter = load::Meter::default();
     let mut beside = Load::default();
     beside.sample(at_start);
@@ -784,10 +790,17 @@ impl Follow {
 /// first line when quiet, 176 s and 264 s when starved).
 const NO_WORLD_CAP: f64 = 150.0;
 
+/// Whether a run has gone `cap` seconds since the story000 pack opened
+/// without a world line (all times Unix seconds).
+fn no_world_stalled_after(pack: Option<f64>, world: Option<f64>, now: f64, cap: f64) -> bool {
+    world.is_none() && pack.is_some_and(|at| now - at >= cap)
+}
+
 /// Whether a run has gone `NO_WORLD_CAP` seconds since the story000 pack opened
 /// without a world line (all times Unix seconds).
+#[cfg(test)]
 fn no_world_stalled(pack: Option<f64>, world: Option<f64>, now: f64) -> bool {
-    world.is_none() && pack.is_some_and(|at| now - at >= NO_WORLD_CAP)
+    no_world_stalled_after(pack, world, now, NO_WORLD_CAP)
 }
 
 /// Follows the growing log: for `--world-lines`, and for the no-world stop.
@@ -796,17 +809,24 @@ struct Watch {
     asked: Option<usize>,
     reached: bool,
     no_world_stop: bool,
+    no_world_cap: f64,
 }
 
 impl Watch {
     fn new(log_file: &Path, asked: Option<usize>) -> Watch {
-        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true }
+        Watch {
+            log: Follow::new(log_file),
+            asked,
+            reached: false,
+            no_world_stop: true,
+            no_world_cap: NO_WORLD_CAP,
+        }
     }
 
     /// Whether the run is over early: the lines asked for were there at the
     /// look before this one (the run goes on for one more, so that what a world
     /// line brings with it, its drops by cause and reason, is in the log), or no
-    /// world line came `NO_WORLD_CAP` seconds after the story pack opened. A log
+    /// world line came `no_world_cap` seconds after the story pack opened. A log
     /// that cannot be read is never enough: the run goes to its cap. `now` is
     /// Unix time.
     fn enough(&mut self, now: f64) -> bool {
@@ -816,7 +836,8 @@ impl Watch {
         };
         let reached = self.asked.is_some_and(|asked| steady >= asked);
         let was = std::mem::replace(&mut self.reached, reached);
-        (self.asked.is_some() && was) || (self.no_world_stop && no_world_stalled(pack, world, now))
+        (self.asked.is_some() && was)
+            || (self.no_world_stop && no_world_stalled_after(pack, world, now, self.no_world_cap))
     }
 }
 
@@ -1330,6 +1351,7 @@ mod tests {
             out: root.join("smoke-out"),
             seconds: 1,
             world_lines: None,
+            no_world_cap: 150,
             quiet_wait: 0,
             quiet_commit_gb: 0,
             quiet_ram_gb: 0,
