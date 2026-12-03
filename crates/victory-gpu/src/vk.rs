@@ -1250,6 +1250,7 @@ pub struct VkContext {
     queue: *mut c_void,
     cmd_pool: u64,
     graphics_cmd_pool: u64,
+    compute_cmd_pool: u64,
     batch_fence: u64,
     default_set_layout: u64,
     default_desc_pool: u64,
@@ -1257,6 +1258,8 @@ pub struct VkContext {
     default_sampler: u64,
     reusable_cmd: Mutex<*mut c_void>,
     graphics_cmd: Mutex<*mut c_void>,
+    compute_cmd: Mutex<*mut c_void>,
+    queue_lock: Mutex<()>,
     pending_graphics: Mutex<bool>,
     pending_batch: Mutex<PendingBatch>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
@@ -1469,6 +1472,18 @@ impl VkContext {
             }
             return None;
         }
+        let mut compute_cmd_pool = 0u64;
+        let cpool_rc = unsafe { (vk.create_cmd_pool)(device, &cpci, std::ptr::null(), &mut compute_cmd_pool) };
+        if cpool_rc != VK_SUCCESS {
+            tracing::warn!(rc = cpool_rc, "VkContext::new: vkCreateCommandPool (compute) failed");
+            unsafe {
+                (vk.destroy_cmd_pool)(device, graphics_cmd_pool, std::ptr::null());
+                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
+                (vk.destroy_device)(device, std::ptr::null());
+                (vk.destroy_instance)(instance, std::ptr::null());
+            }
+            return None;
+        }
         let cbai = VkCommandBufferAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             p_next: std::ptr::null(),
@@ -1483,13 +1498,23 @@ impl VkContext {
             level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
             command_buffer_count: 1,
         };
+        let ccbai = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            command_pool: compute_cmd_pool,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
         let mut reusable_cmd = std::ptr::null_mut();
         let mut graphics_cmd = std::ptr::null_mut();
+        let mut compute_cmd = std::ptr::null_mut();
         let cb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &cbai, &mut reusable_cmd) };
         let gcb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &gcbai, &mut graphics_cmd) };
-        if cb_rc != VK_SUCCESS || gcb_rc != VK_SUCCESS {
-            tracing::warn!(rc = cb_rc, grc = gcb_rc, "VkContext::new: vkAllocateCommandBuffers failed");
+        let ccb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &ccbai, &mut compute_cmd) };
+        if cb_rc != VK_SUCCESS || gcb_rc != VK_SUCCESS || ccb_rc != VK_SUCCESS {
+            tracing::warn!(rc = cb_rc, grc = gcb_rc, crc = ccb_rc, "VkContext::new: vkAllocateCommandBuffers failed");
             unsafe {
+                (vk.destroy_cmd_pool)(device, compute_cmd_pool, std::ptr::null());
                 (vk.destroy_cmd_pool)(device, graphics_cmd_pool, std::ptr::null());
                 (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
                 (vk.destroy_device)(device, std::ptr::null());
@@ -1661,6 +1686,7 @@ impl VkContext {
             queue,
             cmd_pool,
             graphics_cmd_pool,
+            compute_cmd_pool,
             batch_fence,
             default_set_layout,
             default_desc_pool,
@@ -1668,6 +1694,8 @@ impl VkContext {
             default_sampler,
             reusable_cmd: Mutex::new(reusable_cmd),
             graphics_cmd: Mutex::new(graphics_cmd),
+            compute_cmd: Mutex::new(compute_cmd),
+            queue_lock: Mutex::new(()),
             pending_graphics: Mutex::new(false),
             pending_batch: Mutex::new(PendingBatch::default()),
             pipeline_cache: Mutex::new(HashMap::new()),
@@ -2084,6 +2112,7 @@ impl VkContext {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
+            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -2388,6 +2417,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
+            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -2704,6 +2734,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
+            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -3234,9 +3265,9 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                 entry
             }
         };
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
-        let cmd = *cmd_guard;
         let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.compute_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
         unsafe {
             if !batch.recording {
                 let bi = VkCommandBufferBeginInfo {
@@ -3271,9 +3302,9 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
     /// Submits any pending batched compute dispatches in a single `vkQueueSubmit`
     /// and syncs recorded UAV ranges back to title memory.
     pub fn flush_compute_batch(&self, sparse: Option<&VkSparseBackend<'_>>) -> bool {
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
-        let cmd = *cmd_guard;
         let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.compute_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
         if !batch.recording || batch.dispatches == 0 {
             batch.recording = false;
             batch.dispatches = 0;
@@ -3283,6 +3314,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         let ok = unsafe {
             let mut good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
             if good {
+                let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let si = VkSubmitInfo {
                     s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     p_next: std::ptr::null(),
@@ -3551,6 +3583,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                 good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
             }
             if good {
+                let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let si = VkSubmitInfo {
                     s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     p_next: std::ptr::null(),
@@ -3726,25 +3759,16 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             }
             return false;
         }
-        let cbai = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            command_pool: self.cmd_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-        };
-        let mut cmd = std::ptr::null_mut();
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
         let ran = unsafe {
-            let mut good = (self.vk.alloc_cmd_bufs)(self.device, &cbai, &mut cmd) == VK_SUCCESS;
-            if good {
-                let bi = VkCommandBufferBeginInfo {
-                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    p_next: std::ptr::null(),
-                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    inheritance_info: std::ptr::null(),
-                };
-                good = (self.vk.begin_cmd_buf)(cmd, &bi) == VK_SUCCESS;
-            }
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                inheritance_info: std::ptr::null(),
+            };
+            let mut good = (self.vk.begin_cmd_buf)(cmd, &bi) == VK_SUCCESS;
             if good {
                 (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
                 if !push_constants.is_empty() {
@@ -3761,6 +3785,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                 good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
             }
             if good {
+                let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let si = VkSubmitInfo {
                     s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     p_next: std::ptr::null(),
@@ -3792,6 +3817,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             (self.vk.destroy_shader_module)(self.device, module, std::ptr::null());
             good
         };
+        drop(cmd_guard);
         ran
     }
 }
@@ -3847,6 +3873,7 @@ impl Drop for VkContext {
             (self.vk.destroy_descriptor_pool)(self.device, self.default_desc_pool, std::ptr::null());
             (self.vk.destroy_descriptor_set_layout)(self.device, self.default_set_layout, std::ptr::null());
             (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());
+            (self.vk.destroy_cmd_pool)(self.device, self.compute_cmd_pool, std::ptr::null());
             (self.vk.destroy_cmd_pool)(self.device, self.graphics_cmd_pool, std::ptr::null());
             (self.vk.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
             (self.vk.destroy_device)(self.device, std::ptr::null());
@@ -3914,6 +3941,7 @@ impl VkBatch<'_> {
             if self.dispatches == 0 {
                 return true;
             }
+            let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -4322,6 +4350,7 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             signal_sems: std::ptr::null(),
         };
         unsafe {
+            let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = (self.ctx.vk.queue_bind_sparse)(self.ctx.queue, 1, &bsi, 0);
             let _ = (self.ctx.vk.queue_wait_idle)(self.ctx.queue);
         }
