@@ -337,6 +337,44 @@ fn heap_flags(flags: i32, buffers_only: bool) -> i32 {
     }
 }
 
+/// The CPU's writes of each submission, split into those that stand at the
+/// frame's start (the first submission's, and, in memory the card cannot
+/// write (`upload`), those whose pages no other submission writes) and,
+/// for each submission, the rest.
+///
+/// A write of a page that other submissions write too comes at its own
+/// time (a pooled upload buffer the host gives to one texture's detiling,
+/// then to another's): put in early, a later texture's tables stood under
+/// an earlier one's (whose writes, exact to the word, leave out what did
+/// not change), or stayed in a run not restored first (`--no-restore`),
+/// and the detiling read past the buffer's end and hung the card.
+fn split_deltas(per_submit: Vec<Vec<Delta>>, upload: &HashSet<u32>) -> (Vec<Delta>, Vec<Vec<Delta>>) {
+    fn pages(d: &Delta) -> impl Iterator<Item = (u32, u64)> + use<> {
+        let res = d.res;
+        (d.at / 4096..(d.at + d.len).div_ceil(4096)).map(move |p| (res, p))
+    }
+    // The first and last submission that write each page of such memory.
+    let mut writers: HashMap<(u32, u64), (usize, usize)> = HashMap::new();
+    for (i, all) in per_submit.iter().enumerate() {
+        for d in all.iter().filter(|d| upload.contains(&d.res)) {
+            for p in pages(d) {
+                writers.entry(p).and_modify(|w| w.1 = i).or_insert((i, i));
+            }
+        }
+    }
+    let mut all = per_submit.into_iter().enumerate();
+    let mut first = all.next().map(|(_, d)| d).unwrap_or_default();
+    let mut rest: Vec<Vec<Delta>> = vec![Vec::new()];
+    for (i, deltas) in all {
+        let (early, late): (Vec<Delta>, Vec<Delta>) = deltas.into_iter().partition(|d| {
+            upload.contains(&d.res) && pages(d).all(|p| writers.get(&p) == Some(&(i, i)))
+        });
+        first.extend(early);
+        rest.push(late);
+    }
+    (first, rest)
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -604,6 +642,13 @@ pub struct Player {
     _target_heaps: Vec<ID3D12DescriptorHeap>,
     /// Copies of what the frame changes, as at its start.
     masters: Vec<(u32, ID3D12Resource)>,
+    /// What the frame changes that has no copy: put back from the capture's
+    /// files (`contents.bin`, and the CPU's writes that stand at the
+    /// frame's start) each time.
+    reload: Vec<u32>,
+    /// The CPU's writes put in at the frame's start: (write, bytes, place
+    /// in `deltas.bin`).
+    first_deltas: Vec<(Delta, u64, u64)>,
     /// What the CPU wrote between submissions, and for each submission
     /// where in it.
     deltas: Option<ID3D12Resource>,
@@ -690,6 +735,8 @@ impl Player {
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
+            reload: Vec::new(),
+            first_deltas: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
             start: HashMap::new(),
@@ -1955,6 +2002,44 @@ impl Player {
         Ok(())
     }
 
+    /// Records the copies of `parts` of the capture's contents (each with
+    /// its bytes and its place in `staging`) into their resources, which
+    /// are in the copy destination state.
+    fn copy_contents(
+        player: &Player,
+        list: &ID3D12GraphicsCommandList,
+        parts: &[(&Content, u64, u64)],
+        staging: &ID3D12Resource,
+    ) {
+        for (c, len, at) in parts {
+            let Some(o) = player.objects.get(&c.res) else {
+                continue;
+            };
+            let r = &player.frame.resources[o.index];
+            if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
+                tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
+            }
+            // SAFETY: an open list; live resources.
+            unsafe {
+                if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                    list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
+                    continue;
+                }
+                let (all, _) = gpu::footprints(
+                    &player.device,
+                    &gpu::to_desc(&r.desc),
+                    c.first as u32,
+                    c.count,
+                );
+                for (i, mut f) in all.into_iter().enumerate() {
+                    f.Offset += at;
+                    let to = gpu::sub_location(&o.res, c.first as u32 + i as u32);
+                    list.CopyTextureRegion(&to, 0, 0, 0, &gpu::placed_location(staging, f), None);
+                }
+            }
+        }
+    }
+
     fn load_contents(&mut self) -> Result<()> {
         // `VICTORY_REPLAY_WHERE=<res>,...`: where in `contents.bin` and `deltas.bin` the bytes of
         // these resources lie (to change a value of the captured frame in a copy of its files).
@@ -2060,42 +2145,7 @@ impl Player {
             })?;
         }
         let file = File::open(self.folder.join("contents.bin"))?;
-        self.upload(&textures, &file, |player, list, parts, staging| {
-            for (c, len, at) in parts {
-                let Some(o) = player.objects.get(&c.res) else {
-                    continue;
-                };
-                let r = &player.frame.resources[o.index];
-                if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
-                    tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
-                }
-                // SAFETY: an open list; live resources.
-                unsafe {
-                    if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
-                        list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
-                        continue;
-                    }
-                    let (all, _) = gpu::footprints(
-                        &player.device,
-                        &gpu::to_desc(&r.desc),
-                        c.first as u32,
-                        c.count,
-                    );
-                    for (i, mut f) in all.into_iter().enumerate() {
-                        f.Offset += at;
-                        let to = gpu::sub_location(&o.res, c.first as u32 + i as u32);
-                        list.CopyTextureRegion(
-                            &to,
-                            0,
-                            0,
-                            0,
-                            &gpu::placed_location(staging, f),
-                            None,
-                        );
-                    }
-                }
-            }
-        })?;
+        self.upload(&textures, &file, Self::copy_contents)?;
         // To the states of the frame's start.
         let mut back = Vec::new();
         for r in &self.frame.resources {
@@ -2137,27 +2187,12 @@ impl Player {
             .filter(|r| matches!(&r.place, Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0))
             .map(|r| r.id)
             .collect();
-        let mut first = of(&self.frame.submits[0]);
-        let mut seen: HashSet<(u32, u64)> = HashSet::new();
-        let pages = |d: &Delta| {
-            (d.at / 4096..(d.at + d.len).div_ceil(4096))
-                .map(|p| (d.res, p))
-                .collect::<Vec<_>>()
-        };
-        first.iter().for_each(|d| seen.extend(pages(d)));
-        let mut rest: Vec<Vec<Delta>> = vec![Vec::new()];
-        for s in self.frame.submits.iter().skip(1) {
-            let (early, late): (Vec<Delta>, Vec<Delta>) = of(s).into_iter().partition(|d| {
-                upload.contains(&d.res) && pages(d).iter().all(|p| !seen.contains(p))
-            });
-            early.iter().for_each(|d| seen.extend(pages(d)));
-            first.extend(early);
-            rest.push(late);
-        }
+        let (first, rest) = split_deltas(self.frame.submits.iter().map(of).collect(), &upload);
         let first: Vec<(Delta, u64, u64)> = first
             .into_iter()
             .map(|d| (d.clone(), d.len, d.file))
             .collect();
+        self.first_deltas = first.clone();
         self.upload(&first, &file, |player, list, parts, staging| {
             for (d, len, at) in parts {
                 if let Some(o) = player.objects.get(&d.res) {
@@ -2382,6 +2417,15 @@ impl Player {
         }
         let mut total = 0u64;
         let mut in_pc = 0u64;
+        // Copies are made while both budgets have room for them; what does
+        // not fit is loaded again from the capture's files each time
+        // (`reload`): a frame that fills the card leaves no room for copies,
+        // and copies past the budgets end with the system refusing memory
+        // to the frame itself.
+        let (mut card_room, mut pc_room) = self.room().unwrap_or((u64::MAX, u64::MAX));
+        const CARD_SPARE: u64 = 512 << 20;
+        const PC_SPARE: u64 = 2 << 30;
+        let (mut reload_bytes, mut failed) = (0u64, 0u32);
         for id in ids {
             let o = &self.objects[&id];
             let r = &self.frame.resources[o.index];
@@ -2394,12 +2438,17 @@ impl Player {
             }
             // SAFETY: a plain query.
             let size = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
-            let room = self.room();
             let buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
+            let in_card = card_room >= size.saturating_add(if buffer { 1 << 30 } else { CARD_SPARE });
+            let in_pc_room = buffer && pc_room >= size.saturating_add(PC_SPARE);
             // With all buffers in the card's memory there is no room for
             // their copies as well.
-            let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+            let pc = buffer && (buffers == Buffers::Card || !in_card);
+            if !(in_card || in_pc_room) || (pc && !in_pc_room) {
+                reload_bytes += size;
+                self.reload.push(id);
+                continue;
+            }
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -2428,18 +2477,36 @@ impl Player {
             match (result, made) {
                 (Ok(()), Some(m)) => {
                     total += size;
-                    in_pc += if pc { size } else { 0 };
+                    if pc {
+                        in_pc += size;
+                        pc_room = pc_room.saturating_sub(size);
+                    } else {
+                        card_room = card_room.saturating_sub(size);
+                    }
                     self.masters.push((id, m));
                 }
-                (e, _) => self.note(format!(
-                    "no copy of resource {id} to restore it from ({e:?})"
-                )),
+                (e, _) => {
+                    if failed == 0 {
+                        self.note(format!("no copy of resource {id} to restore it from ({e:?})"));
+                    }
+                    failed += 1;
+                    reload_bytes += size;
+                    self.reload.push(id);
+                }
             }
+        }
+        if !self.reload.is_empty() {
+            self.note(format!(
+                "{} resources ({} MB) are restored from the capture's files each time, not from copies (no room for them; {failed} refused)",
+                self.reload.len(),
+                reload_bytes >> 20
+            ));
         }
         tracing::info!(
             resources = self.masters.len(),
             mb = total >> 20,
             in_pc_memory_mb = in_pc >> 20,
+            reloaded = self.reload.len(),
             "copies of what the frame changes"
         );
         // Filled now: the resources are as at the frame's start. Masters
@@ -2498,9 +2565,11 @@ impl Player {
         ])
     }
 
-    /// What is free of the card's memory budget.
-    fn room(&self) -> Option<u64> {
+    /// What is free of the card's memory budget and of the budget of the
+    /// PC's memory the card uses.
+    fn room(&self) -> Option<(u64, u64)> {
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut pc = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: plain queries.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
@@ -2510,8 +2579,67 @@ impl Player {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut pc)
+                .ok()?;
         }
-        Some(own.Budget.saturating_sub(own.CurrentUsage))
+        Some((
+            own.Budget.saturating_sub(own.CurrentUsage),
+            pc.Budget.saturating_sub(pc.CurrentUsage),
+        ))
+    }
+
+    /// Loads `ids` (in the copy destination state) again as at the frame's
+    /// start: their contents from `contents.bin` (a buffer without any was
+    /// all zero), then the CPU's writes that stand at the start.
+    fn reload_from_files(&mut self, ids: &HashSet<u32>) -> Result<()> {
+        let mut parts: Vec<(Content, u64, u64)> = self
+            .frame
+            .contents
+            .iter()
+            .filter(|c| ids.contains(&c.res))
+            .map(|c| (c.clone(), c.len, c.file))
+            .collect();
+        let with: HashSet<u32> = parts.iter().map(|p| p.0.res).collect();
+        for &id in ids.iter().filter(|id| !with.contains(id)) {
+            let Some(o) = self.objects.get(&id) else {
+                continue;
+            };
+            let r = &self.frame.resources[o.index];
+            if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                continue;
+            }
+            let mut first = 0;
+            while first < r.desc.width {
+                let len = (r.desc.width - first).min(STAGING / 2);
+                let c = Content {
+                    res: id,
+                    first,
+                    count: 0,
+                    len,
+                    file: ZERO,
+                };
+                parts.push((c, len, ZERO));
+                first += len;
+            }
+        }
+        let file = File::open(self.folder.join("contents.bin"))?;
+        self.upload(&parts, &file, Self::copy_contents)?;
+        let writes: Vec<(Delta, u64, u64)> = self
+            .first_deltas
+            .iter()
+            .filter(|(d, _, _)| ids.contains(&d.res))
+            .cloned()
+            .collect();
+        let file = File::open(self.folder.join("deltas.bin"))?;
+        self.upload(&writes, &file, |player, list, parts, staging| {
+            for (d, len, at) in parts {
+                if let Some(o) = player.objects.get(&d.res) {
+                    // SAFETY: an open list; live buffers.
+                    unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
+                }
+            }
+        })
     }
 
     /// Puts back what a run changed.
@@ -2524,16 +2652,22 @@ impl Player {
         } else {
             HashMap::new()
         };
-        let (mut idle, mut into, mut back, mut plain) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let reload: HashSet<u32> = if contents {
+            self.reload.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        let (mut idle, mut into, mut back, mut plain, mut reload_back) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (id, start) in &self.start {
             let Some(o) = self.objects.get(id) else {
                 continue;
             };
             let end = self.end.get(id).unwrap_or(start);
-            if restored.contains_key(id) {
+            if restored.contains_key(id) || reload.contains(id) {
                 gpu::moves(&o.res, end, &[COPY_DEST], &mut into);
-                gpu::moves(&o.res, &[COPY_DEST], start, &mut back);
+                let back = if reload.contains(id) { &mut reload_back } else { &mut back };
+                gpu::moves(&o.res, &[COPY_DEST], start, back);
             } else if self.frame.resources[o.index].idle {
                 gpu::moves(&o.res, end, start, &mut idle);
             } else {
@@ -2562,6 +2696,13 @@ impl Player {
                 barriers(list, &back);
             }
         })?;
+        if !reload.is_empty() {
+            self.reload_from_files(&reload)?;
+            self.worker.run(|list| {
+                // SAFETY: an open list; live resources.
+                unsafe { barriers(list, &reload_back) };
+            })?;
+        }
         self.fresh = true;
         Ok(())
     }
@@ -4195,6 +4336,28 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_stand_at_the_start_only_where_one_submission_writes() {
+        let d = |res, at, len| Delta { res, at, len, file: at };
+        let upload: HashSet<u32> = [1, 2].into();
+        let (first, rest) = split_deltas(
+            vec![
+                vec![d(1, 0, 16)],
+                // 1: a page of its own (stands at the start) and a page
+                // submission 3 writes again (a pooled buffer reused).
+                vec![d(1, 0x1000, 0x1000), d(2, 0x5000, 64), d(3, 0, 8)],
+                vec![],
+                vec![d(2, 0x5010, 4), d(2, 0x9000, 4)],
+            ],
+            &upload,
+        );
+        assert_eq!(first, vec![d(1, 0, 16), d(1, 0x1000, 0x1000), d(2, 0x9000, 4)]);
+        assert_eq!(rest[0], vec![]);
+        // Not in memory the card cannot write: stays.
+        assert_eq!(rest[1], vec![d(2, 0x5000, 64), d(3, 0, 8)]);
+        assert_eq!(rest[3], vec![d(2, 0x5010, 4)]);
+    }
 
     #[test]
     fn captures_are_found() {
