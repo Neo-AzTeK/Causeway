@@ -662,17 +662,12 @@ struct Looked {
     /// what the card wrote.
     card_compared: u64,
     card_comparing: std::time::Duration,
-    /// Title memory whose CPU writes `crate::watch` tracks: bytes, the time
-    /// its trackers took to set up, and to take what changed at each look.
-    tracked: u64,
-    tracking: std::time::Duration,
-    taking: std::time::Duration,
 }
 
 impl Looked {
     fn line(&self) -> String {
         format!(
-            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s ({} MB in {:.1} s after submissions); {} MB of title memory tracked (set up in {:.1} s, taken in {:.1} s)",
+            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s ({} MB in {:.1} s after submissions)",
             self.times,
             self.through >> 20,
             self.copying.as_secs_f64(),
@@ -680,10 +675,7 @@ impl Looked {
             self.unwatched >> 20,
             self.comparing.as_secs_f64(),
             self.card_compared >> 20,
-            self.card_comparing.as_secs_f64(),
-            self.tracked >> 20,
-            self.tracking.as_secs_f64(),
-            self.taking.as_secs_f64()
+            self.card_comparing.as_secs_f64()
         )
     }
 }
@@ -1062,18 +1054,10 @@ impl Capture {
                 // SAFETY: the mapping just made, of `size` bytes.
                 if !crate::watch::write_watch() && unsafe { watch_reset(live, size) } {
                     dirty = Some(vec![u64::MAX; size.div_ceil(PAGE).div_ceil(64)]);
-                } else if let Some(t) = {
-                    let began = Instant::now();
-                    let t = crate::watch::track(live as usize, size, true);
-                    self.looked.tracking += began.elapsed();
-                    t
-                } {
+                } else if let Some(t) = crate::watch::track(live as usize, size, true) {
                     // Taken before any look reads it: a write from now on
                     // is seen by the look after it.
-                    let began = Instant::now();
                     t.take(live as usize, live as usize + size);
-                    self.looked.tracking += began.elapsed();
-                    self.looked.tracked += size as u64;
                     tracked = Some(t);
                     dirty = Some(vec![u64::MAX; size.div_ceil(PAGE).div_ceil(64)]);
                 }
@@ -1121,13 +1105,6 @@ impl Capture {
     /// so a part of a page the CPU did not change is not brought.
     fn changed(&mut self, r: &Recorder, reads: &Reads) -> Result<Vec<Delta>, Fault> {
         self.new_buffers(r)?;
-        if self.looked.times == 0 {
-            tracing::info!(
-                "frame recorder: {} MB of title memory tracked, set up in {:.1} s",
-                self.looked.tracked >> 20,
-                self.looked.tracking.as_secs_f64()
-            );
-        }
         {
             let held = lock(&r.held);
             self.buffers.retain(|b| held.contains_key(&b.id));
@@ -1242,7 +1219,6 @@ impl Capture {
         // What the system saw written since the last look (a write after
         // this is seen by the next).
         if !card {
-            let taking = Instant::now();
             for b in &mut self.buffers {
                 if let (Some(t), Some(dirty)) = (&b.tracked, &mut b.dirty) {
                     let live = b.live as usize;
@@ -1259,7 +1235,6 @@ impl Capture {
                     }
                 }
             }
-            self.looked.taking += taking.elapsed();
         }
         let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
         for &(i, from, to) in parts {
