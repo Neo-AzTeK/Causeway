@@ -1517,6 +1517,11 @@ unsafe impl Send for Bitmap {}
 // SAFETY: as above.
 unsafe impl Sync for Bitmap {}
 
+/// The name of the buffer where shaders mark the pages they write through
+/// heap views: work that binds it writes through views its data picks,
+/// which no argument names.
+pub const VIEW_MARKS_NAME: &str = "views' written pages";
+
 fn bitmap() -> Option<&'static Bitmap> {
     static BITMAP: std::sync::OnceLock<Option<Bitmap>> = std::sync::OnceLock::new();
     BITMAP
@@ -1524,7 +1529,7 @@ fn bitmap() -> Option<&'static Bitmap> {
             // Written-pages bits, then the read marks of heap slots.
             let bytes = u64::from(victory_shader::emit::VIEW_WRITE_BITS / 8 + victory_shader::emit::VIEW_READ_BITS / 8);
             let bits = host()?.mark_bits(bytes)?;
-            crate::host::name(&bits.gpu, || "views' written pages".into());
+            crate::host::name(&bits.gpu, || VIEW_MARKS_NAME.into());
             // SAFETY: a live buffer.
             let gpu = unsafe { bits.gpu.GetGPUVirtualAddress() };
             Some(Bitmap {

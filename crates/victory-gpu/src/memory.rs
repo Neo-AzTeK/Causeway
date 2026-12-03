@@ -68,6 +68,11 @@ use crate::descriptor::host::{HostHeap, RAW_VIEW_LIMIT};
 use crate::host::HostList;
 use crate::shadow::Shadow;
 
+/// The name of the buffer where shaders mark the title memory pages they
+/// write: work that binds it writes title memory by the title's addresses,
+/// which no view names.
+pub const MARKS_NAME: &str = "title memory written pages";
+
 /// Pages per level-2 block: 4096 pages of 64 KiB, 256 MiB.
 const BLOCK: usize = 4096;
 /// Level-1 entries: 2^40 bytes in 256 MiB blocks.
@@ -1396,7 +1401,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     // In video memory, its marks read back after each submission of the
     // list (before the work below), which the list keeps.
     let bitmap = crate::host::host()?.mark_bits(mark_bytes())?;
-    crate::host::name(&bitmap.gpu, || "title memory written pages".into());
+    crate::host::name(&bitmap.gpu, || MARKS_NAME.into());
     let words = bits / 32;
     // SAFETY: a live buffer.
     let dirty = unsafe { bitmap.gpu.GetGPUVirtualAddress() };
