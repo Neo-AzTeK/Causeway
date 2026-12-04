@@ -22,7 +22,7 @@ use victory_shader::emit::{MEMORY_SPACE, MESH_SPACE, required_waves,ROOT_CBV_SPA
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated, fallback};
 use crate::caps::{
@@ -361,6 +361,9 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline on a host without mesh shaders: this is its draw
     /// pass, and here is its compute pass.
     pub(crate) emulated: Option<Box<EmulatedMesh>>,
+    /// A native-Vulkan-only pipeline (D3D12 build refused, SPIR-V ok): its
+    /// `pso`/`root` are null and the D3D12 draw path must not run it.
+    pub(crate) native_only: bool,
 }
 
 /// The compute pass of an emulated mesh pipeline and its scratch layout.
@@ -415,7 +418,12 @@ impl HostPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         let made = Self::build(shaders, g, false, Pass::Title);
         if made.is_some() || !fallback::enabled() {
-            return made;
+            if made.is_some() {
+                return made;
+            }
+            // D3D12 build refused: try a native-Vulkan-only pipeline so the
+            // draw is not dropped when SPIR-V translates.
+            return Self::build_native(shaders, g);
         }
         let g = g?;
         let ps = shaders.iter().find(|s| s.stage == "pixel")?;
@@ -423,6 +431,71 @@ impl HostPipeline {
         flat.fallback = true;
         fallback::made(ps);
         Some(flat)
+    }
+
+    /// A native-Vulkan-only host pipeline: the D3D12 `build` refused (a stage
+    /// does not translate to the D3D12 host form) but every stage translates
+    /// to SPIR-V. It carries the title's stages and vertex input layout so
+    /// `try_execute_native_vulkan_graphics` can run it; its `pso`/`root` are
+    /// null because the native path never uses them. `None` unless native
+    /// Vulkan graphics is enabled and both graphics stages have SPIR-V.
+    fn build_native(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        // The native Vulkan graphics path must not be turned off; the runtime
+        // gate (`vk.graphics_enabled()`) and SRV-limit checks run in draw.rs.
+        if crate::caps::graphics_disabled() {
+            return None;
+        }
+        let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        let vs = find("vertex")?;
+        let ps = find("pixel")?;
+        // Both graphics stages must translate to SPIR-V.
+        vs.spirv()?;
+        ps.spirv()?;
+        let g = g?;
+        let stages = vec![
+            Stage {
+                shader: vs.clone(),
+                user_data: None,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                memory: None,
+                memory_dirty: None,
+                view_addresses: None,
+                samplers: None,
+                counted: false,
+            },
+            Stage {
+                shader: ps.clone(),
+                user_data: None,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                memory: None,
+                memory_dirty: None,
+                view_addresses: None,
+                samplers: None,
+                counted: false,
+            },
+        ];
+        Some(HostPipeline {
+            compute: false,
+            mesh: false,
+            // Null COM interfaces: the native path never uses them, and
+            // `native_only` keeps the D3D12 draw path off them.
+            pso: unsafe { std::mem::zeroed() },
+            root: unsafe { std::mem::zeroed() },
+            stages,
+            name: format!("{shaders:?} (native)"),
+            rectangles: false,
+            slots: g.slots(),
+            fallback: false,
+            inputs: g.elements(),
+            marks: None,
+            scratch: Vec::new(),
+            emulated: None,
+            native_only: true,
+        })
     }
 
     /// The compute pipeline of `shaders` for dispatches counted in threads
@@ -837,6 +910,7 @@ impl HostPipeline {
                 fallback: false,
                 scratch,
                 emulated: None,
+                native_only: false,
             });
         }
         let Some(g) = g else {
@@ -874,6 +948,7 @@ impl HostPipeline {
                 fallback: false,
                 scratch,
                 emulated: None,
+                native_only: false,
             });
         }
 
@@ -971,6 +1046,7 @@ impl HostPipeline {
             marks,
             scratch,
             emulated: None,
+            native_only: false,
         })
     }
 }

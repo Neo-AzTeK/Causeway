@@ -654,6 +654,12 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
+        // A native-Vulkan-only pipeline has no D3D12 PSO; the native execute
+        // path already ran before this. Do not touch the D3D12 list.
+        if p.native_only {
+            not_run("native Vulkan-only pipeline");
+            return false;
+        }
         let _ = self.try_prepare_native_vulkan_graphics(p, 37, if self.depth != 0 { 126 } else { 0 });
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));

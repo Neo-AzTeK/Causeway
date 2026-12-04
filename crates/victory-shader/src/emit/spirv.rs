@@ -1208,32 +1208,39 @@ fn emit_stage_bda_with_vs(
     push_inst(&mut b.types_consts, OP_TYPE_VECTOR, &[t_v2i32, t_i32, 2]);
     // Collect the distinct texture (`rsrc`) and sampler (`sampler`) SSA Values
     // across all `Fields::Image` instructions, so each gets its own descriptor
-    // binding. Must match `vk::GRAPHICS_MAX_SAMPLED_IMAGES` (16).
+    // binding. Slots are assigned in ascending `rsrc`/`sampler` SGPR-code order
+    // — the same ascending root-table descriptor order `draw.rs` binds — so the
+    // two agree on which texture lands in which binding. Must match
+    // `vk::GRAPHICS_MAX_SAMPLED_IMAGES` (16).
     const GRAPHICS_MAX_SAMPLED_IMAGES: usize = 16;
-    let mut tex_values: Vec<Value> = Vec::new();
-    let mut samp_values: Vec<Value> = Vec::new();
+    let mut tex_pairs: Vec<(u8, Value)> = Vec::new();
+    let mut samp_pairs: Vec<(u8, Value)> = Vec::new();
     if uses_images {
         for blk in &program.blocks {
             for inst in &blk.insts {
                 if let Fields::Image { rsrc, sampler, .. } = &inst.fields {
                     if let Operand::Scalar { code, .. } = rsrc
                         && let Some(v) = inst.read(Reg::S(*code))
-                        && !tex_values.contains(&v)
-                        && tex_values.len() < GRAPHICS_MAX_SAMPLED_IMAGES
+                        && !tex_pairs.iter().any(|&(_, t)| t == v)
+                        && tex_pairs.len() < GRAPHICS_MAX_SAMPLED_IMAGES
                     {
-                        tex_values.push(v);
+                        tex_pairs.push((*code, v));
                     }
                     if let Some(Operand::Scalar { code, .. }) = sampler
                         && let Some(v) = inst.read(Reg::S(*code))
-                        && !samp_values.contains(&v)
-                        && samp_values.len() < GRAPHICS_MAX_SAMPLED_IMAGES
+                        && !samp_pairs.iter().any(|&(_, t)| t == v)
+                        && samp_pairs.len() < GRAPHICS_MAX_SAMPLED_IMAGES
                     {
-                        samp_values.push(v);
+                        samp_pairs.push((*code, v));
                     }
                 }
             }
         }
+        tex_pairs.sort_by_key(|&(code, _)| code);
+        samp_pairs.sort_by_key(|&(code, _)| code);
     }
+    let tex_values: Vec<Value> = tex_pairs.iter().map(|&(_, v)| v).collect();
+    let samp_values: Vec<Value> = samp_pairs.iter().map(|&(_, v)| v).collect();
     let img_info = if uses_images {
         let t_img2d = b.alloc_id();
         push_inst(&mut b.types_consts, OP_TYPE_IMAGE, &[t_img2d, t_f32, 1, 0, 0, 0, 1, 0]);
