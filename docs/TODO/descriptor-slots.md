@@ -1,7 +1,7 @@
 # descriptor-slots
 
 rank: 4  
-status: open
+status: fixed (no run refuses; the peak line watches)
 
 **Effect:** draws and dispatches dropped for lack of descriptor slots.
 

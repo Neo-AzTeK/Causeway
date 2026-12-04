@@ -7,7 +7,15 @@ Not a ranked problem.
       `only_empty_bounds_that_appeared_are_noted`, about one suite run in
       eight. `note` gives up where another test holds its maps (`try_lock`),
       and their memory is the C heap's, which other tests' trails may name.
-      Which of them fails moves as tests are added.
+      Which of them fails moves as tests are added. Caught (2026-12-04):
+      the sibling test's `scan_empty_bounds` write ("test: empty bounds")
+      landed on the other's own page through the page-number-keyed global
+      maps (`trail::wrote`, and the duplicate write `shown_elsewhere`
+      aliases carry) — both tests round their heap vecs' unaligned bases
+      to pages they do not solely own. Proven pre-existing at `37dd44fe`
+      (2 of 8 runs, before the descriptor-slots work). Fix lead: memory
+      each test owns at page granularity, or assertions on `loaded` (what
+      the test itself stepped) instead of `note`.
 - [ ] `shadow::tests::marked_pages_go_back_by_the_bytes_the_gpu_changed`,
       about one run in five beside the other `shadow::` tests.
 - [ ] In-place tests that unmap a view right after letting its copy go
