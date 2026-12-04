@@ -381,17 +381,41 @@ items are not explained.
         +0xd60, record 107) are [0, 0, 1] in wrec-19 and in all 82 frames
         of `lightroom-10` (`VICTORY_PROBE_COUNT=38b8a084895dbeae`, three
         dispatches a frame), while fb351395/efc24eb5 do run (1-6 groups),
-        so #7749 stays 0 and every light keeps room 0. Its count comes from
-        #2906 (title buffer 0x57aee0040, 8193 counts; the argument builder
-        189:8 8dd8d739047fe557 reads it), which is all zero for the whole
-        frame. The queue is filled by b58eb3ca6ee46427 (186:105, 6 groups;
-        52e4d3db5aca7758 at 189:32 shares its arguments): an `atomic_add`
-        on #2906[`x & 0x3fff`] behind conditions not yet read (code at
-        0x6f40 of its 7500 lines). **Next**: `--extract 186:105` and find
-        which of its tests fails for the room's lights (`--values` on its
-        inputs), against what the title would need to queue them; then
-        whether that input is ours.
-        Not measured: the picture with the room fixed.
+        so #7749 stays 0 and every light keeps room 0.
+      - **Why the vote never runs: no material is ever given its hit shader**
+        (2026-12-04; capture `wrec-39`, the yard shot at 200 s recorded with
+        28a89060, and wrec-19). The pass is a ray caster and per-record hit
+        shaders. b58eb3ca6ee46427 (201:105 in wrec-39) walks the title's
+        acceleration structure itself (root from its view's words, t356) and
+        queues each hit into #2924 (wrec-19: #2906) by hit group (instance
+        word +52 plus geometry offset); 8dd8d739047fe557 maps each queued
+        hit group to a record through t340, a 116-byte-per-hit-group
+        material table whose first word is `record << 22`, and writes that
+        record's arguments (32 bytes each, 361 records). The vote is record
+        107 (+0xd60) in all three passes. Two causes, in order:
+        1. **Ours, fixed in 28a89060**: the view addresses gave an
+           acceleration structure view 0, so the root was 0, every ray
+           missed and the queue stayed empty. Since then (`--values 201:105`
+           on wrec-39) lanes walk the structure (~10k values against 812),
+           hit, pass the table test and queue (lane 0: hit group 0x1b0).
+        2. **Then the title's data**: of the 45 records the title dispatches,
+           107 is the only one no hit group points at: 0 of 16384 entries
+           in both copies of wrec-39's table (title memory 0x97396b300 and
+           0x973883130), and 0 in wrec-19's window shot (290 is missing
+           there too), while 104 has 209-421 and 278 569-1572. The table is
+           written by the title's CPU only (`--writers`: before submission
+           0, no command); its entries are material records (texture
+           indices, flags, 1.0s), so the record number is the title's own
+           shader index, not an identifier of ours. The device feature
+           queries the title makes are all answered. The live probe agrees:
+           lightroom-13 (`VICTORY_PROBE_COUNT`, fix on) gives [0, 0, 1] for
+           record 107 in all 79 frames.
+        **Next**: find the title's CPU code that writes the material table's
+        first word (the table is a sub-allocation of a 4 MB title heap, so
+        `VICTORY_WRITER`, keyed on buffer lengths, cannot pick it: it needs a
+        mode keyed on an address range, or on the view b58eb3 binds as t340)
+        and what decides record 107. Not measured: the picture with the room
+        fixed.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
