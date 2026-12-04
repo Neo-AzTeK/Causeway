@@ -16,7 +16,9 @@ flicker and motion blur are not judged.
        stops darker than the reference and clip to black, while the sky outside
        is about right, so the sky-to-room contrast is far too large. The
        reference has no black: its shadows are lifted and soft. Same cause as
-       the dark-surfaces item of `scene-blocker`.
+       the dark-surfaces item of `scene-blocker`. A measured part: the GI
+       probes of the room get no light at all, because the lights carry room
+       0 and the room's surfaces room 75 (`scene-blocker`, #2915 bullet).
 2. [ ] The low warm sun through the window is missing: no key light on the hair
        edge, shirt, window frame, wall or bunk, no gradient across the wall, no
        bounce light. Only a small grey patch of light lands beside the head.

@@ -323,22 +323,46 @@ items are not explained.
         0.0074...) of **#2915 (56 bytes each, 14 half-floats, a 3x4 matrix
         applied to the pixel's position and normal, then clamped and
         square-rooted)**, and **every record it reads is all zero**. So the
-        zeros come from the data, not from the arithmetic.
-      - **#2915 (what holds the zeros)**: 3680 records; 1709 are non-zero
-        when list 192 starts, list 192 changes 64 of them (35 become
-        non-zero, 29 become zero; the two dispatches 192:5920/5926 change
-        none; 192:5937 does the rest) and 1715 are non-zero at 195:17.
-        Record 280 is zero before and after: it is not written by this frame
-        at all, so it holds what the capture gave it. The CPU wrote the whole
-        buffer before submission 0 (`--writers`), `--missing` finds nothing
-        missing for wrec-19, so the capture agrees that the bytes are what it
-        recorded. **Unverified: whether the real game's record 280 is zero.**
-        The next checks: (a) the same record in another recording (wrec-35)
-        and in a later frame: if it is non-zero there, the capture's
-        starting state is what is wrong; (b) what 192:5937 (shader
-        17e736204a05a105, 1840 groups of two records) and its neighbours in
-        list 192 write for the records the room's pixels name, since only
-        64 of 3680 change per frame.
+        zeros come from the data, not from the arithmetic (next bullet).
+      - **#2915 is a screen-placed GI probe cache, and every probe in the
+        room is black because no light reaches it: the lights carry room 0,
+        the room's surfaces room 75** (2026-12-04, wrec-19 extracts of
+        192:5891/5901/5912/5937 and 183:53 in
+        `E:/Causeway-tools/extracts/wrec19-sh2915`, wrec-35 of 189:5901/5937
+        in `.../wrec35-sh`). The chain, per probe (3680; record = probe;
+        #2916 holds its screen pixel, a flag word that is negative when
+        unused, and 6 class bits): 192:5891 (b48d48f8304e5bd3, indirect)
+        traces 128 rays into #7720/#7718 → 192:5901 (6bb493a39685ddcc) into
+        atlas #7724 → 192:5912 (8cb27ccf2d50c606, history weight 0.995) into
+        atlas #2913 (8x8 per probe) → 192:5937 projects each tile to the 14
+        halves of #2915. #2915 is zero exactly where #2913's tile is (3680 of
+        3680 agree); 192:5937 recomputes all 1333 used probes each frame and
+        only 64 change because the history moves 0.5% a frame (by design).
+        Record 280 is the probe at pixel (7,246), used (flag 1.04), black.
+        In both recordings every used probe in the room is black and only
+        those seeing out of the window are lit (map of the screen: wrec-19
+        and wrec-35 alike). **Why**: probes with class bit 8 (1026 of 1333,
+        all the room's) are not ray traced (weight saturate(20(v-0.95)), v=0
+        inside a volume box); their light comes only from the local lights
+        found through the 32³ grid #2834 (built each frame by 183:53,
+        715da27a0501263f, from #2869, which the CPU writes whole before
+        submission 0), and a light counts only if its room (entry bits
+        17..28) equals the surface's room (from the instance data: 75 for
+        the room). All 93 entries of #2869 and 95 of #2834 have room 0;
+        no light-side input (#2825, #2871-#2873) holds a 75. **Causal
+        check**: in a copy of the 192:5891 extract with the 95 entries of
+        #2834 set to room 75 (`VICTORY_REPLAY_WHERE=2834` gives the bytes in
+        `contents.bin`), the used room probes with light go from 213 to 994
+        of 1026; probe 280 gets 73 of 128 rays lit, mean (1.42, 0.55, 0.43),
+        warm like the reference. So the zeros are not a capture artefact.
+        Ours or the game's: almost surely ours (a design where a room's own
+        lights never reach its probes leaves every interior black), but not
+        yet shown. **Next**: find what the title's CPU code puts in the room
+        bits of #2869 (title buffer 0x5789e0000 in wrec-19) and where it
+        takes a light's room from; a title run is needed (CPU behaviour), no
+        tool yet names the code that writes an address. Not measured: the
+        same grid in wrec-35, and the picture with the room fixed (the 0.995
+        history needs many frames: `--no-restore` loops or a title run).
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
@@ -366,9 +390,11 @@ items are not explained.
         `replay`).
       Also open: the palette (0x07fc), which gives the bunk its near-black,
       red-less albedo. Nothing here is a code fix; no title run;
-      `cargo xtask scenes` not run. A copy of the 5cf00dc39042edaf
-      container was put into wrec-35's `containers` folder (outside the
-      repository) so `--values` runs on that capture.
+      `cargo xtask scenes` not run. wrec-19's console containers were
+      copied into wrec-35's `containers` folder (outside the repository) so
+      `--values` and `--extract` run on that capture; an extract also needs
+      the title's files (`victory.toml` paths) for the containers neither
+      folder has.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
