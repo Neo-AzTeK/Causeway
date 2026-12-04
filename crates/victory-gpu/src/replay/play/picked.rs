@@ -130,16 +130,30 @@ pub const SAVED: &str = "picked.txt";
 const FORMAT: u32 = 1;
 
 /// The folder beside a capture that the marking shaders are translated
-/// into, once (`done` in it when they are all there).
+/// into, once (`done` in it when they are all there, naming the
+/// translator's build that made them).
 pub const SHADERS: &str = "picked-shaders";
+
+/// The folder beside a capture that **this** build's marking shaders are:
+/// [`SHADERS`] when its `done` names this build (a folder made before each
+/// build had its own), else `SHADERS-<victory_shader::BUILD_HASH>`. A
+/// folder of another build is left as it is, not translated over: a replay
+/// that reads it may be running.
+pub fn folder(capture: &Path) -> PathBuf {
+    let beside = capture.with_file_name(SHADERS);
+    if std::fs::read(beside.join("done")).is_ok_and(|b| b == victory_shader::BUILD_HASH.as_bytes()) {
+        return beside;
+    }
+    capture.with_file_name(format!("{SHADERS}-{}", victory_shader::BUILD_HASH))
+}
 
 /// What a capture's measurement depends on, as one hash: the files of the
 /// capture (each `.bin`'s name, length and time of change), the marking
-/// shaders ([`SHADERS`]: when they were made, and the translator's build
+/// shaders ([`folder`]: when they were made, and the translator's build
 /// that made them, as `done` says) and the replay's source. A file kept
 /// under another key is stale; with no marking shaders there is no key.
 pub fn key(capture: &Path) -> Result<Option<String>> {
-    let done = capture.with_file_name(SHADERS).join("done");
+    let done = folder(capture).join("done");
     let Ok(made) = std::fs::metadata(&done).and_then(|m| m.modified()) else {
         return Ok(None);
     };
@@ -301,7 +315,7 @@ pub fn saved(capture: &Path) -> Result<Option<Saved>> {
 /// Keeps `picked`, measured over `lists` of a frame of `frame_lists`, in
 /// the capture's [`SAVED`], with what is kept there under the same key.
 pub fn save(capture: &Path, frame_lists: u32, lists: (u32, u32), picked: &Picked) -> Result<()> {
-    let key = key(capture)?.with_context(|| format!("no {SHADERS}/done beside the capture"))?;
+    let key = key(capture)?.with_context(|| format!("no done in {}", folder(capture).display()))?;
     let mut all = saved(capture)?.unwrap_or_default();
     all.frame_lists = frame_lists;
     all.add(lists, picked);
@@ -428,6 +442,29 @@ mod tests {
         s.add((0, u32::MAX), &[((2, 1), vec![3])].into());
         assert!(s.covers((0, u32::MAX)));
         assert_eq!(s.picked, [((2, 1), vec![3])].into(), "the later measurement replaces the lists it covers");
+    }
+
+    #[test]
+    fn the_folder_follows_the_build_that_made_it() {
+        let root = std::env::temp_dir().join(format!("victory-picked-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let capture = root.join("capture-1");
+        std::fs::create_dir_all(&capture).unwrap();
+        let (beside, own) = (
+            capture.with_file_name(SHADERS),
+            capture.with_file_name(format!("{SHADERS}-{}", victory_shader::BUILD_HASH)),
+        );
+        assert_eq!(folder(&capture), own, "no folder: this build's own");
+        std::fs::create_dir_all(&beside).unwrap();
+        assert_eq!(folder(&capture), own, "a folder without done is not used");
+        std::fs::write(beside.join("done"), "an older build").unwrap();
+        assert_eq!(folder(&capture), own, "another build's folder is left as it is");
+        std::fs::write(beside.join("done"), victory_shader::BUILD_HASH).unwrap();
+        assert_eq!(folder(&capture), beside, "this build's own first folder");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("done"), victory_shader::BUILD_HASH).unwrap();
+        assert_eq!(folder(&capture), beside, "the first folder is kept when both are this build's");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

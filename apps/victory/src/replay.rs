@@ -203,8 +203,9 @@ pub(crate) struct Replay {
     /// --extract: run the frame once and take the heap views each draw and
     /// dispatch was seen to pick (the shaders' read marks), not those within
     /// --reach of a root constant. The capture's shaders are translated
-    /// once more to mark every heap view they take (into `picked-shaders`
-    /// beside the capture, kept), not only those at a computed index. What
+    /// once more to mark every heap view they take (into a folder beside
+    /// the capture, one per translator build, kept), not only those at a
+    /// computed index. What
     /// is measured is kept (`picked.txt` in the capture's folder) and
     /// answers later questions of the same lists without a run.
     #[arg(long)]
@@ -906,14 +907,19 @@ fn picking(folder: &std::path::Path, options: Options) -> Result<Options> {
     if options.shaders.is_some() {
         anyhow::bail!("--picked takes its own shaders: not with --shaders");
     }
-    let into = play::find(folder)?.with_file_name(play::picked::SHADERS);
+    let capture = play::find(folder)?;
+    let into = play::picked::folder(&capture);
     // (`done` names the translator's build that made them.)
     let done = into.join("done");
-    if !done.exists() {
+    if !std::fs::read(&done).is_ok_and(|b| b == victory_shader::BUILD_HASH.as_bytes()) {
         retranslate(folder, &into, true)?;
         std::fs::write(&done, victory_shader::BUILD_HASH)?;
     }
-    Ok(Options { shaders: Some(into), marks: true, ..options })
+    Ok(Options {
+        shaders: Some(into),
+        marks: true,
+        ..options
+    })
 }
 
 /// Translates the capture's shaders into `into`; `all`: every view taken

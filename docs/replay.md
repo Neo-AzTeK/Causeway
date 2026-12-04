@@ -366,7 +366,10 @@ measures which heap slots each draw and dispatch took instead of guessing
 from root constants: the capture's shaders are translated once more so that
 every handle made from the resource heap marks its slot (`Options::
 view_reads_all`: whatever chose it, tables, loops, each lane's own; kept in
-`picked-shaders` beside the capture), every root signature gets the read-marks
+`picked-shaders` beside the capture; a build change makes its own
+`picked-shaders-<build>` folder instead of translating over one another
+build made, which is left as it is: a replay reading it may be running),
+every root signature gets the read-marks
 bitmap's root view where it lacks one and the bitmap is bound there as each
 is set (the title binds it only for draws whose own shaders mark), and the
 frame is run once with the bitmap's read bits cleared before each command and
@@ -386,8 +389,9 @@ device: `--readers`/`--writers` in under a second, `--extract` with its one
 run. Runs over other lists add to it, so a frame over 2 GB of copies is
 measured in parts (`--lists 0..100`, then `--lists 101..300` on wrec-19) and
 a question of the whole frame is then answered from the file. Its key is the
-capture's `.bin` files (name, length, time of change), `picked-shaders/done`
-and the replay's source (`src/replay`, hashed at build time): a file under
+capture's `.bin` files (name, length, time of change), the `done` of the
+marking shaders' folder (the build that made them and when) and the replay's
+source (`src/replay`, hashed at build time): a file under
 another key is measured again. A run with an experiment (`--pso`, `--root`,
 `--skip-*`, `--until`, ...) neither reads nor keeps it. `--measure-again`
 measures anyway and keeps the new result. The answers from the file are the
