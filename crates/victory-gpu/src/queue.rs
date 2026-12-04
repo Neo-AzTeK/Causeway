@@ -556,8 +556,26 @@ extern "system" fn present(
                         g.insert(rkey, rt_gen);
                         rt_gen != prev && rt_gen > 0
                     };
+                    // Loading-phase throttle: the title redraws its static loading
+                    // screen each tick (gen bumps every frame); skip the 33 MB
+                    // readback + host upload for up to 15 consecutive frames and
+                    // reuse the cached host swapchain texture.
+                    static SKIPPED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> =
+                        std::sync::OnceLock::new();
+                    let skip = {
+                        let map = SKIPPED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        let mut s = map.lock().unwrap_or_else(|e| e.into_inner());
+                        let c = s.get(&rkey).copied().unwrap_or(0);
+                        if frame_drawn <= 15 && !dump_pending && c < 15 {
+                            s.insert(rkey, c + 1);
+                            true
+                        } else {
+                            s.insert(rkey, 0);
+                            false
+                        }
+                    };
                     let rb_start = std::time::Instant::now();
-                    let readback = if vk.has_render_target(r as usize) && (changed || dump_pending) {
+                    let readback = if !skip && vk.has_render_target(r as usize) && (changed || dump_pending) {
                         vk.readback_render_target(r as usize)
                     } else {
                         None

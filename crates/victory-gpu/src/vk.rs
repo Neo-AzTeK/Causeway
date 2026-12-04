@@ -110,6 +110,7 @@ const VK_QUEUE_SPARSE_BINDING_BIT: u32 = 0x8;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x8;
 const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x2;
 
 const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: u32 = 0x1;
@@ -1346,6 +1347,10 @@ pub struct VkContext {
     /// Per-render-target dirty generation, bumped on every clear/graphics/compute
     /// write, so `present()` can skip the 4K readback on unchanged planes.
     rt_dirty: Mutex<HashMap<usize, u64>>,
+    /// Persistent HOST_CACHED readback staging buffer (buffer, memory, mapped
+    /// ptr, capacity, coherent) reused across `readback_render_target` calls so
+    /// the 33 MB 4K readback is a cached memcpy, not a fresh WC alloc each frame.
+    readback_staging: Mutex<Option<(u64, u64, *mut c_void, u64, bool)>>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
     render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
@@ -1787,6 +1792,7 @@ impl VkContext {
             pending_graphics: Mutex::new(false),
             pending_batch: Mutex::new(PendingBatch::default()),
             rt_dirty: Mutex::new(HashMap::new()),
+            readback_staging: Mutex::new(None),
             pipeline_cache: Mutex::new(HashMap::new()),
             graphics_cache: Mutex::new(HashMap::new()),
             render_targets: Mutex::new(HashMap::new()),
@@ -1826,6 +1832,83 @@ impl VkContext {
             }
         }
         None
+    }
+
+    /// Returns a persistent HOST_CACHED (with COHERENT if available) mapped
+    /// staging buffer of at least `size` bytes, creating it on first use. The
+    /// mapped pointer is cached so readbacks avoid per-frame alloc/map/unmap.
+    fn readback_staging_ptr(&self, size: u64) -> Option<*mut c_void> {
+        let mut slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, ptr, cap, _)) = slot.as_ref()
+            && *cap >= size
+        {
+            return Some(*ptr);
+        }
+        // (Re)create: prefer HOST_VISIBLE|HOST_CACHED (COHERENT when present).
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            size,
+            usage: VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: std::ptr::null(),
+        };
+        let mut buffer = 0u64;
+        if unsafe { (self.vk.create_buffer)(self.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
+            return None;
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        unsafe { (self.vk.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
+        let coherent = self
+            .find_memory_type(
+                reqs.memory_type_bits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            )
+            .is_some();
+        let req_flags = if coherent {
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        } else {
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+        };
+        let Some(mem_type) = self.find_memory_type(reqs.memory_type_bits, req_flags) else {
+            unsafe { (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return None;
+        };
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_type,
+        };
+        let mut memory = 0u64;
+        if unsafe { (self.vk.alloc_mem)(self.device, &mai, std::ptr::null(), &mut memory) } != VK_SUCCESS
+            || unsafe { (self.vk.bind_buf_mem)(self.device, buffer, memory, 0) } != VK_SUCCESS
+        {
+            unsafe {
+                (self.vk.free_mem)(self.device, memory, std::ptr::null());
+                (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null());
+            }
+            return None;
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { (self.vk.map_mem)(self.device, memory, 0, reqs.size, 0, &mut ptr) } != VK_SUCCESS || ptr.is_null() {
+            unsafe {
+                (self.vk.free_mem)(self.device, memory, std::ptr::null());
+                (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null());
+            }
+            return None;
+        }
+        if let Some((old_buf, old_mem, old_ptr, _, _)) = slot.replace((buffer, memory, ptr, reqs.size, coherent)) {
+            unsafe {
+                (self.vk.unmap_mem)(self.device, old_mem);
+                (self.vk.destroy_buffer)(self.device, old_buf, std::ptr::null());
+                (self.vk.free_mem)(self.device, old_mem, std::ptr::null());
+            }
+            let _ = old_ptr;
+        }
+        Some(ptr)
     }
 
     /// Allocates a host-visible coherent buffer with a 64-bit Vulkan BDA pointer.
@@ -2838,11 +2921,27 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             return None;
         }
         step = "alloc";
-        let staging = match self.alloc_host_bda_buffer(byte_len as u64) {
-            Some(s) => s,
-            None => {
-                tracing::warn!(key, byte_len, step, "readback_render_target: alloc_host_bda_buffer failed");
-                return None;
+        // Persistent HOST_CACHED staging buffer (cached memcpy, not WC alloc).
+        let (staging_buffer, staging_ptr) = {
+            let slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some((buf, _, ptr, cap, _)) if *cap >= byte_len as u64 => (*buf, *ptr),
+                _ => (0, std::ptr::null_mut()),
+            }
+        };
+        let (staging_buffer, staging_ptr) = if staging_buffer != 0 {
+            (staging_buffer, staging_ptr)
+        } else {
+            match self.readback_staging_ptr(byte_len as u64) {
+                Some(ptr) => {
+                    let slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
+                    let buf = slot.as_ref().map(|&(b, _, _, _, _)| b).unwrap_or(0);
+                    (buf, ptr)
+                }
+                None => {
+                    tracing::warn!(key, byte_len, step, "readback_render_target: staging alloc failed");
+                    return None;
+                }
             }
         };
         let mut rcs: [i32; 6] = [0; 6];
@@ -2907,7 +3006,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                         cmd,
                         image,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        staging.buffer,
+                        staging_buffer,
                         1,
                         &region,
                     );
@@ -2971,19 +3070,14 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let mut out = None;
         if ok {
             step = "map";
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            rcs[4] = unsafe { (self.vk.map_mem)(self.device, staging.memory, 0, staging.size, 0, &mut ptr) };
-            if rcs[4] == VK_SUCCESS && !ptr.is_null() {
-                let mut bytes = vec![0u8; byte_len];
-                unsafe { std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), bytes.as_mut_ptr(), byte_len) };
-                unsafe { (self.vk.unmap_mem)(self.device, staging.memory) };
-                out = Some((bytes, width, height));
-            }
+            // The staging buffer is persistently mapped; copy out of it directly.
+            let mut bytes = vec![0u8; byte_len];
+            unsafe { std::ptr::copy_nonoverlapping(staging_ptr.cast::<u8>(), bytes.as_mut_ptr(), byte_len) };
+            out = Some((bytes, width, height));
         }
         if out.is_none() {
             tracing::warn!(key, width, height, vk_format, bpp, byte_len, step, rcs = ?rcs, "readback_render_target failed");
         }
-        self.free_buffer(staging);
         out
     }
 
