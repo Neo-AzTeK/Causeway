@@ -364,6 +364,11 @@ pub(crate) struct HostPipeline {
     /// A native-Vulkan-only pipeline (D3D12 build refused, SPIR-V ok): its
     /// `pso`/`root` are null and the D3D12 draw path must not run it.
     pub(crate) native_only: bool,
+    /// D3D12-derived PSO state for the native Vulkan pipeline: blend enable,
+    /// cull mode (0=none,1=front,2=back), and depth-write enable.
+    pub(crate) vk_blend_enable: u32,
+    pub(crate) vk_cull_mode: u32,
+    pub(crate) vk_depth_write: u32,
 }
 
 /// The compute pass of an emulated mesh pipeline and its scratch layout.
@@ -509,6 +514,13 @@ impl HostPipeline {
             scratch: Vec::new(),
             emulated: None,
             native_only: true,
+            vk_blend_enable: g.blend.RenderTarget[0].BlendEnable.0 as u32,
+            vk_cull_mode: match g.rasterizer.CullMode {
+                D3D12_CULL_MODE_NONE => 0,
+                D3D12_CULL_MODE_FRONT => 1,
+                _ => 2,
+            },
+            vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
         })
     }
 
@@ -925,6 +937,9 @@ impl HostPipeline {
                 scratch,
                 emulated: None,
                 native_only: false,
+                vk_blend_enable: 1,
+                vk_cull_mode: 0,
+                vk_depth_write: 1,
             });
         }
         let Some(g) = g else {
@@ -963,6 +978,9 @@ impl HostPipeline {
                 scratch,
                 emulated: None,
                 native_only: false,
+                vk_blend_enable: 1,
+                vk_cull_mode: 0,
+                vk_depth_write: 1,
             });
         }
 
@@ -1061,6 +1079,9 @@ impl HostPipeline {
             scratch,
             emulated: None,
             native_only: false,
+                vk_blend_enable: 1,
+                vk_cull_mode: 0,
+                vk_depth_write: 1,
         })
     }
 }

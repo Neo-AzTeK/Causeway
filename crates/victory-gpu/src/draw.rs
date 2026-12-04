@@ -1751,6 +1751,9 @@ impl State {
             vk_topology,
             &bindings,
             &attrs,
+            p.vk_blend_enable,
+            p.vk_cull_mode,
+            p.vk_depth_write,
         )
     }
 

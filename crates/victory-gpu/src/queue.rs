@@ -566,7 +566,13 @@ extern "system" fn present(
                         let map = SKIPPED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                         let mut s = map.lock().unwrap_or_else(|e| e.into_inner());
                         let c = s.get(&rkey).copied().unwrap_or(0);
-                        if frame_drawn <= 15 && !dump_pending && c < 15 {
+                        // Never skip the first frame: a prior readback must have
+                        // populated the host texture (last_gen > 0) before reuse.
+                        let have_prior = {
+                            let g = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                            g.lock().unwrap_or_else(|e| e.into_inner()).get(&rkey).copied().unwrap_or(0) > 0
+                        };
+                        if frame_drawn <= 15 && have_prior && !dump_pending && c < 15 {
                             s.insert(rkey, c + 1);
                             true
                         } else {

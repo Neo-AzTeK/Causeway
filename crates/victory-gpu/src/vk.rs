@@ -346,6 +346,18 @@ pub struct VkMemoryRequirements {
 }
 
 #[repr(C)]
+struct VkMappedMemoryRange {
+    s_type: u32,
+    p_next: *const c_void,
+    memory: u64,
+    offset: u64,
+    size: u64,
+}
+
+const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
+const VK_WHOLE_SIZE: u64 = u64::MAX;
+
+#[repr(C)]
 struct VkMemoryAllocateFlagsInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -913,6 +925,8 @@ type FnBindBufMem = unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> i32
 type FnBindImgMem = unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> i32;
 type FnMapMem = unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32, *mut *mut c_void) -> i32;
 type FnUnmapMem = unsafe extern "system" fn(*mut c_void, u64);
+type FnInvalidateMappedMemoryRanges =
+    unsafe extern "system" fn(*mut c_void, u32, *const VkMappedMemoryRange) -> i32;
 type FnGetBda = unsafe extern "system" fn(*mut c_void, *const VkBufferDeviceAddressInfo) -> u64;
 type FnQueueBindSparse = unsafe extern "system" fn(*mut c_void, u32, *const VkBindSparseInfo, u64) -> i32;
 type FnQueueWaitIdle = unsafe extern "system" fn(*mut c_void) -> i32;
@@ -1000,6 +1014,7 @@ struct VkLoader {
     bind_img_mem: FnBindImgMem,
     map_mem: FnMapMem,
     unmap_mem: FnUnmapMem,
+    invalidate_mapped_memory_ranges: FnInvalidateMappedMemoryRanges,
     get_bda: FnGetBda,
     queue_bind_sparse: FnQueueBindSparse,
     queue_wait_idle: FnQueueWaitIdle,
@@ -1080,6 +1095,7 @@ impl VkLoader {
                 bind_img_mem: sym(lib, c"vkBindImageMemory")?,
                 map_mem: sym(lib, c"vkMapMemory")?,
                 unmap_mem: sym(lib, c"vkUnmapMemory")?,
+                invalidate_mapped_memory_ranges: sym(lib, c"vkInvalidateMappedMemoryRanges")?,
                 get_bda: sym(lib, c"vkGetBufferDeviceAddress")?,
                 queue_bind_sparse: sym(lib, c"vkQueueBindSparse")?,
                 queue_wait_idle: sym(lib, c"vkQueueWaitIdle")?,
@@ -2922,21 +2938,24 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         }
         step = "alloc";
         // Persistent HOST_CACHED staging buffer (cached memcpy, not WC alloc).
-        let (staging_buffer, staging_ptr) = {
+        let (staging_buffer, staging_ptr, staging_mem, staging_coherent) = {
             let slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
             match slot.as_ref() {
-                Some((buf, _, ptr, cap, _)) if *cap >= byte_len as u64 => (*buf, *ptr),
-                _ => (0, std::ptr::null_mut()),
+                Some((buf, mem, ptr, cap, coh)) if *cap >= byte_len as u64 => (*buf, *ptr, *mem, *coh),
+                _ => (0, std::ptr::null_mut(), 0, true),
             }
         };
-        let (staging_buffer, staging_ptr) = if staging_buffer != 0 {
-            (staging_buffer, staging_ptr)
+        let (staging_buffer, staging_ptr, staging_mem, staging_coherent) = if staging_buffer != 0 {
+            (staging_buffer, staging_ptr, staging_mem, staging_coherent)
         } else {
             match self.readback_staging_ptr(byte_len as u64) {
                 Some(ptr) => {
                     let slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
-                    let buf = slot.as_ref().map(|&(b, _, _, _, _)| b).unwrap_or(0);
-                    (buf, ptr)
+                    let (buf, mem, coh) = slot
+                        .as_ref()
+                        .map(|&(b, m, _, _, c)| (b, m, c))
+                        .unwrap_or((0, 0, true));
+                    (buf, ptr, mem, coh)
                 }
                 None => {
                     tracing::warn!(key, byte_len, step, "readback_render_target: staging alloc failed");
@@ -3070,6 +3089,17 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let mut out = None;
         if ok {
             step = "map";
+            // Non-coherent memory must be invalidated after the GPU write.
+            if !staging_coherent && staging_mem != 0 {
+                let range = VkMappedMemoryRange {
+                    s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                    p_next: std::ptr::null(),
+                    memory: staging_mem,
+                    offset: 0,
+                    size: VK_WHOLE_SIZE,
+                };
+                unsafe { (self.vk.invalidate_mapped_memory_ranges)(self.device, 1, &range) };
+            }
             // The staging buffer is persistently mapped; copy out of it directly.
             let mut bytes = vec![0u8; byte_len];
             unsafe { std::ptr::copy_nonoverlapping(staging_ptr.cast::<u8>(), bytes.as_mut_ptr(), byte_len) };
@@ -3436,6 +3466,32 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         bindings: &[VkVertexInputBindingDescription],
         attrs: &[VkVertexInputAttributeDescription],
     ) -> Option<(u64, u64)> {
+        // Defaults preserve the previous behavior (alpha blend, no cull, depth
+        // write when a depth format is present).
+        self.compile_graphics_pipeline_full_ex(
+            vs_words, ps_words, push_dwords, color_format, depth_format, topology, bindings, attrs,
+            1, 0, u32::from(depth_format != 0),
+        )
+    }
+
+    /// Like [`compile_graphics_pipeline_full`](Self::compile_graphics_pipeline_full),
+    /// but takes the D3D12-derived `blend_enable`, `cull_mode`, and
+    /// `depth_write_enable` so the Vulkan PSO matches the title's state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_graphics_pipeline_full_ex(
+        &self,
+        vs_words: &[u32],
+        ps_words: &[u32],
+        push_dwords: u32,
+        color_format: u32,
+        depth_format: u32,
+        topology: u32,
+        bindings: &[VkVertexInputBindingDescription],
+        attrs: &[VkVertexInputAttributeDescription],
+        blend_enable: u32,
+        cull_mode: u32,
+        depth_write_enable: u32,
+    ) -> Option<(u64, u64)> {
         let make_mod = |words: &[u32]| -> Option<u64> {
             let smci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -3537,7 +3593,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             depth_clamp_enable: 0,
             rasterizer_discard_enable: 0,
             polygon_mode: 0,
-            cull_mode: 0,
+            cull_mode,
             front_face: 0,
             depth_bias_enable: 0,
             depth_bias_constant_factor: 0.0,
@@ -3557,7 +3613,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             alpha_to_one_enable: 0,
         };
         let cba = VkPipelineColorBlendAttachmentState {
-            blend_enable: 1,
+            blend_enable,
             src_color_blend_factor: 6, // VK_BLEND_FACTOR_SRC_ALPHA
             dst_color_blend_factor: 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
             color_blend_op: 0,
@@ -3598,7 +3654,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             p_next: std::ptr::null(),
             flags: 0,
             depth_test_enable: u32::from(depth_format != 0),
-            depth_write_enable: u32::from(depth_format != 0),
+            depth_write_enable,
             depth_compare_op: 3, // VK_COMPARE_OP_LESS_OR_EQUAL
             depth_bounds_test_enable: 0,
             stencil_test_enable: 0,
@@ -3705,6 +3761,9 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             3,
             &[],
             &[],
+            1,
+            0,
+            u32::from(depth_format != 0),
         )
     }
 
@@ -3721,11 +3780,17 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         topology: u32,
         bindings: &[VkVertexInputBindingDescription],
         attrs: &[VkVertexInputAttributeDescription],
+        blend_enable: u32,
+        cull_mode: u32,
+        depth_write_enable: u32,
     ) -> Option<(u64, u64)> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bindings.hash(&mut h);
         attrs.hash(&mut h);
+        blend_enable.hash(&mut h);
+        cull_mode.hash(&mut h);
+        depth_write_enable.hash(&mut h);
         let vi_hash = h.finish();
         let key = (vs_key, ps_key, color_format, depth_format, topology, vi_hash);
         {
@@ -3734,7 +3799,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 return Some(entry);
             }
         }
-        let compiled = self.compile_graphics_pipeline_full(
+        let compiled = self.compile_graphics_pipeline_full_ex(
             vs_words,
             ps_words,
             push_dwords,
@@ -3743,6 +3808,9 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             topology,
             bindings,
             attrs,
+            blend_enable,
+            cull_mode,
+            depth_write_enable,
         )?;
         let mut cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(key, compiled);
