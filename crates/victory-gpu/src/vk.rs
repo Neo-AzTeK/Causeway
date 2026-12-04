@@ -4263,6 +4263,17 @@ impl<'a> VkSparseBackend<'a> {
         true
     }
 
+    /// Whether `[addr, addr + len)` is fully mapped in the sparse BDA buffer.
+    pub fn is_mapped(&self, addr: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first = (addr / TILE_SIZE) as u32;
+        let last = ((addr + len as u64 - 1) / TILE_SIZE) as u32;
+        (first..=last).all(|t| s.mapped.contains_key(&t) || s.host_imported.contains(&t))
+    }
+
     /// Reads bytes from already-mapped host-visible sparse tiles.
     pub fn read_mapped(&self, addr: u64, dst: &mut [u8]) -> bool {
         if !self.host_visible || dst.is_empty() {

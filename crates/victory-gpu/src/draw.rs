@@ -1613,6 +1613,26 @@ impl State {
         }
         // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5 -> VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4.
         let vk_topology = if self.topology == 5 { 4 } else { 3 };
+        static PREP_LOGGED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+        let mut pl = PREP_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if !pl.contains(&vs.container_hash) {
+            pl.push(vs.container_hash);
+            let ins: Vec<String> = p
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(loc, inp)| {
+                    let vk = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
+                        .map_or(109, |(f, _, _)| f);
+                    format!("loc{loc} slot{} off{} fmt{}->vk{} inst{}", inp.slot, inp.offset, inp.format, vk, inp.per_instance)
+                })
+                .collect();
+            let binds: Vec<String> = bindings
+                .iter()
+                .map(|b| format!("binding{} stride{}", b.binding, b.stride))
+                .collect();
+            tracing::info!(pipeline = %p.name, inputs = ?ins, bindings = ?binds, "native Vulkan pipeline inputs");
+        }
         vk.get_or_compile_graphics_pipeline_full(
             vs.container_hash,
             ps.container_hash,
@@ -1688,7 +1708,7 @@ impl State {
                 }
                 let mut dst = vec![0u8; dst_len];
                 crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elems);
-                let begin = sp.bda_base;
+                let begin = 8192u64;
                 if !sp.ensure_mapped(begin, dst_len) {
                     ok = false;
                     break;
@@ -1878,6 +1898,42 @@ impl State {
                 tracing::info!(slot = i.slot, offset = i.offset, format = i.format, "native Vulkan graphics input");
             }
         }
+        if p.stages.iter().any(|s| s.shader.hash.as_str() == "571fe570756bc393") {
+            let sp = crate::vk::sparse();
+            let idx = indexed.as_ref().map(|i| {
+                let mapped = sp.is_some_and(|s| s.is_mapped(i.offset, 24));
+                let mut b = [0u8; 24];
+                let _ = sp.map(|s| s.read_mapped(i.offset, &mut b));
+                let vals: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                (i.offset, i.index_type, i.first_index, i.vertex_offset, mapped, vals)
+            });
+            let bda = sp.map(|s| (s.bda_base, s.is_mapped(0, 65536)));
+            let roots: Vec<String> = self
+                .graphics
+                .iter()
+                .filter_map(|r| match *r {
+                    Root::View(a) | Root::Table(a) if a != 0 => {
+                        let mapped = sp.is_some_and(|s| s.is_mapped(a, 65536));
+                        Some(format!("{a:#x} mapped={mapped}"))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let push_nz: Vec<String> = push
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| **d != 0)
+                .map(|(i, d)| format!("[{i}]={d:#x}"))
+                .collect();
+            tracing::info!(
+                frame = crate::queue::presented(),
+                indexed = ?idx,
+                bda = ?bda,
+                roots = ?roots,
+                push_nz = ?push_nz,
+                "native Vulkan 571fe57 draw mapping"
+            );
+        }
         let target = p.stages.iter().any(|s| {
             matches!(
                 s.shader.hash.as_str(),
@@ -1997,6 +2053,25 @@ impl State {
             indexed,
             vbufs_override.as_ref().unwrap_or(&vbufs),
         );
+        if crate::queue::is_shown_plane(rt_key) && (24..=40).contains(&crate::queue::presented()) {
+            let _ = vk.flush_graphics_batch();
+            if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
+                let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                tracing::info!(
+                    frame = crate::queue::presented(),
+                    kind = "draw",
+                    pipeline = %p.name,
+                    topology = self.topology,
+                    completes_rects = self.completes_rectangles(),
+                    vertices,
+                    w,
+                    h,
+                    lit,
+                    first = ?&rgba[..rgba.len().min(8)],
+                    "native Vulkan plane after draw"
+                );
+            }
+        }
         if target {
             tracing::info!(flush_after = vk.flush_graphics_batch(), "native Vulkan target draw flushed");
         }
