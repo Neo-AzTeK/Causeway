@@ -723,8 +723,8 @@ impl State {
         // A depth copy of ours (`crate::twin`) ran a compute pipeline.
         if list.take_rebind() {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            (self.host_pipeline, self.host_roots[1]) = (p.pso.as_raw() as usize, 0);
+            unsafe { l.SetPipelineState(p.pso.as_ref().unwrap()) };
+            (self.host_pipeline, self.host_roots[1]) = (p.pso.as_ref().unwrap().as_raw() as usize, 0);
         }
         true
     }
@@ -751,28 +751,28 @@ impl State {
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
-        let root = p.root.as_raw() as usize;
+        let root = p.root.as_ref().unwrap().as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(p.root.as_ref().unwrap());
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(p.root.as_ref().unwrap());
                 }
             }
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != p.pso.as_ref().unwrap().as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(p.pso.as_ref().unwrap()) };
+            self.host_pipeline = p.pso.as_ref().unwrap().as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep(p.pso.as_ref().unwrap());
+            list.keep(p.root.as_ref().unwrap());
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding(&p.name);
@@ -835,11 +835,11 @@ impl State {
                 // SAFETY: an open list, a live root signature and pipeline.
                 unsafe {
                     if compute {
-                        l.SetComputeRootSignature(&p.root);
+                        l.SetComputeRootSignature(p.root.as_ref().unwrap());
                     }
-                    l.SetPipelineState(&p.pso);
+                    l.SetPipelineState(p.pso.as_ref().unwrap());
                 }
-                self.host_pipeline = p.pso.as_raw() as usize;
+                self.host_pipeline = p.pso.as_ref().unwrap().as_raw() as usize;
                 self.host_roots[1] = if compute { root } else { 0 };
             }
             if self.table_failed {
@@ -1825,29 +1825,38 @@ impl State {
         };
         let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
         let mut bound: u32 = 0;
-        // One-shot SRV diagnostic for the textured menu pipeline.
-        let diag = matches!(
-            (p.stages.first().map(|s| s.shader.hash.as_str()), p.stages.get(1).map(|s| s.shader.hash.as_str())),
-            (Some("80cb958cde505e15"), Some("f9bf13c6c099ccec"))
-        );
+        // One-shot SRV diagnostic for the textured menu pipelines.
+        let diag = {
+            let vs = p.stages.first().map(|s| s.shader.hash.as_str());
+            let ps = p.stages.get(1).map(|s| s.shader.hash.as_str());
+            matches!(
+                (vs, ps),
+                (Some("80cb958cde505e15"), Some("f9bf13c6c099ccec"))
+                    | (Some("f7f331c8c5b3a0d8"), Some("3bfe730f7e24ee1a"))
+            )
+        };
         if diag {
             static SRV_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SRV_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let mut found: Vec<String> = Vec::new();
-                'scan: for root in &self.graphics {
-                    let Root::Table(base) = *root else { continue };
-                    for offset in 0..64u64 {
-                        if let Some(crate::descriptor::View::Shader(res_key, _)) =
-                            crate::descriptor::view(base.wrapping_add(offset * 32))
-                        {
-                            let det = crate::resource::detile_mip0(res_key as This)
-                                .map(|(w, h, f, _)| format!("Some({w}x{h} fmt{f})"))
-                                .unwrap_or_else(|| "None".into());
-                            found.push(format!("off{offset} key={res_key:#x} detile={det}"));
+                for root in &self.graphics {
+                    match root {
+                        Root::Table(base) => {
+                            for offset in 0..64u64 {
+                                if let Some(crate::descriptor::View::Shader(res_key, _)) =
+                                    crate::descriptor::view(base.wrapping_add(offset * 32))
+                                {
+                                    let det = crate::resource::detile_mip0(res_key as This)
+                                        .map(|(w, h, f, _)| format!("Some({w}x{h} fmt{f})"))
+                                        .unwrap_or_else(|| "None".into());
+                                    found.push(format!("Table(base={base:#x}) off{offset} key={res_key:#x} detile={det}"));
+                                }
+                            }
                         }
+                        other => found.push(format!("non-table root {other:?}")),
                     }
                 }
-                tracing::warn!(graphics = ?&self.graphics, views = ?&found, "SRV diag 80cb958/f9bf13");
+                tracing::warn!(graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
             }
         }
         'bind_srv: for root in &self.graphics {

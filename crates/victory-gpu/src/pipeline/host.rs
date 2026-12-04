@@ -333,8 +333,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
-    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: Option<ID3D12PipelineState>,
+    pub(crate) root: Option<ID3D12RootSignature>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// A graphics pipeline of the console's rectangle lists whose geometry
@@ -426,6 +426,16 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        // Native Vulkan graphics first: it translates to SPIR-V in milliseconds
+        // and never touches LLVM/vkd3d-proton, so a title whose first world
+        // frame wants hundreds of pipelines is not starved by 2.5 s D3D12
+        // builds. Only fall back to the D3D12 host build when native cannot run
+        // it (compute/mesh, no graphics state, or a stage without SPIR-V).
+        if !crate::caps::graphics_disabled() && g.is_some() {
+            if let Some(native) = Self::build_native(shaders, g) {
+                return Some(native);
+            }
+        }
         let made = Self::build(shaders, g, false, Pass::Title);
         if made.is_some() || !fallback::enabled() {
             if made.is_some() {
@@ -492,10 +502,10 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
-            // Null COM interfaces: the native path never uses them, and
+            // No D3D12 PSO/root: the native path never uses them, and
             // `native_only` keeps the D3D12 draw path off them.
-            pso: unsafe { std::mem::zeroed() },
-            root: unsafe { std::mem::zeroed() },
+            pso: None,
+            root: None,
             stages,
             name: format!("{shaders:?} (native)"),
             rectangles: false,
@@ -536,8 +546,8 @@ impl HostPipeline {
         let signatures = match (&compute.scratch[..], &draw.scratch[..]) {
             (&[vertices, triangles, first], &[drawn]) => crate::mesh::signatures(
                 &host()?.device,
-                (&compute.root, [vertices, triangles, first]),
-                (&draw.root, drawn),
+                (compute.root.as_ref()?, [vertices, triangles, first]),
+                (draw.root.as_ref()?, drawn),
             )
             .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "no indirect signatures for an emulated mesh pipeline"))
             .ok(),
@@ -910,8 +920,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
-                pso,
-                root,
+                pso: Some(pso),
+                root: Some(root),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 rectangles: false,
@@ -948,8 +958,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
-                pso,
-                root,
+                pso: Some(pso),
+                root: Some(root),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 rectangles: false,
@@ -1046,8 +1056,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: mesh_draw,
-            pso,
-            root,
+            pso: Some(pso),
+            root: Some(root),
             stages: bound,
             name: format!("{shaders:?}"),
             rectangles: !gs.is_empty(),
