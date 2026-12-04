@@ -612,6 +612,7 @@ stay. A later submission's CPU copies no longer run in a `--until` run.
 
     victory replay <folder> --values <list>:<command> --lane <x>,<y>
     victory replay <folder> --values <list>:<command> --lane <gx>,<gy>,<gz>,<thread>
+    victory replay <folder> --values <list>:<command> --lane 1066,533 --lane 900,100   # or --lane "1066,533;900,100"
 
 prints every register value one lane of that draw or dispatch wrote, in the
 order its instructions ran: `<place> v<n> = <bits> <as f32> / <as i32>`
@@ -620,12 +621,51 @@ place is the instruction's byte offset in the console program, as `victory
 shader-info --disasm <capture>/../containers/<hash>.cdxil` lists it. `<x>,<y>`
 is the pixel shader's lane at that pixel of its target (whole pixels of
 `SV_Position`); four numbers a compute lane: its group and the host thread's
-flat index in it. The command's shaders are translated once more with
-`Options::value_probe` (into `values-shaders` beside the capture, made again
-each run): the lane's writes go to the read-marks bitmap's root view past its
-bit ranges; the replay binds a buffer of its own there for that command and
-another for every other command, and copies the records out after it (65536 at
-most; the count goes on). A value with no DXIL form (`Missing`, or a
+flat index in it. Up to 16 lanes of the one command go in one run (repeat
+`--lane`, or separate lanes with `;`): each prints its own block, headed
+`<list>:<command> <lane>: <n> register values written by the lane`, in the
+order given; a lane named twice is traced once, and a lane of the other kind
+(a pixel in a dispatch) shows no instruction. The command's shaders are
+translated once more with `Options::value_probe` (into `values-shaders` beside
+the capture, made again each run): each lane's writes go to the read-marks
+bitmap's root view past its bit ranges, to an area of its own (the shader
+picks the area of the lane it is); the replay binds a buffer of its own there
+for that command and another for every other command, and copies the records
+out after it (65536 per lane at most; the count goes on).
+
+`--values` also takes a one-command capture (`--extract`, see above): name the
+command by the place it had in the frame (`--values 207:583`) or its own
+(`0:<last>`). The extract has no bitmap, so the command's marks view is bound
+as for a whole capture and nothing is moved to the sink; the extract keeps the
+console containers of its shaders (`containers/`, copied from the capture's
+when it is made; an older extract looks for them in the title's files) and the
+translations go to its own `values-shaders`. The lane's values are the whole
+capture's as long as the command's inputs are (the extract's note on inputs a
+run does not repeat applies).
+
+Times on wrec-19 (GTX 1070, nothing else on the card, 2026-12-04; a line
+`--values: translated .. s, loaded .. s, traced .. s` goes to stderr):
+
+| run | before | after |
+|---|---|---|
+| one lane of `207:583` on the capture | 266 s (load 259 s, trace 1.8 s) | the same |
+| three lanes of `207:583` on the capture | three runs, 3 x 260 s | 251 s (load 244 s, trace 1.7 s) |
+| two lanes of `205:51` (a dispatch) on the capture | two runs | 256 s |
+| one lane of `207:583` on its extract (72 MB of inputs, 5 s to make) | refused | 54 s (load 53 s, trace under 0.1 s) |
+| one or two lanes of `205:51` on its extract | refused | 27 s (load 27 s) |
+
+The load is the cost: the capture's 1390 pipelines and 2.9 GB of restores, or
+on an extract the driver compiling the probed program (a `victory sim` of the
+same extract loads in under a second with the recorded program). A lane
+count costs nothing more (the trace is under 2 s). Lane values on an extract
+equal the capture's, line for line: pixel 1066,533 and 1000,500 of `207:583`
+(1957 values each; 1200,600, outside the draw, shows none) and lanes
+133,66,0,19 and 133,66,0,20 of `205:51` (2484 each), on the capture and the
+extract, one lane or several in the run. Making the extract is a separate
+run (`--extract 207:583 --picked` runs the frame twice, one of them with
+every read marked; its 5 s are the saving of the extract itself). A lane
+whose program takes minutes to compile is the next cost to cut (the lane is
+baked into the translation, so another lane compiles again). A value with no DXIL form (`Missing`, or a
 descriptor's words, which become a handle) is not recorded, nor SCC: an
 `s_load_dwordx4` of a descriptor may show one register of four. A pixel
 shader whose signature has no `SV_Position` traces nothing. Checked on

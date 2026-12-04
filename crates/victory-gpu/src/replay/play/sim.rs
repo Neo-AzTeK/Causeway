@@ -750,6 +750,21 @@ impl Player {
             code.at = at;
         }
         File::create(x.folder.join("deltas.bin"))?;
+        // The console containers of its shaders, where the capture has them:
+        // `--values` translates them again and finds them here, not in the
+        // title's files.
+        let kept = self.folder.with_file_name("containers");
+        for pipeline in &frame.pipelines {
+            for part in &pipeline.parts {
+                if let wire::Part::Code { blob, .. } = part
+                    && let Some(hash) = title_hash(pipeline, *blob)
+                    && let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil")))
+                {
+                    std::fs::create_dir_all(x.folder.join("containers"))?;
+                    std::fs::write(x.folder.join("containers").join(format!("{hash}.cdxil")), bytes)?;
+                }
+            }
+        }
         let mut notes = frame.notes.clone();
         notes.extend(inputs.iter().cloned());
         notes.extend(p.lines.iter().map(|l| format!("access: {l}")));

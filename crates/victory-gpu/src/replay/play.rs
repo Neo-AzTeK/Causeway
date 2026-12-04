@@ -833,10 +833,8 @@ impl Player {
                 .iter()
                 .find(|r| r.name == crate::shadow::VIEW_MARKS_NAME)
                 .map(|r| r.id);
-            anyhow::ensure!(
-                player.marks_bitmap.is_some(),
-                "no read-marks bitmap in this capture: its shaders mark no heap reads (VICTORY_READ_MARKS=0?)"
-            );
+            // (A one-command capture has none: `--values` runs on it, and
+            // `--picked` says so itself.)
         }
         let r = player.make_pipelines(options.shaders.as_deref(), &tweaks);
         player.loading(r, "making the pipelines")?;

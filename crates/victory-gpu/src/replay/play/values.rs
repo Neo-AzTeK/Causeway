@@ -5,12 +5,16 @@
 //! written-pages bitmap's root view past its two bit ranges. The frame is
 //! run with a buffer of ours bound there for that command alone, and one
 //! that takes the marks of every other command (and theirs, past the
-//! bitmap's end) instead of the title's bitmap.
+//! bitmap's end) instead of the title's bitmap. Several lanes of one command
+//! go in one run: each has an area of its own in the trace buffer.
+//!
+//! The bitmap need not be in the capture: a one-command capture (`--extract`)
+//! has none, and the command's marks' view is bound the same.
 
 use super::edit::PROBE;
 use super::*;
 use anyhow::ensure;
-use victory_shader::emit::{VALUE_PROBE_AT, VALUE_PROBE_BYTES, VALUE_PROBE_RECORD, VALUE_PROBE_RECORDS};
+use victory_shader::emit::{VALUE_PROBE_AT, VALUE_PROBE_BYTES, VALUE_PROBE_RECORD, VALUE_PROBE_RECORDS, value_probe_area};
 
 /// The buffer the command's trace goes to.
 const TRACE: u32 = u32::MAX - 6;
@@ -30,6 +34,27 @@ pub struct Value {
     pub value: u32,
     /// The write's number in the instruction.
     pub k: u32,
+}
+
+/// For a one-command capture (`--extract`): where its command is, whichever
+/// way the user names it: the place it had in the frame it was taken from,
+/// or its own (list 0, the last command). `None` for a whole capture.
+pub fn in_extract(folder: &Path, text: &str) -> Result<Option<(u32, usize)>> {
+    let capture = find(folder)?;
+    let Ok(sim) = wire::Sim::read(&capture.join("sim.bin")) else {
+        return Ok(None);
+    };
+    let frame = Frame::read(&capture.join("frame.bin"))?;
+    let list = frame.lists.first().context("a one-command capture without a list")?;
+    let last = Cmd::all(&list.commands.0)?.len().saturating_sub(1);
+    let own = format!("0:{last}");
+    let text = text.trim();
+    ensure!(
+        text == own || sim.what.strip_prefix(text).is_some_and(|rest| rest.starts_with(' ')),
+        "this is a one-command capture of {} (its own place is {own})",
+        sim.what.split(' ').next().unwrap_or("?")
+    );
+    Ok(Some((0, last)))
 }
 
 /// The title shaders of the pipeline bound at command `at` (list, place in
@@ -83,12 +108,14 @@ fn graphics(c: &Cmd) -> Option<bool> {
 /// The lists of `submits` with every root view of `bitmap` moved to
 /// [`SINK`], the marks' view bound to it after each root signature given
 /// one (`marks`: root signature, parameter), and the command `at` bound to
-/// [`TRACE`] instead, its records copied into [`PROBE`] after it.
+/// [`TRACE`] instead, the records of its `lanes` copied into [`PROBE`] after
+/// it.
 pub(super) fn instrument(
     submits: &[Vec<Vec<Cmd>>],
     bitmap: u32,
     marks: &HashMap<u32, u32>,
     at: (u32, usize),
+    lanes: usize,
 ) -> Result<Vec<Vec<Vec<Cmd>>>> {
     let mut made = submits.to_vec();
     let target = std::mem::take(
@@ -156,7 +183,7 @@ pub(super) fn instrument(
             dst_at: 0,
             src: TRACE,
             src_at: u64::from(VALUE_PROBE_AT),
-            len: u64::from(VALUE_PROBE_BYTES),
+            len: u64::from(VALUE_PROBE_BYTES) * lanes as u64,
         });
         out.extend(sides.iter().map(|&(g, p)| bind(g, p, SINK)));
         found = true;
@@ -186,7 +213,7 @@ pub fn records(bytes: &[u8]) -> (u32, Vec<Value>) {
     let asked = words.first().copied().unwrap_or(0);
     let kept = (asked.min(VALUE_PROBE_RECORDS) as usize).min(words.len().saturating_sub(4) / 4);
     let per = (VALUE_PROBE_RECORD / 4) as usize;
-    let all = words[per..]
+    let all = words[per.min(words.len())..]
         .chunks(per)
         .take(kept)
         .map(|r| Value { place: r[0], reg: r[1], value: r[2], k: r[3] })
@@ -194,12 +221,20 @@ pub fn records(bytes: &[u8]) -> (u32, Vec<Value>) {
     (asked, all)
 }
 
+/// The records of each of `lanes` trace areas, one after the other.
+pub fn lane_records(bytes: &[u8], lanes: usize) -> Vec<(u32, Vec<Value>)> {
+    let area = VALUE_PROBE_BYTES as usize;
+    (0..lanes).map(|k| records(bytes.get(k * area..(k + 1) * area).unwrap_or(&[]))).collect()
+}
+
 impl Player {
-    /// Runs the frame once with the command `at`'s lane traced (module
-    /// notes): its shaders must be the traced ones (`Options::shaders`) and
-    /// `Options::marks` set. The number of records asked for and those kept.
-    pub fn values(&mut self, o: &Options, at: (u32, usize)) -> Result<(u32, Vec<Value>)> {
+    /// Runs the frame once with the `lanes` of the command `at` traced
+    /// (module notes): its shaders must be the traced ones
+    /// (`Options::shaders`) and `Options::marks` set. For each lane the
+    /// number of records asked for and those kept.
+    pub fn values(&mut self, o: &Options, at: (u32, usize), lanes: usize) -> Result<Vec<(u32, Vec<Value>)>> {
         ensure!(o.marks, "--values: the root signatures need the marks' view (Options::marks)");
+        // (A one-command capture has no bitmap: nothing to move to the sink.)
         let bitmap = self
             .frame
             .resources
@@ -208,16 +243,16 @@ impl Player {
             .map_or(u32::MAX, |r| r.id);
         let mut report = Report::default();
         let submits = self.edited(o, &mut report, &[])?;
-        let made = instrument(&submits, bitmap, &self.mark_params, at)?;
-        let len = u64::from(VALUE_PROBE_AT + VALUE_PROBE_BYTES);
+        let made = instrument(&submits, bitmap, &self.mark_params, at, lanes)?;
+        let len = u64::from(value_probe_area(lanes));
         for id in [TRACE, SINK] {
             let (b, _) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
             self.extra.insert(id, b);
         }
-        let bytes = self.probed(o, &made, u64::from(VALUE_PROBE_BYTES));
+        let bytes = self.probed(o, &made, u64::from(VALUE_PROBE_BYTES) * lanes as u64);
         self.extra.remove(&TRACE);
         self.extra.remove(&SINK);
-        Ok(records(&bytes?))
+        Ok(lane_records(&bytes?, lanes))
     }
 }
 
@@ -232,7 +267,7 @@ mod tests {
         let root = Cmd::RootSignature { graphics: false, root: 4 };
         let list = vec![root.clone(), dispatch.clone(), view(9), dispatch.clone(), dispatch.clone()];
         let marks: HashMap<u32, u32> = [(4, 6)].into();
-        let made = instrument(&[vec![list.clone(), list]], 9, &marks, (1, 3)).unwrap();
+        let made = instrument(&[vec![list.clone(), list]], 9, &marks, (1, 3), 2).unwrap();
         let first = &made[0][0];
         assert_eq!(first[1], Cmd::RootView { graphics: false, kind: 3, param: 6, va: Va::At { res: SINK, offset: 0 } });
         assert_eq!(first[3], view(SINK), "the title's bitmap: the sink");
@@ -241,7 +276,7 @@ mod tests {
         let traced = second.iter().position(|c| *c == Cmd::RootView { graphics: false, kind: 3, param: 5, va: Va::At { res: TRACE, offset: 0 } });
         let traced = traced.expect("bound to the trace, at the bitmap's parameter");
         assert_eq!(second[traced + 1], dispatch, "command 3");
-        assert!(matches!(second[traced + 3], Cmd::CopyBuffer { dst: PROBE, src: TRACE, .. }));
+        assert!(matches!(second[traced + 3], Cmd::CopyBuffer { dst: PROBE, src: TRACE, len, .. } if len == 2 * u64::from(VALUE_PROBE_BYTES)));
         assert_eq!(second[traced + 4], view(SINK), "back to the sink");
         assert_eq!(second.last(), Some(&dispatch), "command 4 as it was, the sink bound");
     }
@@ -254,5 +289,22 @@ mod tests {
         let (asked, all) = records(&bytes);
         assert_eq!(asked, 2);
         assert_eq!(all, vec![Value { place: 0x34, reg: 1, value: 9, k: 0 }, Value { place: 0x38, reg: 0x104, value: 28, k: 1 }]);
+    }
+
+    #[test]
+    fn each_lane_is_read_from_its_own_area() {
+        let area = VALUE_PROBE_BYTES as usize;
+        let mut bytes = vec![0u8; 2 * area];
+        let mut put = |at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                bytes[at + 4 * i..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put(0, &[1, 0, 0, 0, 0x34, 1, 9, 0]);
+        put(area, &[2, 0, 0, 0, 0x34, 1, 5, 0, 0x38, 2, 6, 0]);
+        let all = lane_records(&bytes, 3);
+        assert_eq!(all[0], (1, vec![Value { place: 0x34, reg: 1, value: 9, k: 0 }]));
+        assert_eq!(all[1].1.iter().map(|v| v.value).collect::<Vec<_>>(), vec![5, 6]);
+        assert_eq!(all[2], (0, vec![]), "a lane the copy does not reach");
     }
 }

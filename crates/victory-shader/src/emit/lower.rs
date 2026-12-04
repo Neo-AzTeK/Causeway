@@ -114,8 +114,8 @@ pub(crate) struct Parts<'a> {
     pub thread_totals: bool,
     /// Where far stores are recorded ([`super::Options::store_probe`]).
     pub store_probe: Option<super::StoreProbe>,
-    /// One lane's trace ([`super::Options::value_probe`]).
-    pub value_probe: Option<super::ValueProbe>,
+    /// The lanes' traces ([`super::Options::value_probe`]).
+    pub value_probe: Option<super::ValueProbes>,
 }
 
 /// A block, the registers holding the stale value and the branch conditions
@@ -311,9 +311,9 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     /// [`lower_with`].
     long_proofs: bool,
-    /// Whether this is the lane [`super::Options::value_probe`] follows,
-    /// made in the entry block when first asked.
-    probe_lane: Option<V>,
+    /// Whether this is a lane [`super::Options::value_probe`] follows, and
+    /// the byte its area starts at, made in the entry block when first asked.
+    probe_lane: Option<(V, V)>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,

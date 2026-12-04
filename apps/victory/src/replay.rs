@@ -309,9 +309,10 @@ pub(crate) struct Replay {
     values: Option<String>,
     /// With --values: `<x>,<y>`, the pixel shader's lane at that pixel of
     /// its target, or `<group x>,<group y>,<group z>,<thread>`, a compute
-    /// lane (the host thread's flat index in its group).
+    /// lane (the host thread's flat index in its group). Repeat it, or
+    /// separate lanes with `;`, for up to 16 lanes of the command in one run.
     #[arg(long)]
-    lane: Option<String>,
+    lane: Vec<String>,
     /// With --extract: the folder (with several commands, one folder
     /// `<list>-<command>` each inside it).
     #[arg(long)]
@@ -493,7 +494,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         marks: false,
     };
     if let Some(text) = &r.values {
-        return values(&r.folder, text, r.lane.as_deref(), options);
+        return values(&r.folder, text, &r.lane, options);
     }
     if !r.extract.is_empty() {
         let out = r.out.clone().context("--extract needs --out <folder>")?;
@@ -738,62 +739,106 @@ fn queries(r: &Replay) -> Result<()> {
     Ok(())
 }
 
-/// `--values`: one lane's trace.
-fn values(folder: &std::path::Path, text: &str, lane: Option<&str>, options: Options) -> Result<()> {
-    use victory_shader::emit::{VALUE_PROBE_RECORDS, VALUE_PROBE_SCALAR, ValueProbe};
-    let at = text
-        .split_once(':')
-        .and_then(|(l, c)| Some((l.trim().parse().ok()?, c.trim().parse().ok()?)))
-        .with_context(|| format!("--values {text}: not <list>:<command>"))?;
-    let lane = lane.context("--values needs --lane")?;
-    let n: Vec<u32> = lane
-        .split(',')
-        .map(|v| v.trim().parse())
-        .collect::<std::result::Result<_, _>>()
-        .with_context(|| format!("--lane {lane}: numbers"))?;
-    let probe = match n[..] {
-        [x, y] => ValueProbe::Pixel { x, y },
-        [gx, gy, gz, thread] => ValueProbe::Thread { group: [gx, gy, gz], thread },
-        _ => anyhow::bail!("--lane {lane}: <x>,<y> or <group x>,<group y>,<group z>,<thread>"),
+/// The lanes `--lane` names: each value may hold several, separated by `;`.
+fn lanes(given: &[String]) -> Result<Vec<(String, victory_shader::emit::ValueProbe)>> {
+    use victory_shader::emit::ValueProbe;
+    let mut out = Vec::new();
+    for lane in given.iter().flat_map(|g| g.split(';')).map(str::trim).filter(|l| !l.is_empty()) {
+        let n: Vec<u32> = lane
+            .split(',')
+            .map(|v| v.trim().parse())
+            .collect::<std::result::Result<_, _>>()
+            .with_context(|| format!("--lane {lane}: numbers"))?;
+        let probe = match n[..] {
+            [x, y] => ValueProbe::Pixel { x, y },
+            [gx, gy, gz, thread] => ValueProbe::Thread { group: [gx, gy, gz], thread },
+            _ => anyhow::bail!("--lane {lane}: <x>,<y> or <group x>,<group y>,<group z>,<thread>"),
+        };
+        out.push((lane.to_owned(), probe));
+    }
+    Ok(out)
+}
+
+/// `--values`: the lanes' traces, one block each.
+fn values(folder: &std::path::Path, text: &str, lane: &[String], options: Options) -> Result<()> {
+    use victory_shader::emit::{VALUE_PROBE_LANES, VALUE_PROBE_RECORDS, VALUE_PROBE_SCALAR, ValueProbes};
+    let named = lanes(lane)?;
+    anyhow::ensure!(!named.is_empty(), "--values needs --lane");
+    // A lane given twice is traced once.
+    let mut probes: Vec<victory_shader::emit::ValueProbe> = Vec::new();
+    for (_, p) in &named {
+        if !probes.contains(p) {
+            probes.push(*p);
+        }
+    }
+    anyhow::ensure!(probes.len() <= VALUE_PROBE_LANES, "--lane: at most {VALUE_PROBE_LANES} lanes in one run");
+    let at = match play::values::in_extract(folder, text)? {
+        Some(at) => at,
+        None => text
+            .split_once(':')
+            .and_then(|(l, c)| Some((l.trim().parse().ok()?, c.trim().parse().ok()?)))
+            .with_context(|| format!("--values {text}: not <list>:<command>"))?,
     };
     if options.shaders.is_some() {
         anyhow::bail!("--values takes its own shaders: not with --shaders");
     }
+    let began = std::time::Instant::now();
     let wanted = play::values::shaders_at(folder, at)?;
-    let into = play::find(folder)?.with_file_name("values-shaders");
+    let into = kept_beside(folder, "values-shaders")?;
     if into.exists() {
         std::fs::remove_dir_all(&into)?;
     }
     let shader_options = victory_shader::emit::Options {
         view_marks: true,
         view_reads: true,
-        value_probe: Some(probe),
+        value_probe: ValueProbes::new(&probes),
         ..Default::default()
     };
     translate_shaders(folder, &into, &wanted, shader_options)?;
+    let translated = began.elapsed();
     let options = Options { shaders: Some(into), marks: true, ..options };
     let mut player = play::Player::load(folder, &options)?;
-    let (asked, all) = player.values(&options, at)?;
-    let kept = if asked as usize > all.len() { format!(", the first {} kept", all.len()) } else { String::new() };
-    println!("{text} {lane}: {asked} register values written by the lane{kept}");
-    if asked == 0 {
-        println!("  (no instruction ran in that lane: no such pixel or thread in this command, or its stage has none)");
-    }
-    for v in &all {
-        let reg = if v.reg & VALUE_PROBE_SCALAR != 0 { format!("s{}", v.reg & 0xFF) } else { format!("v{}", v.reg) };
-        println!(
-            "  {:#06x}{} {reg} = {:#010x}  {} / {}",
-            v.place,
-            if v.k > 0 { format!(".{}", v.k) } else { String::new() },
-            v.value,
-            float(f32::from_bits(v.value)),
-            v.value as i32
-        );
-    }
-    if asked > VALUE_PROBE_RECORDS {
-        println!("  (the lane wrote more than {VALUE_PROBE_RECORDS}: loops)");
+    let loaded = began.elapsed();
+    let traces = player.values(&options, at, probes.len())?;
+    // The process ends after the traces are printed: destroying the pipelines
+    // and resources one by one took 53 s on an extract (the load took as long).
+    std::mem::forget(player);
+    eprintln!(
+        "--values: translated {:.1} s, loaded {:.1} s, traced {:.1} s",
+        translated.as_secs_f64(),
+        (loaded - translated).as_secs_f64(),
+        (began.elapsed() - loaded).as_secs_f64()
+    );
+    for (lane, probe) in &named {
+        let (asked, all) = &traces[probes.iter().position(|p| p == probe).expect("a lane traced")];
+        let kept = if *asked as usize > all.len() { format!(", the first {} kept", all.len()) } else { String::new() };
+        println!("{text} {lane}: {asked} register values written by the lane{kept}");
+        if *asked == 0 {
+            println!("  (no instruction ran in that lane: no such pixel or thread in this command, or its stage has none)");
+        }
+        for v in all {
+            let reg = if v.reg & VALUE_PROBE_SCALAR != 0 { format!("s{}", v.reg & 0xFF) } else { format!("v{}", v.reg) };
+            println!(
+                "  {:#06x}{} {reg} = {:#010x}  {} / {}",
+                v.place,
+                if v.k > 0 { format!(".{}", v.k) } else { String::new() },
+                v.value,
+                float(f32::from_bits(v.value)),
+                v.value as i32
+            );
+        }
+        if *asked > VALUE_PROBE_RECORDS {
+            println!("  (the lane wrote more than {VALUE_PROBE_RECORDS}: loops)");
+        }
     }
     Ok(())
+}
+
+/// `name` beside a capture, or inside a one-command capture (an extract keeps
+/// its own: several extracts of one folder do not share it).
+fn kept_beside(folder: &std::path::Path, name: &str) -> Result<PathBuf> {
+    let capture = play::find(folder)?;
+    Ok(if capture.join("sim.bin").exists() { capture.join(name) } else { capture.with_file_name(name) })
 }
 
 /// A float as people read it: the very small and very large with an
@@ -845,7 +890,7 @@ fn translate_shaders(
     options: victory_shader::emit::Options,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let kept = play::find(folder)?.with_file_name("containers");
+    let kept = kept_beside(folder, "containers")?;
     std::fs::create_dir_all(&kept)?;
     std::fs::create_dir_all(into)?;
     let mut missing: std::collections::HashSet<&str> = wanted

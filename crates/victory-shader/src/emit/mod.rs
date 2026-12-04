@@ -514,8 +514,8 @@ pub struct Options {
     /// writes, of the lane [`ValueProbe`] names, is recorded in order in
     /// the views' written-pages bitmap (`u1` in [`MEMORY_SPACE`]) from
     /// [`VALUE_PROBE_AT`] on: the replay's `--values` binds a buffer of its
-    /// own there.
-    pub value_probe: Option<ValueProbe>,
+    /// own there, one area per lane.
+    pub value_probe: Option<ValueProbes>,
 }
 
 /// The lane [`Options::value_probe`] follows.
@@ -527,11 +527,49 @@ pub enum ValueProbe {
     Thread { group: [u32; 3], thread: u32 },
 }
 
+/// The lanes [`Options::value_probe`] follows, at most [`VALUE_PROBE_LANES`]:
+/// lane `k` records in the area [`value_probe_area`]`(k)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueProbes {
+    lanes: [ValueProbe; VALUE_PROBE_LANES],
+    count: usize,
+}
+
+impl ValueProbes {
+    /// These lanes; `None` for none or more than [`VALUE_PROBE_LANES`].
+    pub fn new(lanes: &[ValueProbe]) -> Option<Self> {
+        if lanes.is_empty() || lanes.len() > VALUE_PROBE_LANES {
+            return None;
+        }
+        let mut all = [lanes[0]; VALUE_PROBE_LANES];
+        all[..lanes.len()].copy_from_slice(lanes);
+        Some(ValueProbes { lanes: all, count: lanes.len() })
+    }
+
+    /// The one lane alone.
+    pub fn one(lane: ValueProbe) -> Self {
+        Self::new(&[lane]).expect("one lane")
+    }
+
+    pub fn lanes(&self) -> &[ValueProbe] {
+        &self.lanes[..self.count]
+    }
+}
+
+/// The most lanes [`Options::value_probe`] follows at once.
+pub const VALUE_PROBE_LANES: usize = 16;
+
+/// Where lane `k` of [`Options::value_probe`] records.
+pub const fn value_probe_area(k: usize) -> u32 {
+    VALUE_PROBE_AT + VALUE_PROBE_BYTES * k as u32
+}
+
 /// Where [`Options::value_probe`] records: past both bit ranges of the
 /// bitmap. Its first record holds the number of records asked for; each
 /// after it, four dwords: the instruction's place in the program, the
 /// register ([`VALUE_PROBE_SCALAR`] set: scalar), its value, and the
-/// write's number in the instruction.
+/// write's number in the instruction. Each lane has an area of
+/// [`VALUE_PROBE_BYTES`], the first from here.
 pub const VALUE_PROBE_AT: u32 = (VIEW_WRITE_BITS + VIEW_READ_BITS) / 8;
 /// Bytes of one record of [`Options::value_probe`].
 pub const VALUE_PROBE_RECORD: u32 = 16;

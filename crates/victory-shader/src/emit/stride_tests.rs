@@ -172,7 +172,7 @@ fn build_marking(
     used: Vec<UsedResource>,
     threads: u32,
     (reads, all): (bool, bool),
-    value_probe: Option<super::ValueProbe>,
+    value_probe: Option<super::ValueProbes>,
 ) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -738,14 +738,19 @@ fn a_sampler_chosen_by_a_uniform_branch_samples_as_chosen() {
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
 
-/// One lane's trace (`Options::value_probe`): the register values the
-/// thread named wrote, in order, and no other lane's.
+/// Lanes' traces (`Options::value_probe`): the register values each thread
+/// named wrote, in order, in its own area, and no other lane's.
 #[test]
 fn the_value_probe_records_what_its_lane_wrote() {
     let layout = vec![param(RootType::Constants, 0), param(RootType::ResourceHeap, 1), param(RootType::Table, 2)];
-    let probe = super::ValueProbe::Thread { group: [0, 0, 0], thread: 7 };
+    let lanes = [
+        super::ValueProbe::Thread { group: [0, 0, 0], thread: 7 },
+        super::ValueProbe::Thread { group: [0, 0, 0], thread: 3 },
+        // (A pixel lane of a compute shader follows nothing.)
+        super::ValueProbe::Pixel { x: 1, y: 1 },
+    ];
     let shader =
-        build_marking(HEAP_CONSTANT_WAVE32, layout, vec![entry(ResourceType::Uav, 4, 2)], 32, (true, false), Some(probe));
+        build_marking(HEAP_CONSTANT_WAVE32, layout, vec![entry(ResourceType::Uav, 4, 2)], 32, (true, false), super::ValueProbes::new(&lanes));
     // As in `read_marks`: title slot 5 reads host slot 1.
     let (data, last) = (vec![7u32, 8, 9, 10], vec![70u32, 80, 90, 100]);
     let views = [
@@ -756,7 +761,7 @@ fn the_value_probe_records_what_its_lane_wrote() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dwords = (super::VALUE_PROBE_AT + super::VALUE_PROBE_BYTES) / 4;
+    let dwords = (super::value_probe_area(lanes.len())) / 4;
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -792,10 +797,18 @@ fn the_value_probe_records_what_its_lane_wrote() {
             )
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         assert_eq!(words[0], vec![9; 32], "{label}: the read");
-        let area = &words.last().expect("the bitmap")[(super::VALUE_PROBE_AT / 4) as usize..];
+        let bitmap = words.last().expect("the bitmap");
+        let area = &bitmap[(super::value_probe_area(0) / 4) as usize..];
         let n = area[0] as usize;
         let records: Vec<[u32; 4]> = area[4..][..4 * n].chunks(4).map(|r| [r[0], r[1], r[2], r[3]]).collect();
         let at = |place: u32, reg: u32| records.iter().filter(|r| r[0] == place && r[1] == reg).map(|r| r[2]).collect::<Vec<_>>();
+        let second = &bitmap[(super::value_probe_area(1) / 4) as usize..];
+        assert_eq!(second[0], n as u32, "{label}: the same instructions ran in the other lane");
+        let other = |place: u32, reg: u32| {
+            second[4..][..4 * n].chunks(4).filter(|r| r[0] == place && r[1] == reg).map(|r| r[2]).collect::<Vec<_>>()
+        };
+        assert_eq!(other(0x38, 2), vec![3 * 4], "{label}: lane 3 in the second area");
+        assert_eq!(bitmap[(super::value_probe_area(2) / 4) as usize], 0, "{label}: no third area written");
         assert_eq!(at(0, super::VALUE_PROBE_SCALAR | 4), vec![5 << 5], "{label}: s_lshl_b32 s4, s0, 5: {records:x?}");
         assert_eq!(at(0x34, 1), vec![9], "{label}: v_mov_b32 v1, s20");
         assert_eq!(at(0x38, 2), vec![7 * 4], "{label}: v_lshlrev_b32 v2, 2, v0 of lane 7 alone");

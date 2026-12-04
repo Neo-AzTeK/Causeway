@@ -4,7 +4,7 @@ use super::super::bitcode::{Attr, Bin, V, pred};
 use super::super::bitcode::Cast;
 use super::super::{
     LOOP_PROBE_CUT, LOOP_PROBE_FROM, LOOP_PROBE_MAX, PLACE_RECORD, STORE_PROBE_BYTES, STORE_PROBE_FAR, STORE_PROBE_RECORD,
-    VALUE_PROBE_AT, VALUE_PROBE_RECORD, VALUE_PROBE_RECORDS, VALUE_PROBE_SCALAR, ValueProbe,
+    VALUE_PROBE_RECORD, VALUE_PROBE_RECORDS, VALUE_PROBE_SCALAR, ValueProbe, ValueProbes, value_probe_area,
 };
 use crate::io::Input;
 #[cfg(doc)]
@@ -91,54 +91,81 @@ impl Lower<'_> {
         self.end_guarded(outer, &[]);
     }
 
-    /// Whether this lane is the one [`Options::value_probe`] follows, made
-    /// in the entry block; `None` where the stage has no such lane.
-    fn probe_lane(&mut self, probe: ValueProbe) -> Option<V> {
+    /// Whether this lane is one [`Options::value_probe`] follows and where
+    /// that lane's area starts, made in the entry block; `None` where the
+    /// stage has no such lane.
+    fn probe_lane(&mut self, probes: ValueProbes) -> Option<(V, V)> {
         if let Some(v) = self.probe_lane {
             return Some(v);
         }
         let entry = self.s.entry;
         let i32t = self.s.t.i32;
-        let mut tests = Vec::new();
-        match probe {
-            ValueProbe::Pixel { x, y } => {
-                if self.s.threads.is_some() {
-                    return None;
+        // Each lane's test and the area it records in, the last lane's
+        // first: a lane named twice goes to the first area.
+        let mut found: Vec<(V, u32)> = Vec::new();
+        for (k, &probe) in probes.lanes().iter().enumerate() {
+            let mut tests = Vec::new();
+            match probe {
+                ValueProbe::Pixel { x, y } => {
+                    if self.s.threads.is_some() {
+                        continue;
+                    }
+                    for (c, want) in [(0, x), (1, y)] {
+                        // (A float input is held as its bits.)
+                        let Val::I32(f) = self.input(Input::Position(c)) else {
+                            continue;
+                        };
+                        let f = self.s.m.cast(entry, Cast::Bitcast, f, self.s.t.f32);
+                        let whole = self.s.m.cast(entry, Cast::FpToUi, f, i32t);
+                        let want = self.s.m.i32(want);
+                        tests.push(self.s.m.cmp(entry, pred::EQ, whole, want));
+                    }
+                    if tests.len() != 2 {
+                        continue;
+                    }
                 }
-                for (c, want) in [(0, x), (1, y)] {
-                    // (A float input is held as its bits.)
-                    let Val::I32(f) = self.input(Input::Position(c)) else {
-                        return None;
-                    };
-                    let f = self.s.m.cast(entry, Cast::Bitcast, f, self.s.t.f32);
-                    let whole = self.s.m.cast(entry, Cast::FpToUi, f, i32t);
-                    let want = self.s.m.i32(want);
-                    tests.push(self.s.m.cmp(entry, pred::EQ, whole, want));
+                ValueProbe::Thread { group, thread } => {
+                    if self.s.threads.is_none() {
+                        continue;
+                    }
+                    for (c, want) in group.into_iter().enumerate() {
+                        let Val::I32(g) = self.compute_id("groupId.i32", 94, c as u8) else {
+                            break;
+                        };
+                        let want = self.s.m.i32(want);
+                        tests.push(self.s.m.cmp(entry, pred::EQ, g, want));
+                    }
+                    if tests.len() != 3 {
+                        continue;
+                    }
+                    let name = "flattenedThreadIdInGroup.i32";
+                    let t = self.s.op(entry, name, Attr::ReadNone, i32t, 96, &[]);
+                    let want = self.s.m.i32(thread);
+                    tests.push(self.s.m.cmp(entry, pred::EQ, t, want));
                 }
             }
-            ValueProbe::Thread { group, thread } => {
-                self.s.threads?;
-                for (c, want) in group.into_iter().enumerate() {
-                    let Val::I32(g) = self.compute_id("groupId.i32", 94, c as u8) else {
-                        return None;
-                    };
-                    let want = self.s.m.i32(want);
-                    tests.push(self.s.m.cmp(entry, pred::EQ, g, want));
-                }
-                let name = "flattenedThreadIdInGroup.i32";
-                let t = self.s.op(entry, name, Attr::ReadNone, i32t, 96, &[]);
-                let want = self.s.m.i32(thread);
-                tests.push(self.s.m.cmp(entry, pred::EQ, t, want));
-            }
+            let all = tests[1..].iter().fold(tests[0], |a, &t| self.s.m.bin(entry, Bin::And, a, t));
+            found.push((all, value_probe_area(k)));
         }
-        let first = tests[0];
-        let all = tests[1..].iter().fold(first, |a, &t| self.s.m.bin(entry, Bin::And, a, t));
-        self.probe_lane = Some(all);
-        Some(all)
+        let (&(first, first_at), rest) = found.split_first()?;
+        // The area of the first lane that matches (none matching: lane 0's,
+        // never written to).
+        let mut any = first;
+        let mut at = self.s.m.i32(first_at);
+        for &(test, area) in rest {
+            let area = self.s.m.i32(area);
+            at = self.s.m.select(entry, any, at, area);
+            any = self.s.m.bin(entry, Bin::Or, any, test);
+        }
+        // (`select` above kept the earlier lane's area where it matched;
+        // otherwise this lane's: right where only one lane matches, and the
+        // first of two that match.)
+        self.probe_lane = Some((any, at));
+        Some((any, at))
     }
 
     /// Records the register values the instruction at `site` wrote, where
-    /// the lane [`Options::value_probe`] follows runs it.
+    /// a lane [`Options::value_probe`] follows runs it.
     pub(super) fn probe_values(&mut self, site: Site) -> Result<(), Why> {
         let Some(probe) = self.x.value_probe else {
             return Ok(());
@@ -164,7 +191,7 @@ impl Lower<'_> {
         if values.is_empty() {
             return Ok(());
         }
-        let Some(lane) = self.probe_lane(probe) else {
+        let Some((lane, area)) = self.probe_lane(probe) else {
             return Ok(());
         };
         let active = self.register_guard(site.0, site.1)?;
@@ -176,8 +203,8 @@ impl Lower<'_> {
         let outer = self.begin_guarded(Some(go));
         let i32t = self.s.t.i32;
         let iu = self.s.m.undef(i32t);
-        let (add, count, at) = (self.s.m.i32(0), self.s.m.i32(values.len() as u32), self.s.m.i32(VALUE_PROBE_AT));
-        let args = [records, add, at, iu, iu, count];
+        let (add, count) = (self.s.m.i32(0), self.s.m.i32(values.len() as u32));
+        let args = [records, add, area, iu, iu, count];
         let n = self
             .s
             .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
@@ -186,10 +213,11 @@ impl Lower<'_> {
         let inner = self.begin_guarded(Some(room));
         let size = self.s.m.i32(VALUE_PROBE_RECORD);
         let first = self.s.m.bin(self.cur, Bin::Mul, n, size);
+        let first = self.s.m.bin(self.cur, Bin::Add, first, area);
         let place = self.s.m.i32(place);
         let (all, align, void) = (self.s.m.i8(0xF), self.s.m.i32(4), self.s.t.void);
         for (k, (reg, x)) in values.into_iter().enumerate() {
-            let base = self.s.m.i32(VALUE_PROBE_AT + VALUE_PROBE_RECORD * (k as u32 + 1));
+            let base = self.s.m.i32(VALUE_PROBE_RECORD * (k as u32 + 1));
             let to = self.s.m.bin(self.cur, Bin::Add, first, base);
             let (reg, k) = (self.s.m.i32(reg), self.s.m.i32(k as u32));
             let args = [records, to, iu, place, reg, x, k, all, align];
