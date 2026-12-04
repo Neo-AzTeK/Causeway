@@ -377,18 +377,20 @@ items are not explained.
         passes a threshold (> 31, or half a constant). Votes come from
         38b8a084895dbeae (189:1427): an `atomic_add` on #7749 and an
         `atomic_umin` of distance and room per light, for hits whose room is
-        not 0x1ffd/0x1ffe. In wrec-19 it runs no group: its indirect
-        arguments (#2905 +0xd60) are [0, 0, 1] from frame start, which the
-        CPU wrote before submission 0, and no command of the frame changes
-        them (189:8 8dd8d739047fe557 and 186:8 570f1473f4641b30 build the
-        other argument records). So #7749 stays 0 and every light keeps
-        room 0. Not known: whether the title ever queues a light for a vote
-        (a frame where #2905 +0xd60 has x > 0), or whether a light's
-        room 0 rather than "none" in #7750 stops it from being queued.
-        **Next**: record a capture with `VICTORY_RECORD_WHEN` on 38b8's
-        group count, or watch #2905 +0xd60 in a run, to see whether a vote
-        ever runs; if it never does, find what queues it (the argument
-        builders' count inputs, and what fills #7750 with 0 or -1).
+        not 0x1ffd/0x1ffe. It never runs: its indirect arguments (#2905
+        +0xd60, record 107) are [0, 0, 1] in wrec-19 and in all 82 frames
+        of `lightroom-10` (`VICTORY_PROBE_COUNT=38b8a084895dbeae`, three
+        dispatches a frame), while fb351395/efc24eb5 do run (1-6 groups),
+        so #7749 stays 0 and every light keeps room 0. Its count comes from
+        #2906 (title buffer 0x57aee0040, 8193 counts; the argument builder
+        189:8 8dd8d739047fe557 reads it), which is all zero for the whole
+        frame. The queue is filled by b58eb3ca6ee46427 (186:105, 6 groups;
+        52e4d3db5aca7758 at 189:32 shares its arguments): an `atomic_add`
+        on #2906[`x & 0x3fff`] behind conditions not yet read (code at
+        0x6f40 of its 7500 lines). **Next**: `--extract 186:105` and find
+        which of its tests fails for the room's lights (`--values` on its
+        inputs), against what the title would need to queue them; then
+        whether that input is ours.
         Not measured: the picture with the room fixed.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
