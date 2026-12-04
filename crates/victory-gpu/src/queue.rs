@@ -3,6 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::c_void;
 
 static SHOWN_PLANES: [AtomicUsize; 8] = [
     AtomicUsize::new(0),
@@ -707,8 +708,21 @@ extern "system" fn present(
                     }
                 }
             }
+            // Stage 2: present directly via the native Vulkan swapchain when
+            // native graphics is active, bypassing the D3D12 upload/present and
+            // the frame_drawn<=15 skip (which caused black frames).
+            let native_presented = match crate::vk::global() {
+                Some(vk) if crate::caps::native_graphics_active() => {
+                    let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
+                    match shown.first() {
+                        Some(&(r, _, _)) => vk.present_render_target(hwnd, r as usize),
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
             let planes: Vec<_> = shown.iter().map(|&(_, texture, state)| (texture, state)).collect();
-            let result = host.present(&planes, frame);
+            let result = if native_presented { Some(true) } else { host.present(&planes, frame) };
             for &(r, _, state) in &shown {
                 crate::resource::host_transition(r, state);
             }

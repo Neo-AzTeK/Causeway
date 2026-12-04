@@ -4802,6 +4802,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height).map_err(|e| ("window", e))?,
         };
+        TITLE_HWND.store(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -4842,6 +4843,9 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
+/// The title's window handle, published so the native Vulkan swapchain can
+/// present to it (Stage 2).
+pub(crate) static TITLE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;

@@ -382,3 +382,8 @@ impl Workaround {
 /// Known bugs. Empty until a real device is seen to lie: add an entry with
 /// its evidence (`docs/gpus.md`).
 pub static WORKAROUNDS: &[Workaround] = &[];
+
+/// Whether native Vulkan graphics is the active backend (env-gated).
+pub fn native_graphics_active() -> bool {
+    std::env::var("VICTORY_NATIVE_VK_GRAPHICS").ok().as_deref() == Some("1")
+}

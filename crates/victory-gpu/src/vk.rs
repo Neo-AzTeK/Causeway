@@ -17,6 +17,9 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "vk_swapchain.rs"]
+mod swapchain;
+
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 use crate::caps::{BackendKind, Caps, TITLE_ADDRESS_BITS, VulkanCaps, backend_plan, memory_plan};
@@ -1006,6 +1009,8 @@ struct VkLoader {
     create_device: FnCreateDevice,
     destroy_device: FnDestroyDevice,
     get_device_queue: FnGetDeviceQueue,
+    get_instance_proc_addr: unsafe extern "system" fn(*mut c_void, *const i8) -> *const c_void,
+    get_device_proc_addr: unsafe extern "system" fn(*mut c_void, *const i8) -> *const c_void,
     create_buffer: FnCreateBuffer,
     destroy_buffer: FnDestroyBuffer,
     get_buf_mem_reqs: FnGetBufMemReqs,
@@ -1088,6 +1093,8 @@ impl VkLoader {
                 create_device: sym(lib, c"vkCreateDevice")?,
                 destroy_device: sym(lib, c"vkDestroyDevice")?,
                 get_device_queue: sym(lib, c"vkGetDeviceQueue")?,
+                get_instance_proc_addr: sym(lib, c"vkGetInstanceProcAddr")?,
+                get_device_proc_addr: sym(lib, c"vkGetDeviceProcAddr")?,
                 create_buffer: sym(lib, c"vkCreateBuffer")?,
                 destroy_buffer: sym(lib, c"vkDestroyBuffer")?,
                 get_buf_mem_reqs: sym(lib, c"vkGetBufferMemoryRequirements")?,
@@ -1344,9 +1351,23 @@ struct PendingBatch {
 }
 
 /// Live native Vulkan 1.3+ compute + sparse-memory device context.
+/// Native swapchain state (Stage 2 D3D12 eviction).
+pub(crate) struct SwapchainState {
+    surface: u64,
+    swapchain: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    images: Vec<u64>,
+    acquire_sem: u64,
+    present_sem: u64,
+    hwnd: *mut c_void,
+}
+
 pub struct VkContext {
     vk: VkLoader,
     instance: *mut c_void,
+    phys_dev: *mut c_void,
     device: *mut c_void,
     queue: *mut c_void,
     cmd_pool: u64,
@@ -1374,6 +1395,8 @@ pub struct VkContext {
     /// ptr, capacity, coherent) reused across `readback_render_target` calls so
     /// the 33 MB 4K readback is a cached memcpy, not a fresh WC alloc each frame.
     readback_staging: Mutex<Option<(u64, u64, *mut c_void, u64, bool)>>,
+    /// Native Vulkan swapchain (Stage 2), created lazily on first present.
+    swapchain: Mutex<Option<SwapchainState>>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
     render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
@@ -1439,6 +1462,7 @@ impl VkContext {
             engine_ver: 1,
             api_version: VK_API_VERSION_1_3,
         };
+        let swapchain_exts = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
         let ici = VkInstanceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -1446,8 +1470,8 @@ impl VkContext {
             app_info: &app,
             layer_count: 0,
             layers: std::ptr::null(),
-            ext_count: 0,
-            exts: std::ptr::null(),
+            ext_count: swapchain_exts.len() as u32,
+            exts: swapchain_exts.as_ptr().cast(),
         };
         let mut instance = std::ptr::null_mut();
         let rc = unsafe { (vk.create_instance)(&ici, std::ptr::null(), &mut instance) };
@@ -1536,6 +1560,7 @@ impl VkContext {
         if caps.descriptor_buffer {
             exts.push(c"VK_EXT_descriptor_buffer".as_ptr());
         }
+        exts.push(c"VK_KHR_swapchain".as_ptr());
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             p_next: (&raw const f12).cast(),
@@ -1798,6 +1823,7 @@ impl VkContext {
         Some(Self {
             vk,
             instance,
+            phys_dev: pd,
             device,
             queue,
             cmd_pool,
@@ -1817,6 +1843,7 @@ impl VkContext {
             pending_batch: Mutex::new(PendingBatch::default()),
             rt_dirty: Mutex::new(HashMap::new()),
             readback_staging: Mutex::new(None),
+            swapchain: Mutex::new(None),
             pipeline_cache: Mutex::new(HashMap::new()),
             graphics_cache: Mutex::new(HashMap::new()),
             render_targets: Mutex::new(HashMap::new()),
