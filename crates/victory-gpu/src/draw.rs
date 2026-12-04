@@ -1762,12 +1762,14 @@ impl State {
                 {
                     if let Some(rt_view) = vk.render_target_view(res_key) {
                         vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
+                        crate::queue::set_last_srv(res_key, rt_view, 0);
                         break 'bind_srv;
                     }
                     if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
                         && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt(res_key, tw, th, vk_fmt, &linear)
                     {
                         vk.update_descriptor_set_image(0, 0, srv_view, 0, 5);
+                        crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
                         break 'bind_srv;
                     }
                 }
@@ -1933,6 +1935,59 @@ impl State {
                 push_nz = ?push_nz,
                 "native Vulkan 571fe57 draw mapping"
             );
+        }
+        if p.stages.iter().any(|s| s.shader.hash.as_str() == "d166c341988178de") {
+            static D166_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = D166_LOGGED.fetch_add(1, Ordering::Relaxed);
+            if n < 2 || vertices == 3036 {
+                let sp = crate::vk::sparse();
+                let idx = indexed.as_ref().map(|i| {
+                    let mut b = [0u8; 48];
+                    let _ = sp.map(|s| s.read_mapped(i.offset, &mut b));
+                    let vals: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                    (i.offset, i.index_type, i.first_index, i.vertex_offset, vals)
+                });
+                let vslots: Vec<String> = self
+                    .vertex
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.address != 0)
+                    .map(|(slot, v)| {
+                        let mut b = [0u8; 64];
+                        let _ = sp.map(|s| s.read_mapped(v.address, &mut b));
+                        let hex: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                        let f: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                        format!("slot{slot} addr={:#x} stride={} size={} hex={:?} f32={:?}", v.address, v.stride, v.size, hex, f)
+                    })
+                    .collect();
+                let roots: Vec<String> = self
+                    .graphics
+                    .iter()
+                    .filter_map(|r| match *r {
+                        Root::View(a) | Root::Table(a) if a != 0 => {
+                            let mut b = [0u8; 128];
+                            let _ = sp.map(|s| s.read_mapped(a, &mut b));
+                            let w: Vec<u32> = b.chunks_exact(4).take(32).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                            Some(format!("{a:#x}: {:x?}", w))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let push_nz: Vec<String> = push.iter().enumerate().filter(|(_, d)| **d != 0).map(|(i, d)| format!("[{i}]={d:#x}")).collect();
+                let srv = crate::queue::last_srv_bind();
+                tracing::info!(
+                    frame = crate::queue::presented(),
+                    topology = self.topology,
+                    vertices,
+                    instances,
+                    indexed = ?idx,
+                    vslots = ?vslots,
+                    push_nz = ?push_nz,
+                    roots = ?roots,
+                    srv = ?srv,
+                    "native Vulkan d166c34 draw detail"
+                );
+            }
         }
         let target = p.stages.iter().any(|s| {
             matches!(
