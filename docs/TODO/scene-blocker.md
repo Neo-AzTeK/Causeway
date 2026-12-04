@@ -481,6 +481,33 @@ items are not explained.
            built in our runs. A capture inside the room once it has settled
            would show whether such materials appear later. Not measured:
            the picture with the room fixed.
+        5. **The fallback's exact condition** (2026-12-04, static reading;
+           offsets from the title image). The builder (title+0x4ee0570)
+           takes the record from the shader table entry's word +4 and its
+           flags from word 0 (entry = 0x8420a48 table + 48 × shader+0xd14);
+           it gives 107 only when, together: the byte stack argument
+           (caller's `[rsp+0x28]`) is 0 (non-zero skips the record
+           entirely, title+0x4ee0981), the record is 0x3ff, flags & 0x1c
+           is not 0x10, and flags & 0xb8000 is 0 (title+0x4ee0c55..0c7e).
+           Registration (title+0x325d7c2) makes a table entry, with record
+           0x3ff, only for a shader whose file has ray-tracing programs
+           (shader+0xcfc non-zero) or whose name hash is 0xeefa3297
+           (`shader_binning_utils`) or 0xc0cd1376: a shader without either
+           gets no entry. So 107 is for geometry in the ray-traced scene
+           whose shader has ray-tracing programs but never got its own
+           record (no technique 0xb7ab1f82). The two callers that pass 0
+           (title+0x52ed52d, +0x52ed5e6) are one loop over a drawable's
+           geometries, kept only when the geometry's shader flags
+           (shader object +0x3c) hold all of 0x2001 or all of 0x2008; the
+           second call adds a second material (word +0x8c = 0x40) when the
+           shader table's flag 0x800 is set (title+0x536f4c0) and a test of
+           the drawable passes (title+0x4d9db40). Still nothing of ours on
+           the path: which shaders have ray-tracing programs and the
+           technique is in the title's shader files. Cheapest next proof:
+           count, in one title run, table entries (title+0x8420a44) against
+           entries given a record; an entry left at 0x3ff without 0xb8000
+           flags is a fallback candidate, and its shader's geometry would
+           be the vote's target.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
