@@ -1636,13 +1636,15 @@ impl State {
                 if seen.len() as u32 >= crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES {
                     break 'outer;
                 }
-                if let Some(crate::descriptor::View::Shader(res_key, _)) =
-                    crate::descriptor::view(base.wrapping_add(offset * 32))
-                {
-                    let k = res_key as u32;
-                    if !seen.contains(&k) {
-                        seen.push(k);
-                    }
+                let view = crate::descriptor::view(base.wrapping_add(offset * 32));
+                let res_key = match view {
+                    Some(crate::descriptor::View::Shader(r, _))
+                    | Some(crate::descriptor::View::Unordered(r, _, _)) => r,
+                    _ => continue,
+                };
+                let k = res_key as u32;
+                if !seen.contains(&k) {
+                    seen.push(k);
                 }
             }
         }
@@ -1963,35 +1965,48 @@ impl State {
         if diag {
             static SRV_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SRV_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let rt_key = self.targets.first().copied();
+                let slots: Vec<u32> = (0..crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES).collect();
                 let mut found: Vec<String> = Vec::new();
                 for root in &self.graphics {
                     match root {
                         Root::Table(base) => {
                             for offset in 0..64u64 {
-                                if let Some(crate::descriptor::View::Shader(res_key, _)) =
-                                    crate::descriptor::view(base.wrapping_add(offset * 32))
-                                {
-                                    let det = crate::resource::detile_mip0(res_key as This)
-                                        .map(|(w, h, f, _)| format!("Some({w}x{h} fmt{f})"))
-                                        .unwrap_or_else(|| "None".into());
-                                    found.push(format!("Table(base={base:#x}) off{offset} key={res_key:#x} detile={det}"));
-                                }
+                                let view = crate::descriptor::view(base.wrapping_add(offset * 32));
+                                let res_key = match view {
+                                    Some(crate::descriptor::View::Shader(r, _))
+                                    | Some(crate::descriptor::View::Unordered(r, _, _)) => r,
+                                    _ => continue,
+                                };
+                                let kind = if matches!(view, Some(crate::descriptor::View::Unordered(..))) { "UAV" } else { "SRV" };
+                                let det = crate::resource::detile_mip0(res_key as This)
+                                    .map(|(w, h, f, linear)| {
+                                        let nz = linear.iter().filter(|&&b| b != 0).count();
+                                        let (mn, mx) = linear.iter().fold((255u8, 0u8), |(a, b), &v| (a.min(v), b.max(v)));
+                                        format!("Some({w}x{h} fmt{f} bytes={} nonzero={nz} min={mn} max={mx})", linear.len())
+                                    })
+                                    .unwrap_or_else(|| "None".into());
+                                found.push(format!("off{offset} {kind} key={res_key:#x} detile={det}"));
                             }
                         }
                         other => found.push(format!("non-table root {other:?}")),
                     }
                 }
-                tracing::warn!(graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
+                tracing::warn!(?rt_key, ?slots, graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
             }
         }
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..64u64 {
+                let view = crate::descriptor::view(base.wrapping_add(offset * 32));
+                let res_key = match view {
+                    Some(crate::descriptor::View::Shader(r, _))
+                    | Some(crate::descriptor::View::Unordered(r, _, _)) => r,
+                    _ => continue,
+                };
                 if bound >= cap {
                     break 'bind_srv;
                 }
-                if let Some(crate::descriptor::View::Shader(res_key, _)) =
-                    crate::descriptor::view(base.wrapping_add(offset * 32))
                 {
                     if let Some(rt_view) = vk.render_target_view(res_key) {
                         vk.update_descriptor_set_image(bound, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
