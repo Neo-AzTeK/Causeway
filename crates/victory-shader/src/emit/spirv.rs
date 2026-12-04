@@ -1572,23 +1572,27 @@ fn emit_stage_bda_with_vs(
         res
     };
 
-    let resolve_bda = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> u32 {
+    // Resolves a title address to a BDA physical address, plus a `safe` flag
+    // that is false when the address is invalid (0 or >= 2^40, e.g. an
+    // uncommitted/"vVIE" descriptor). Invalid addresses must be redirected by
+    // the caller to a mapped sink inside BDA tile 0 (loads -> bda_base, stores
+    // -> bda_base + 4096) so they read/write defined zeros and never
+    // GPUVM-fault the GPU.
+    let resolve_bda = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> (u32, u32) {
         let is_title = b.alloc_id();
         push_inst(body, OP_U_LESS_THAN, &[t_bool, is_title, addr, c_va_limit_u64]);
         let use_base = b.alloc_id();
         push_inst(body, OP_LOGICAL_AND, &[t_bool, use_base, has_bda_base, is_title]);
         let shifted = b.alloc_id();
         push_inst(body, OP_I_ADD, &[t_u64, shifted, bda_base_u64, addr]);
-        // Redirect any non-title (>= 2^40) or zero address to the 4-byte zero
-        // scratch slot at BDA offset 0, so an uncommitted/"vVIE" descriptor
-        // can never be dereferenced raw and GPUVM-fault the GPU.
         let out = b.alloc_id();
-        push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, c_scratch_u64]);
-        out
+        push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, bda_base_u64]);
+        (out, use_base)
     };
+    let c_sink_store_u64 = b.c_u64(4096);
 
     let bda_load_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> u32 {
-        let phys = resolve_bda(b, body, addr);
+        let (phys, _safe) = resolve_bda(b, body, addr);
         let ptr = b.alloc_id();
         push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
         let out = b.alloc_id();
@@ -1597,9 +1601,12 @@ fn emit_stage_bda_with_vs(
     };
 
     let bda_store_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32, val: u32| {
-        let phys = resolve_bda(b, body, addr);
+        let (phys, safe) = resolve_bda(b, body, addr);
+        let phys = b.alloc_id();
+        push_inst(body, OP_SELECT, &[t_u64, phys, safe, phys, c_sink_store_u64]);
         let ptr = b.alloc_id();
         push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
+        let _ = val;
         push_inst(body, OP_STORE, &[ptr, val, MEM_OP_ALIGNED, 4]);
     };
 
@@ -3961,7 +3968,9 @@ fn emit_stage_bda_with_vs(
                         full_addr = sum;
                     }
                     if name.starts_with("buffer_atomic_") {
-                        let phys = resolve_bda(&mut b, &mut body, full_addr);
+                        let (phys, safe) = resolve_bda(&mut b, &mut body, full_addr);
+                        let phys = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u64, phys, safe, phys, c_sink_store_u64]);
                         let ptr = b.alloc_id();
                         push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
                         let old = if name == "buffer_atomic_cmpswap" {
@@ -4114,7 +4123,9 @@ fn emit_stage_bda_with_vs(
                     };
 
                     if name.contains("_atomic_") {
-                        let phys = resolve_bda(&mut b, &mut body, full_addr);
+                        let (phys, safe) = resolve_bda(&mut b, &mut body, full_addr);
+                        let phys = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u64, phys, safe, phys, c_sink_store_u64]);
                         let ptr = b.alloc_id();
                         push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
                         let old = b.alloc_id();

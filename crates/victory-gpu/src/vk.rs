@@ -4141,7 +4141,7 @@ impl<'a> VkSparseBackend<'a> {
         tracing::info!(bda_base = format_args!("{bda_base:#x}"), bda_end = format_args!("{:#x}", bda_base + ADDRESS_SPAN), size = ADDRESS_SPAN, "native Vulkan sparse BDA buffer created");
         let budget = memory_plan(caps).budget;
         let max_heaps = ((budget / 2) / (u64::from(CHUNK_TILES) * TILE_SIZE)).max(1) as usize;
-        Some(Self {
+        let backend = Self {
             ctx,
             buffer,
             bda_base,
@@ -4157,7 +4157,16 @@ impl<'a> VkSparseBackend<'a> {
                 max_heaps,
                 pending: Vec::new(),
             }),
-        })
+        };
+        // Map BDA tile 0 (offset 0) to a shared zero page so the emitter's
+        // bad-address guard (redirect to BDA offset 0) reads defined zeros
+        // instead of faulting on an unmapped page.
+        if GpuMemoryBackend::map_pages(&backend, 0, 1, PageHome::DeviceVram) {
+            GpuMemoryBackend::flush_mappings(&backend);
+            let zeros = vec![0u8; TILE_SIZE as usize];
+            let _ = backend.write_mapped(0, &zeros);
+        }
+        Some(backend)
     }
 
     fn alloc_chunk(&self) -> Option<(u64, *mut u8)> {

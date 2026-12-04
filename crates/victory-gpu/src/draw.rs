@@ -1301,6 +1301,9 @@ impl State {
         let Some(vk) = crate::vk::global() else {
             return false;
         };
+        if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
+            return false;
+        }
         if self.thread_totals.is_some() || p.stages.len() != 1 {
             return false;
         }
@@ -1557,6 +1560,9 @@ impl State {
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
     fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, color_format: u32, depth_format: u32) -> Option<(u64, u64)> {
         let vk = crate::vk::global()?;
+        if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
+            return None;
+        }
         if std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return None;
         }
