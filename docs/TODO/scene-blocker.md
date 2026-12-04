@@ -358,32 +358,38 @@ items are not explained.
         Ours or the game's: almost surely ours (a design where a room's own
         lights never reach its probes leaves every interior black), but not
         yet shown.
-      - **#2869's room bits are not written by the title's CPU code: GPU
-        work writes the grid, and our copy-back of the pages it marked puts
-        it in title memory** (2026-12-04, runs `lightroom-1`..`-5` in
-        `E:/Causeway-tools/runs`, `VICTORY_WRITER=a0000`). The grid is a
-        32x32x160 array of u32, -1 or `light | room << 17` (93 entries in
-        wrec-19). In a run its buffer (0x9789f0000; its twin 0x978ab8000 is
-        #2874) is private memory kept read-only in 4 KiB blocks: no title
-        instruction faults on it in 240 s, yet its contents go from all -1
-        to 90 entries, and every change comes from
-        `shadow::copy_back_marked_pages` (a shader wrote our copy through a
-        view; 10-14 pages a second). So the capture's "before submission 0
-        the CPU wrote it" for #2869 and #2874 is our copy-back of the
-        previous frame's GPU write, recorded as the CPU's. Not found: the
-        dispatch. No view in the frame's heaps names #2869 for writing
-        (`--writers 2869`, static), none of the frame's compute programs
-        packs a value with a shift of 17 the way the grid is laid out (the
-        two that do, a14c1da4be7b9837 and 2cc4c197ee29e291, pack screen
-        tiles), and `--writers 2869 --picked` does not fit in 295 s on
-        wrec-19 (the load alone takes ~250 s, even with `--lists 193..300`).
-        **Next**: name the writer from saved measured picks (the readers and
-        writers index being added to `replay`), then look at where its room
-        comes from (`--values` on an extract of it). The room bits may also
-        be the lights' own (written upstream with the room in place), so
-        follow the room field back from that writer's inputs. Not measured:
-        the picture with the room fixed (the 0.995 history needs many
-        frames: `--no-restore` loops or a title run).
+      - **#2869's room 0 is the lights' own: no light is ever voted into a
+        room** (2026-12-04; replay of wrec-19, runs `lightroom-1`..`-9` in
+        `E:/Causeway-tools/runs` with `VICTORY_WRITER=a0000`). The title's
+        CPU never writes the grid (its pages kept read-only for 240 s, no
+        fault); GPU work does, and our copy-back of marked pages puts it in
+        title memory (the capture's "before submission 0 the CPU wrote it").
+        The grids are ping-pong pairs, -1 or `light | room << 17 | flags <<
+        29` in 32x32x160 cells: this frame clears #2834/#2841 (126:14,
+        ba4e20a2fd348338) and builds them from last frame's #2869/#2874
+        (183:53 715da27a0501263f, 183:683 5ff1c28eb25904c0; `--watch
+        2841:0:a0000` shows the 8 lights, all room 0); next frame swaps.
+        Those builders copy the room from the old grid's cell
+        (`old & 0x1ffe0000`), so they never make one. Rooms are made only by
+        fb351395fc26d2d8 (189:2060) and efc24eb5fd16cf7a (189:2076):
+        `room = #7750[light] << 17` (title buffer 0x6ed800000, holding 0 or
+        -1 per light), and only for a light whose vote count #7749[light]
+        passes a threshold (> 31, or half a constant). Votes come from
+        38b8a084895dbeae (189:1427): an `atomic_add` on #7749 and an
+        `atomic_umin` of distance and room per light, for hits whose room is
+        not 0x1ffd/0x1ffe. In wrec-19 it runs no group: its indirect
+        arguments (#2905 +0xd60) are [0, 0, 1] from frame start, which the
+        CPU wrote before submission 0, and no command of the frame changes
+        them (189:8 8dd8d739047fe557 and 186:8 570f1473f4641b30 build the
+        other argument records). So #7749 stays 0 and every light keeps
+        room 0. Not known: whether the title ever queues a light for a vote
+        (a frame where #2905 +0xd60 has x > 0), or whether a light's
+        room 0 rather than "none" in #7750 stops it from being queued.
+        **Next**: record a capture with `VICTORY_RECORD_WHEN` on 38b8's
+        group count, or watch #2905 +0xd60 in a run, to see whether a vote
+        ever runs; if it never does, find what queues it (the argument
+        builders' count inputs, and what fills #7750 with 0 or -1).
+        Not measured: the picture with the room fixed.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change

@@ -989,6 +989,8 @@ impl Shadow {
         if back.written {
             #[cfg(feature = "diagnostics")]
             let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
+            #[cfg(feature = "diagnostics")]
+            crate::writer::copy_of(back.from, back.to - back.from, self.start as usize, self.len as usize);
             let _writing = crate::watch::gpu_writing(back.from, back.to - back.from);
             self.put_back(&back);
         }

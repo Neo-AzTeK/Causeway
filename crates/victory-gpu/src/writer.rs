@@ -116,6 +116,8 @@ pub(crate) fn buffer(start: usize, len: usize) {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 log();
                 log_ours();
+                log_copies();
+                log_markers();
             }
         });
     });
@@ -476,6 +478,124 @@ fn log_ours() {
             bytes = o.bytes,
             copies_failed = COPIES_FAILED.load(Ordering::Relaxed),
             "VICTORY_WRITER: written by us{stacks}"
+        );
+    }
+}
+
+/// The host copies (their title ranges) whose shader-marked pages were
+/// copied back into watched buffers, and how often: buffer, copy start,
+/// copy length, pages, pages last logged.
+type Copies = Vec<(usize, usize, usize, u64, u64)>;
+static COPIES: Mutex<Copies> = Mutex::new(Vec::new());
+
+/// A marked page of the host copy of `[start, start + len)` goes back to
+/// `[at, at + n)`: recorded where that touches a watched buffer.
+pub(crate) fn copy_of(at: usize, n: usize, start: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let buffer = {
+        let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.windows.iter().find(|w| at < w.at + w.len && w.at < at + n).map(|w| w.buffer)
+    };
+    let Some(buffer) = buffer else {
+        return;
+    };
+    let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    match copies.iter_mut().find(|c| c.0 == buffer && c.1 == start && c.2 == len) {
+        Some(c) => c.3 += 1,
+        None => copies.push((buffer, start, len, 1, 0)),
+    }
+}
+
+/// Logs the copies [`copy_of`] recorded, each again when its count grew.
+fn log_copies() {
+    let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    for c in copies.iter_mut().filter(|c| c.3 != c.4) {
+        c.4 = c.3;
+        tracing::info!(
+            buffer = format_args!("{:#x}", c.0),
+            copy = format_args!("{:#x}+{:#x}", c.1, c.2),
+            pages = c.3,
+            "VICTORY_WRITER: copied back from the host copy"
+        );
+    }
+}
+
+/// Per watched buffer: how many submissions marked its pages, how many of
+/// them bound each pipeline (what wrote it is among the most frequent), and
+/// the count last logged.
+type Markers = Vec<(usize, u64, std::collections::BTreeMap<String, u64>, u64)>;
+static MARKERS: Mutex<Markers> = Mutex::new(Vec::new());
+
+/// A submission's shaders marked `pages` (title page addresses) as written;
+/// `pipelines` gives the pipelines its lists bound.
+pub(crate) fn marked(
+    pages: impl Iterator<Item = usize>,
+    pipelines: impl FnOnce() -> std::collections::BTreeSet<String>,
+) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut hit: Vec<usize> = {
+        let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        pages
+            .filter_map(|p| {
+                s.windows
+                    .iter()
+                    .find(|w| p < w.at + w.len && w.at < p + crate::watch::PAGE)
+                    .map(|w| w.buffer)
+            })
+            .collect()
+    };
+    if hit.is_empty() {
+        return;
+    }
+    hit.sort_unstable();
+    hit.dedup();
+    let all = pipelines();
+    let mut markers = MARKERS.lock().unwrap_or_else(|e| e.into_inner());
+    for buffer in hit {
+        let m = match markers.iter().position(|m| m.0 == buffer) {
+            Some(i) => &mut markers[i],
+            None => {
+                markers.push((buffer, 0, Default::default(), 0));
+                markers.last_mut().expect("pushed")
+            }
+        };
+        m.1 += 1;
+        if m.1 <= 8 {
+            tracing::info!(
+                buffer = format_args!("{buffer:#x}"),
+                submission = m.1,
+                count = all.len(),
+                pipelines = ?all,
+                "VICTORY_WRITER: a submission that marked it"
+            );
+        }
+        if all.is_empty() {
+            *m.2.entry("(no pipeline)".to_owned()).or_default() += 1;
+        }
+        for p in &all {
+            *m.2.entry(p.clone()).or_default() += 1;
+        }
+    }
+}
+
+/// Logs [`marked`]'s counts, each buffer again when it was marked again:
+/// the pipelines bound by the most of its marking submissions.
+fn log_markers() {
+    let mut markers = MARKERS.lock().unwrap_or_else(|e| e.into_inner());
+    for m in markers.iter_mut().filter(|m| m.1 != m.3) {
+        m.3 = m.1;
+        let mut top: Vec<(&String, &u64)> = m.2.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        top.truncate(40);
+        tracing::info!(
+            buffer = format_args!("{:#x}", m.0),
+            submissions = m.1,
+            pipelines = ?top,
+            "VICTORY_WRITER: pipelines bound by the submissions that marked it"
         );
     }
 }

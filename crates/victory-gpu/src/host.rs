@@ -2409,6 +2409,14 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::vramcopy::begin_back();
         let marked = crate::shadow::take_marks(&withheld);
+        // `VICTORY_WRITER`: the pipelines of a submission that marked a
+        // watched buffer's pages.
+        #[cfg(feature = "diagnostics")]
+        crate::writer::marked(marked.iter().map(|(_, page)| *page), || {
+            runs.iter()
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .collect()
+        });
         crate::shadow::bring_back_due(&marked, &back);
         crate::shadow::copy_back_marked_pages(&marked);
         crate::descriptor::host::note_reads(crate::shadow::take_reads());
