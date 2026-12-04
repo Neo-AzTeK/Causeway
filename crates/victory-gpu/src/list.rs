@@ -1054,6 +1054,13 @@ extern "system" fn clear_dsv(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        if let Some(vk) = crate::vk::global()
+            && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && flags & 1 != 0
+            && vk.has_depth_target(record.resource as usize)
+        {
+            vk.clear_depth_target(record.resource as usize, depth);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);

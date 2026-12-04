@@ -2158,7 +2158,7 @@ fn alignment(element: u64, stride: u32) -> u64 {
 
 /// The byte stride of a buffer view (its element size, at least 1), 0 for
 /// other views: what the view-stride table holds for it.
-fn view_stride(view: &View) -> u32 {
+pub(crate) fn view_stride(view: &View) -> u32 {
     let (unordered, words): (bool, &[u32; 10]) = match view {
         // Read as raw buffers (`make`).
         View::Constant(..) => return 4,

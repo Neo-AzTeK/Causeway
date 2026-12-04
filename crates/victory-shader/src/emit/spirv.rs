@@ -3961,10 +3961,16 @@ fn emit_stage_bda_with_vs(
                         push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, sh, w1, c16]);
                         let stride = b.alloc_id();
                         push_inst(&mut body, OP_BITWISE_AND, &[t_u32, stride, sh, c3fff]);
+                        // A zero stride (inline CBV/vec4 with w1 == 0) would
+                        // collapse every index to offset 0; fall back to 16.
+                        let nz = b.alloc_id();
+                        push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, nz, stride, c_zero]);
+                        let eff = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u32, eff, nz, stride, c16]);
                         let idx = read_op(&mut b, &vals, inst, *addr, 0);
                         let voff = read_op(&mut b, &vals, inst, *addr, 1);
                         let mul = b.alloc_id();
-                        push_inst(&mut body, OP_I_MUL, &[t_u32, mul, idx, stride]);
+                        push_inst(&mut body, OP_I_MUL, &[t_u32, mul, idx, eff]);
                         let sum = b.alloc_id();
                         push_inst(&mut body, OP_I_ADD, &[t_u32, sum, mul, voff]);
                         byte_off = sum;
@@ -3975,9 +3981,13 @@ fn emit_stage_bda_with_vs(
                         push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, sh, w1, c16]);
                         let stride = b.alloc_id();
                         push_inst(&mut body, OP_BITWISE_AND, &[t_u32, stride, sh, c3fff]);
+                        let nz = b.alloc_id();
+                        push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, nz, stride, c_zero]);
+                        let eff = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u32, eff, nz, stride, c16]);
                         let idx = read_op(&mut b, &vals, inst, *addr, 0);
                         let mul = b.alloc_id();
-                        push_inst(&mut body, OP_I_MUL, &[t_u32, mul, idx, stride]);
+                        push_inst(&mut body, OP_I_MUL, &[t_u32, mul, idx, eff]);
                         byte_off = mul;
                     } else if *offen {
                         byte_off = read_op(&mut b, &vals, inst, *addr, 0);

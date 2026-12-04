@@ -65,6 +65,8 @@ const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 0x10000;
 const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
+const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 0x200;
+const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 0x400;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
@@ -645,6 +647,7 @@ struct VkPipelineDepthStencilStateCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkImageSubresourceRange {
     aspect_mask: u32,
     base_mip_level: u32,
@@ -683,6 +686,12 @@ struct VkBufferImageCopy {
     image_subresource: VkImageSubresourceLayers,
     image_offset: [i32; 3],
     image_extent: [u32; 3],
+}
+
+#[repr(C)]
+struct VkClearDepthStencilValue {
+    depth: f32,
+    stencil: u32,
 }
 
 #[repr(C)]
@@ -913,6 +922,7 @@ type FnCmdPipelineBarrier = unsafe extern "system" fn(
     *const VkImageMemoryBarrier,
 );
 type FnCmdCopyImageToBuffer = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, *const VkBufferImageCopy);
+type FnCmdClearDepthStencilImage = unsafe extern "system" fn(*mut c_void, u64, u32, *const VkClearDepthStencilValue, u32, *const VkImageSubresourceRange);
 type FnCmdCopyBufferToImage = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32, *const VkBufferImageCopy);
 type FnCreateSampler = unsafe extern "system" fn(*mut c_void, *const VkSamplerCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroySampler = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
@@ -989,6 +999,7 @@ struct VkLoader {
     cmd_pipeline_barrier: FnCmdPipelineBarrier,
     cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer,
     cmd_copy_buffer_to_image: FnCmdCopyBufferToImage,
+    cmd_clear_depth_stencil_image: FnCmdClearDepthStencilImage,
     create_sampler: FnCreateSampler,
     destroy_sampler: FnDestroySampler,
     destroy_pipeline: FnDestroyPipeline,
@@ -1068,6 +1079,7 @@ impl VkLoader {
                 cmd_pipeline_barrier: sym(lib, c"vkCmdPipelineBarrier")?,
                 cmd_copy_image_to_buffer: sym(lib, c"vkCmdCopyImageToBuffer")?,
                 cmd_copy_buffer_to_image: sym(lib, c"vkCmdCopyBufferToImage")?,
+                cmd_clear_depth_stencil_image: sym(lib, c"vkCmdClearDepthStencilImage")?,
                 create_sampler: sym(lib, c"vkCreateSampler")?,
                 destroy_sampler: sym(lib, c"vkDestroySampler")?,
                 destroy_pipeline: sym(lib, c"vkDestroyPipeline")?,
@@ -2398,6 +2410,121 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             .lock()
             .map(|rts| rts.contains_key(&key))
             .unwrap_or(false)
+    }
+
+    pub fn has_depth_target(&self, key: usize) -> bool {
+        self.depth_targets
+            .lock()
+            .map(|dts| dts.contains_key(&key))
+            .unwrap_or(false)
+    }
+
+    /// Clears a native Vulkan depth target to `depth` (1.0 = far) via
+    /// `vkCmdClearDepthStencilImage`, mirroring `clear_render_target`.
+    pub fn clear_depth_target(&self, key: usize, depth: f32) -> bool {
+        let _ = self.flush_graphics_batch();
+        let (image, width, height) = {
+            let dts = self.depth_targets.lock().unwrap_or_else(|e| e.into_inner());
+            match dts.get(&key) {
+                Some(&(img, _, _, w, h, _)) => (img, w, h),
+                None => return false,
+            }
+        };
+        let _ = (width, height);
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        unsafe {
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                inheritance_info: std::ptr::null(),
+            };
+            if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                return false;
+            }
+            let range = VkImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_gen = VkImageMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                p_next: std::ptr::null(),
+                src_access_mask: 0,
+                dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                old_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                src_queue_family_index: u32::MAX,
+                dst_queue_family_index: u32::MAX,
+                image,
+                subresource_range: range,
+            };
+            (self.vk.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                1,
+                &to_gen,
+            );
+            let ds = VkClearDepthStencilValue { depth, stencil: 0 };
+            (self.vk.cmd_clear_depth_stencil_image)(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                &ds,
+                1,
+                &range,
+            );
+            let to_att = VkImageMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                p_next: std::ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                new_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                src_queue_family_index: u32::MAX,
+                dst_queue_family_index: u32::MAX,
+                image,
+                subresource_range: range,
+            };
+            (self.vk.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                1,
+                &to_att,
+            );
+            if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                return false;
+            }
+            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                command_buffers: &cmd,
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+        }
     }
 
     fn transition_image_layout(&self, image: u64, aspect_mask: u32, old_layout: u32, new_layout: u32) -> bool {

@@ -568,6 +568,18 @@ extern "system" fn present(
                                 tracing::info!(frame, w, h, lit, "wrote /tmp/frame_diag.ppm");
                             }
                         }
+                        if frame >= 32 && lit > 0 {
+                            static INTRO_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !INTRO_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.chunks_exact(4) {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_intro_ui.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_intro_ui.ppm");
+                            }
+                        }
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }

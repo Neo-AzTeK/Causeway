@@ -1512,13 +1512,13 @@ impl State {
             let words: [u32; 4] = match crate::descriptor::view(handle) {
                 Some(View::Constant(a, s)) => {
                     let _ = Self::upload_title_range(sparse, a, s as usize, true);
-                    [a as u32, ((a >> 32) as u32) & 0xffff, s, 0]
+                    [a as u32, ((a >> 32) as u32) & 0xffff | (16 << 16), s, 0]
                 }
                 Some(ref v) => {
                     if let Some((a, l)) = crate::descriptor::host::buffer_range(v) {
                         let _ = Self::upload_title_range(sparse, a, l as usize, true);
-                        let stride = 0u32;
-                        let num = (l / 256).max(1) as u32;
+                        let stride = crate::descriptor::host::view_stride(v).max(1);
+                        let num = (l / stride as u64).max(1) as u32;
                         [a as u32, ((a >> 32) as u32) & 0xffff | (stride << 16), num, 0]
                     } else {
                         [0, 0, 0, 0]
@@ -1666,7 +1666,6 @@ impl State {
         // (two triangles) in a sparse scratch buffer, mirroring the D3D12
         // fallback's `rectangles()` expansion.
         let rect_scratch: Option<(Vec<(u32, u64, u64)>, u32)> = if self.topology == RECTANGLES
-            && !self.completes_rectangles()
             && indexed_params.is_none()
         {
             let p_inputs: Vec<(u32, u32)> = p
