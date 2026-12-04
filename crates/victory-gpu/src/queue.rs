@@ -122,6 +122,16 @@ pub(crate) fn take_compute_plane_writes() -> Vec<(usize, u64, usize)> {
     std::mem::take(&mut *w)
 }
 
+/// The render-target key of the last native Vulkan graphics draw this frame.
+/// `present()` falls back to it when the shown plane has neither a render
+/// target of its own nor a compute write (i.e. the FSR composite is absent),
+/// so the last rendered scene is shown instead of black.
+static LAST_GRAPHICS_RT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_last_graphics_rt(key: usize) {
+    LAST_GRAPHICS_RT.store(key, Ordering::Relaxed);
+}
+
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
@@ -501,7 +511,19 @@ extern "system" fn present(
                 let active_log = frame_drawn > 100
                     && WORLD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
                 let _ = vk.flush_graphics_batch();
+                let _ = vk.flush_compute_batch(crate::vk::sparse());
                 let compute_writes = take_compute_plane_writes();
+                // Diagnostic: one-shot dump of every Vulkan render target once
+                // the world is well underway, so we can tell whether any
+                // offscreen shader output is lit (presentation/format bug) or
+                // every RT is zero (shader/graphics-state bug).
+                if frame_drawn > 500 {
+                    static RT_DUMP: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !RT_DUMP.swap(true, Ordering::Relaxed) {
+                        vk.dump_render_targets();
+                    }
+                }
                 for &(r, texture, state) in &shown {
                     use windows::core::Interface;
                     record_shown_plane(r as usize, texture.as_raw() as usize);
@@ -513,7 +535,10 @@ extern "system" fn present(
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
                         if lit > 0 {
-                            let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                            let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                            if active_log || LIT_LOGS.load(Ordering::Relaxed) < 6 {
+                                tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan plane upload");
+                            }
                         }
                     } else if let Some(&(_, addr, len)) =
                         compute_writes.iter().find(|&&(res, _, _)| res == r as usize)
@@ -530,7 +555,10 @@ extern "system" fn present(
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }
                             if lit > 0 {
-                                let _ = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                                let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                                if active_log {
+                                    tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan compute plane upload");
+                                }
                             }
                         } else if active_log {
                             tracing::info!(frame, plane = r as usize, len, w, h, "native Vulkan compute plane: short title memory");

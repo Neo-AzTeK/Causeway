@@ -1487,6 +1487,52 @@ impl State {
         true
     }
 
+    /// Rewrites "vVIE" (0x45495676) synthetic descriptor handles in the sparse
+    /// BDA copy of `[addr, addr + len)` into real GFX10 V# descriptors (for
+    /// buffer views) or zeros (for textures/other), and uploads the target
+    /// buffer range so a native shader reads live data instead of a dangling
+    /// "vVIE" VA that would GPUVM-fault. Only the sparse copy is patched; live
+    /// title memory keeps "vVIE" so `descriptor::view()` still resolves it.
+    fn patch_vvie_descriptors(sparse: &crate::vk::VkSparseBackend<'_>, addr: u64, len: usize) {
+        const VVIE: u32 = u32::from_le_bytes(*b"vVIE");
+        let mut buf = vec![0u8; len];
+        if !sparse.read_mapped(addr, &mut buf) {
+            return;
+        }
+        let dwords = len / 4;
+        let mut patched = false;
+        for i in 0..dwords.saturating_sub(2) {
+            if u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap()) != VVIE {
+                continue;
+            }
+            let handle = addr + (i * 4) as u64;
+            let words: [u32; 4] = match crate::descriptor::view(handle) {
+                Some(View::Constant(a, s)) => {
+                    let _ = Self::upload_title_range(sparse, a, s as usize, true);
+                    [a as u32, ((a >> 32) as u32) & 0xffff, s, 0]
+                }
+                Some(ref v) => {
+                    if let Some((a, l)) = crate::descriptor::host::buffer_range(v) {
+                        let _ = Self::upload_title_range(sparse, a, l as usize, true);
+                        let stride = 0u32;
+                        let num = (l / 256).max(1) as u32;
+                        [a as u32, ((a >> 32) as u32) & 0xffff | (stride << 16), num, 0]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                }
+                None => [0, 0, 0, 0],
+            };
+            for (k, w) in words.iter().enumerate() {
+                buf[i * 4 + k * 4..i * 4 + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            patched = true;
+        }
+        if patched {
+            let _ = sparse.write_mapped(addr, &buf);
+        }
+    }
+
     /// Maps and fills the sparse-buffer range holding the shadowed title
     /// memory region that covers `addr` (at least `len` bytes, if the region
     /// is that long), so native shaders read the title's bytes instead of
@@ -1677,6 +1723,9 @@ impl State {
                 match *root {
                     Root::View(addr) | Root::Table(addr) if addr != 0 => {
                         let _ = Self::upload_title_range(sparse, addr, 65536, false);
+                        if matches!(root, Root::Table(_)) {
+                            Self::patch_vvie_descriptors(sparse, addr, 65536);
+                        }
                     }
                     _ => {}
                 }
@@ -1757,6 +1806,70 @@ impl State {
                 tracing::info!(slot = i.slot, offset = i.offset, format = i.format, "native Vulkan graphics input");
             }
         }
+        let target = p.stages.iter().any(|s| {
+            matches!(
+                s.shader.hash.as_str(),
+                "571fe570756bc393" | "02c6cf86ca283ce1"
+            )
+        });
+        if target {
+            let mapped: Vec<String> = {
+                let mut v: Vec<String> = vbufs.iter().map(|&(_, _, o)| format!("vbuf {o:#x}")).collect();
+                for root in &self.graphics {
+                    if let Root::View(a) | Root::Table(a) = *root {
+                        v.push(format!("root {a:#x}"));
+                    }
+                }
+                v
+            };
+            let bda = crate::vk::sparse().map(|s| s.bda_base);
+            let push_hex: Vec<String> = push.iter().map(|d| format!("{d:#010x}")).collect();
+            let mut root_hex: Vec<String> = Vec::new();
+            let mut root_suspect: Vec<String> = Vec::new();
+            for root in &self.graphics {
+                if let Root::View(a) | Root::Table(a) = *root
+                    && a != 0
+                    && let Some(sp) = crate::vk::sparse()
+                {
+                    let mut b = vec![0u8; 256];
+                    if sp.read_mapped(a, &mut b) {
+                        let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                        root_hex.push(format!("{a:#x}: {:x?}", &words[..16]));
+                        for i in 0..32 {
+                            let lo = u64::from(words[i]);
+                            let hi = u64::from(words[i + 1]);
+                            let v = lo | (hi << 32);
+                            if v >= (1u64 << 40) || (v & 0xffff_ffff) == 0x4549_5000 {
+                                let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION =
+                                    unsafe { std::mem::zeroed() };
+                                let n = unsafe {
+                                    windows_sys::Win32::System::Memory::VirtualQuery(
+                                        v as *const _,
+                                        &mut mbi,
+                                        std::mem::size_of_val(&mbi),
+                                    )
+                                };
+                                root_suspect.push(format!(
+                                    "{a:#x}[{i}]={v:#x} vq={n} state={:#x} prot={:#x}",
+                                    mbi.State, mbi.Protect
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            tracing::info!(
+                pipeline = %p.name,
+                bda_base = ?bda,
+                push = ?push_hex,
+                vbufs = ?vbufs.iter().map(|&(s, b, o)| (s, b, o)).collect::<Vec<_>>(),
+                index = ?indexed.as_ref().map(|i| (i.buffer, i.offset)),
+                mapped = ?mapped,
+                root_words = ?root_hex,
+                root_suspect = ?root_suspect,
+                "native Vulkan target draw VAs"
+            );
+        }
         let ok = vk.execute_graphics_pass_full(
             layout,
             pso,
@@ -1770,7 +1883,13 @@ impl State {
             indexed,
             &vbufs,
         );
+        if target {
+            tracing::info!(flush_after = vk.flush_graphics_batch(), "native Vulkan target draw flushed");
+        }
         static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
+        if ok {
+            crate::queue::set_last_graphics_rt(rt_key);
+        }
         let n = NATIVE_DRAWS.fetch_add(1, Ordering::Relaxed);
         if n < 20 || n % 2000 == 0 {
             tracing::info!(

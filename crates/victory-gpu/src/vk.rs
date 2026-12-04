@@ -1904,12 +1904,8 @@ impl VkContext {
         vk_format: u32,
         usage: u32,
     ) -> Option<(u64, u64)> {
-        if let Some((img, reqs)) = self.create_sparse_image_2d_with_usage(width, height, mip_levels, vk_format, usage) {
-            if let Some(mem) = self.bind_sparse_image_2d(img, &reqs) {
-                return Some((img, mem));
-            }
-            self.destroy_image(img);
-        }
+        // Render targets and sampled textures do not need sparse residency;
+        // bind them as ordinary images (avoids PRT churn / device loss).
         self.create_bound_image_2d_with_usage(width, height, mip_levels, vk_format, usage)
     }
 
@@ -1958,8 +1954,21 @@ impl VkContext {
             signal_sems: std::ptr::null(),
         };
         let ok = unsafe {
-            (self.vk.queue_bind_sparse)(self.queue, 1, &bsi, 0) == VK_SUCCESS
-                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let rc = (self.vk.queue_bind_sparse)(self.queue, 1, &bsi, 0);
+            if rc != VK_SUCCESS {
+                tracing::warn!(
+                    rc,
+                    bind_count = 1,
+                    resource_offset = bind.resource_offset,
+                    size = bind.size,
+                    memory,
+                    memory_offset = bind.memory_offset,
+                    "native Vulkan: queue_bind_sparse (image) failed"
+                );
+                return None;
+            }
+            (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
         };
         if ok {
             Some(memory)
@@ -2166,6 +2175,26 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
         96 => (144, 4, 16), // BC6H_SF16
         98 => (145, 4, 16), // BC7_UNORM
         99 => (146, 4, 16), // BC7_UNORM_SRGB
+        _ => return None,
+    })
+}
+
+/// Bytes per pixel for a linear (non-compressed) Vulkan format, or `None` for
+/// compressed/unknown formats whose texels do not map to whole bytes per pixel.
+fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
+    Some(match vk_format {
+        // 16 bpp (128-bit): RGBA32 float (109) / uint (107).
+        109 | 107 => 16,
+        // 12 bpp (96-bit): RGB32 float.
+        106 => 12,
+        // 8 bpp (64-bit): RGBA16 float (97) / unorm (91), 2x32 float (103).
+        97 | 91 | 103 => 8,
+        // 4 bpp (32-bit): RGBA8/BGRA8 (37/43/44/50/122), 2x16 (64/83/77), R32 (100/98/41).
+        37 | 43 | 44 | 50 | 122 | 64 | 83 | 77 | 41 | 100 | 98 => 4,
+        // 2 bpp (16-bit): R16 float (76) / unorm (70), R8G8 (16).
+        76 | 70 | 16 => 2,
+        // 1 bpp (8-bit): R8 unorm (9).
+        9 => 1,
         _ => return None,
     })
 }
@@ -2436,18 +2465,73 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
 
     /// Reads back RGBA8 pixel data from a native Vulkan render target into a
     /// CPU `Vec<u8>` for presentation or capture.
-    pub fn readback_render_target(&self, key: usize) -> Option<(Vec<u8>, u32, u32)> {
-        let _ = self.flush_graphics_batch();
-        let (image, width, height) = {
+    /// One-shot diagnostic: logs every render target `(key, w, h, vk_format,
+    /// readback_ok, non_zero_bytes, max_byte)`. The whole readback is scanned
+    /// (a 4 KB cap is smaller than one row of a 1080p/4K target).
+    pub fn dump_render_targets(&self) {
+        let keys: Vec<usize> = {
             let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
-            let &(img, _, _, w, h, _) = rts.get(&key)?;
-            (img, w, h)
+            rts.keys().copied().collect()
         };
-        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        for key in keys {
+            let (w, h, fmt) = {
+                let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+                rts.get(&key).map(|&(_, _, _, w, h, fmt)| (w, h, fmt)).unwrap_or((0, 0, 0))
+            };
+            match self.readback_render_target(key) {
+                Some((bytes, _, _)) => {
+                    let non_zero = bytes.iter().filter(|&&b| b != 0).count();
+                    let max_byte = bytes.iter().copied().max().unwrap_or(0);
+                    tracing::info!(key, w, h, vk_format = fmt, readback_ok = true, non_zero_bytes = non_zero, max_byte, "native Vulkan render target dump");
+                }
+                None => {
+                    tracing::info!(key, w, h, vk_format = fmt, readback_ok = false, "native Vulkan render target dump");
+                }
+            }
+        }
+    }
+
+    pub fn readback_render_target(&self, key: usize) -> Option<(Vec<u8>, u32, u32)> {
+        let mut step = "flush_graphics";
+        let _ = self.flush_graphics_batch();
+        let (image, width, height, vk_format) = {
+            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let &(img, _, _, w, h, fmt) = match rts.get(&key) {
+                Some(v) => v,
+                None => {
+                    tracing::warn!(key, step = "lookup", "readback_render_target: no such target");
+                    return None;
+                }
+            };
+            (img, w, h, fmt)
+        };
+        // Bytes per pixel from the Vulkan format; refuse formats we cannot size
+        // (unknown/compressed) so the staging buffer is never under-allocated.
+        step = "format";
+        let bpp = match Self::vk_format_bytes_per_pixel(vk_format) {
+            Some(b) => b,
+            None => {
+                tracing::warn!(key, vk_format, step, "readback_render_target: unsupported format");
+                return None;
+            }
+        };
+        let row_bytes = (width as usize).checked_mul(bpp)?;
+        // Vulkan buffer-to-image copies must respect the 4-byte row alignment.
+        let row_pitch = row_bytes.next_multiple_of(4);
+        let byte_len = row_pitch.checked_mul(height as usize)?;
         if byte_len == 0 {
+            tracing::warn!(key, width, height, step = "size", "readback_render_target: zero size");
             return None;
         }
-        let staging = self.alloc_host_bda_buffer(byte_len as u64)?;
+        step = "alloc";
+        let staging = match self.alloc_host_bda_buffer(byte_len as u64) {
+            Some(s) => s,
+            None => {
+                tracing::warn!(key, byte_len, step, "readback_render_target: alloc_host_bda_buffer failed");
+                return None;
+            }
+        };
+        let mut rcs: [i32; 6] = [0; 6];
         let ok = {
             let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
             let cmd = *cmd_guard;
@@ -2458,7 +2542,8 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                     flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
                     inheritance_info: std::ptr::null(),
                 };
-                if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                rcs[0] = (self.vk.begin_cmd_buf)(cmd, &bi);
+                if rcs[0] != VK_SUCCESS {
                     false
                 } else {
                     let to_src = VkImageMemoryBarrier {
@@ -2493,7 +2578,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                     );
                     let region = VkBufferImageCopy {
                         buffer_offset: 0,
-                        buffer_row_length: 0,
+                        buffer_row_length: (row_pitch / bpp) as u32,
                         buffer_image_height: 0,
                         image_subresource: VkImageSubresourceLayers {
                             aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2542,7 +2627,8 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                         1,
                         &to_att,
                     );
-                    if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+                    rcs[1] = (self.vk.end_cmd_buf)(cmd);
+                    if rcs[1] != VK_SUCCESS {
                         false
                     } else {
                         let si = VkSubmitInfo {
@@ -2556,23 +2642,32 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
                             signal_sem_count: 0,
                             signal_sems: std::ptr::null(),
                         };
-                        (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                            && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+                        let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        rcs[2] = (self.vk.queue_submit)(self.queue, 1, &si, 0);
+                        rcs[3] = if rcs[2] == VK_SUCCESS {
+                            (self.vk.queue_wait_idle)(self.queue)
+                        } else {
+                            -1
+                        };
+                        rcs[2] == VK_SUCCESS && rcs[3] == VK_SUCCESS
                     }
                 }
             }
         };
         let mut out = None;
         if ok {
+            step = "map";
             let mut ptr: *mut c_void = std::ptr::null_mut();
-            if unsafe { (self.vk.map_mem)(self.device, staging.memory, 0, staging.size, 0, &mut ptr) } == VK_SUCCESS
-                && !ptr.is_null()
-            {
+            rcs[4] = unsafe { (self.vk.map_mem)(self.device, staging.memory, 0, staging.size, 0, &mut ptr) };
+            if rcs[4] == VK_SUCCESS && !ptr.is_null() {
                 let mut bytes = vec![0u8; byte_len];
                 unsafe { std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), bytes.as_mut_ptr(), byte_len) };
                 unsafe { (self.vk.unmap_mem)(self.device, staging.memory) };
                 out = Some((bytes, width, height));
             }
+        }
+        if out.is_none() {
+            tracing::warn!(key, width, height, vk_format, bpp, byte_len, step, rcs = ?rcs, "readback_render_target failed");
         }
         self.free_buffer(staging);
         out
@@ -2945,6 +3040,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut m) } == VK_SUCCESS {
                 Some(m)
             } else {
+                tracing::warn!(words = words.len(), "native Vulkan graphics: create_shader_module failed");
                 None
             }
         };
@@ -2954,6 +3050,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             return None;
         };
         let Some(layout) = self.create_pipeline_layout(VK_SHADER_STAGE_ALL_GRAPHICS, push_dwords) else {
+            tracing::warn!("native Vulkan graphics: create_pipeline_layout failed");
             unsafe {
                 (self.vk.destroy_shader_module)(self.device, ps_mod, std::ptr::null());
                 (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null());
@@ -3128,9 +3225,13 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> Option<(u32, u32, u32)> {
             base_pipeline_index: -1,
         };
         let mut pipeline = 0u64;
-        let ok = unsafe {
-            (self.vk.create_graphics_pipelines)(self.device, 0, 1, &gpci, std::ptr::null(), &mut pipeline) == VK_SUCCESS
+        let rc = unsafe {
+            (self.vk.create_graphics_pipelines)(self.device, 0, 1, &gpci, std::ptr::null(), &mut pipeline)
         };
+        let ok = rc == VK_SUCCESS;
+        if !ok {
+            tracing::warn!(rc, color_format, depth_format, topology, bindings = bindings.len(), attrs = attrs.len(), "native Vulkan graphics: create_graphics_pipelines failed");
+        }
         unsafe {
             (self.vk.destroy_shader_module)(self.device, ps_mod, std::ptr::null());
             (self.vk.destroy_shader_module)(self.device, vs_mod, std::ptr::null());
@@ -4037,6 +4138,7 @@ impl<'a> VkSparseBackend<'a> {
             buffer,
         };
         let bda_base = unsafe { (ctx.vk.get_bda)(ctx.device, &bdai) };
+        tracing::info!(bda_base = format_args!("{bda_base:#x}"), bda_end = format_args!("{:#x}", bda_base + ADDRESS_SPAN), size = ADDRESS_SPAN, "native Vulkan sparse BDA buffer created");
         let budget = memory_plan(caps).budget;
         let max_heaps = ((budget / 2) / (u64::from(CHUNK_TILES) * TILE_SIZE)).max(1) as usize;
         Some(Self {
@@ -4088,66 +4190,14 @@ impl<'a> VkSparseBackend<'a> {
     /// Zero-copy imports full 64 KiB tiles within `[addr, addr + len)` directly
     /// from host virtual memory via `VK_EXT_external_memory_host`, skipping copies
     /// in [`Self::write_mapped`] and [`Self::read_mapped`].
-    pub fn ensure_host_imported(&self, addr: u64, len: usize) -> usize {
-        if !self.ctx.caps.external_memory_host || len < TILE_SIZE as usize {
-            return 0;
-        }
-        let Some(end) = addr.checked_add(len as u64) else {
-            return 0;
-        };
-        if end > ADDRESS_SPAN {
-            return 0;
-        }
-        let aligned_start = (addr + TILE_SIZE - 1) & !(TILE_SIZE - 1);
-        let aligned_end = end & !(TILE_SIZE - 1);
-        if aligned_start >= aligned_end {
-            return 0;
-        }
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut imported = 0usize;
-        let mut cur = aligned_start;
-        while cur < aligned_end {
-            let tile = (cur / TILE_SIZE) as u32;
-            if !s.mapped.contains_key(&tile) && !s.host_imported.contains(&tile) {
-                let flags_info = VkMemoryAllocateFlagsInfo {
-                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-                    p_next: std::ptr::null(),
-                    flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-                    device_mask: 0,
-                };
-                let import_info = VkImportMemoryHostPointerInfoEXT {
-                    s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-                    p_next: (&raw const flags_info).cast(),
-                    handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                    host_pointer: cur as *mut c_void,
-                };
-                let mai = VkMemoryAllocateInfo {
-                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                    p_next: (&raw const import_info).cast(),
-                    allocation_size: TILE_SIZE,
-                    memory_type_index: self.mem_type,
-                };
-                let mut mem = 0u64;
-                if unsafe { (self.ctx.vk.alloc_mem)(self.ctx.device, &mai, std::ptr::null(), &mut mem) } == VK_SUCCESS {
-                    s.host_heaps.push(mem);
-                    s.host_imported.insert(tile);
-                    s.pending.push(VkSparseMemoryBind {
-                        resource_offset: cur,
-                        size: TILE_SIZE,
-                        memory: mem,
-                        memory_offset: 0,
-                        flags: 0,
-                    });
-                    imported += 1;
-                }
-            }
-            cur += TILE_SIZE;
-        }
-        drop(s);
-        if imported > 0 {
-            GpuMemoryBackend::flush_mappings(self);
-        }
-        imported
+    pub fn ensure_host_imported(&self, _addr: u64, _len: usize) -> usize {
+        // Disabled: importing one dedicated VkDeviceMemory per 64 KiB tile via
+        // VK_EXT_external_memory_host and binding it at a title VA that already
+        // has a PTE makes the patched RADV's AMDGPU_VA_OP_REPLACE fail with
+        // -ENOENT ("Failed to replace a PRT VA region"), losing the device.
+        // Fall through to ensure_mapped + write_mapped (shared alloc_chunk
+        // tiles), which copies the title bytes without a per-tile import.
+        0
     }
 
     /// Ensures `[addr, addr + len)` is mapped in the `2^40` sparse buffer.
@@ -4349,9 +4399,19 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             signal_sem_count: 0,
             signal_sems: std::ptr::null(),
         };
+        let mut first_bad: Option<(u64, u64, u64, u64)> = None;
         unsafe {
             let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = (self.ctx.vk.queue_bind_sparse)(self.ctx.queue, 1, &bsi, 0);
+            let rc = (self.ctx.vk.queue_bind_sparse)(self.ctx.queue, 1, &bsi, 0);
+            if rc != VK_SUCCESS {
+                first_bad = binds.first().map(|b| (b.resource_offset, b.size, b.memory, b.memory_offset));
+                tracing::warn!(
+                    rc,
+                    bind_count = binds.len(),
+                    first = ?first_bad,
+                    "native Vulkan: queue_bind_sparse (BDA buffer) failed"
+                );
+            }
             let _ = (self.ctx.vk.queue_wait_idle)(self.ctx.queue);
         }
     }

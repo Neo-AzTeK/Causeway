@@ -1412,6 +1412,10 @@ fn emit_stage_bda_with_vs(
     let c_one = b.c_u32(1);
     let c_zero_u64 = b.c_u64(0);
     let c_va_limit_u64 = b.c_u64(1u64 << 40);
+    // A 4-byte zero scratch slot in the BDA buffer, so a bad/unmapped
+    // descriptor address can be redirected to a defined read instead of a
+    // raw OpConvertUToPtr that would GPUVM-fault and reset the GPU.
+    let c_scratch_u64 = b.c_u64(0);
     let c_scope_dev = b.c_u32(SCOPE_DEVICE);
     let c_scope_wg = b.c_u32(SCOPE_WORKGROUP);
     let c_sem_none = b.c_u32(SEM_NONE);
@@ -1575,8 +1579,11 @@ fn emit_stage_bda_with_vs(
         push_inst(body, OP_LOGICAL_AND, &[t_bool, use_base, has_bda_base, is_title]);
         let shifted = b.alloc_id();
         push_inst(body, OP_I_ADD, &[t_u64, shifted, bda_base_u64, addr]);
+        // Redirect any non-title (>= 2^40) or zero address to the 4-byte zero
+        // scratch slot at BDA offset 0, so an uncommitted/"vVIE" descriptor
+        // can never be dereferenced raw and GPUVM-fault the GPU.
         let out = b.alloc_id();
-        push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, addr]);
+        push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, c_scratch_u64]);
         out
     };
 
