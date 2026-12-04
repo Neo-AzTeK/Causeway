@@ -826,6 +826,39 @@ fn piece_of(start: u64, len: u64, page: u64) -> usize {
     (((page << 16).saturating_sub(start) / PIECE_STEP) as usize).min(n - 1)
 }
 
+/// What the page tables' views take now, logged every 5 s (diagnostics):
+/// the copies and shown sections there are, the view pairs they take
+/// ([`pieces`], the `pairs` of the descriptor usage line), and how much
+/// of that is copies longer than one raw view.
+#[cfg(feature = "diagnostics")]
+fn note_views(copies: &[(u64, u64)], sections: &std::collections::HashMap<usize, Vec<u32>>) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let parts = |(_, len): &(u64, u64)| pieces(len.next_multiple_of(4)).len() as u64;
+    let of: Vec<u64> = copies.iter().map(parts).collect();
+    let (pairs, long, most) = (
+        of.iter().sum::<u64>(),
+        of.iter().filter(|&&p| p > 1).count(),
+        of.iter().max().copied().unwrap_or(0),
+    );
+    let shown: u64 = sections.values().map(|own| own.len() as u64).sum();
+    tracing::info!(
+        "page table views: {} copies in {} view pairs ({long} longer than one view, most {most} pieces, \
+         {:.1} pairs a copy), {} sections in {shown} pairs; {} heap slots",
+        copies.len(),
+        pairs,
+        pairs as f64 / copies.len().max(1) as f64,
+        sections.len(),
+        (pairs + shown) * u64::from(victory_shader::emit::MEMORY_VIEWS)
+    );
+}
+
 /// What page-table entries name the views at heap indices `slots` as: with
 /// shaders' writes there dropped, unless the page takes `writes`.
 fn entries(slots: &[u32], writes: bool) -> Vec<u32> {
@@ -1085,6 +1118,8 @@ impl Shared {
         // As in-place copies: the GPU writes title memory itself.
         let sections: HashMap<usize, Vec<u32>> =
             self.sections.iter().map(|(&id, own)| (id, entries(own, writes_in_place()))).collect();
+        #[cfg(feature = "diagnostics")]
+        note_views(&ranges, &sections);
         let seen: Vec<Seen> = shown
             .views
             .iter()

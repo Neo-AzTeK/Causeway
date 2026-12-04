@@ -3584,7 +3584,7 @@ mod tests {
     /// has run.
     #[test]
     fn the_taken_count_keeps_up_with_the_bitmap() {
-        let Some(heap) = capped() else {
+        let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
         let count = |heap: &HostHeap| {
@@ -3604,6 +3604,26 @@ mod tests {
         assert_eq!(count(&heap), (heap.dynamic, heap.dynamic), "its freeing counted");
         heap.release(heap.count, heap.dynamic);
         assert_eq!(count(&heap), (0, 0));
+    }
+
+    /// An uncapped heap (the host takes the larger dynamic range on top of
+    /// every title slot) gives the full dynamic range, and host copies'
+    /// view pairs come past it, not from it.
+    #[test]
+    fn an_uncapped_heap_gives_the_full_dynamic_range_and_pair_slots() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        if heap.dynamic != DYNAMIC {
+            return; // a host that caps even this small a heap
+        }
+        assert_eq!(heap.total, heap.count + DYNAMIC + PAIR_SLOTS + NULL_VIEWS);
+        assert_eq!(heap.pairs_end, heap.count + DYNAMIC + PAIR_SLOTS);
+        let pair = heap.memory_views().unwrap();
+        assert!(
+            (heap.count + heap.dynamic..heap.pairs_end).contains(&pair),
+            "past the dynamic slots, not in them"
+        );
     }
 
     #[test]
