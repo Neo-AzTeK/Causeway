@@ -1658,6 +1658,8 @@ pub fn kernel_will_write(at: usize, len: usize) -> Writing {
     #[cfg(feature = "diagnostics")]
     crate::memclass::wrote(crate::memclass::Writer::Kernel, at, len);
     #[cfg(feature = "diagnostics")]
+    crate::writer::ours(at, len, "the runtime or the kernel");
+    #[cfg(feature = "diagnostics")]
     crate::trail::step_if_seen(
         at / PAGE,
         at.saturating_add(len).div_ceil(PAGE),
@@ -1683,6 +1685,8 @@ pub fn kernel_will_write(at: usize, len: usize) -> Writing {
 pub(crate) fn gpu_writing(at: usize, len: usize) -> Writing {
     #[cfg(feature = "diagnostics")]
     crate::memclass::wrote(crate::memclass::Writer::Gpu, at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::writer::ours(at, len, "GPU work");
     #[cfg(feature = "diagnostics")]
     crate::trail::step_if_seen(
         at / PAGE,
@@ -1722,6 +1726,7 @@ pub(crate) fn gpu_wrote(at: usize, len: usize) {
     {
         let kept = len.min(1 << 20);
         crate::memclass::wrote(crate::memclass::Writer::Gpu, at, len);
+        crate::writer::ours(at, len, "GPU work in place");
         crate::trail::step_if_seen(first, last, "written by GPU work in place");
         crate::trail::wrote(at, kept, "written by GPU work in place", None);
     }
@@ -1944,6 +1949,10 @@ pub(crate) fn install() {
         // copy fails, as the kernel's did. First and without a lock, so a
         // copy made while holding one cannot wait on itself.
         if let Some(exit) = crate::safecopy::failing_exit(r.ExceptionAddress as usize) {
+            #[cfg(feature = "diagnostics")]
+            if r.NumberParameters >= 2 {
+                crate::writer::copy_failed(r.ExceptionInformation[1]);
+            }
             // SAFETY: the context the system passes, to go on from.
             unsafe { (*(*info).ContextRecord).Rip = exit as u64 };
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -1995,6 +2004,15 @@ pub(crate) fn install() {
             crate::trail::step_if_seen(at / PAGE, at / PAGE + 1, "written by the title");
             #[cfg(feature = "diagnostics")]
             crate::trail::wrote(at, 1, "written by the title", None);
+            // SAFETY: the context the system passes.
+            #[cfg(feature = "diagnostics")]
+            crate::writer::fault(at, unsafe { &*(*info).ContextRecord });
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A buffer `VICTORY_WRITER` watches (diagnostics).
+        // SAFETY: the context the system passes.
+        #[cfg(feature = "diagnostics")]
+        if crate::writer::fault(at, unsafe { &*(*info).ContextRecord }) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {

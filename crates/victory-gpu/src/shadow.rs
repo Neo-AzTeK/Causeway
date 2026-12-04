@@ -1810,6 +1810,8 @@ pub(crate) fn changed() {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    #[cfg(feature = "diagnostics")]
+    crate::writer::buffer(start as usize, len as usize);
     buffers().insert(
         (start, resource),
         Entry {

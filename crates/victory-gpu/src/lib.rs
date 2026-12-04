@@ -105,6 +105,8 @@ mod vramcopy;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod writer;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod wsfaults;
 
 #[cfg(windows)]

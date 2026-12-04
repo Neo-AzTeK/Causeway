@@ -345,8 +345,8 @@ items are not explained.
         all the room's) are not ray traced (weight saturate(20(v-0.95)), v=0
         inside a volume box); their light comes only from the local lights
         found through the 32³ grid #2834 (built each frame by 183:53,
-        715da27a0501263f, from #2869, which the CPU writes whole before
-        submission 0), and a light counts only if its room (entry bits
+        715da27a0501263f, from #2869, which GPU work of the frame before
+        writes: next bullet), and a light counts only if its room (entry bits
         17..28) equals the surface's room (from the instance data: 75 for
         the room). All 93 entries of #2869 and 95 of #2834 have room 0;
         no light-side input (#2825, #2871-#2873) holds a 75. **Causal
@@ -357,12 +357,33 @@ items are not explained.
         warm like the reference. So the zeros are not a capture artefact.
         Ours or the game's: almost surely ours (a design where a room's own
         lights never reach its probes leaves every interior black), but not
-        yet shown. **Next**: find what the title's CPU code puts in the room
-        bits of #2869 (title buffer 0x5789e0000 in wrec-19) and where it
-        takes a light's room from; a title run is needed (CPU behaviour), no
-        tool yet names the code that writes an address. Not measured: the
-        same grid in wrec-35, and the picture with the room fixed (the 0.995
-        history needs many frames: `--no-restore` loops or a title run).
+        yet shown.
+      - **#2869's room bits are not written by the title's CPU code: GPU
+        work writes the grid, and our copy-back of the pages it marked puts
+        it in title memory** (2026-12-04, runs `lightroom-1`..`-5` in
+        `E:/Causeway-tools/runs`, `VICTORY_WRITER=a0000`). The grid is a
+        32x32x160 array of u32, -1 or `light | room << 17` (93 entries in
+        wrec-19). In a run its buffer (0x9789f0000; its twin 0x978ab8000 is
+        #2874) is private memory kept read-only in 4 KiB blocks: no title
+        instruction faults on it in 240 s, yet its contents go from all -1
+        to 90 entries, and every change comes from
+        `shadow::copy_back_marked_pages` (a shader wrote our copy through a
+        view; 10-14 pages a second). So the capture's "before submission 0
+        the CPU wrote it" for #2869 and #2874 is our copy-back of the
+        previous frame's GPU write, recorded as the CPU's. Not found: the
+        dispatch. No view in the frame's heaps names #2869 for writing
+        (`--writers 2869`, static), none of the frame's compute programs
+        packs a value with a shift of 17 the way the grid is laid out (the
+        two that do, a14c1da4be7b9837 and 2cc4c197ee29e291, pack screen
+        tiles), and `--writers 2869 --picked` does not fit in 295 s on
+        wrec-19 (the load alone takes ~250 s, even with `--lists 193..300`).
+        **Next**: name the writer from saved measured picks (the readers and
+        writers index being added to `replay`), then look at where its room
+        comes from (`--values` on an extract of it). The room bits may also
+        be the lights' own (written upstream with the room in place), so
+        follow the room field back from that writer's inputs. Not measured:
+        the picture with the room fixed (the 0.995 history needs many
+        frames: `--no-restore` loops or a title run).
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
