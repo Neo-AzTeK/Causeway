@@ -1570,8 +1570,8 @@ impl State {
         let mut seen: Vec<u32> = Vec::new();
         'outer: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
-            // Same range the binder scans (offset 0..8); cap at the table size.
-            for offset in 0..8u64 {
+            // Same range the binder scans (offset 0..64); cap at the table size.
+            for offset in 0..64u64 {
                 if seen.len() as u32 >= crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES {
                     break 'outer;
                 }
@@ -1825,9 +1825,34 @@ impl State {
         };
         let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
         let mut bound: u32 = 0;
+        // One-shot SRV diagnostic for the textured menu pipeline.
+        let diag = matches!(
+            (p.stages.first().map(|s| s.shader.hash.as_str()), p.stages.get(1).map(|s| s.shader.hash.as_str())),
+            (Some("80cb958cde505e15"), Some("f9bf13c6c099ccec"))
+        );
+        if diag {
+            static SRV_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SRV_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut found: Vec<String> = Vec::new();
+                'scan: for root in &self.graphics {
+                    let Root::Table(base) = *root else { continue };
+                    for offset in 0..64u64 {
+                        if let Some(crate::descriptor::View::Shader(res_key, _)) =
+                            crate::descriptor::view(base.wrapping_add(offset * 32))
+                        {
+                            let det = crate::resource::detile_mip0(res_key as This)
+                                .map(|(w, h, f, _)| format!("Some({w}x{h} fmt{f})"))
+                                .unwrap_or_else(|| "None".into());
+                            found.push(format!("off{offset} key={res_key:#x} detile={det}"));
+                        }
+                    }
+                }
+                tracing::warn!(graphics = ?&self.graphics, views = ?&found, "SRV diag 80cb958/f9bf13");
+            }
+        }
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
-            for offset in 0..8u64 {
+            for offset in 0..64u64 {
                 if bound >= cap {
                     break 'bind_srv;
                 }
@@ -1851,6 +1876,12 @@ impl State {
                         continue;
                     }
                 }
+            }
+        }
+        if diag {
+            static BOUND_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !BOUND_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(bound, cap, "SRV diag 80cb958/f9bf13 final bound");
             }
         }
         let mut push = [0u32; 32];

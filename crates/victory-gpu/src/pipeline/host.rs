@@ -401,6 +401,16 @@ impl Pass<'_> {
     }
 }
 
+/// Logs a line once per process.
+fn once_log(msg: &'static str) {
+    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&msg) {
+        seen.push(msg);
+        tracing::warn!("{msg}");
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -448,6 +458,7 @@ impl HostPipeline {
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let vs = find("vertex")?;
         let ps = find("pixel")?;
+        once_log("build_native: trying native Vulkan-only pipeline");
         // Both graphics stages must translate to SPIR-V.
         vs.spirv()?;
         ps.spirv()?;
