@@ -204,9 +204,15 @@ pub(crate) struct Replay {
     /// dispatch was seen to pick (the shaders' read marks), not those within
     /// --reach of a root constant. The capture's shaders are translated
     /// once more to mark every heap view they take (into `picked-shaders`
-    /// beside the capture, kept), not only those at a computed index.
+    /// beside the capture, kept), not only those at a computed index. What
+    /// is measured is kept (`picked.txt` in the capture's folder) and
+    /// answers later questions of the same lists without a run.
     #[arg(long)]
     picked: bool,
+    /// With --picked: measure even when the capture keeps a measurement of
+    /// these lists (`picked.txt` in its folder), and keep the new one there.
+    #[arg(long)]
+    measure_again: bool,
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
@@ -506,13 +512,12 @@ pub(crate) fn run(r: Replay) -> Result<()> {
                 .with_context(|| format!("--extract {text}: not <list>:<command>"))?;
             at.push(place);
         }
-        // Measured in a run of its own: the shaders that mark every read
-        // are not the ones the extract keeps, nor the run it is taken from.
+        // Measured in a run of its own (or kept from one): the shaders that
+        // mark every read are not the ones the extract keeps, nor the run it
+        // is taken from.
         let picked = if r.picked {
-            let measuring = picking(&r.folder, options.clone())?;
-            let mut player = play::Player::load(&r.folder, &measuring)?;
             let lists = (at.iter().map(|a| a.0).min().unwrap_or(0), at.iter().map(|a| a.0).max().unwrap_or(0));
-            Some(player.picked(&measuring, lists)?)
+            Some(measured_picks(&r.folder, &options, lists, r.measure_again, false)?)
         } else {
             None
         };
@@ -725,10 +730,7 @@ fn queries(r: &Replay) -> Result<()> {
         return player.measure(&options, q, t, &mut |line| println!("{line}"));
     }
     if r.picked && !asked.is_empty() {
-        let options = picking(&r.folder, Options::default())?;
-        let mut player = play::Player::load(&r.folder, &options)?;
-        let picked = player.picked(&options, lists.unwrap_or((0, u32::MAX)))?;
-        println!("--picked: {} draws and dispatches measured", picked.len());
+        let picked = measured_picks(&r.folder, &Options::default(), lists.unwrap_or((0, u32::MAX)), r.measure_again, true)?;
         for q in &mut asked {
             q.picked = Some(picked.clone());
         }
@@ -848,6 +850,55 @@ fn float(f: f32) -> String {
     if f == 0.0 || !f.is_finite() || (1e-4..1e7).contains(&a) { format!("{f}") } else { format!("{f:e}") }
 }
 
+/// The heap slots each draw and dispatch of `lists` took (`--picked`):
+/// from the capture's kept measurement when it has these lists (no device),
+/// else measured in a run of its own and kept. A run of `options` that plays
+/// the frame otherwise than recorded is measured and not kept. `ends`: the
+/// process ends after the answer, so the player is not taken down (that
+/// takes a long time on a whole frame).
+fn measured_picks(
+    folder: &std::path::Path,
+    options: &Options,
+    lists: (u32, u32),
+    again: bool,
+    ends: bool,
+) -> Result<play::picked::Picked> {
+    if options.shaders.is_some() {
+        anyhow::bail!("--picked takes its own shaders: not with --shaders");
+    }
+    let capture = play::find(folder)?;
+    let as_recorded = !options.edited() && options.until.is_none();
+    if as_recorded && !again
+        && let Some(saved) = play::picked::saved(&capture)?
+        && saved.covers(lists)
+    {
+        let picked = saved.of(lists);
+        println!(
+            "--picked: {} draws and dispatches, measured before ({})",
+            picked.len(),
+            capture.join(play::picked::SAVED).display()
+        );
+        return Ok(picked);
+    }
+    let measuring = picking(folder, options.clone())?;
+    let mut player = play::Player::load(folder, &measuring)?;
+    let picked = player.picked(&measuring, lists)?;
+    let frame_lists = player.lists();
+    if ends {
+        std::mem::forget(player);
+    } else {
+        drop(player);
+    }
+    println!("--picked: {} draws and dispatches measured", picked.len());
+    if as_recorded {
+        match play::picked::save(&capture, frame_lists, lists, &picked) {
+            Ok(()) => println!("--picked: kept in {}", capture.join(play::picked::SAVED).display()),
+            Err(e) => eprintln!("--picked: not kept ({e:#})"),
+        }
+    }
+    Ok(picked)
+}
+
 /// `options` for `--picked`: the capture's shaders translated to mark every
 /// view they take from a heap (kept in `picked-shaders` beside the capture),
 /// and the marks' view added to every root signature.
@@ -855,11 +906,12 @@ fn picking(folder: &std::path::Path, options: Options) -> Result<Options> {
     if options.shaders.is_some() {
         anyhow::bail!("--picked takes its own shaders: not with --shaders");
     }
-    let into = play::find(folder)?.with_file_name("picked-shaders");
+    let into = play::find(folder)?.with_file_name(play::picked::SHADERS);
+    // (`done` names the translator's build that made them.)
     let done = into.join("done");
     if !done.exists() {
         retranslate(folder, &into, true)?;
-        std::fs::write(&done, "")?;
+        std::fs::write(&done, victory_shader::BUILD_HASH)?;
     }
     Ok(Options { shaders: Some(into), marks: true, ..options })
 }

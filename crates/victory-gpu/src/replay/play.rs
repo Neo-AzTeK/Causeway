@@ -182,7 +182,8 @@ impl Default for Options {
 }
 
 impl Options {
-    fn edited(&self) -> bool {
+    /// Whether the frame is played otherwise than recorded (experiments).
+    pub fn edited(&self) -> bool {
         self.no_barriers
             || self.merge_barriers
             || self.skip_clamps
@@ -634,6 +635,95 @@ struct Rewrite {
 
 /// The pipeline library a capture's pipelines are kept in after a load.
 const PIPELINE_CACHE: &str = "pipelines.cache";
+
+/// The same with the read marks' view added to their root signatures
+/// ([`Options::marks`]).
+const MARKED_PIPELINE_CACHE: &str = "pipelines-marked.cache";
+
+/// A pipeline library read from its file, and saved again if pipelines were
+/// added to it.
+struct Kept {
+    file: PathBuf,
+    /// The bytes it was made from, which must outlive it.
+    _blob: Vec<u8>,
+    library: Option<ID3D12PipelineLibrary1>,
+    had: bool,
+    /// Whether a pipeline was stored since the library was last written (the
+    /// lock of [`super::pso::Library`]).
+    stored: std::sync::RwLock<bool>,
+    /// Whether the library was written.
+    wrote: std::sync::atomic::AtomicBool,
+}
+
+impl Kept {
+    fn open(device: &ID3D12Device, file: PathBuf) -> Result<Kept> {
+        let blob = std::fs::read(&file).unwrap_or_default();
+        let device1: ID3D12Device1 = device.cast()?;
+        // SAFETY: `blob` is kept with the library and outlives it (`Drop
+        // for Kept`); an empty one makes an empty library.
+        let library = unsafe {
+            device1
+                .CreatePipelineLibrary(&blob)
+                .or_else(|_| device1.CreatePipelineLibrary(&[]))
+                .ok()
+        };
+        Ok(Kept {
+            file,
+            had: !blob.is_empty(),
+            _blob: blob,
+            library,
+            stored: std::sync::RwLock::new(false),
+            wrote: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Writes the library to its file if pipelines were added since it was
+    /// last written. No pipeline is stored meanwhile, nor is it written by
+    /// another thread (the lock is held).
+    fn save(&self) {
+        let Some(library) = self.library.as_ref() else {
+            return;
+        };
+        let mut stored = self.stored.write().unwrap_or_else(|e| e.into_inner());
+        if !*stored {
+            return;
+        }
+        *stored = false;
+        // SAFETY: a buffer of the size the library asks for.
+        let bytes = unsafe {
+            let mut bytes = vec![0u8; library.GetSerializedSize()];
+            library.Serialize(&mut bytes).map(|()| bytes)
+        };
+        let saved = bytes.map_err(anyhow::Error::from).and_then(|bytes| {
+            let part = self.file.with_extension("part");
+            std::fs::write(&part, bytes)?;
+            std::fs::rename(&part, &self.file)?;
+            Ok(())
+        });
+        drop(stored);
+        match saved {
+            Ok(()) => self.wrote.store(true, Ordering::Relaxed),
+            Err(e) => tracing::warn!("{} was not saved: {e}", self.file.display()),
+        }
+    }
+
+    /// What to note once the pipelines are made.
+    fn note(&self) -> Option<String> {
+        let file = self.file.display();
+        match (self.wrote.load(Ordering::Relaxed), self.had) {
+            (false, _) => None,
+            (true, true) => Some(format!("pipelines not in {file} were added to it")),
+            (true, false) => Some(format!("pipelines kept in {file} for the next load")),
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // Before the bytes it was made from.
+        self.library = None;
+    }
+}
 
 /// Slots of a heap's versions, all together, that are made as heaps of
 /// their own; past it the heap is rewritten (`Rewrite`).
@@ -1379,37 +1469,33 @@ impl Player {
         let device: ID3D12Device2 = self.device.cast()?;
         // The pipelines as the driver made them, kept beside the capture:
         // made from it in seconds the next time (on the same driver; with
-        // the recorded shaders only).
-        let cache = self.folder.join(PIPELINE_CACHE);
-        let blob: Vec<u8> = if shaders.is_none() {
-            std::fs::read(&cache).unwrap_or_default()
-        } else {
-            Vec::new()
+        // the marks' view, in a library of their own). Those with a shader
+        // of a folder given are kept in that folder's own library when the
+        // folder is complete (`done` in it: its shaders do not change), else
+        // made each time.
+        let recorded_kept = Kept::open(&self.device, self.folder.join(if self.marks { MARKED_PIPELINE_CACHE } else { PIPELINE_CACHE }))?;
+        let given_kept = match shaders {
+            Some(dir) if dir.join("done").exists() => Some(Kept::open(&self.device, dir.join(PIPELINE_CACHE))?),
+            _ => None,
         };
-        let library: Option<ID3D12PipelineLibrary1> = if shaders.is_none() {
-            let device1: ID3D12Device1 = self.device.cast()?;
-            // SAFETY: `blob` outlives the library (dropped at the end of
-            // this function); an empty one makes an empty library.
-            unsafe {
-                device1
-                    .CreatePipelineLibrary(&blob)
-                    .or_else(|_| device1.CreatePipelineLibrary(&[]))
-                    .ok()
-            }
-        } else {
-            None
+        let (recorded_kept, given_kept) = (&recorded_kept, given_kept.as_ref());
+        // The file of a folder's shader for a pipeline's blob, if it has one.
+        let given = |p: &wire::Pipeline, i: u32| -> Option<PathBuf> {
+            let dir = shaders?;
+            let own = || self.frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
+            let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
+            Some(dir.join(format!("{hash}.dxil"))).filter(|f| f.exists())
         };
-        let stored = std::sync::Mutex::new(false);
-        let library_ref = library.as_ref();
-        let (stored_ref, had) = (&stored, !blob.is_empty());
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
         let made: std::sync::Mutex<Vec<(u32, Made)>> = std::sync::Mutex::default();
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .max(1);
+        let began = Instant::now();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let (frame, roots) = (&self.frame, &self.roots);
         let (swapped, kept) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let times = super::pso::Times::default();
+        let times = &times;
+        let written = std::sync::Mutex::new(Instant::now());
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
@@ -1421,56 +1507,46 @@ impl Player {
                             Some(bytes)
                         };
                         let root = |id: u32| roots.get(&id).cloned();
-                        let taken = std::cell::Cell::new(false);
+                        let swaps = parts.iter().any(|part| matches!(part, wire::Part::Code { blob, .. } if given(p, *blob).is_some()));
                         let name = windows::core::HSTRING::from(format!("pipeline {id}"));
-                        let library = library_ref.map(|l| (l, &name, stored_ref));
+                        let into = if swaps { given_kept } else { Some(recorded_kept) };
+                        let library = into.and_then(|k| Some((k.library.as_ref()?, &name, &k.stored, times)));
                         let mut m = super::pso::make(&device, parts, root, |i| {
-                            let other = shaders.and_then(|dir| {
-                                let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
-                                let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
-                                std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
-                            });
-                            taken.set(taken.get() || other.is_some());
-                            other.or_else(|| recorded(i))
+                            given(p, i).and_then(|f| std::fs::read(f).ok()).or_else(|| recorded(i))
                         }, library);
-                        if taken.get() && m.is_err() {
+                        if swaps && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
                             m = super::pso::make(&device, parts, root, recorded, None);
-                        } else if taken.get() {
+                        } else if swaps {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
-                        made.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((id, m));
+                        let mut all = made.lock().unwrap_or_else(|e| e.into_inner());
+                        all.push((id, m));
+                        let mut last = written.lock().unwrap_or_else(|e| e.into_inner());
+                        if last.elapsed().as_secs() >= 30 {
+                            *last = Instant::now();
+                            tracing::info!("pipelines: {} of {} ({})", all.len(), todo.len(), times.text());
+                            // What is made so far is kept, for a load that
+                            // is stopped before the end.
+                            drop((all, last));
+                            for k in std::iter::once(recorded_kept).chain(given_kept) {
+                                k.save();
+                            }
+                        }
                     }
                 });
             }
         });
-        if let Some(library) = &library
-            && *stored.lock().unwrap_or_else(|e| e.into_inner())
-        {
-            // SAFETY: a buffer of the size the library asks for.
-            let bytes = unsafe {
-                let mut bytes = vec![0u8; library.GetSerializedSize()];
-                library
-                    .Serialize(&mut bytes)
-                    .map(|()| bytes)
-            };
-            let saved = bytes.map_err(anyhow::Error::from).and_then(|bytes| {
-                let part = cache.with_extension("part");
-                std::fs::write(&part, bytes)?;
-                std::fs::rename(&part, &cache)?;
-                Ok(())
-            });
-            match saved {
-                Ok(()) if had => self.notes.push("pipelines not in the pipeline cache were added to it".into()),
-                Ok(()) => self.notes.push(format!("pipelines kept in {PIPELINE_CACHE} for the next load")),
-                Err(e) => tracing::warn!("the pipeline cache was not saved: {e}"),
+        let note = format!("pipelines on {threads} threads in {:.1} s: {}", began.elapsed().as_secs_f64(), times.text());
+        tracing::info!("{note}");
+        self.notes.push(note);
+        for k in std::iter::once(recorded_kept).chain(given_kept) {
+            k.save();
+            if let Some(note) = k.note() {
+                self.notes.push(note);
             }
         }
-        drop(library);
-        drop(blob);
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {
