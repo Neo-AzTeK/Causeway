@@ -2225,6 +2225,11 @@ impl VkContext {
         *d.entry(key).or_insert(0) += 1;
     }
 
+    /// Alias for [`mark_render_target_dirty`](Self::mark_render_target_dirty).
+    pub fn bump_render_target_generation(&self, key: usize) {
+        self.mark_render_target_dirty(key);
+    }
+
     /// The current dirty generation of a render target (`0` if never written).
     pub fn render_target_generation(&self, key: usize) -> u64 {
         let d = self.rt_dirty.lock().unwrap_or_else(|e| e.into_inner());

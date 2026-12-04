@@ -554,12 +554,19 @@ extern "system" fn present(
                         let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
                         let prev = g.get(&rkey).copied().unwrap_or(0);
                         g.insert(rkey, rt_gen);
-                        rt_gen != prev
+                        rt_gen != prev && rt_gen > 0
                     };
-                    if vk.has_render_target(r as usize)
-                        && (changed || dump_pending)
-                        && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
-                    {
+                    let rb_start = std::time::Instant::now();
+                    let readback = if vk.has_render_target(r as usize) && (changed || dump_pending) {
+                        vk.readback_render_target(r as usize)
+                    } else {
+                        None
+                    };
+                    let readback_ms = rb_start.elapsed().as_secs_f64() * 1000.0;
+                    if readback.is_some() && (frame < 8 || frame % 50 == 0) {
+                        tracing::info!(frame, plane = r as usize, readback_ms, "present readback timing");
+                    }
+                    if let Some((rgba, w, h)) = readback {
                         let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
                         if (36..=42).contains(&frame) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan plane frame 36..42");

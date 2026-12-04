@@ -1447,6 +1447,7 @@ impl State {
                     ) {
                         images.push((32, v, img, true));
                         uav_bound = true;
+                        vk.bump_render_target_generation(res_key);
                         crate::queue::record_compute_plane_write(res_key, 0, 0);
                         if crate::queue::is_shown_plane(res_key) {
                             crate::queue::record_compute_plane_write(res_key, desc_addr, 32);
