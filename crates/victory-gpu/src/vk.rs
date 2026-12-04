@@ -3383,13 +3383,14 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             };
             (self.vk.cmd_begin_rendering)(cmd, &ri);
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            let cur_set = *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner());
             (self.vk.cmd_bind_descriptor_sets)(
                 cmd,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
                 layout,
                 0,
                 1,
-                &self.default_desc_set,
+                &cur_set,
                 0,
                 std::ptr::null(),
             );
@@ -3501,6 +3502,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         self.compile_graphics_pipeline_full_ex(
             vs_words, ps_words, push_dwords, color_format, depth_format, topology, bindings, attrs,
             1, 0, u32::from(depth_format != 0),
+            6, 7, 0, 1, 7, 0, 0xf,
         )
     }
 
@@ -3521,6 +3523,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         blend_enable: u32,
         cull_mode: u32,
         depth_write_enable: u32,
+        src_blend: u32,
+        dst_blend: u32,
+        blend_op: u32,
+        src_blend_alpha: u32,
+        dst_blend_alpha: u32,
+        blend_op_alpha: u32,
+        write_mask: u32,
     ) -> Option<(u64, u64)> {
         let make_mod = |words: &[u32]| -> Option<u64> {
             let smci = VkShaderModuleCreateInfo {
@@ -3644,13 +3653,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         };
         let cba = VkPipelineColorBlendAttachmentState {
             blend_enable,
-            src_color_blend_factor: 6, // VK_BLEND_FACTOR_SRC_ALPHA
-            dst_color_blend_factor: 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
-            color_blend_op: 0,
-            src_alpha_blend_factor: 1, // VK_BLEND_FACTOR_ONE
-            dst_alpha_blend_factor: 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
-            alpha_blend_op: 0,
-            color_write_mask: 0xf,
+            src_color_blend_factor: src_blend,
+            dst_color_blend_factor: dst_blend,
+            color_blend_op: blend_op,
+            src_alpha_blend_factor: src_blend_alpha,
+            dst_alpha_blend_factor: dst_blend_alpha,
+            alpha_blend_op: blend_op_alpha,
+            color_write_mask: write_mask,
         };
         let cb = VkPipelineColorBlendStateCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -3794,6 +3803,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             1,
             0,
             u32::from(depth_format != 0),
+            6, 7, 0, 1, 7, 0, 0xf,
         )
     }
 
@@ -3813,6 +3823,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         blend_enable: u32,
         cull_mode: u32,
         depth_write_enable: u32,
+        src_blend: u32,
+        dst_blend: u32,
+        blend_op: u32,
+        src_blend_alpha: u32,
+        dst_blend_alpha: u32,
+        blend_op_alpha: u32,
+        write_mask: u32,
     ) -> Option<(u64, u64)> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3821,6 +3838,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         blend_enable.hash(&mut h);
         cull_mode.hash(&mut h);
         depth_write_enable.hash(&mut h);
+        src_blend.hash(&mut h);
+        dst_blend.hash(&mut h);
+        blend_op.hash(&mut h);
+        src_blend_alpha.hash(&mut h);
+        dst_blend_alpha.hash(&mut h);
+        blend_op_alpha.hash(&mut h);
+        write_mask.hash(&mut h);
         let vi_hash = h.finish();
         let key = (vs_key, ps_key, color_format, depth_format, topology, vi_hash);
         {
@@ -3841,6 +3865,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             blend_enable,
             cull_mode,
             depth_write_enable,
+            src_blend,
+            dst_blend,
+            blend_op,
+            src_blend_alpha,
+            dst_blend_alpha,
+            blend_op_alpha,
+            write_mask,
         )?;
         let mut cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(key, compiled);
@@ -3966,13 +3997,14 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             }
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
             if !images.is_empty() {
+                let cur_set = *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner());
                 (self.vk.cmd_bind_descriptor_sets)(
                     cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     compiled.layout,
                     0,
                     1,
-                    &self.default_desc_set,
+                    &cur_set,
                     0,
                     std::ptr::null(),
                 );

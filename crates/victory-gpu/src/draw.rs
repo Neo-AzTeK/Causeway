@@ -1755,6 +1755,13 @@ impl State {
             p.vk_blend_enable,
             p.vk_cull_mode,
             p.vk_depth_write,
+            p.vk_src_blend,
+            p.vk_dst_blend,
+            p.vk_blend_op,
+            p.vk_src_blend_alpha,
+            p.vk_dst_blend_alpha,
+            p.vk_blend_op_alpha,
+            p.vk_write_mask,
         )
     }
 

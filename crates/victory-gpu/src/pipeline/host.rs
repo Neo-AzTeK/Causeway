@@ -369,6 +369,13 @@ pub(crate) struct HostPipeline {
     pub(crate) vk_blend_enable: u32,
     pub(crate) vk_cull_mode: u32,
     pub(crate) vk_depth_write: u32,
+    pub(crate) vk_src_blend: u32,
+    pub(crate) vk_dst_blend: u32,
+    pub(crate) vk_blend_op: u32,
+    pub(crate) vk_src_blend_alpha: u32,
+    pub(crate) vk_dst_blend_alpha: u32,
+    pub(crate) vk_blend_op_alpha: u32,
+    pub(crate) vk_write_mask: u32,
 }
 
 /// The compute pass of an emulated mesh pipeline and its scratch layout.
@@ -475,7 +482,14 @@ impl HostPipeline {
                     native_only: true,
                     vk_blend_enable: 1,
                     vk_cull_mode: 0,
-                    vk_depth_write: 1,
+    vk_depth_write: 1,
+                    vk_src_blend: 6,
+                    vk_dst_blend: 7,
+                    vk_blend_op: 0,
+                    vk_src_blend_alpha: 1,
+                    vk_dst_blend_alpha: 7,
+                    vk_blend_op_alpha: 0,
+                    vk_write_mask: 0xf,
                 });
             }
         }
@@ -570,6 +584,13 @@ impl HostPipeline {
                 _ => 2,
             },
             vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
+            vk_src_blend: g.blend.RenderTarget[0].SrcBlend.0 as u32,
+            vk_dst_blend: g.blend.RenderTarget[0].DestBlend.0 as u32,
+            vk_blend_op: g.blend.RenderTarget[0].BlendOp.0 as u32,
+            vk_src_blend_alpha: g.blend.RenderTarget[0].SrcBlendAlpha.0 as u32,
+            vk_dst_blend_alpha: g.blend.RenderTarget[0].DestBlendAlpha.0 as u32,
+            vk_blend_op_alpha: g.blend.RenderTarget[0].BlendOpAlpha.0 as u32,
+            vk_write_mask: g.blend.RenderTarget[0].RenderTargetWriteMask.0 as u32,
         })
     }
 
@@ -988,7 +1009,14 @@ impl HostPipeline {
                 native_only: false,
                 vk_blend_enable: 1,
                 vk_cull_mode: 0,
-                vk_depth_write: 1,
+vk_depth_write: 1,
+                    vk_src_blend: 6,
+                    vk_dst_blend: 7,
+                    vk_blend_op: 0,
+                    vk_src_blend_alpha: 1,
+                    vk_dst_blend_alpha: 7,
+                    vk_blend_op_alpha: 0,
+                    vk_write_mask: 0xf,
             });
         }
         let Some(g) = g else {
@@ -1029,7 +1057,14 @@ impl HostPipeline {
                 native_only: false,
                 vk_blend_enable: 1,
                 vk_cull_mode: 0,
-                vk_depth_write: 1,
+vk_depth_write: 1,
+                    vk_src_blend: 6,
+                    vk_dst_blend: 7,
+                    vk_blend_op: 0,
+                    vk_src_blend_alpha: 1,
+                    vk_dst_blend_alpha: 7,
+                    vk_blend_op_alpha: 0,
+                    vk_write_mask: 0xf,
             });
         }
 
@@ -1135,6 +1170,13 @@ impl HostPipeline {
                 _ => 2,
             },
             vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
+            vk_src_blend: g.blend.RenderTarget[0].SrcBlend.0 as u32,
+            vk_dst_blend: g.blend.RenderTarget[0].DestBlend.0 as u32,
+            vk_blend_op: g.blend.RenderTarget[0].BlendOp.0 as u32,
+            vk_src_blend_alpha: g.blend.RenderTarget[0].SrcBlendAlpha.0 as u32,
+            vk_dst_blend_alpha: g.blend.RenderTarget[0].DestBlendAlpha.0 as u32,
+            vk_blend_op_alpha: g.blend.RenderTarget[0].BlendOpAlpha.0 as u32,
+            vk_write_mask: g.blend.RenderTarget[0].RenderTargetWriteMask.0 as u32,
         })
     }
 }
