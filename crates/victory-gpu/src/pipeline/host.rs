@@ -473,9 +473,14 @@ impl HostPipeline {
         let vs = find("vertex")?;
         let ps = find("pixel")?;
         once_log("build_native: trying native Vulkan-only pipeline");
-        // Both graphics stages must translate to SPIR-V.
+        // Both graphics stages must translate to SPIR-V, and their lightweight
+        // translation metadata (`translated()` / `user_data` push-constant
+        // layout) must be populated so `try_execute_native_vulkan_graphics`
+        // reads the title's root values (no D3D12/PSO creation).
         vs.spirv()?;
         ps.spirv()?;
+        vs.translated()?;
+        ps.translated()?;
         let g = g?;
         let stages = vec![
             Stage {
