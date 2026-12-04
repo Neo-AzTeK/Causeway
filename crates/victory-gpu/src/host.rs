@@ -354,7 +354,12 @@ fn create() -> windows::core::Result<Host> {
             std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"));
         if use_vk_vmm && let Some(sparse) = crate::vk::sparse() {
             vmm.attach_backend(sparse);
-        } else if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
+        }
+        // Always attach the D3D12 reserved-VA backend too: native VK graphics
+        // takes over the graphics path, but D3D12 (vkd3d-proton) fallback
+        // draws/copies still access reserved VAs (0x8121d3xxxxxx) that must be
+        // backed, or the GPUVM faults and the device is lost.
+        if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
             vmm.attach_backend(rb);
         }
         // An adapter that did not describe itself has no name.

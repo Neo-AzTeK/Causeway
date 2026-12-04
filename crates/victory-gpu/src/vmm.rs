@@ -87,7 +87,7 @@ pub trait GpuMemoryBackend: Send + Sync {
 pub struct TitleVmm {
     plan: MemoryBackendPlan,
     pages: Mutex<BTreeMap<u64, PageEntry>>,
-    backend: OnceLock<&'static dyn GpuMemoryBackend>,
+    backend: Mutex<Vec<&'static dyn GpuMemoryBackend>>,
 }
 
 impl TitleVmm {
@@ -95,18 +95,23 @@ impl TitleVmm {
         Self {
             plan: memory_backend(caps),
             pages: Mutex::new(BTreeMap::new()),
-            backend: OnceLock::new(),
+            backend: Mutex::new(Vec::new()),
         }
     }
 
-    /// Attaches the Tier 1/Tier 2 [`GpuMemoryBackend`] (`VkSparseBackend` or
-    /// `ReservedBufferBackend`) so VMM page updates flush into hardware page tables.
+    /// Attaches the Tier 1/Tier 2 [`GpuMemoryBackend`] (`VkSparseBackend` and/or
+    /// `ReservedBufferBackend`) so VMM page updates flush into hardware page
+    /// tables. Multiple backends (native VK + D3D12 reserved VA) are fanned out.
     pub fn attach_backend(&self, backend: &'static dyn GpuMemoryBackend) {
-        let _ = self.backend.set(backend);
+        let mut v = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if !v.iter().any(|b| std::ptr::eq(*b, backend)) {
+            v.push(backend);
+        }
     }
 
     pub fn flush_backend(&self) {
-        if let Some(b) = self.backend.get() {
+        let v = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        for b in v.iter() {
             b.flush_mappings();
         }
     }
