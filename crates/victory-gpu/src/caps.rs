@@ -161,6 +161,9 @@ pub struct VulkanCaps {
     /// `VkPhysicalDeviceLimits::maxDescriptorSetSampledImages`: sampled images
     /// one descriptor set may hold. `0` when the probe could not read it.
     pub max_descriptor_set_sampled_images: u32,
+    /// `VkPhysicalDeviceLimits::maxPerStageDescriptorStorageImages`: storage
+    /// images one shader stage may write. `0` when the probe could not read it.
+    pub max_per_stage_descriptor_storage_images: u32,
 }
 
 /// Who the adapter is. For logs and [`WORKAROUNDS`] only.

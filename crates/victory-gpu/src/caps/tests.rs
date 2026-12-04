@@ -651,6 +651,7 @@ fn memory_backend_and_texture_storage_follow_caps_tiers() {
             external_memory_host: true,
             max_per_stage_descriptor_sampled_images: 16,
             max_descriptor_set_sampled_images: 32,
+            max_per_stage_descriptor_storage_images: 16,
         }),
         ..Caps::unknown()
     };

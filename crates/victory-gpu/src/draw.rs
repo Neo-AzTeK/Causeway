@@ -1417,13 +1417,74 @@ impl State {
                 let _ = std::fs::write(&path, &bytes);
             }
         }
-        if vk.queue_compute_dispatch(
+        // Bind 2D SRVs (0..15) and a storage-image UAV (32) from the compute
+        // root tables/descriptors, resolving render targets (incl. the shown
+        // swapchain plane) and detiled sampled images. `(binding, view, image, is_uav)`.
+        let mut images: Vec<(u32, u64, u64, bool)> = Vec::new();
+        let max_per_stage = vk.caps.max_per_stage_descriptor_sampled_images;
+        let max_storage = vk.caps.max_per_stage_descriptor_storage_images;
+        let mut srv_count = 0u32;
+        let mut uav_bound = false;
+        'scan: for root in &self.compute {
+            let Root::Table(base) = *root else { continue };
+            for offset in 0..64u64 {
+                let desc_addr = base.wrapping_add(offset * 32);
+                let Some(view) = crate::descriptor::view(desc_addr) else { continue };
+                let res_key = match view {
+                    View::Shader(r, _) | View::Unordered(r, _, _) => r,
+                    _ => continue,
+                };
+                let is_uav = matches!(view, View::Unordered(..));
+                if is_uav {
+                    if uav_bound || (max_storage != 0 && srv_count >= max_storage) {
+                        continue;
+                    }
+                    // The shown swapchain plane UAV: resolve to its VkRenderTarget
+                    // image (never a null BDA write) and record for present().
+                    if let (Some(img), Some(v)) = (
+                        vk.render_target_image(res_key),
+                        vk.render_target_view(res_key),
+                    ) {
+                        images.push((32, v, img, true));
+                        uav_bound = true;
+                        crate::queue::record_compute_plane_write(res_key, 0, 0);
+                        if crate::queue::is_shown_plane(res_key) {
+                            crate::queue::record_compute_plane_write(res_key, desc_addr, 32);
+                        }
+                        continue;
+                    }
+                    // Non-render-target UAV: skip (BDA path handles buffers).
+                    continue;
+                }
+                // SRV
+                if max_per_stage != 0 && srv_count >= max_per_stage {
+                    break 'scan;
+                }
+                if let Some(v) = vk.render_target_view(res_key)
+                    && let Some(img) = vk.render_target_image(res_key)
+                {
+                    images.push((srv_count, v, img, false));
+                    srv_count += 1;
+                    continue;
+                }
+                if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
+                    && let Some(v) = vk.get_or_upload_sampled_image_fmt(res_key, tw, th, vk_fmt, &linear)
+                {
+                    // Sampled images are not render targets; no image handle to
+                    // transition (they are created in SHADER_READ_ONLY layout).
+                    images.push((srv_count, v, 0, false));
+                    srv_count += 1;
+                }
+            }
+        }
+        if vk.queue_compute_dispatch_images(
             shader.container_hash,
             &spv.words,
             &push[..spv.push_constant_dwords as usize],
             groups,
             spv.required_subgroup_size,
             &uav_readbacks,
+            &images,
         ) {
             once!(pipeline = p.name, "dispatched compute shader natively via Vulkan SPIR-V");
             DISPATCHED.fetch_add(1, Ordering::Relaxed);

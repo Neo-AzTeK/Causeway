@@ -67,14 +67,19 @@ const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
 const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
 const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 0x10000;
+const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x400;
+const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x200;
 const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
 const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 0x200;
 const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 0x400;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
+const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20;
+const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x40;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
 const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
@@ -1240,6 +1245,12 @@ fn probe_on_instance(vk: &VkLoader, inst: *mut c_void) -> Option<(*mut c_void, V
                 };
                 lim.max_descriptor_set_sampled_images
             },
+            max_per_stage_descriptor_storage_images: {
+                let lim: VkPhysicalDeviceLimitsPrefix = unsafe {
+                    std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().add(4).cast())
+                };
+                lim.max_per_stage_descriptor_storage_images
+            },
         };
         let discrete = props2.props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         if best.is_none() || (discrete && !best.as_ref().unwrap().2) {
@@ -2178,6 +2189,13 @@ impl VkContext {
     pub fn render_target_view(&self, key: usize) -> Option<u64> {
         let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
         rts.get(&key).map(|&(_, _, view, _, _, _)| view)
+    }
+
+    /// Returns the `VkImage` behind an existing native Vulkan render target, so
+    /// a compute dispatch can transition its layout around a UAV/SRV bind.
+    pub fn render_target_image(&self, key: usize) -> Option<u64> {
+        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        rts.get(&key).map(|&(img, _, _, _, _, _)| img)
     }
 
     /// Clears a native Vulkan render target to `color` using dynamic rendering.
@@ -3594,6 +3612,34 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         required_subgroup_size: Option<u32>,
         uav_readbacks: &[(u64, usize)],
     ) -> bool {
+        self.queue_compute_dispatch_images(
+            key,
+            spirv_words,
+            push_constants,
+            groups,
+            required_subgroup_size,
+            uav_readbacks,
+            &[],
+        )
+    }
+
+    /// Like [`queue_compute_dispatch`](Self::queue_compute_dispatch), but also
+    /// binds 2D sampled-image SRVs and a storage-image UAV into the shared
+    /// descriptor set (`bindings 0..15` SRVs, `16..31` samplers, `32` UAV),
+    /// transitioning each image's layout for the dispatch and back afterward so
+    /// `readback_render_target` and later graphics passes see valid layouts.
+    /// `images` entries are `(binding, image_view, image, is_uav)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_compute_dispatch_images(
+        &self,
+        key: [u8; 32],
+        spirv_words: &[u32],
+        push_constants: &[u32],
+        groups: [u32; 3],
+        required_subgroup_size: Option<u32>,
+        uav_readbacks: &[(u64, usize)],
+        images: &[(u32, u64, u64, bool)],
+    ) -> bool {
         let push_dwords = push_constants.len() as u32;
         let cache_key = (key, required_subgroup_size, push_dwords);
         let compiled = {
@@ -3608,6 +3654,16 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 entry
             }
         };
+        // Bind SRVs (0..15) + samplers (16..31) + UAV (32) into the shared set.
+        let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
+        for &(binding, view, _img, is_uav) in images {
+            if is_uav {
+                self.update_descriptor_set_image(binding, 33, view, 0, 2); // STORAGE_IMAGE, GENERAL
+            } else {
+                self.update_descriptor_set_image(binding, 5, view, self.default_sampler(), 5); // SAMPLED_IMAGE, SHADER_READ_ONLY
+                self.update_descriptor_set_image(n_samp + binding, 6, 0, self.default_sampler(), 0); // SAMPLER
+            }
+        }
         let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
         let cmd_guard = self.compute_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
@@ -3624,7 +3680,57 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 }
                 batch.recording = true;
             }
+            // Transition bound images into the layouts the dispatch reads/writes.
+            for &(_binding, _view, image, is_uav) in images.iter().filter(|e| e.2 != 0) {
+                let (old, new) = if is_uav {
+                    (VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL)
+                } else {
+                    (VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                };
+                let barrier = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: std::ptr::null(),
+                    src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    dst_access_mask: if is_uav { VK_ACCESS_SHADER_WRITE_BIT } else { VK_ACCESS_SHADER_READ_BIT },
+                    old_layout: old,
+                    new_layout: new,
+                    src_queue_family_index: u32::MAX,
+                    dst_queue_family_index: u32::MAX,
+                    image,
+                    subresource_range: VkImageSubresourceRange {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                };
+                (self.vk.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    1,
+                    &barrier,
+                );
+            }
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
+            if !images.is_empty() {
+                (self.vk.cmd_bind_descriptor_sets)(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    compiled.layout,
+                    0,
+                    1,
+                    &self.default_desc_set,
+                    0,
+                    std::ptr::null(),
+                );
+            }
             if !push_constants.is_empty() {
                 (self.vk.cmd_push_constants)(
                     cmd,
@@ -3636,6 +3742,39 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 );
             }
             (self.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
+            // Transition UAVs back to COLOR_ATTACHMENT_OPTIMAL for readback/graphics.
+            for &(_binding, _view, image, _is_uav) in images.iter().filter(|e| e.3) {
+                let barrier = VkImageMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    p_next: std::ptr::null(),
+                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    old_layout: VK_IMAGE_LAYOUT_GENERAL,
+                    new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    src_queue_family_index: u32::MAX,
+                    dst_queue_family_index: u32::MAX,
+                    image,
+                    subresource_range: VkImageSubresourceRange {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                };
+                (self.vk.cmd_pipeline_barrier)(
+                    cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    1,
+                    &barrier,
+                );
+            }
         }
         batch.dispatches += 1;
         batch.uavs.extend_from_slice(uav_readbacks);
