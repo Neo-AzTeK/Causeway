@@ -2325,6 +2325,22 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         vk_format: u32,
         data: &[u8],
     ) -> Option<u64> {
+        self.get_or_upload_sampled_image_fmt_ex(key, width, height, vk_format, data, false)
+    }
+
+    /// Like [`get_or_upload_sampled_image_fmt`](Self::get_or_upload_sampled_image_fmt),
+    /// but when `force` is true the cached `VkImage` is re-filled from `data`
+    /// (the title wrote a new frame into memory) instead of returning the
+    /// stale view. The image is recreated only if dimensions/format changed.
+    pub fn get_or_upload_sampled_image_fmt_ex(
+        &self,
+        key: usize,
+        width: u32,
+        height: u32,
+        vk_format: u32,
+        data: &[u8],
+        force: bool,
+    ) -> Option<u64> {
         if let Some(rt_view) = self.render_target_view(key) {
             return Some(rt_view);
         }
@@ -2335,7 +2351,9 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             return None;
         }
         let byte_len = data.len();
-        {
+        // On a forced refresh, reuse the cached image (same dims/format) and
+        // re-upload into it; only fall through to a full (re)create otherwise.
+        if !force {
             let cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&(_, _, view, w, h)) = cache.get(&key)
                 && w == width

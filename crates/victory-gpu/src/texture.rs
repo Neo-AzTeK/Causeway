@@ -293,6 +293,14 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Whether the resource behind `key` takes its contents from title memory
+/// (so a native Vulkan sampled image must be re-filled when it changes).
+pub(crate) fn title_written_key(key: usize) -> bool {
+    crate::resource::host_resource(key as crate::object::This)
+        .map(|t| title_written(t))
+        .unwrap_or(false)
+}
+
 /// Uploads of tracked texture memory since the last [`log_uploads`], per
 /// texture memory: uploads, bytes of the texture, changed bytes, GPU way
 /// (diagnostics): which textures are detiled again and again, and how much

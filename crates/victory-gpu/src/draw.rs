@@ -1940,7 +1940,14 @@ impl State {
                         continue;
                     }
                     if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
-                        && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt(res_key, tw, th, vk_fmt, &linear)
+                        && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt_ex(
+                            res_key,
+                            tw,
+                            th,
+                            vk_fmt,
+                            &linear,
+                            crate::texture::title_written_key(res_key),
+                        )
                     {
                         vk.update_descriptor_set_image(bound, 0, srv_view, 0, 5);
                         vk.update_descriptor_set_image(n_samp + bound, 1, 0, vk.default_sampler(), 5);
