@@ -245,12 +245,8 @@ items are not explained.
         dispatch writes it (`--writers 7813`; `--flow 183..207` shows no draw
         bound to it), zero at the frame's start too. The program only does
         `v45 = max(v45, mask)` with it (v45 is already 1 at the bunk), so it
-        is not what darkens the bunk, but **a render target that is cleared
-        and never drawn into is a missing pass**: a draw that should fill
-        it is absent from the frame or not replayed. Open: which draws the
-        title issues into it (candidates: draws dropped for pipelines our
-        replay refuses; `--listing` counts), and whether it is the "lit-
-        surface mask" item below.
+        is not what darkens the bunk; whether a pass should fill it is
+        answered in the next bullet.
       - **#7813 is not shown to be a missing pass** (2026-12-04). The
         capture is the title's own command stream: `--flow 1..300
         --flow-draws` names #7813 nowhere (no target, no table entry), the

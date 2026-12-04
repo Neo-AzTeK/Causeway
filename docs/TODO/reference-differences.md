@@ -76,13 +76,18 @@ is left, most damaging first:
         three dumped frames had them, so which pass writes the blue is still
         open. The per-tile light list is dumped (`scene-blocker`): the
         corner's tiles are 0 because both point lights' own shadow maps hide
-        it. Offline replay of 207:583 (2026-12-03, `scene-blocker`) shows the
-        lighting program has **no ambient or bounce term at all** (cluster
-        light loop, sun via #2931, #16519): the room is lit by the two point
-        lights only, so the loss is in their shadow test (205:51 reads the
-        cached cube map at depth 0.51/0.43 where the receiver is 0.71/0.60,
-        a smooth surface, ratio 0.72 at both lights), not a missing input.
-        The cube cache is static data the frame does not write, and it agrees with the lookup where the receiver is the surface it saw (shirt, light B: stored 0.561 against reference 0.556), so the maps and their scale are right: the bunk corner is under the upper bunk and shadowed from both point lights in the real game too. The missing light is the sun (item 2): see `scene-blocker`. Offline (2026-12-04): the sun programs read no per-frame sun shadow map; at a left-wall pixel they sum three 56-byte records of #2915 and all three are zero (the record is not written by the frame), and #7708 is lit only inside the window opening; whether those records should be zero is the open question (`scene-blocker`). With the palette evaluated offline, a bunk base colour of orange-red instead of the white-grey in the target would be 1.9 stops brighter and warm (item 14).
+        it, and those maps agree with the lookup where the receiver is the
+        surface they saw (shirt: 0.561 stored against 0.556), so the bunk
+        corner is shadowed from both point lights in the real game too.
+        The lighting program has no ambient or bounce term (offline replay
+        of 207:583, `scene-blocker`): besides the point lights, the room's
+        only light is the sun term, and it is 0 on every wall and the bunk.
+        At a left-wall pixel the sun programs sum three 56-byte records of
+        a buffer the frame does not write, all zero: whether the real game
+        has them zero is the open question (`scene-blocker`). Evaluated
+        offline, the colour lookup would make an orange-red bunk base
+        colour 1.9 stops brighter and warm than the white-grey in our
+        target (item 14).
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. The barycentric-reading programs once suspected are
         bloom and grid resampling, not the hair: no lead now.
