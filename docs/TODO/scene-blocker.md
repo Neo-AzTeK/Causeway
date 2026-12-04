@@ -290,9 +290,84 @@ items are not explained.
         for a pixel whose class does not read it, and whether stencil 4 is
         right for walls and the bunk (the stencil is written by the
         geometry draws; compare with the pixels that do read #7707).
-        Next: dump #7812's stencil (`--texture 7812` stencil plane) and see
-        which classes cover walls, bunk, shirt, then which writer sets the
-        bits, and what 195:17/32 do for each class.
+        Measured next (2026-12-04, wrec-19, offline): see the next bullets.
+      - **The stencil classes (#7812, 1280x720 stencil plane, dumped)**:
+        4 on 73% of the picture (walls, bunk, papers, floor, the girl's hair,
+        furniture), 28 on 19% (the girl's shirt and skin, the people in the
+        yard, the large foreground shape on the right), 0 on 8% (sky seen
+        through the window), 1 (0.6%), and a few of 57/60/129. So the
+        195:58 choice is: static world (4) reads #7708 only, characters
+        (28) read #7708 and #7707. Both samples in the room (bunk, wall) are
+        class 4; the shirt is 28.
+      - **What the sun programs 195:17/195:32 read** (`--extract 195:17
+        --picked`, slots from table offset: slot = 338832 + offset/32):
+        the main depth (#2667, `image_load` at 0xac0: zero = no geometry,
+        the gate writes zeros), its stencil (0x740), the normals (#7729: a
+        valid picture of the whole scene), a terrain height map (#15539
+        1536x1748, the island, copied from staging by 22 commands,
+        `image_sample_lz`), two static assets (#15550 1024x2048 with 12 mips,
+        #15994 2048x2048), #2913 (2048x120), and buffers #2915 (3680
+        records of 56 bytes: 14 half-floats), #2916, #2923, #7238 and the tile
+        lists #7715/#7722. **None is a per-frame sun shadow map**: no
+        cascade depth and no texture the shadow passes write is bound, which
+        agrees with the shaders having no compare. (#2932, mean 0.034, is the
+        later denoise of #7707/#7708, not an input.) The two programs
+        together dispatch 17640 + 11160 = 28800 groups of 8x4 pixels =
+        3600 tiles of 16x16: every tile of the screen is covered. The tile
+        list #7715 (atomic append, so its order differs between runs) names
+        3599 distinct tiles; the bunk's tile, the wall's and the shirt's are
+        all in it.
+      - **A wall pixel through 195:17** (`--values 195:17 --lane 8000,0,0,5`:
+        pixel (5,240), left wall, depth 0.048, stencil raw 8 in #2667): it
+        passes the depth gate and the sun term comes out **0** (the `R9G9B9E5`
+        store at 0x1eec is 0). Why: (1) the far-field terms are ramps over
+        the distance (clamp(d*0.000667 - 0.333), clamp(d*0.002 - 5.6)) and d
+        is 1.04, so they are 0 for any near pixel; (2) the near term sums
+        up to three records (cell indices 280 and two more, weights 0.08,
+        0.0074...) of **#2915 (56 bytes each, 14 half-floats, a 3x4 matrix
+        applied to the pixel's position and normal, then clamped and
+        square-rooted)**, and **every record it reads is all zero**. So the
+        zeros come from the data, not from the arithmetic.
+      - **#2915 (what holds the zeros)**: 3680 records; 1709 are non-zero
+        when list 192 starts, list 192 changes 64 of them (35 become
+        non-zero, 29 become zero; the two dispatches 192:5920/5926 change
+        none; 192:5937 does the rest) and 1715 are non-zero at 195:17.
+        Record 280 is zero before and after: it is not written by this frame
+        at all, so it holds what the capture gave it. The CPU wrote the whole
+        buffer before submission 0 (`--writers`), `--missing` finds nothing
+        missing for wrec-19, so the capture agrees that the bytes are what it
+        recorded. **Unverified: whether the real game's record 280 is zero.**
+        The next checks: (a) the same record in another recording (wrec-35)
+        and in a later frame: if it is non-zero there, the capture's
+        starting state is what is wrong; (b) what 192:5937 (shader
+        17e736204a05a105, 1840 groups of two records) and its neighbours in
+        list 192 write for the records the room's pixels name, since only
+        64 of 3680 change per frame.
+      - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
+        same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
+        the girl (#7707) and at the window (#7708); the two programs change
+        2.5% of #7707's pixels, 11% of #7708's and 12.7% of #7706's. The
+        pictures show what #7707 is: stale shapes of the people with sheared
+        blocks (it is a history target), and #7708 is lit only inside the
+        window opening (yard, buildings, people) and black in the whole
+        room. So the rose value at the bunk is a leftover or an unchanged
+        result, and no class-4 pixel of the room has sun in #7708.
+      - **Base-colour swap, done offline on the palette** (not a replay):
+        evaluating the 256x16 LUT (#16524) as the shader does, the bunk's
+        base colour (0.78, 0.80, 0.80, near white-grey) gives (0.000, 0.041,
+        0.045) (dark teal), the papers' (0.83, 0.82, 0.86) give (0.000, 0.129,
+        0.147), the wall's (0.69, 0.68, 0.66) give (0.000, 0.002, 0.003); an
+        orange-red paint colour such as (0.80, 0.35, 0.10) gives (0.253,
+        0.098, 0.010) and the shirt's own (0.80, 0.36, 0.20) gives (0.168,
+        0.026, 0.010). So a bunk whose base colour were the reference's
+        orange-red would come out about 3.8 times brighter (1.9 stops) and
+        warm, against the 3.6 stops missing; the rest is the light. The
+        lighting arithmetic is fine; whether the base colour at the bunk is
+        wrong is the thing to check (item 3 of `reference-differences`: the
+        bunk's base-colour target is white-grey/blue-grey, the reference's
+        bunk is orange-red). Unverified: a replay with the bunk's base
+        colour replaced (needs a way to change a texture's contents in
+        `replay`).
       Also open: the palette (0x07fc), which gives the bunk its near-black,
       red-less albedo. Nothing here is a code fix; no title run;
       `cargo xtask scenes` not run. A copy of the 5cf00dc39042edaf

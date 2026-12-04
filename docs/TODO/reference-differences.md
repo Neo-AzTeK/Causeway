@@ -82,7 +82,7 @@ is left, most damaging first:
         lights only, so the loss is in their shadow test (205:51 reads the
         cached cube map at depth 0.51/0.43 where the receiver is 0.71/0.60,
         a smooth surface, ratio 0.72 at both lights), not a missing input.
-        The cube cache is static data the frame does not write, and it agrees with the lookup where the receiver is the surface it saw (shirt, light B: stored 0.561 against reference 0.556), so the maps and their scale are right: the bunk corner is under the upper bunk and shadowed from both point lights in the real game too. The missing light is the sun (item 2): see `scene-blocker`.
+        The cube cache is static data the frame does not write, and it agrees with the lookup where the receiver is the surface it saw (shirt, light B: stored 0.561 against reference 0.556), so the maps and their scale are right: the bunk corner is under the upper bunk and shadowed from both point lights in the real game too. The missing light is the sun (item 2): see `scene-blocker`. Offline (2026-12-04): the sun programs read no per-frame sun shadow map; at a left-wall pixel they sum three 56-byte records of #2915 and all three are zero (the record is not written by the frame), and #7708 is lit only inside the window opening; whether those records should be zero is the open question (`scene-blocker`). With the palette evaluated offline, a bunk base colour of orange-red instead of the white-grey in the target would be 1.9 stops brighter and warm (item 14).
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. The barycentric-reading programs once suspected are
         bloom and grid resampling, not the hair: no lead now.
