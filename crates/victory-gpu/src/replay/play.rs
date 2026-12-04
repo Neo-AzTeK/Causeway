@@ -2696,6 +2696,7 @@ impl Player {
             resources = self.masters.len(),
             mb = total >> 20,
             in_pc_memory_mb = in_pc >> 20,
+            pc_free_mb = free_memory().map_or(0, |f| f.0 >> 20),
             reloaded = self.reload.len(),
             "copies of what the frame changes"
         );
@@ -2755,8 +2756,11 @@ impl Player {
         ])
     }
 
-    /// What is free of the card's memory budget and of the budget of the
-    /// PC's memory the card uses.
+    /// What is free of the card's memory budget, and of the PC's memory the
+    /// card uses: its budget, but no more than the PC has free now (the
+    /// budget does not count what other programs hold; copies past what is
+    /// free page, and their first copy can stall for minutes and end with
+    /// the device lost).
     fn room(&self) -> Option<(u64, u64)> {
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut pc = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -2773,10 +2777,8 @@ impl Player {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut pc)
                 .ok()?;
         }
-        Some((
-            own.Budget.saturating_sub(own.CurrentUsage),
-            pc.Budget.saturating_sub(pc.CurrentUsage),
-        ))
+        let budget = pc.Budget.saturating_sub(pc.CurrentUsage);
+        Some((own.Budget.saturating_sub(own.CurrentUsage), pc_room(budget, free_memory())))
     }
 
     /// Loads `ids` (in the copy destination state) again as at the frame's
@@ -4649,9 +4651,37 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
         .collect()
 }
 
+/// The PC's free memory now: physical, and what may still be committed.
+fn free_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a plain query into a structure of its size.
+    let read = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (read != 0).then_some((status.ullAvailPhys, status.ullAvailPageFile))
+}
+
+/// The room for copies in the PC's memory: what is free of the card's
+/// budget of it, and no more than the free physical memory or commit
+/// (`free`, unknown: the budget alone).
+fn pc_room(budget: u64, free: Option<(u64, u64)>) -> u64 {
+    free.map_or(budget, |(ram, commit)| budget.min(ram).min(commit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_in_the_pc_memory_fit_in_what_is_free() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(pc_room(16 * GB, Some((3 * GB, 40 * GB))), 3 * GB, "little RAM free");
+        assert_eq!(pc_room(16 * GB, Some((30 * GB, 2 * GB))), 2 * GB, "little commit free");
+        assert_eq!(pc_room(4 * GB, Some((30 * GB, 40 * GB))), 4 * GB, "the budget");
+        assert_eq!(pc_room(4 * GB, None), 4 * GB, "free memory unknown");
+    }
 
     #[test]
     fn writes_stand_at_the_start_only_where_one_submission_writes() {

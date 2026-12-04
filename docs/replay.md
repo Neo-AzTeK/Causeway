@@ -314,6 +314,12 @@ resolves and clears. `--of` is the size of the picture the point was read from
 A texture that was changed by what is not looked into is reported as "changed
 unseen". Copies of 3D textures' targets are of the slice drawn to.
 
+A run takes at most 1,048,576 texels (512 MiB of readback). A run that
+reaches that does not look into the commands after it. Its first line then
+says `INCOMPLETE`, and its last line names the first command left out and the
+`--lists` that looks on from there. A few points over the whole frame can
+reach it.
+
 ## What writes it, what reads it
 
     victory replay <folder> --writers <res>[.<sub>][:<from>..<to>] [--before <list>:<command>]

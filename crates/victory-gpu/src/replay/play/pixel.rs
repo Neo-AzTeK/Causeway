@@ -103,8 +103,17 @@ fn pieces(c: &Cmd, topology: i32, per: u32, cut: bool) -> std::result::Result<Ve
 
 /// Bytes a sample has.
 const ROOM: u64 = 512;
-/// The most samples of one run.
+/// The most samples of one run (their readback buffer: `MOST * ROOM`
+/// bytes). Commands past it are not looked into, and the run says so.
 const MOST: usize = 1 << 20;
+
+/// What a run that took [`MOST`] samples says last: where it stopped, and
+/// the `--lists` that looks on from there to `end`.
+fn cut_short(list: u32, command: usize, end: u32) -> String {
+    format!(
+        "INCOMPLETE: the run took the most texels it takes ({MOST}); commands from {list}:{command} on were not looked into. Look on with --lists {list}..{end}, or with fewer points or textures"
+    )
+}
 
 #[derive(Clone, Debug)]
 struct Sample {
@@ -385,11 +394,16 @@ impl Player {
         let submits = self.edited(o, &mut report, &[])?;
         let (counts, records) = self.counts_of(o, p, &submits)?;
         let mut samples: Vec<Sample> = Vec::new();
-        let made = self.sampled(p, &submits, picture, (&counts, &records), &mut samples)?;
+        let mut stopped = None;
+        let made = self.sampled(p, &submits, picture, (&counts, &records), (&mut samples, &mut stopped))?;
         let bytes = self.probed(o, &made, samples.len() as u64 * ROOM)?;
+        let last = (submits.iter().map(Vec::len).sum::<usize>() as u32).saturating_sub(1);
+        let end = p.lists.map_or(last, |(_, b)| b.min(last));
+        let short = stopped.map(|(list, command)| cut_short(list, command, end));
         say(format!(
-            "{} texels taken; picture {}x{}; points {:?}",
+            "{} texels taken{}; picture {}x{}; points {:?}",
             samples.len(),
+            short.as_ref().map_or(String::new(), |_| " (as many as a run takes: INCOMPLETE, see the end)".into()),
             picture.0,
             picture.1,
             p.points
@@ -446,6 +460,9 @@ impl Player {
             }
             let was = was.map_or("?".to_owned(), |w| texel_text(t.format, &w));
             say(format!("{spot} {was} -> {now}"));
+        }
+        if let Some(short) = short {
+            say(short);
         }
         Ok(())
     }
@@ -744,14 +761,16 @@ impl Player {
         }
     }
 
-    /// The frame's lists with copies of texels after commands.
+    /// The frame's lists with copies of texels after commands; `stopped`:
+    /// the first command (list, command) left out because the run had
+    /// taken [`MOST`] samples.
     fn sampled(
         &mut self,
         p: &Pixels,
         submits: &[Vec<Vec<Cmd>>],
         picture: (u32, u32),
         (counts, records): (&HashMap<(u32, u32), u32>, &HashMap<(u32, u32), Vec<u8>>),
-        samples: &mut Vec<Sample>,
+        (samples, stopped): (&mut Vec<Sample>, &mut Option<(u32, usize)>),
     ) -> Result<Vec<Vec<Vec<Cmd>>>> {
         let signatures: HashMap<u32, &wire::Signature> = self.frame.signatures.iter().map(|s| (s.id, s)).collect();
         let mut upload: Vec<u8> = Vec::new();
@@ -807,7 +826,11 @@ impl Player {
                         || matches!(c, Cmd::Indirect { signature, .. } if dispatching.contains(signature));
                     let draws = c.runs_shaders() && !dispatches;
                     let mut spots: Vec<Spot> = Vec::new();
-                    let looked = wanted && c.works() && samples.len() < MOST;
+                    let full = samples.len() >= MOST;
+                    if wanted && c.works() && full && stopped.is_none() {
+                        *stopped = Some((here, n));
+                    }
+                    let looked = wanted && c.works() && !full;
                     for s in targets.iter().filter(|_| looked && draws) {
                         let Some((sub, z, size, format)) = self.seen_by(s) else {
                             continue;
@@ -1010,6 +1033,13 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_cut_short_says_where_to_look_on() {
+        let said = cut_short(118, 42, 301);
+        assert!(said.starts_with("INCOMPLETE"), "{said}");
+        assert!(said.contains("118:42") && said.contains("--lists 118..301"), "{said}");
+    }
 
     #[test]
     fn an_indirect_record_gives_its_draw_and_takes_a_piece() {
