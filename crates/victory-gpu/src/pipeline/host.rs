@@ -431,16 +431,22 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        // D3D12 build first: it populates `translated()` and the `user_data`
-        // push constants the native execute path reads. Only when it refuses do
-        // we fall back to a native-Vulkan-only pipeline (SPIR-V in ms, no LLVM).
+        // Native Vulkan first: when native graphics is enabled and this is a
+        // graphics pipeline whose shaders translate to SPIR-V, build a
+        // native-only pipeline in milliseconds and DO NOT queue an eager
+        // D3D12/DXIL (vkd3d-proton) compilation that would stall the world
+        // transition. D3D12 build runs lazily only if a draw falls back.
+        if !crate::caps::graphics_disabled() && g.is_some() {
+            if let Some(native) = Self::build_native(shaders, g) {
+                return Some(native);
+            }
+        }
+        // D3D12 build (compute, mesh, or SPIR-V-untranslatable graphics).
         let made = Self::build(shaders, g, false, Pass::Title);
         if made.is_some() || !fallback::enabled() {
             if made.is_some() {
                 return made;
             }
-            // D3D12 build refused: try a native-Vulkan-only pipeline so the
-            // draw is not dropped when SPIR-V translates.
             return Self::build_native(shaders, g);
         }
         let g = g?;
