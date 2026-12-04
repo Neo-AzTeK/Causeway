@@ -1412,10 +1412,6 @@ fn emit_stage_bda_with_vs(
     let c_one = b.c_u32(1);
     let c_zero_u64 = b.c_u64(0);
     let c_va_limit_u64 = b.c_u64(1u64 << 40);
-    // A 4-byte zero scratch slot in the BDA buffer, so a bad/unmapped
-    // descriptor address can be redirected to a defined read instead of a
-    // raw OpConvertUToPtr that would GPUVM-fault and reset the GPU.
-    let c_scratch_u64 = b.c_u64(0);
     let c_scope_dev = b.c_u32(SCOPE_DEVICE);
     let c_scope_wg = b.c_u32(SCOPE_WORKGROUP);
     let c_sem_none = b.c_u32(SEM_NONE);
@@ -1464,6 +1460,11 @@ fn emit_stage_bda_with_vs(
     push_inst(&mut b.functions, OP_BITWISE_OR, &[t_u64, bda_base_u64, bda_lo64, bda_hi_sh]);
     let has_bda_base = b.alloc_id();
     push_inst(&mut b.functions, OP_I_NOT_EQUAL, &[t_bool, has_bda_base, bda_base_u64, c_zero_u64]);
+    // A separate store/atomic sink inside mapped BDA tile 0 (bda_base + 4096),
+    // so invalid stores cannot corrupt the load zero page at bda_base + 0.
+    let c_sink_off_u64 = b.c_u64(4096);
+    let bda_sink_store_u64 = b.alloc_id();
+    push_inst(&mut b.functions, OP_I_ADD, &[t_u64, bda_sink_store_u64, bda_base_u64, c_sink_off_u64]);
 
     let mut vs_attr_vgprs: HashMap<u8, u32> = HashMap::new();
     if stage == SpirvStage::Vertex && !vs_in_vars.is_empty() {
@@ -1581,15 +1582,19 @@ fn emit_stage_bda_with_vs(
     let resolve_bda = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> (u32, u32) {
         let is_title = b.alloc_id();
         push_inst(body, OP_U_LESS_THAN, &[t_bool, is_title, addr, c_va_limit_u64]);
+        let is_nonzero = b.alloc_id();
+        push_inst(body, OP_I_NOT_EQUAL, &[t_bool, is_nonzero, addr, c_zero_u64]);
+        let use_base_0 = b.alloc_id();
+        push_inst(body, OP_LOGICAL_AND, &[t_bool, use_base_0, has_bda_base, is_title]);
         let use_base = b.alloc_id();
-        push_inst(body, OP_LOGICAL_AND, &[t_bool, use_base, has_bda_base, is_title]);
+        push_inst(body, OP_LOGICAL_AND, &[t_bool, use_base, use_base_0, is_nonzero]);
         let shifted = b.alloc_id();
         push_inst(body, OP_I_ADD, &[t_u64, shifted, bda_base_u64, addr]);
         let out = b.alloc_id();
         push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, bda_base_u64]);
         (out, use_base)
     };
-    let c_sink_store_u64 = b.c_u64(4096);
+    let bda_sink_store_u64 = bda_sink_store_u64;
 
     let bda_load_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> u32 {
         let (phys, _safe) = resolve_bda(b, body, addr);
@@ -1602,10 +1607,10 @@ fn emit_stage_bda_with_vs(
 
     let bda_store_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32, val: u32| {
         let (phys, safe) = resolve_bda(b, body, addr);
-        let phys = b.alloc_id();
-        push_inst(body, OP_SELECT, &[t_u64, phys, safe, phys, c_sink_store_u64]);
+        let store_phys = b.alloc_id();
+        push_inst(body, OP_SELECT, &[t_u64, store_phys, safe, phys, bda_sink_store_u64]);
         let ptr = b.alloc_id();
-        push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
+        push_inst(body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, store_phys]);
         let _ = val;
         push_inst(body, OP_STORE, &[ptr, val, MEM_OP_ALIGNED, 4]);
     };
@@ -3969,10 +3974,10 @@ fn emit_stage_bda_with_vs(
                     }
                     if name.starts_with("buffer_atomic_") {
                         let (phys, safe) = resolve_bda(&mut b, &mut body, full_addr);
-                        let phys = b.alloc_id();
-                        push_inst(&mut body, OP_SELECT, &[t_u64, phys, safe, phys, c_sink_store_u64]);
+                        let store_phys = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u64, store_phys, safe, phys, bda_sink_store_u64]);
                         let ptr = b.alloc_id();
-                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
+                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, store_phys]);
                         let old = if name == "buffer_atomic_cmpswap" {
                             let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
                             let cmp = data.map(|d| read_op(&mut b, &vals, inst, d, 1)).unwrap_or(c_zero);
@@ -4124,10 +4129,10 @@ fn emit_stage_bda_with_vs(
 
                     if name.contains("_atomic_") {
                         let (phys, safe) = resolve_bda(&mut b, &mut body, full_addr);
-                        let phys = b.alloc_id();
-                        push_inst(&mut body, OP_SELECT, &[t_u64, phys, safe, phys, c_sink_store_u64]);
+                        let store_phys = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u64, store_phys, safe, phys, bda_sink_store_u64]);
                         let ptr = b.alloc_id();
-                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, phys]);
+                        push_inst(&mut body, OP_CONVERT_U_TO_PTR, &[t_ptr_bda_u32, ptr, store_phys]);
                         let old = b.alloc_id();
                         if matches!(name, "global_atomic_cmpswap" | "flat_atomic_cmpswap" | "global_atomic_fcmpswap" | "flat_atomic_fcmpswap") {
                             let val = data.map(|d| read_op(&mut b, &vals, inst, d, 0)).unwrap_or(c_zero);
