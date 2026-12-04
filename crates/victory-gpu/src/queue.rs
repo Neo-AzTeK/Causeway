@@ -723,7 +723,16 @@ extern "system" fn present(
                 _ => false,
             };
             let planes: Vec<_> = shown.iter().map(|&(_, texture, state)| (texture, state)).collect();
-            let result = if native_presented { Some(true) } else { host.present(&planes, frame) };
+            // When native graphics is active, never fall back to the D3D12
+            // swapchain (avoids the dual-swapchain HWND collision); the native
+            // present already ran (or the plane was not ready yet).
+            let result = if crate::caps::native_graphics_active() {
+                Some(true)
+            } else if native_presented {
+                Some(true)
+            } else {
+                host.present(&planes, frame)
+            };
             for &(r, _, state) in &shown {
                 crate::resource::host_transition(r, state);
             }

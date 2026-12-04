@@ -156,12 +156,16 @@ impl super::VkContext {
                 hwnd,
             };
             let mut surface = 0u64;
-            if unsafe { create_win32(self.instance, &mut ci, std::ptr::null(), &mut surface) } != 0 { return false; }
+            let rc = unsafe { create_win32(self.instance, &mut ci, std::ptr::null(), &mut surface) };
+            if rc != 0 { tracing::warn!(rc, "vkCreateWin32SurfaceKHR failed"); return false; }
             let mut caps: VkSurfaceCapabilitiesKHR = unsafe { std::mem::zeroed() };
             unsafe { get_caps(self.phys_dev, surface, &mut caps) };
-            let (w, h) = if caps.current_extent[0] != 0xffffffff {
+            // Guard against 0x0 extents; clamp to [min, max].
+            let (mut w, mut h) = if caps.current_extent[0] != 0xffffffff && caps.current_extent[0] != 0 && caps.current_extent[1] != 0 {
                 (caps.current_extent[0], caps.current_extent[1])
             } else { (src_w, src_h) };
+            w = w.clamp(caps.min_image_extent[0].max(1), caps.max_image_extent[0]);
+            h = h.clamp(caps.min_image_extent[1].max(1), caps.max_image_extent[1]);
             let mut nfmt = 0u32;
             unsafe { get_formats(self.phys_dev, surface, &mut nfmt, std::ptr::null_mut()) };
             let mut fmts = vec![VkSurfaceFormatKHR { format: 0, color_space: 0 }; nfmt as usize];
@@ -177,7 +181,8 @@ impl super::VkContext {
                 composite_alpha: 0x1, present_mode: 2, clipped: 1, old_swapchain: 0,
             };
             let mut swapchain = 0u64;
-            if unsafe { create_swap(self.device, &mut sci, std::ptr::null(), &mut swapchain) } != 0 { unsafe { destroy_surface(self.instance, surface, std::ptr::null()) }; return false; }
+            let rc = unsafe { create_swap(self.device, &mut sci, std::ptr::null(), &mut swapchain) };
+            if rc != 0 { tracing::warn!(rc, "vkCreateSwapchainKHR failed"); unsafe { destroy_surface(self.instance, surface, std::ptr::null()) }; return false; }
             let mut nimg = 0u32;
             unsafe { get_swap_imgs(self.device, swapchain, &mut nimg, std::ptr::null_mut()) };
             let mut images = vec![0u64; nimg as usize];
@@ -186,12 +191,16 @@ impl super::VkContext {
             let mut a = 0u64; let mut p = 0u64;
             unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut a) };
             unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut p) };
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(format = fmt, w, h, image_count = nimg, "native Vulkan swapchain created");
+            }
             *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, acquire_sem: a, present_sem: p, hwnd });
         }
         let s = sc.as_ref().unwrap();
         let mut image_idx = 0u32;
         let ar = unsafe { acquire(self.device, s.swapchain, u64::MAX, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) };
-        if ar != 0 { return false; }
+        if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
         let swap_image = s.images[image_idx as usize];
         let (sw, sh) = (s.width, s.height);
         let genl = super::VK_IMAGE_LAYOUT_GENERAL;
@@ -228,7 +237,9 @@ impl super::VkContext {
             swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
         };
         drop(lock);
-        unsafe { queue_present(self.queue, &pi) == 0 }
+        let pr = unsafe { queue_present(self.queue, &pi) };
+        if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
+        true
     }
 }
 
