@@ -1206,6 +1206,34 @@ fn emit_stage_bda_with_vs(
     push_inst(&mut b.types_consts, OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
     let t_v2i32 = b.alloc_id();
     push_inst(&mut b.types_consts, OP_TYPE_VECTOR, &[t_v2i32, t_i32, 2]);
+    // Collect the distinct texture (`rsrc`) and sampler (`sampler`) SSA Values
+    // across all `Fields::Image` instructions, so each gets its own descriptor
+    // binding. Must match `vk::GRAPHICS_MAX_SAMPLED_IMAGES` (16).
+    const GRAPHICS_MAX_SAMPLED_IMAGES: usize = 16;
+    let mut tex_values: Vec<Value> = Vec::new();
+    let mut samp_values: Vec<Value> = Vec::new();
+    if uses_images {
+        for blk in &program.blocks {
+            for inst in &blk.insts {
+                if let Fields::Image { rsrc, sampler, .. } = &inst.fields {
+                    if let Operand::Scalar { code, .. } = rsrc
+                        && let Some(v) = inst.read(Reg::S(*code))
+                        && !tex_values.contains(&v)
+                        && tex_values.len() < GRAPHICS_MAX_SAMPLED_IMAGES
+                    {
+                        tex_values.push(v);
+                    }
+                    if let Some(Operand::Scalar { code, .. }) = sampler
+                        && let Some(v) = inst.read(Reg::S(*code))
+                        && !samp_values.contains(&v)
+                        && samp_values.len() < GRAPHICS_MAX_SAMPLED_IMAGES
+                    {
+                        samp_values.push(v);
+                    }
+                }
+            }
+        }
+    }
     let img_info = if uses_images {
         let t_img2d = b.alloc_id();
         push_inst(&mut b.types_consts, OP_TYPE_IMAGE, &[t_img2d, t_f32, 1, 0, 0, 0, 1, 0]);
@@ -1223,24 +1251,31 @@ fn emit_stage_bda_with_vs(
         let t_ptr_simg = b.alloc_id();
         push_inst(&mut b.types_consts, OP_TYPE_POINTER, &[t_ptr_simg, SC_UNIFORM_CONSTANT, t_storage_img]);
 
-        let v_tex = b.alloc_id();
-        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_img, v_tex, SC_UNIFORM_CONSTANT]);
-        push_inst(&mut b.decorations, OP_DECORATE, &[v_tex, DEC_DESCRIPTOR_SET, 0]);
-        push_inst(&mut b.decorations, OP_DECORATE, &[v_tex, DEC_BINDING, 0]);
-
-        // Sampler array base = GRAPHICS_MAX_SAMPLED_IMAGES (16); storage image
-        // at 2N. Must match `vk::GRAPHICS_MAX_SAMPLED_IMAGES`.
-        let v_samp = b.alloc_id();
-        push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_samp, v_samp, SC_UNIFORM_CONSTANT]);
-        push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_DESCRIPTOR_SET, 0]);
-        push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_BINDING, 16]);
-
+        // One texture variable per distinct `rsrc` Value, at binding = slot.
+        let mut v_tex: Vec<u32> = Vec::with_capacity(tex_values.len());
+        for slot in 0..tex_values.len() {
+            let v = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_img, v, SC_UNIFORM_CONSTANT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v, DEC_DESCRIPTOR_SET, 0]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v, DEC_BINDING, slot as u32]);
+            v_tex.push(v);
+        }
+        // One sampler variable per distinct `sampler` Value, at binding 16+slot.
+        let mut v_samp: Vec<u32> = Vec::with_capacity(samp_values.len());
+        for slot in 0..samp_values.len() {
+            let v = b.alloc_id();
+            push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_samp, v, SC_UNIFORM_CONSTANT]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v, DEC_DESCRIPTOR_SET, 0]);
+            push_inst(&mut b.decorations, OP_DECORATE, &[v, DEC_BINDING, 16 + slot as u32]);
+            v_samp.push(v);
+        }
+        // Storage image at 2N (32).
         let v_uav_img = b.alloc_id();
         push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_simg, v_uav_img, SC_UNIFORM_CONSTANT]);
         push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_DESCRIPTOR_SET, 0]);
         push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_BINDING, 32]);
 
-        Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img))
+        Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img, tex_values, samp_values))
     } else {
         None
     };
@@ -1280,10 +1315,14 @@ fn emit_stage_bda_with_vs(
     ep_ops.extend(encode_string("main"));
     ep_ops.push(v_push);
     ep_ops.push(v_lane_var);
-    if let Some((_, _, _, _, v_tex, v_samp, v_uav_img)) = img_info {
-        ep_ops.push(v_tex);
-        ep_ops.push(v_samp);
-        ep_ops.push(v_uav_img);
+    if let Some((_, _, _, _, v_tex, v_samp, v_uav_img, _, _)) = &img_info {
+        for &v in v_tex {
+            ep_ops.push(v);
+        }
+        for &v in v_samp {
+            ep_ops.push(v);
+        }
+        ep_ops.push(*v_uav_img);
     }
 
     match stage {
@@ -4305,10 +4344,29 @@ fn emit_stage_bda_with_vs(
                         }
                     }
                 }
-                Fields::Image { data, addr, dmask, .. } => {
-                    let Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img)) = img_info else {
+                Fields::Image { data, addr, rsrc, sampler, dmask, .. } => {
+                    let Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img, tex_values, samp_values)) = &img_info else {
                         return Err(ShaderError::Unsupported { offset: inst.machine.offset, what: "image unavailable" });
                     };
+                    // Map this instruction's `rsrc`/`sampler` Value to its slot.
+                    let tex_slot = match rsrc {
+                        Operand::Scalar { code, .. } => inst
+                            .read(Reg::S(*code))
+                            .and_then(|v| tex_values.iter().position(|&t| t == v))
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    let samp_slot = match sampler {
+                        Some(Operand::Scalar { code, .. }) => inst
+                            .read(Reg::S(*code))
+                            .and_then(|v| samp_values.iter().position(|&t| t == v))
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    let v_tex = v_tex.get(tex_slot).copied().unwrap_or_else(|| v_tex.first().copied().unwrap_or(0));
+                    let v_samp = v_samp.get(samp_slot).copied().unwrap_or_else(|| v_samp.first().copied().unwrap_or(0));
+                    let (t_img2d, t_sampler, t_sampled_img, t_storage_img) = (*t_img2d, *t_sampler, *t_sampled_img, *t_storage_img);
+                    let v_uav_img = *v_uav_img;
                     let get_addr = |b: &mut SpirvBuilder, idx: usize| -> u32 {
                         match addr.as_slice() {
                             [op] => read_op(b, &vals, inst, *op, idx as u8),

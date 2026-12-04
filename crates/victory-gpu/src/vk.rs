@@ -1227,13 +1227,17 @@ fn probe_on_instance(vk: &VkLoader, inst: *mut c_void) -> Option<(*mut c_void, V
             native_swizzle: false,
             external_memory_host: has_ext("VK_EXT_external_memory_host"),
             max_per_stage_descriptor_sampled_images: {
-                let lim: VkPhysicalDeviceLimitsPrefix =
-                    unsafe { std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().cast()) };
+                // `_limits_and_sparse` starts at props+292; C's `limits` starts
+                // at props+296 (4 bytes padding to align the 8-byte members).
+                let lim: VkPhysicalDeviceLimitsPrefix = unsafe {
+                    std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().add(4).cast())
+                };
                 lim.max_per_stage_descriptor_sampled_images
             },
             max_descriptor_set_sampled_images: {
-                let lim: VkPhysicalDeviceLimitsPrefix =
-                    unsafe { std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().cast()) };
+                let lim: VkPhysicalDeviceLimitsPrefix = unsafe {
+                    std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().add(4).cast())
+                };
                 lim.max_descriptor_set_sampled_images
             },
         };
