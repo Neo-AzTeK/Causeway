@@ -4846,6 +4846,15 @@ impl Host {
 /// The title's window handle, published so the native Vulkan swapchain can
 /// present to it (Stage 2).
 pub(crate) static TITLE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Ensure `TITLE_HWND` is set (creating a window if the title has none) before
+/// the first native present, so `IDXGISwapChain3` is bypassed entirely.
+pub(crate) fn ensure_title_hwnd(width: u32, height: u32) {
+    if TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed) != 0 { return; }
+    let hwnd = title_window().or_else(|| window(width, height).ok());
+    if let Some(h) = hwnd {
+        TITLE_HWND.store(h.0 as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;

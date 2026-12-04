@@ -112,6 +112,16 @@ impl super::VkContext {
             match rts.get(&rt_key) { Some(&t) => t, None => return false }
         };
         let vk = &self.vk;
+        // Flush any pending graphics/compute batch so the present command does
+        // not race the reusable command buffer (fixes the GPUVM fault trigger).
+        let _ = self.flush_graphics_batch();
+        let _ = self.flush_compute_batch(None);
+        // Populate TITLE_HWND early if the presenter has not run yet.
+        let hwnd = if hwnd.is_null() {
+            let h = crate::host::TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if h == 0 { return false; }
+            h as *mut c_void
+        } else { hwnd };
         let gi = vk.get_instance_proc_addr;
         let gd = vk.get_device_proc_addr;
         let create_win32: FnCreateWin32 = unsafe { std::mem::transmute(gi(self.instance, c"vkCreateWin32SurfaceKHR".as_ptr())) };

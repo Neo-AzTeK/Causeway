@@ -713,6 +713,7 @@ extern "system" fn present(
             // the frame_drawn<=15 skip (which caused black frames).
             let native_presented = match crate::vk::global() {
                 Some(vk) if crate::caps::native_graphics_active() => {
+                    crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
                     match shown.first() {
                         Some(&(r, _, _)) => vk.present_render_target(hwnd, r as usize),
