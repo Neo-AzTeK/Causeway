@@ -320,7 +320,7 @@ impl Part {
 /// A new empty library, asked for with a null blob of length 0 as Direct3D 12
 /// documents. An empty slice's pointer is dangling, not null, and
 /// vkd3d-proton refuses it with `E_INVALIDARG`, so under Wine no library was
-/// ever made (`docs/TODO/pipeline-library-wine.md`).
+/// ever made (`docs/TODO/fixed/pipeline-library-wine.md`).
 pub(super) fn empty(device: &ID3D12Device1) -> windows::core::Result<ID3D12PipelineLibrary1> {
     let mut out = std::ptr::null_mut();
     // SAFETY: a null blob of length 0 asks for a new empty library; on success

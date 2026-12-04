@@ -10,6 +10,8 @@ branches editing different problems do not conflict.
 what was found), or add a file. One to three lines per item: what to do and why.
 Figures, run folders and shader hashes stay on the developer's machine (rule
 #1); the frame cost table in the root `README.md` is the one place for figures.
+A problem whose every item is done and proven moves to `fixed/`, with its
+`status:` saying so; the ranking grep below does not reach it.
 
 ## Ranking
 
