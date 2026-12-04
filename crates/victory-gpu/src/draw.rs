@@ -1699,10 +1699,56 @@ impl State {
         instances: u32,
         indexed_params: Option<(u32, i32, u32)>,
     ) -> bool {
+        // SRV diagnostic for the textured menu pipelines, before any early
+        // return, so it always logs the roots, views, and detile results.
+        {
+            let vs = p.stages.first().map(|s| s.shader.hash.as_str());
+            let ps = p.stages.get(1).map(|s| s.shader.hash.as_str());
+            let diag = matches!(
+                (vs, ps),
+                (Some("80cb958cde505e15"), Some("f9bf13c6c099ccec"))
+                    | (Some("f7f331c8c5b3a0d8"), Some("3bfe730f7e24ee1a"))
+            );
+            if diag {
+                static SRV_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SRV_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let mut found: Vec<String> = Vec::new();
+                    for root in &self.graphics {
+                        match root {
+                            Root::Table(base) => {
+                                for offset in 0..64u64 {
+                                    if let Some(crate::descriptor::View::Shader(res_key, _)) =
+                                        crate::descriptor::view(base.wrapping_add(offset * 32))
+                                    {
+                                        let det = crate::resource::detile_mip0(res_key as This)
+                                            .map(|(w, h, f, _)| format!("Some({w}x{h} fmt{f})"))
+                                            .unwrap_or_else(|| "None".into());
+                                        found.push(format!("Table(base={base:#x}) off{offset} key={res_key:#x} detile={det}"));
+                                    }
+                                }
+                            }
+                            other => found.push(format!("non-table root {other:?}")),
+                        }
+                    }
+                    tracing::warn!(graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
+                }
+            }
+        }
+        // One-shot reason a native-only pipeline falls back (returns false).
+        let native_reason = |why: &str| {
+            if p.native_only {
+                static NATIVE_REASON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !NATIVE_REASON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(pipeline = p.name, reason = why, "native_only pipeline returned false");
+                }
+            }
+        };
         let Some(vk) = crate::vk::global() else {
+            native_reason("no VkContext");
             return false;
         };
         let Some(&rt_key) = self.targets.first() else {
+            native_reason("no render target");
             return false;
         };
         // Fall back to D3D12 when the graphics path is disabled or the draw
@@ -1715,6 +1761,10 @@ impl State {
             || (max_per_stage != 0 && req > max_per_stage)
             || (max_per_set != 0 && req > max_per_set)
         {
+            native_reason(&format!(
+                "SRV limit: enabled={} req={req} per_stage={max_per_stage} per_set={max_per_set}",
+                vk.graphics_enabled()
+            ));
             return false;
         }
         // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6
@@ -1793,6 +1843,7 @@ impl State {
             .unwrap_or((1280, 720, 37));
         let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, color_fmt) else {
             once!("native Vulkan graphics: no render target ({w}x{h} fmt {color_fmt})");
+            native_reason(&format!("no Vk render target {w}x{h} fmt {color_fmt}"));
             return false;
         };
         let depth_view = if self.depth != 0 {
@@ -1803,6 +1854,7 @@ impl State {
         let depth_format = if depth_view.is_some() { 126 } else { 0 };
         let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, color_fmt, depth_format) else {
             once!(pipeline = p.name, "native Vulkan graphics: pipeline not prepared");
+            native_reason("pipeline not prepared (try_prepare returned None)");
             return false;
         };
         // Bind every live SRV texture from the graphics root tables into

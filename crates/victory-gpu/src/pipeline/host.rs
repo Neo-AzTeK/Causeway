@@ -22,7 +22,7 @@ use victory_shader::emit::{MEMORY_SPACE, MESH_SPACE, required_waves,ROOT_CBV_SPA
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Interface, PCSTR};
+use windows::core::PCSTR;
 
 use super::{Shader, Translated, fallback};
 use crate::caps::{
@@ -426,16 +426,9 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        // Native Vulkan graphics first: it translates to SPIR-V in milliseconds
-        // and never touches LLVM/vkd3d-proton, so a title whose first world
-        // frame wants hundreds of pipelines is not starved by 2.5 s D3D12
-        // builds. Only fall back to the D3D12 host build when native cannot run
-        // it (compute/mesh, no graphics state, or a stage without SPIR-V).
-        if !crate::caps::graphics_disabled() && g.is_some() {
-            if let Some(native) = Self::build_native(shaders, g) {
-                return Some(native);
-            }
-        }
+        // D3D12 build first: it populates `translated()` and the `user_data`
+        // push constants the native execute path reads. Only when it refuses do
+        // we fall back to a native-Vulkan-only pipeline (SPIR-V in ms, no LLVM).
         let made = Self::build(shaders, g, false, Pass::Title);
         if made.is_some() || !fallback::enabled() {
             if made.is_some() {
