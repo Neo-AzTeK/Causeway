@@ -37,9 +37,9 @@ mod tests;
 mod address_probe;
 
 pub use planner::{
-    BackendKind, BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryBackendPlan, MemoryBackendTier, MemoryPlan,
+    BackendKind, BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, GraphicsBindPlan, MemoryBackendPlan, MemoryBackendTier, MemoryPlan,
     TextureStoragePlan, UnifiedMemoryPlan, WaveNeed, WavePlan, aniso_point_mip, atomics64_heap, backend_plan, barycentrics,
-    binding_plan, doubles, format_choice, gpu_upload_copies, heap_indexing, memory_backend, memory_plan, mesh_shaders,
+    binding_plan, doubles, format_choice, gpu_upload_copies, graphics_bind_plan, heap_indexing, memory_backend, memory_plan, mesh_shaders,
     min_lod_clamp, reserved_address_space, reserved_textures, texture_storage_plan, TITLE_ADDRESS_BITS, unified_memory,
     wave64_native, wave_plan,
 };
@@ -155,6 +155,12 @@ pub struct VulkanCaps {
     pub memory_budget: bool,
     pub native_swizzle: bool,
     pub external_memory_host: bool,
+    /// `VkPhysicalDeviceLimits::maxPerStageDescriptorSampledImages`: sampled
+    /// images one shader stage may read. `0` when the probe could not read it.
+    pub max_per_stage_descriptor_sampled_images: u32,
+    /// `VkPhysicalDeviceLimits::maxDescriptorSetSampledImages`: sampled images
+    /// one descriptor set may hold. `0` when the probe could not read it.
+    pub max_descriptor_set_sampled_images: u32,
 }
 
 /// Who the adapter is. For logs and [`WORKAROUNDS`] only.
@@ -234,6 +240,20 @@ pub struct Caps {
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// `VICTORY_NATIVE_VK_GRAPHICS=0`, read once. The native Vulkan graphics path
+/// is off when this is set; callers fall back to D3D12.
+pub fn graphics_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("0")))
+}
+
+/// `VICTORY_NATIVE_VK_COMPUTE=0`, read once. The native Vulkan compute path is
+/// off when this is set; callers fall back to D3D12.
+pub fn compute_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_NATIVE_VK_COMPUTE").as_deref() == Some(std::ffi::OsStr::new("0")))
+}
 
 impl Caps {
     /// Nothing known: every query failed. The planners' most conservative

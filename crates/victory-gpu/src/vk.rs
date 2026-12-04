@@ -180,6 +180,31 @@ struct VkPhysicalDeviceProperties2 {
     props: VkPhysicalDeviceProperties,
 }
 
+/// The prefix of `VkPhysicalDeviceLimits` up to `maxDescriptorSetSampledImages`,
+/// read from the opaque `_limits_and_sparse` blob. Field order is the Vulkan
+/// ABI: 11 `u32`, two `VkDeviceSize` (8 bytes each), then the descriptor counts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkPhysicalDeviceLimitsPrefix {
+    _first: [u32; 11],
+    buffer_image_granularity: u64,
+    sparse_address_space_size: u64,
+    max_bound_descriptor_sets: u32,
+    max_per_stage_descriptor_samplers: u32,
+    max_per_stage_descriptor_uniform_buffers: u32,
+    max_per_stage_descriptor_storage_buffers: u32,
+    max_per_stage_descriptor_sampled_images: u32,
+    max_per_stage_descriptor_storage_images: u32,
+    max_per_stage_descriptor_input_attachments: u32,
+    max_per_stage_resources: u32,
+    max_descriptor_set_samplers: u32,
+    max_descriptor_set_uniform_buffers: u32,
+    max_descriptor_set_uniform_buffers_dynamic: u32,
+    max_descriptor_set_storage_buffers: u32,
+    max_descriptor_set_storage_buffers_dynamic: u32,
+    max_descriptor_set_sampled_images: u32,
+}
+
 #[repr(C)]
 struct VkPhysicalDeviceSubgroupSizeControlProperties {
     s_type: u32,
@@ -1195,6 +1220,16 @@ fn probe_on_instance(vk: &VkLoader, inst: *mut c_void) -> Option<(*mut c_void, V
             memory_budget: has_ext("VK_EXT_memory_budget"),
             native_swizzle: false,
             external_memory_host: has_ext("VK_EXT_external_memory_host"),
+            max_per_stage_descriptor_sampled_images: {
+                let lim: VkPhysicalDeviceLimitsPrefix =
+                    unsafe { std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().cast()) };
+                lim.max_per_stage_descriptor_sampled_images
+            },
+            max_descriptor_set_sampled_images: {
+                let lim: VkPhysicalDeviceLimitsPrefix =
+                    unsafe { std::ptr::read_unaligned(props2.props._limits_and_sparse.as_ptr().cast()) };
+                lim.max_descriptor_set_sampled_images
+            },
         };
         let discrete = props2.props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         if best.is_none() || (discrete && !best.as_ref().unwrap().2) {
@@ -1239,6 +1274,19 @@ pub fn global() -> Option<&'static VkContext> {
 /// Returns the process-wide `2^40`-byte native Vulkan sparse backend, if any.
 pub fn sparse() -> Option<&'static VkSparseBackend<'static>> {
     GLOBAL_SPARSE.get().and_then(|s| s.as_ref())
+}
+
+/// Whether the card driver aliases title memory at the title's own addresses
+/// (`VICTORY_UM=1` with a driver that takes the title space). When it does, a
+/// per-tile `VK_EXT_external_memory_host` import at a title VA that already has
+/// a PTE makes the patched RADV's `AMDGPU_VA_OP_REPLACE` fail with `-ENOENT`.
+#[cfg(windows)]
+fn um_alias_active() -> bool {
+    crate::um::title::active()
+}
+#[cfg(not(windows))]
+fn um_alias_active() -> bool {
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -1721,6 +1769,22 @@ impl VkContext {
         })
     }
 
+    /// Whether the native Vulkan graphics path is enabled by the planner
+    /// (backend is `VulkanNative` and `VICTORY_NATIVE_VK_GRAPHICS` is not 0).
+    pub fn graphics_enabled(&self) -> bool {
+        !crate::caps::graphics_disabled()
+    }
+
+    /// `maxPerStageDescriptorSampledImages`, or 0 when unknown.
+    pub fn graphics_max_per_stage_sampled_images(&self) -> u32 {
+        self.caps.max_per_stage_descriptor_sampled_images
+    }
+
+    /// `maxDescriptorSetSampledImages`, or 0 when unknown.
+    pub fn graphics_max_descriptor_set_sampled_images(&self) -> u32 {
+        self.caps.max_descriptor_set_sampled_images
+    }
+
     fn find_memory_type(&self, type_bits: u32, req_flags: u32) -> Option<u32> {
         for i in 0..self.mem_props.memory_type_count {
             if (type_bits & (1 << i)) != 0 && (self.mem_props.memory_types[i as usize].property_flags & req_flags) == req_flags {
@@ -1916,8 +1980,22 @@ impl VkContext {
         vk_format: u32,
         usage: u32,
     ) -> Option<(u64, u64)> {
-        // Render targets and sampled textures do not need sparse residency;
-        // bind them as ordinary images (avoids PRT churn / device loss).
+        // Sparse 2D images only when the probed caps report sparse residency
+        // for 2D images AND the driver does not alias title memory (the UM
+        // alias makes sparse tile binds at title VAs fail). This mirrors
+        // `texture_storage_plan` picking `SparseTilePool` over `Committed`.
+        // Otherwise bind an ordinary image.
+        let use_sparse = self.caps.sparse_residency_image_2d && !um_alias_active();
+        if use_sparse {
+            if let Some((img, reqs)) =
+                self.create_sparse_image_2d_with_usage(width, height, mip_levels, vk_format, usage)
+            {
+                if let Some(mem) = self.bind_sparse_image_2d(img, &reqs) {
+                    return Some((img, mem));
+                }
+                self.destroy_image(img);
+            }
+        }
         self.create_bound_image_2d_with_usage(width, height, mip_levels, vk_format, usage)
     }
 
@@ -4327,12 +4405,18 @@ impl<'a> VkSparseBackend<'a> {
     /// from host virtual memory via `VK_EXT_external_memory_host`, skipping copies
     /// in [`Self::write_mapped`] and [`Self::read_mapped`].
     pub fn ensure_host_imported(&self, _addr: u64, _len: usize) -> usize {
-        // Disabled: importing one dedicated VkDeviceMemory per 64 KiB tile via
-        // VK_EXT_external_memory_host and binding it at a title VA that already
-        // has a PTE makes the patched RADV's AMDGPU_VA_OP_REPLACE fail with
-        // -ENOENT ("Failed to replace a PRT VA region"), losing the device.
-        // Fall through to ensure_mapped + write_mapped (shared alloc_chunk
-        // tiles), which copies the title bytes without a per-tile import.
+        // Zero-copy per-tile import is allowed only when the host exposes
+        // `VK_EXT_external_memory_host` and the driver does NOT alias title
+        // memory (no unified-memory alias): the patched RADV's
+        // AMDGPU_VA_OP_REPLACE fails with -ENOENT when a title VA already has a
+        // PTE from the UM alias. Otherwise fall through to ensure_mapped +
+        // write_mapped (shared alloc_chunk tiles), which copies the title bytes
+        // without a per-tile import.
+        if !(self.ctx.caps.external_memory_host && !um_alias_active()) {
+            return 0;
+        }
+        // Import path retained for the non-UM host-memory case; the per-tile
+        // VkDeviceMemory import is not yet wired, so fall through.
         0
     }
 

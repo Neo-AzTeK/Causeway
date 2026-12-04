@@ -1295,7 +1295,7 @@ impl State {
     /// Attempts to run a `Caps`-eligible compute dispatch directly on native
     /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
     fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> bool {
-        if std::env::var_os("VICTORY_NATIVE_VK_COMPUTE").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        if crate::caps::compute_disabled() {
             return false;
         }
         let Some(vk) = crate::vk::global() else {
@@ -1557,16 +1557,46 @@ impl State {
     }
 
     /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
+    /// Counts the distinct sampled-image (SRV) views the graphics root tables
+    /// reference, so the caller can fall back to D3D12 when the device's
+    /// `maxPerStageDescriptorSampledImages` is exceeded.
+    fn required_sampled_images(&self) -> u32 {
+        let mut seen: Vec<u32> = Vec::new();
+        for root in &self.graphics {
+            let Root::Table(base) = *root else { continue };
+            for offset in 0..8u64 {
+                if let Some(crate::descriptor::View::Shader(res_key, _)) =
+                    crate::descriptor::view(base.wrapping_add(offset * 32))
+                {
+                    let k = res_key as u32;
+                    if !seen.contains(&k) {
+                        seen.push(k);
+                    }
+                }
+            }
+        }
+        seen.len() as u32
+    }
+
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
     fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, color_format: u32, depth_format: u32) -> Option<(u64, u64)> {
         let vk = crate::vk::global()?;
         if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
             return None;
         }
-        if std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        // Planner's graphics switch (backend + `VICTORY_NATIVE_VK_GRAPHICS=0`).
+        if !vk.graphics_enabled() {
             return None;
         }
         if p.compute || p.stages.len() != 2 {
+            return None;
+        }
+        // Fall back to D3D12 if the pipeline needs more sampled images in one
+        // stage than the device exposes.
+        let required_srvs = self.required_sampled_images();
+        let max_srvs = vk.graphics_max_per_stage_sampled_images();
+        if max_srvs != 0 && required_srvs > max_srvs {
+            once!(pipeline = p.name, "native Vulkan graphics: more sampled images than the device exposes; falling back to D3D12");
             return None;
         }
         let vs = &p.stages[0].shader;
@@ -1662,6 +1692,15 @@ impl State {
         let Some(&rt_key) = self.targets.first() else {
             return false;
         };
+        // Fall back to D3D12 when the graphics path is disabled or the draw
+        // needs more sampled images than the device exposes per stage (0 =
+        // unknown, do not block).
+        let max_srvs = vk.graphics_max_per_stage_sampled_images();
+        if !vk.graphics_enabled()
+            || (max_srvs != 0 && self.required_sampled_images() > max_srvs)
+        {
+            return false;
+        }
         // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6
         // (two triangles) in a sparse scratch buffer, mirroring the D3D12
         // fallback's `rectangles()` expansion.

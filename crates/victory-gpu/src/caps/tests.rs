@@ -649,6 +649,8 @@ fn memory_backend_and_texture_storage_follow_caps_tiers() {
             memory_budget: true,
             native_swizzle: true,
             external_memory_host: true,
+            max_per_stage_descriptor_sampled_images: 16,
+            max_descriptor_set_sampled_images: 32,
         }),
         ..Caps::unknown()
     };

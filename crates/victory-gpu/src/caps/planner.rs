@@ -410,3 +410,32 @@ pub fn texture_storage_plan(caps: &Caps) -> TextureStoragePlan {
         TextureStoragePlan::Committed
     }
 }
+
+/// What the native Vulkan graphics path may bind, derived purely from [`Caps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsBindPlan {
+    /// Native Vulkan graphics is usable at all (backend + dynamic rendering,
+    /// which Vulkan 1.3 guarantees, and not disabled by `VICTORY_NATIVE_VK_GRAPHICS=0`).
+    pub enabled: bool,
+    /// How many sampled images one shader stage may read (`maxPerStageDescriptorSampledImages`).
+    pub max_per_stage_sampled_images: u32,
+    /// How many sampled images one descriptor set may hold (`maxDescriptorSetSampledImages`).
+    pub max_descriptor_set_sampled_images: u32,
+}
+
+/// Selects the native Vulkan graphics path and its SRV limits from [`Caps`].
+///
+/// `enabled` is the planner's graphics switch: the backend must be
+/// [`BackendKind::VulkanNative`] and graphics must not be turned off with
+/// `VICTORY_NATIVE_VK_GRAPHICS=0`. The SRV counts come from the probed
+/// `VulkanCaps` limits; `0` means unknown, which callers treat as "no
+/// multi-SRV" and fall back to D3D12.
+pub fn graphics_bind_plan(caps: &Caps) -> GraphicsBindPlan {
+    let enabled = backend_plan(caps) == BackendKind::VulkanNative && !crate::caps::graphics_disabled();
+    let v = caps.vulkan_native;
+    GraphicsBindPlan {
+        enabled,
+        max_per_stage_sampled_images: v.map_or(0, |v| v.max_per_stage_descriptor_sampled_images),
+        max_descriptor_set_sampled_images: v.map_or(0, |v| v.max_descriptor_set_sampled_images),
+    }
+}
