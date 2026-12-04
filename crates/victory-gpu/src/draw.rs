@@ -1562,9 +1562,13 @@ impl State {
     /// `maxPerStageDescriptorSampledImages` is exceeded.
     fn required_sampled_images(&self) -> u32 {
         let mut seen: Vec<u32> = Vec::new();
-        for root in &self.graphics {
+        'outer: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
+            // Same range the binder scans (offset 0..8); cap at the table size.
             for offset in 0..8u64 {
+                if seen.len() as u32 >= crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES {
+                    break 'outer;
+                }
                 if let Some(crate::descriptor::View::Shader(res_key, _)) =
                     crate::descriptor::view(base.wrapping_add(offset * 32))
                 {
@@ -1591,11 +1595,14 @@ impl State {
         if p.compute || p.stages.len() != 2 {
             return None;
         }
-        // Fall back to D3D12 if the pipeline needs more sampled images in one
-        // stage than the device exposes.
+        // Fall back to D3D12 if the pipeline needs more sampled images than the
+        // device exposes per stage or per descriptor set.
         let required_srvs = self.required_sampled_images();
-        let max_srvs = vk.graphics_max_per_stage_sampled_images();
-        if max_srvs != 0 && required_srvs > max_srvs {
+        let max_per_stage = vk.graphics_max_per_stage_sampled_images();
+        let max_per_set = vk.graphics_max_descriptor_set_sampled_images();
+        let over = (max_per_stage != 0 && required_srvs > max_per_stage)
+            || (max_per_set != 0 && required_srvs > max_per_set);
+        if over {
             once!(pipeline = p.name, "native Vulkan graphics: more sampled images than the device exposes; falling back to D3D12");
             return None;
         }
@@ -1693,11 +1700,14 @@ impl State {
             return false;
         };
         // Fall back to D3D12 when the graphics path is disabled or the draw
-        // needs more sampled images than the device exposes per stage (0 =
-        // unknown, do not block).
-        let max_srvs = vk.graphics_max_per_stage_sampled_images();
+        // needs more sampled images than the device exposes per stage or per
+        // descriptor set (0 = unknown, do not block).
+        let max_per_stage = vk.graphics_max_per_stage_sampled_images();
+        let max_per_set = vk.graphics_max_descriptor_set_sampled_images();
+        let req = self.required_sampled_images();
         if !vk.graphics_enabled()
-            || (max_srvs != 0 && self.required_sampled_images() > max_srvs)
+            || (max_per_stage != 0 && req > max_per_stage)
+            || (max_per_set != 0 && req > max_per_set)
         {
             return false;
         }
@@ -1789,26 +1799,50 @@ impl State {
             once!(pipeline = p.name, "native Vulkan graphics: pipeline not prepared");
             return false;
         };
-        // Bind the first live SRV texture from the graphics root tables into
-        // DescriptorSet 0 binding 0, detiling GFX10-tiled memory safely via
-        // `texture::committed` + `victory_formats::texture`.
+        // Bind every live SRV texture from the graphics root tables into
+        // DescriptorSet 0 sampled-image array (bindings 0..N-1) and the shared
+        // sampler into the sampler array (bindings N..2N-1), detiling GFX10-
+        // tiled memory safely via `texture::committed` + `victory_formats`.
+        // N = min(GRAPHICS_MAX_SAMPLED_IMAGES, maxPerStageDescriptorSampledImages).
+        let cap = {
+            let per_stage = vk.graphics_max_per_stage_sampled_images();
+            let per_set = vk.graphics_max_descriptor_set_sampled_images();
+            let n = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
+            let mut c = n;
+            if per_stage != 0 {
+                c = c.min(per_stage);
+            }
+            if per_set != 0 {
+                c = c.min(per_set);
+            }
+            c
+        };
+        let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
+        let mut bound: u32 = 0;
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..8u64 {
+                if bound >= cap {
+                    break 'bind_srv;
+                }
                 if let Some(crate::descriptor::View::Shader(res_key, _)) =
                     crate::descriptor::view(base.wrapping_add(offset * 32))
                 {
                     if let Some(rt_view) = vk.render_target_view(res_key) {
-                        vk.update_descriptor_set_image(0, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
+                        vk.update_descriptor_set_image(bound, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
+                        vk.update_descriptor_set_image(n_samp + bound, 1, 0, vk.default_sampler(), 5);
                         crate::queue::set_last_srv(res_key, rt_view, 0);
-                        break 'bind_srv;
+                        bound += 1;
+                        continue;
                     }
                     if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
                         && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt(res_key, tw, th, vk_fmt, &linear)
                     {
-                        vk.update_descriptor_set_image(0, 0, srv_view, 0, 5);
+                        vk.update_descriptor_set_image(bound, 0, srv_view, 0, 5);
+                        vk.update_descriptor_set_image(n_samp + bound, 1, 0, vk.default_sampler(), 5);
                         crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
-                        break 'bind_srv;
+                        bound += 1;
+                        continue;
                     }
                 }
             }

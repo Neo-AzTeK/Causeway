@@ -1228,15 +1228,17 @@ fn emit_stage_bda_with_vs(
         push_inst(&mut b.decorations, OP_DECORATE, &[v_tex, DEC_DESCRIPTOR_SET, 0]);
         push_inst(&mut b.decorations, OP_DECORATE, &[v_tex, DEC_BINDING, 0]);
 
+        // Sampler array base = GRAPHICS_MAX_SAMPLED_IMAGES (16); storage image
+        // at 2N. Must match `vk::GRAPHICS_MAX_SAMPLED_IMAGES`.
         let v_samp = b.alloc_id();
         push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_samp, v_samp, SC_UNIFORM_CONSTANT]);
         push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_DESCRIPTOR_SET, 0]);
-        push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_BINDING, 1]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_samp, DEC_BINDING, 16]);
 
         let v_uav_img = b.alloc_id();
         push_inst(&mut b.globals, OP_VARIABLE, &[t_ptr_simg, v_uav_img, SC_UNIFORM_CONSTANT]);
         push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_DESCRIPTOR_SET, 0]);
-        push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_BINDING, 2]);
+        push_inst(&mut b.decorations, OP_DECORATE, &[v_uav_img, DEC_BINDING, 32]);
 
         Some((t_img2d, t_sampler, t_sampled_img, t_storage_img, v_tex, v_samp, v_uav_img))
     } else {

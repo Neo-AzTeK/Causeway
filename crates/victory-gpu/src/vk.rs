@@ -30,6 +30,12 @@ pub const ADDRESS_SPAN: u64 = 1u64 << TITLE_ADDRESS_BITS;
 const VK_SUCCESS: i32 = 0;
 const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 
+/// The native Vulkan graphics descriptor set holds this many sampled images
+/// (bindings `0..N-1`) and samplers (bindings `N..2N-1`), plus one storage
+/// image at binding `2N`. A draw that references more distinct textures than
+/// `min(N, maxPerStageDescriptorSampledImages)` falls back to D3D12.
+pub const GRAPHICS_MAX_SAMPLED_IMAGES: u32 = 16;
+
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
 const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
@@ -1598,29 +1604,33 @@ impl VkContext {
             }
             return None;
         }
-        let dsl_bindings = [
-            VkDescriptorSetLayoutBinding {
-                binding: 0,
+        let n = GRAPHICS_MAX_SAMPLED_IMAGES;
+        let mut dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = Vec::with_capacity((2 * n + 1) as usize);
+        for i in 0..n {
+            dsl_bindings.push(VkDescriptorSetLayoutBinding {
+                binding: i,
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                 descriptor_count: 1,
                 stage_flags: VK_SHADER_STAGE_ALL,
                 immutable_samplers: std::ptr::null(),
-            },
-            VkDescriptorSetLayoutBinding {
-                binding: 1,
+            });
+        }
+        for i in 0..n {
+            dsl_bindings.push(VkDescriptorSetLayoutBinding {
+                binding: n + i,
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
                 descriptor_count: 1,
                 stage_flags: VK_SHADER_STAGE_ALL,
                 immutable_samplers: std::ptr::null(),
-            },
-            VkDescriptorSetLayoutBinding {
-                binding: 2,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_ALL,
-                immutable_samplers: std::ptr::null(),
-            },
-        ];
+            });
+        }
+        dsl_bindings.push(VkDescriptorSetLayoutBinding {
+            binding: 2 * n,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_ALL,
+            immutable_samplers: std::ptr::null(),
+        });
         let dslci = VkDescriptorSetLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: std::ptr::null(),
@@ -1645,11 +1655,11 @@ impl VkContext {
         let pool_sizes = [
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: 1,
+                descriptor_count: n,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: n,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -1729,7 +1739,7 @@ impl VkContext {
                 s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 p_next: std::ptr::null(),
                 dst_set: default_desc_set,
-                dst_binding: 1,
+                dst_binding: n,
                 dst_array_element: 0,
                 descriptor_count: 1,
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -1783,6 +1793,11 @@ impl VkContext {
     /// `maxDescriptorSetSampledImages`, or 0 when unknown.
     pub fn graphics_max_descriptor_set_sampled_images(&self) -> u32 {
         self.caps.max_descriptor_set_sampled_images
+    }
+
+    /// The shared default sampler (bound into the sampler array).
+    pub fn default_sampler(&self) -> u64 {
+        self.default_sampler
     }
 
     fn find_memory_type(&self, type_bits: u32, req_flags: u32) -> Option<u32> {
