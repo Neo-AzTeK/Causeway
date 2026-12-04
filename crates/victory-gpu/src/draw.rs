@@ -1712,6 +1712,9 @@ impl State {
             if diag {
                 static SRV_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SRV_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let rt_key = self.targets.first().copied();
+                    // The rsrc binding slots the shader declares (0..GRAPHICS_MAX).
+                    let slots: Vec<u32> = (0..crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES).collect();
                     let mut found: Vec<String> = Vec::new();
                     for root in &self.graphics {
                         match root {
@@ -1721,16 +1724,25 @@ impl State {
                                         crate::descriptor::view(base.wrapping_add(offset * 32))
                                     {
                                         let det = crate::resource::detile_mip0(res_key as This)
-                                            .map(|(w, h, f, _)| format!("Some({w}x{h} fmt{f})"))
+                                            .map(|(w, h, f, linear)| {
+                                                let nonzero = linear.iter().filter(|&&b| b != 0).count();
+                                                let (mn, mx) = linear.iter().fold((255u8, 0u8), |(a, b), &v| {
+                                                    (a.min(v), b.max(v))
+                                                });
+                                                format!(
+                                                    "Some({w}x{h} fmt{f} bytes={} nonzero={nonzero} min={mn} max={mx})",
+                                                    linear.len()
+                                                )
+                                            })
                                             .unwrap_or_else(|| "None".into());
-                                        found.push(format!("Table(base={base:#x}) off{offset} key={res_key:#x} detile={det}"));
+                                        found.push(format!("off{offset} key={res_key:#x} detile={det}"));
                                     }
                                 }
                             }
                             other => found.push(format!("non-table root {other:?}")),
                         }
                     }
-                    tracing::warn!(graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
+                    tracing::warn!(?rt_key, ?slots, graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
                 }
             }
         }
