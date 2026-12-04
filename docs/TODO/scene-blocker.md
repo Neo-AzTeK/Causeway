@@ -435,13 +435,52 @@ items are not explained.
            ray-tracing count and the technique come from the title's shader
            files. So the vote's empty queue follows from the structure's
            contents: no geometry in it has a shader without its own
-           ray-tracing programs. **Next**: which is wrong, the contents or
-           the premise? Either the console's structure holds geometry ours
-           lacks (instances the title's CPU leaves out, such as a room's
-           proxies drawn with a shader without ray-tracing programs), or
-           lights get their room some other way than the 38b8a084 vote
-           (check the other 360 hit programs' dumps for an atomic on the
-           vote buffers). Not measured: the picture with the room fixed.
+           ray-tracing programs. Shader 0xeefa3297 is the name hash of
+           `shader_binning_utils` (118's is `billboard_nobump`): a utility
+           shader, not a material.
+        4. **The structure, the passes and the premise, checked** (wrec-39,
+           `--picked` index for lists 195..210 kept in the capture).
+           - The title builds the structure itself: its CPU writes the
+             instance descriptions into list-owned upload memory
+             (`list.rs` `allocate_upload`), and its compute passes write
+             nodes in the GPU's own format. Three casters walk it with
+             `image_bvh64_intersect_ray`, which we emulate
+             (`lower/bvh.rs`): 3592426e3e9142d8 (198:373, pass 0, counts
+             #2916), b58eb3ca6ee46427 (201:105, pass 1, #2924) and
+             36f04a4ed0ad1d9b (201:51, pass 2, rays from aab1b3c7 at 201:23,
+             #2920). Rays hit: pass 0 gives 514 hits in 40 hit groups,
+             pass 2 473 in 40 (`--watch <counts>:0:0x8004`). Every one maps
+             through the table to a material's own record (pass 0: 81, 325,
+             98, 276, …), none to 107. Nothing suggests the structure lacks
+             geometry the title gave it.
+           - The args writer 8dd8d739047fe557 takes a hit group's record
+             only from the table (+0x16b300 copy, its table slot +36). The
+             last two hit groups go to records `s6-1`/`s6-2` = 360/359
+             (constants 0x169 records, 0x2001 hit groups); no constant
+             selects 107.
+           - The lights' room vote is **pass 0's** dispatch of 38b8a084
+             (204:361, args #2915 +0xd60, constants `6b, 0`). It binds the
+             vote counts (#8029 +0x40000) and rooms (#8029 +0x50000) that
+             fb351395 (204:1622) reads. Pass 1 (204:1123) binds other #8029
+             ranges, and pass 2 (207:3082) binds null views there. With
+             `--picked`, only 321cc098721d9ca3 (198:89, resets count 0 and
+             room -1 per light) writes those ranges. So the premise holds:
+             only the vote adds counts, and fb351395 needs at least half of
+             N² (N from the constants) to give a light its room.
+           - So the vote can only count pass-0 hits on geometry whose
+             material falls back to `shader_binning_utils`. The title's CPU
+             never builds such a material in wrec-19 or wrec-39. Most of the
+             material builder's 19 callers pass a computed fallback flag;
+             two (title+0x52ed52d, +0x52ed5e6) pass 0.
+           **Blocker / next**: nothing of ours is found on this path. What
+           is left is which geometry the console gives the fallback (a
+           room's portals or proxy volumes, added only when the title's CPU
+           decides the camera or lights are in an interior?). Next, read
+           title+0x52ed4xx (the callers that pass 0) and what feeds them;
+           check whether an interior's portal or room geometry is ever
+           built in our runs. A capture inside the room once it has settled
+           would show whether such materials appear later. Not measured:
+           the picture with the room fixed.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
