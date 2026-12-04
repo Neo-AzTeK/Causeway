@@ -60,9 +60,15 @@ pub(crate) struct HostHeap {
     /// turn it off ([`HostHeap::without_read_marks`]).
     by_reads: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, which are taken (by
-    /// lists not yet reset, pairs, pool slots), and where the search from
-    /// the range's top end down starts.
-    next: Mutex<(u32, Vec<bool>, u32)>,
+    /// lists not yet reset, pairs, pool slots), where the search from the
+    /// range's top end down starts, and how many are taken.
+    next: Mutex<(u32, Vec<bool>, u32, u32)>,
+    /// The most dynamic slots taken since the usage line last logged
+    /// (`note_usage`), and what they were held for then (`held`), sampled
+    /// as slots are taken: the line's counts are of the moment it logs,
+    /// which may not be the peak. Locked after `next`.
+    #[cfg(feature = "diagnostics")]
+    peak: Mutex<(u32, [i64; 7])>,
     /// Slot pairs kept for host copies' views (`crate::memory`), past the
     /// dynamic slots and below the null buffer views: the next never
     /// taken, those given back, and where they end.
@@ -516,7 +522,9 @@ impl HostHeap {
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
             by_reads: std::sync::atomic::AtomicBool::new(crate::shader_cache::read_marks()),
-            next: Mutex::new((0, vec![false; extra as usize], extra.saturating_sub(1))),
+            next: Mutex::new((0, vec![false; extra as usize], extra.saturating_sub(1), 0)),
+            #[cfg(feature = "diagnostics")]
+            peak: Mutex::new((0, [0; 7])),
             pairs: Mutex::new((count + extra, Vec::new())),
             pairs_end: if sampler { total } else { total - NULL_VIEWS },
             strides,
@@ -626,7 +634,7 @@ impl HostHeap {
         static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if times.is_power_of_two() {
-            let used = self.next.lock().unwrap_or_else(|e| e.into_inner()).1.iter().filter(|&&t| t).count();
+            let used = self.next.lock().unwrap_or_else(|e| e.into_inner()).3;
             tracing::warn!(
                 n,
                 times,
@@ -648,14 +656,16 @@ impl HostHeap {
             return None;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken, down) = &mut *guard;
+        let (next, taken, down, used) = &mut *guard;
         {
             let quiet = crate::host::quiet_points();
             let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             retired.retain(|&(at, slot)| {
                 let back = at < quiet;
+                let at = (slot - self.count) as usize;
                 if back {
-                    taken[(slot - self.count) as usize] = false;
+                    *used -= taken[at] as u32;
+                    taken[at] = false;
                 }
                 !back
             });
@@ -708,6 +718,9 @@ impl HostHeap {
         self.note_usage(taken, found.is_none().then_some(n));
         let first = found?;
         taken[first..first + n].fill(true);
+        *used += n as u32;
+        #[cfg(feature = "diagnostics")]
+        self.note_peak(*used);
         if top {
             *down = first.checked_sub(1).unwrap_or(end - 1) as u32;
         } else {
@@ -770,7 +783,9 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            let back = slots.iter().filter(|&&t| t).count();
             slots.fill(false);
+            guard.3 -= back as u32;
         }
     }
 
@@ -1982,6 +1997,23 @@ pub(crate) mod held {
     #[cfg(feature = "diagnostics")]
     static HELD: [std::sync::atomic::AtomicI64; 7] = [const { std::sync::atomic::AtomicI64::new(0) }; 7];
 
+    /// The per-use counts now, in [`Use`] order.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn counts() -> [i64; 7] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [0, 1, 2, 3, 4, 5, 6].map(|k| HELD[k].load(Relaxed))
+    }
+
+    /// The per-use counts as the usage line names them, for counts taken at
+    /// another moment (`HostHeap::peak`).
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn counts_line(held: &[i64; 7]) -> String {
+        let [tables, runs, used, clears, pairs, lists, pool] = *held;
+        format!(
+            "tables {tables}, root runs {runs} ({used} used), clears {clears}, pairs {pairs}, pool {pool}, by {lists} lists"
+        )
+    }
+
     /// `n` more (or fewer) slots, or lists, held for `what`.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     pub(crate) fn add(what: Use, n: i64) {
@@ -2049,7 +2081,7 @@ pub(crate) mod held {
     pub(super) fn line() -> String {
         use std::sync::atomic::Ordering::Relaxed;
         let twins = TWIN_SLOTS.load(Relaxed);
-        let [tables, runs, used, clears, pairs, lists, pool] = [0, 1, 2, 3, 4, 5, 6].map(|k| HELD[k].load(Relaxed));
+        let [tables, runs, used, clears, pairs, lists, pool] = counts();
         let [back, ms] = [0, 1].map(|k| GIVEN_BACK[k].swap(0, Relaxed));
         let age = ms.checked_div(back).unwrap_or(0);
         format!(
@@ -2066,6 +2098,19 @@ pub(crate) mod held {
 
 #[cfg(feature = "diagnostics")]
 impl HostHeap {
+    /// Samples the usage peak: the most dynamic slots taken since the
+    /// usage line last logged, with what they were held for then. The
+    /// counts lag by the take it samples (its user has not said yet).
+    fn note_peak(&self, used: u32) {
+        if self.count == 0 {
+            return;
+        }
+        let mut peak = self.peak.lock().unwrap_or_else(|e| e.into_inner());
+        if used > peak.0 {
+            *peak = (used, held::counts());
+        }
+    }
+
     /// Every 5 s, and at the first few refusals, of a title view heap: how
     /// much of the dynamic range is taken, its largest free run, how many
     /// 256-slot runs it still has, and what the slots are held for.
@@ -2086,6 +2131,10 @@ impl HostHeap {
             *last = Some(std::time::Instant::now());
         }
         let used = taken.iter().filter(|&&t| t).count();
+        let (most, then) = {
+            let mut peak = self.peak.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *peak)
+        };
         let (mut largest, mut runs256, mut run) = (0, 0, 0);
         for &t in taken.iter().chain([&true]) {
             if t {
@@ -2098,10 +2147,11 @@ impl HostHeap {
         }
         tracing::info!(
             refused = ?refused,
-            "dynamic view slots: {used} of {} taken, largest free run {largest}, {runs256} free 256-runs; held: {}{}",
+            "dynamic view slots: {used} of {} taken, largest free run {largest}, {runs256} free 256-runs; held: {}{}; most {most} taken since the last line, held then: {}",
             self.dynamic,
             held::line(),
-            past::line()
+            past::line(),
+            held::counts_line(&then)
         );
     }
 }
@@ -3527,6 +3577,33 @@ mod tests {
         }
         let next = heap.memory_views();
         assert_eq!(next, Some(top - 3 * MEMORY_VIEWS), "the search goes on down from where it ended");
+    }
+
+    /// The count of taken dynamic slots keeps up with the bitmap: takes,
+    /// releases, and a pool slot given back once the GPU work in flight
+    /// has run.
+    #[test]
+    fn the_taken_count_keeps_up_with_the_bitmap() {
+        let Some(heap) = capped() else {
+            return; // no host GPU
+        };
+        let count = |heap: &HostHeap| {
+            let guard = heap.next.lock().unwrap();
+            (guard.3, guard.1.iter().filter(|&&t| t).count() as u32)
+        };
+        assert_eq!(count(&heap), (0, 0), "none at first");
+        let first = heap.dynamic(10).unwrap();
+        assert_eq!(count(&heap), (10, 10));
+        let second = heap.dynamic(1).unwrap();
+        heap.release(first, 10);
+        assert_eq!(count(&heap), (1, 1), "{second} still taken");
+        let quiet = crate::host::quiet_points();
+        heap.retired.lock().unwrap().push((quiet, second));
+        crate::host::quiet_point();
+        assert_eq!(heap.take(heap.dynamic, false), Some(heap.count), "the retired slot free again: all fit");
+        assert_eq!(count(&heap), (heap.dynamic, heap.dynamic), "its freeing counted");
+        heap.release(heap.count, heap.dynamic);
+        assert_eq!(count(&heap), (0, 0));
     }
 
     #[test]
