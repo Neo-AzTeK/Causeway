@@ -751,7 +751,12 @@ impl State {
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
-        let root = p.root.as_ref().unwrap().as_raw() as usize;
+        // A native-only pipeline has no D3D12 root; skip the bind (the native
+        // path already ran, or the draw was dropped). Do not unwrap.
+        let Some(root_sig) = p.root.as_ref() else {
+            return false;
+        };
+        let root = root_sig.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
