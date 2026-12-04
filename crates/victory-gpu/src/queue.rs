@@ -531,6 +531,21 @@ extern "system" fn present(
                         && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
                     {
                         let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                        if (36..=42).contains(&frame) {
+                            tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan plane frame 36..42");
+                        }
+                        if frame >= 39 && lit > 0 {
+                            static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.chunks_exact(4) {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame39.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame39.ppm");
+                            }
+                        }
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }

@@ -3656,12 +3656,43 @@ fn emit_stage_bda_with_vs(
                             push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, vec2]);
                             pk
                         }
-                        "v_cvt_pkrtz_f16_f32" | "v_pack_b32_f16" => {
+                        "v_cvt_pkrtz_f16_f32" => {
                             let (a, c) = (to_f32(&mut b, &mut body, s0), to_f32(&mut b, &mut body, s1));
                             let vec2 = b.alloc_id();
                             push_inst(&mut body, OP_COMPOSITE_CONSTRUCT, &[t_v2f32, vec2, a, c]);
                             let pk = b.alloc_id();
                             push_inst(&mut body, OP_EXT_INST, &[t_u32, pk, glsl_ext, GLSL_PACK_HALF_2X16, vec2]);
+                            pk
+                        }
+                        "v_pack_b32_f16" => {
+                            // Two f16 sources (NOT f32): apply abs/neg/opsel per
+                            // 16-bit half, then pack h0 | (h1 << 16).
+                            let mut halves = [0u32; 2];
+                            for k in 0..2u32 {
+                                let mut h = s0;
+                                if (v.opsel >> k) & 1 != 0 {
+                                    let sh = b.c_u32(16);
+                                    let t = b.alloc_id();
+                                    push_inst(&mut body, OP_SHIFT_RIGHT_LOGICAL, &[t_u32, t, h, sh]);
+                                    h = t;
+                                }
+                                let mask = b.c_u32(if (v.abs >> k) & 1 != 0 { 0x7fff } else { 0xffff });
+                                let m = b.alloc_id();
+                                push_inst(&mut body, OP_BITWISE_AND, &[t_u32, m, h, mask]);
+                                h = m;
+                                if (v.neg >> k) & 1 != 0 {
+                                    let x = b.c_u32(0x8000);
+                                    let t = b.alloc_id();
+                                    push_inst(&mut body, OP_BITWISE_XOR, &[t_u32, t, h, x]);
+                                    h = t;
+                                }
+                                halves[k as usize] = h;
+                            }
+                            let sh16 = b.c_u32(16);
+                            let hi = b.alloc_id();
+                            push_inst(&mut body, OP_SHIFT_LEFT_LOGICAL, &[t_u32, hi, halves[1], sh16]);
+                            let pk = b.alloc_id();
+                            push_inst(&mut body, OP_BITWISE_OR, &[t_u32, pk, halves[0], hi]);
                             pk
                         }
                         "v_add_nc_u16" | "v_sub_nc_u16" | "v_mul_lo_u16" | "v_lshlrev_b16" | "v_lshrrev_b16" => {
@@ -4355,13 +4386,23 @@ fn emit_stage_bda_with_vs(
                         vals.insert(w, val);
                     }
                 }
-                Fields::Exp { target, src, .. } => {
+                Fields::Exp { target, src, compr, .. } => {
                     if let Some(&var) = exp_vars.get(target) {
                         let c_fzero = b.c_f32(0.0);
                         let ch = [0, 1, 2, 3].map(|i| {
                             src[i].map_or(c_fzero, |op| {
                                 let u = read_op(&mut b, &vals, inst, op, 0);
-                                to_f32(&mut b, &mut body, u)
+                                if *compr {
+                                    // Two f16 channels packed per VGPR: unpack and
+                                    // take component (i % 2).
+                                    let uv = b.alloc_id();
+                                    push_inst(&mut body, OP_EXT_INST, &[t_v2f32, uv, glsl_ext, GLSL_UNPACK_HALF_2X16, u]);
+                                    let comp = b.alloc_id();
+                                    push_inst(&mut body, OP_COMPOSITE_EXTRACT, &[t_f32, comp, uv, (i % 2) as u32]);
+                                    comp
+                                } else {
+                                    to_f32(&mut b, &mut body, u)
+                                }
                             })
                         });
                         let vec = b.alloc_id();
