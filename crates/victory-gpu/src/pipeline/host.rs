@@ -1079,9 +1079,13 @@ impl HostPipeline {
             scratch,
             emulated: None,
             native_only: false,
-                vk_blend_enable: 1,
-                vk_cull_mode: 0,
-                vk_depth_write: 1,
+            vk_blend_enable: g.blend.RenderTarget[0].BlendEnable.0 as u32,
+            vk_cull_mode: match g.rasterizer.CullMode {
+                D3D12_CULL_MODE_NONE => 0,
+                D3D12_CULL_MODE_FRONT => 1,
+                _ => 2,
+            },
+            vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
         })
     }
 }

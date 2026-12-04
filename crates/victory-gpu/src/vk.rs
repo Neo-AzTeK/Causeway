@@ -5003,39 +5003,43 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             return;
         }
         let binds = std::mem::take(&mut s.pending);
-        let buf_bind = VkSparseBufferMemoryBindInfo {
-            buffer: self.buffer,
-            bind_count: binds.len() as u32,
-            binds: binds.as_ptr(),
-        };
-        let bsi = VkBindSparseInfo {
-            s_type: VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
-            p_next: std::ptr::null(),
-            wait_sem_count: 0,
-            wait_sems: std::ptr::null(),
-            buffer_bind_count: 1,
-            buffer_binds: &buf_bind,
-            image_opaque_bind_count: 0,
-            image_opaque_binds: std::ptr::null(),
-            image_bind_count: 0,
-            image_binds: std::ptr::null(),
-            signal_sem_count: 0,
-            signal_sems: std::ptr::null(),
-        };
-        let mut first_bad: Option<(u64, u64, u64, u64)> = None;
-        unsafe {
-            let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let rc = (self.ctx.vk.queue_bind_sparse)(self.ctx.queue, 1, &bsi, 0);
-            if rc != VK_SUCCESS {
-                first_bad = binds.first().map(|b| (b.resource_offset, b.size, b.memory, b.memory_offset));
-                tracing::warn!(
-                    rc,
-                    bind_count = binds.len(),
-                    first = ?first_bad,
-                    "native Vulkan: queue_bind_sparse (BDA buffer) failed"
-                );
+        // Bind in bounded batches: a single vkQueueBindSparse with thousands of
+        // binds can fail (rc=-4) at the world transition, leaving the BDA buffer
+        // unmapped and the title writing to a null pointer. Chunk to 256.
+        let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in binds.chunks(256) {
+            let buf_bind = VkSparseBufferMemoryBindInfo {
+                buffer: self.buffer,
+                bind_count: chunk.len() as u32,
+                binds: chunk.as_ptr(),
+            };
+            let bsi = VkBindSparseInfo {
+                s_type: VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+                p_next: std::ptr::null(),
+                wait_sem_count: 0,
+                wait_sems: std::ptr::null(),
+                buffer_bind_count: 1,
+                buffer_binds: &buf_bind,
+                image_opaque_bind_count: 0,
+                image_opaque_binds: std::ptr::null(),
+                image_bind_count: 0,
+                image_binds: std::ptr::null(),
+                signal_sem_count: 0,
+                signal_sems: std::ptr::null(),
+            };
+            unsafe {
+                let rc = (self.ctx.vk.queue_bind_sparse)(self.ctx.queue, 1, &bsi, 0);
+                if rc != VK_SUCCESS {
+                    let first_bad = chunk.first().map(|b| (b.resource_offset, b.size, b.memory, b.memory_offset));
+                    tracing::warn!(
+                        rc,
+                        bind_count = chunk.len(),
+                        first = ?first_bad,
+                        "native Vulkan: queue_bind_sparse (BDA buffer) failed"
+                    );
+                }
+                let _ = (self.ctx.vk.queue_wait_idle)(self.ctx.queue);
             }
-            let _ = (self.ctx.vk.queue_wait_idle)(self.ctx.queue);
         }
     }
 }
