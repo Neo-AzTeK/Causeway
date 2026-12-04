@@ -2198,6 +2198,22 @@ impl VkContext {
         rts.get(&key).map(|&(img, _, _, _, _, _)| img)
     }
 
+    /// Drops any cached native Vulkan sampled image for `key` so the next bind
+    /// re-detiles/re-uploads from title memory. Called after a D3D12 copy
+    /// (CopyTextureRegion/CopyBufferRegion) writes the backing resource, so
+    /// world textures streamed at the loading->world transition are not stale.
+    pub fn invalidate_sampled_image(&self, key: usize) {
+        let removed = {
+            let mut cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
+            cache.remove(&key)
+        };
+        if let Some((img, mem, view, _, _)) = removed {
+            self.destroy_image_view(view);
+            self.destroy_image(img);
+            self.free_memory(mem);
+        }
+    }
+
     /// A 1x1 black sampled-image view, bound into descriptor slots the title
     /// left null so a shader's `binding N` never reads an uninitialized slot.
     pub fn fallback_image_view(&self) -> u64 {
