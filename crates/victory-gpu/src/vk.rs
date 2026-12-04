@@ -2198,6 +2198,21 @@ impl VkContext {
         rts.get(&key).map(|&(img, _, _, _, _, _)| img)
     }
 
+    /// A 1x1 black sampled-image view, bound into descriptor slots the title
+    /// left null so a shader's `binding N` never reads an uninitialized slot.
+    pub fn fallback_image_view(&self) -> u64 {
+        static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let cached = FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let view = self
+            .get_or_upload_sampled_image_fmt(usize::MAX, 1, 1, 37, &[0u8; 4])
+            .unwrap_or(0);
+        FALLBACK.store(view, std::sync::atomic::Ordering::Relaxed);
+        view
+    }
+
     /// Clears a native Vulkan render target to `color` using dynamic rendering.
     pub fn clear_render_target(&self, key: usize, color: [f32; 4]) -> bool {
         let _ = self.flush_graphics_batch();

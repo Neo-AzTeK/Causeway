@@ -1995,27 +1995,31 @@ impl State {
                 tracing::warn!(?rt_key, ?slots, graphics = ?&self.graphics, views = ?&found, "SRV diag textured menu");
             }
         }
+        let fallback_view = vk.fallback_image_view();
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..64u64 {
+                if offset as u32 >= cap {
+                    break 'bind_srv;
+                }
+                // Preserve the root-table slot index so `binding N` in the shader
+                // reads the descriptor at table offset N; null slots get a 1x1
+                // fallback instead of compacting later textures down.
+                let slot = offset as u32;
                 let view = crate::descriptor::view(base.wrapping_add(offset * 32));
                 let res_key = match view {
                     Some(crate::descriptor::View::Shader(r, _))
-                    | Some(crate::descriptor::View::Unordered(r, _, _)) => r,
-                    _ => continue,
+                    | Some(crate::descriptor::View::Unordered(r, _, _)) => Some(r),
+                    _ => None,
                 };
-                if bound >= cap {
-                    break 'bind_srv;
-                }
-                {
+                let mut placed = false;
+                if let Some(res_key) = res_key {
                     if let Some(rt_view) = vk.render_target_view(res_key) {
-                        vk.update_descriptor_set_image(bound, 0, rt_view, 0, 5); // SHADER_READ_ONLY_OPTIMAL
-                        vk.update_descriptor_set_image(n_samp + bound, 1, 0, vk.default_sampler(), 5);
+                        vk.update_descriptor_set_image(slot, 0, rt_view, 0, 5);
+                        vk.update_descriptor_set_image(n_samp + slot, 1, 0, vk.default_sampler(), 5);
                         crate::queue::set_last_srv(res_key, rt_view, 0);
-                        bound += 1;
-                        continue;
-                    }
-                    if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
+                        placed = true;
+                    } else if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
                         && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt_ex(
                             res_key,
                             tw,
@@ -2025,13 +2029,17 @@ impl State {
                             crate::texture::title_written_key(res_key),
                         )
                     {
-                        vk.update_descriptor_set_image(bound, 0, srv_view, 0, 5);
-                        vk.update_descriptor_set_image(n_samp + bound, 1, 0, vk.default_sampler(), 5);
+                        vk.update_descriptor_set_image(slot, 0, srv_view, 0, 5);
+                        vk.update_descriptor_set_image(n_samp + slot, 1, 0, vk.default_sampler(), 5);
                         crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
-                        bound += 1;
-                        continue;
+                        placed = true;
                     }
                 }
+                if !placed && fallback_view != 0 {
+                    vk.update_descriptor_set_image(slot, 0, fallback_view, 0, 5);
+                    vk.update_descriptor_set_image(n_samp + slot, 1, 0, vk.default_sampler(), 5);
+                }
+                bound = bound.max(slot + 1);
             }
         }
         if diag {

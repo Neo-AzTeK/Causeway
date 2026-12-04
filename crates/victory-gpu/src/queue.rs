@@ -606,6 +606,19 @@ extern "system" fn present(
                                 tracing::info!(frame, w, h, lit, "wrote /tmp/frame_post_btn.ppm");
                             }
                         }
+                        // Late dump: the frame 192+ menu/world transition.
+                        if frame >= 200 {
+                            static LATE_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !LATE_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.chunks_exact(4) {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_late.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_late.ppm");
+                            }
+                        }
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
