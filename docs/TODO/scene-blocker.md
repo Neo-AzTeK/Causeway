@@ -508,6 +508,20 @@ items are not explained.
            entries given a record; an entry left at 0x3ff without 0xb8000
            flags is a fallback candidate, and its shader's geometry would
            be the vote's target.
+           **Measured** (run `shadertable-1`, `VICTORY_WATCH_TABLE=
+           8420a48:8420a44:30`): the table has an entry for every shader
+           (934; capacity 0x42a), 361 with their own record and 573 left
+           at 0x3ff, of which **533 meet the fallback condition**; the four
+           globals end at 84, 118, 107, 174. So fallback shaders are
+           plentiful: what keeps 107 out of the material table is that no
+           geometry put in the ray-traced scene uses one. The step that
+           decides it is the geometry filter before the builder (shader
+           object +0x3c must hold all of 0x2001 or all of 0x2008, title+
+           0x52ed41f); the static reading above suggested 0x2000 marks
+           "in the ray-traced scene". Next: which shaders carry those bits
+           (where +0x3c is set from the shader file), and whether any
+           fallback-eligible shader does; if one does, its geometry is the
+           vote's target and should be in the scene.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
