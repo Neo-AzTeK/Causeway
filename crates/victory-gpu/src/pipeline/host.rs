@@ -46,6 +46,23 @@ pub(crate) struct GraphicsState {
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
 }
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        Self {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            inputs: self.inputs.clone(),
+            names: self.names.clone(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
 
 impl Default for GraphicsState {
     fn default() -> Self {
@@ -409,6 +426,25 @@ pub(crate) struct HostPipeline {
     /// The lazily-built D3D12 pipeline/root for `native_only` pipelines.
     #[allow(dead_code)]
     lazy: std::sync::OnceLock<Option<(ID3D12PipelineState, ID3D12RootSignature)>>,
+    /// The graphics state a native-only pipeline was built from, so the D3D12
+    /// pipeline can be built lazily if the native path cannot run the draw.
+    lazy_state: Option<GraphicsState>,
+}
+
+impl HostPipeline {
+    /// The D3D12 pipeline for a native-only pipeline, built on first use: a
+    /// draw the native path cannot run runs here instead of being dropped.
+    pub(crate) fn ensure_d3d12(&self) -> Option<&(ID3D12PipelineState, ID3D12RootSignature)> {
+        self.lazy
+            .get_or_init(|| {
+                let g = self.lazy_state.as_ref()?;
+                let shaders: Vec<Arc<Shader>> =
+                    self.stages.iter().map(|s| s.shader.clone()).collect();
+                let p = Self::build(&shaders, Some(g), false, Pass::Title)?;
+                Some((p.pso?, p.root?))
+            })
+            .as_ref()
+    }
 }
 
 /// The compute pass of an emulated mesh pipeline and its scratch layout.
@@ -514,6 +550,7 @@ impl HostPipeline {
                     emulated: None,
                     native_only: true,
                     lazy: std::sync::OnceLock::new(),
+                lazy_state: None,
                     vk_blend_enable: 1,
                     vk_cull_mode: 0,
     vk_depth_write: 1,
@@ -612,6 +649,7 @@ impl HostPipeline {
             emulated: None,
             native_only: true,
                     lazy: std::sync::OnceLock::new(),
+                lazy_state: Some(g.clone()),
             vk_blend_enable: g.blend.RenderTarget[0].BlendEnable.0 as u32,
             vk_cull_mode: match g.rasterizer.CullMode {
                 D3D12_CULL_MODE_NONE => 0,
@@ -1043,6 +1081,7 @@ impl HostPipeline {
                 emulated: None,
                 native_only: false,
                 lazy: std::sync::OnceLock::new(),
+                lazy_state: None,
                 vk_blend_enable: 1,
                 vk_cull_mode: 0,
 vk_depth_write: 1,
@@ -1092,6 +1131,7 @@ vk_depth_write: 1,
                 emulated: None,
                 native_only: false,
                 lazy: std::sync::OnceLock::new(),
+                lazy_state: None,
                 vk_blend_enable: 1,
                 vk_cull_mode: 0,
 vk_depth_write: 1,
@@ -1201,6 +1241,7 @@ vk_depth_write: 1,
             emulated: None,
             native_only: false,
                 lazy: std::sync::OnceLock::new(),
+                lazy_state: Some(g.clone()),
             vk_blend_enable: g.blend.RenderTarget[0].BlendEnable.0 as u32,
             vk_cull_mode: match g.rasterizer.CullMode {
                 D3D12_CULL_MODE_NONE => 0,

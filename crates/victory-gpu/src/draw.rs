@@ -751,10 +751,17 @@ impl State {
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
-        // A native-only pipeline has no D3D12 root; skip the bind (the native
-        // path already ran, or the draw was dropped). Do not unwrap.
-        let Some(root_sig) = p.root.as_ref() else {
-            return false;
+        // A native-only pipeline has no D3D12 root; build it lazily so the draw
+        // runs on D3D12 instead of being dropped. Skip if it cannot be built.
+        let lazy;
+        let root_sig = if let Some(r) = p.root.as_ref() {
+            r
+        } else {
+            let Some((pso, root)) = p.ensure_d3d12() else {
+                return false;
+            };
+            lazy = (pso, root);
+            &lazy.1
         };
         let root = root_sig.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
