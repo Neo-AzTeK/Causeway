@@ -101,6 +101,278 @@ items are not explained.
       Open: which input gives these surfaces their ambient or bounce light
       in the real game, and why ours gives none. Restore the alias only once
       its blocks are explained.
+      Measured offline 2026-12-03 (wrec-19, lane values of 207:583 at the
+      bunk pixel joined with `shader-info --disasm` of 1702071f810bed34):
+      - **The program has no ambient, probe or bounce term.** Its colour sum
+        is three things: (1) the cluster-light loop (the 3D image at 0x1680
+        gives a light bitmask, 6 = lights 1 and 2 at this tile; each light's
+        visibility is `image_load #7801` at 0x1ca8, which is 0 here, so the
+        loop stops at 0x3b60); (2) `#2931` at screen uv (0x3f34), times
+        (1 - F), times the 1/pi albedo; (3) `#16519` at screen uv (0x3f18),
+        times F. #2931 and #16519 are 0 here. The other reads are not light:
+        0x060c-0x0630 (four 2D samples at uv about 0.54,0.56) are fog
+        extinction colours that go into exp(-k*distance) at 0x39a8; 0x07fc
+        (the 256x16 asset #16524) gives the surface's diffuse reflectance
+        (see below); 0x0afc is the sun shadow mask, 0 here.
+      - **#2931 is the sun, and it is the tile programs' result, not
+        ambient.** 195:58 (compute 34fb51b8a0312e82, 8x4) loads #7709 at
+        0x2a4 (`s[40:47]` = table offset 0x1e0 = slot 881055), scales it by
+        the exposure (147.29), denoises it with gather4s of its neighbours
+        and stores it packed as R9G9B9E5 into #2931 (UAV slot 881063).
+        #7709 holds the sun's lit colour: 88.5% zero, white on the yard and
+        the girl is not in it (she is lit by another term of #2931). The
+        room is black in it; its mean is 0.11 only because of the yard.
+        #7709 is written by 195:17 (compute 2dc364df5d3278b8, 17640 groups)
+        and 195:32 (940c2635dc1312f4, 11160 groups), the two classes of 28800
+        groups of 8x4; the 7200-entry tile list #7715 (R32_UINT, y<<16|x of
+        a 16x8 or 16x16 pixel tile) is filled by atomics, so **its order
+        differs every run** (3489 of 7200 entries moved between two runs;
+        the set of each class does not). So a lane of 195:17/195:32 cannot be
+        aimed at a pixel: the bunk tile (1056,528) is in the second class
+        (index 3600 + n, mode 16x16). A lane of 195:58 can (group = pixel/8,
+        pixel/4).
+      - **Where the room gets its light in our picture.** The wall pixel
+        (200,300) is drawn by another pixel-shader variant (207:43,
+        48e74d16cbfa45e3) and ends non-zero (0.054, 0.044, 0.036) from the
+        same cluster-light loop (accumulators 17.6, 15.1, 13.1 before the
+        exposure); its #2931 and #16519 are 0 as well. The shirt is drawn by
+        207:783 (78a7a69c077ecfdc). So the room is lit by the two point
+        lights alone, and the bunk corner has none because #7801's
+        visibility word is 0 there. Over the whole picture lights 0 and 1 of
+        #7801 hold partial words in the upper-left walls and ceiling and 0 in
+        a large lower-right block (floor, bunk corner, papers); the
+        lower-right is exactly where our regions are darkest (bunk -3.6,
+        papers -4.0 against walls -2.2).
+      - **The zero is made by 205:51** (compute 5cf00dc39042edaf, 4x8, 160x90
+        groups, deterministic lanes: `--values 205:51 --lane 133,66,0,0`
+        gives 2590 values): three `image_sample_c_lz` of the 2D-array
+        shadow maps at 0x573c, 0x57c4, 0x5950 return 0. First light: cube
+        face 2 (+y), slice `face >> 1` = 1, uv (0.141, 0.708), reference
+        depth 0.711; second: slice 1, uv (0.427, 0.710), reference 0.600
+        (the stored depths 0.51 and 0.43 are the earlier session's).
+        The shadow maps (#3054, #3057, D16, 768x768x3) hold a static part
+        (slices 1 and 2) and a dynamic part (slice 0, the draws of list
+        130 and 133). **Correction of an earlier note here: the frame does
+        not build the static part.** Its sources (#3063, #3060, #3105) have
+        no writer in the frame (`--writers`: "recorded contents at the
+        frame's start"); 130:63/67/71 (ec982aaadc623a49, 58 instructions)
+        copy them one to one into the twins (#3385, #3387, #3511: gather4,
+        unorm stores, no scale), the twins go through staging (129:21-27,
+        132:1-7) as same-format D16 copies into #3054/#3057. So the static
+        depth the lookup reads is **what the recording run had built before
+        this frame**, not something list 130 draws; nothing in the replay
+        of this frame can be wrong for it except the lookup.
+      - **The 256x16 asset (#16524) is a 16x16x16 colour lookup of the
+        base colour, and its content is non-neutral** (measured 2026-12-03,
+        207:583 at 0x07fc and 0x0814, 207:43 at 0x07d8 and 0x07ec). The
+        input is the image at table offset 0x920 (`image_load` at 0x00d0):
+        **#7830, the base-colour target (f27), through its sRGB view**
+        (bunk (1066,533): 0.784, 0.804, 0.796 stored, 0.578, 0.609, 0.598
+        loaded; alpha 5/255 as stored). The coordinates are plain: tile =
+        floor(16 * blue), x in the strip = tile/16 + red * 15/256 + 1/512,
+        y = green * 15/16 + 1/32, blended with the next tile by fract(16 *
+        blue): a trilinear 3D lookup, so the coordinates are right. The
+        result times 1/pi is v34-v36, and **it is read only after the light
+        loop ends (0x3bec on): it multiplies the later terms (the sun's
+        #2931 among them), not the cluster-light loop**.
+        The asset has no writer (created once, "recorded contents at the
+        frame's start"; 22.7% zero), the picture of it is smooth and
+        structured, and no byte permutation or R10G10B10A2/R11G11B10 reading
+        makes its neutral diagonal grey, so it is not a plain decode slip.
+        Along r = g = b: black up to 0.5, then green-blue, white (255,255,
+        255) -> (0, 205, 227) with red 0 all along. So **a neutral base
+        colour gives (nearly) black through it: bunk, and the wall variant
+        (207:43: (0, 0, 0) and (0, 0.003, 0.004))**, while the orange shirt
+        base (0.61, 0.10, 0.03 linear) gives about (0.16, 0.025, 0.01). With
+        any sun term present, a grey wall or bunk would stay black here,
+        which the reference's warm sunlit wall contradicts. Either the
+        lookup is not an albedo (its other use is not found), or its input
+        (the base colour of these surfaces: blue-grey in the target, orange
+        in the reference, `reference-differences` 14) is wrong: the LUT's
+        orange-red lies at high blue and low green, so a base-colour defect
+        of the bunk (item 3: texture decode, a red/blue swap would turn
+        orange into blue-grey) is the cheapest explanation. **Not
+        established**; test: swap or correct the base colour of the bunk in
+        the replay and see the LUT's output.
+      Measured on the pixel's own threads (2026-12-03; thread index of a
+      4x8 group is Morton order: x0,y0,x1,y1,y2; a thread's pixel is x =
+      2*(4*gx+tx)+parity, y = 8*gy+ty; the bunk pixel is thread 19 of group
+      133,66, the shirt (580,540) thread 20 of 72,67). The compare samples
+      are at 0x573c, 0x57c4, 0x5950, 0x598c, 0x59b0, 0x59bc; the reference
+      depth is exactly `distance to the light / 6` (4.2765 and 3.6056 m give
+      0.7122 and 0.6004). Light A reads #3054 (heap slot 1314), light B
+      #3057 (slot 1327):
+      | pixel | light | distance | reference | map, slice, uv | stored | result |
+      | bunk (wrec-19) | A | 4.28 m | 0.711 | #3054, 1, (0.148,0.710) | 0.508 | 0 |
+      | bunk (wrec-19) | B | 3.61 m | 0.600 | #3057, 1, (0.432,0.709) | 0.432 | 0 |
+      | bunk (wrec-35) | A, B | 4.2, 3.6 m | 0.700, 0.585 | slice 1, same uv +-0.005 | 0.50, 0.43 | 0, 0 |
+      | shirt (wrec-19) | A | 4.32 m | 0.719 | #3054, 0, (0.716,0.004) | 0.564 | 0 |
+      | shirt (wrec-19) | B | 3.34 m | 0.556 | #3057, 1, (0.319,0.719) | 0.561 | 1 |
+      So the stored/reference ratio is **1.009 at the shirt for light B**:
+      encoding, scale, copies and lookup agree where the receiver is the
+      surface the map saw. The 0.72 of the bunk is therefore not a scale of
+      ours (retracted: the earlier note here that the cache differs between
+      recordings was wrong; it came from reading the wrong twin, 4045; the
+      two recordings agree to 2%). The maps say a surface stands 3.05 m
+      (A) and 2.59 m (B) from the lights on the bunk's rays, nearer than
+      the bunk by 1.2 and 1.0 m: the bunk corner is under the upper bunk,
+      so the point lights are shadowed there as they would be in the real
+      game. (Shirt, light A: slice 0 is the dynamic slice, 0.564 against
+      0.719 at v = 0.004, an edge texel, not judged.)
+      **Consequence: the missing light of the bunk corner, papers and walls
+      is not the point lights' shadow test. Next lead: the sun.** The
+      room's sun term is #2931 from #7709 (195:17/195:32), black in the
+      room, and the bunk's own sun mask (0x1400 / 0x0afc) is 0; the
+      reference has a low warm sun through the window on the wall, bunk,
+      hair and shirt (`reference-differences` 2). Find the sun's shadow
+      input of 195:17/195:32 (a static cached map like these, a cascade,
+      or a volume) and compare it with the window opening; `--readers` of
+      the maps those programs bind, then the same texel measurement.
+      The sun, measured 2026-12-03 (`--extract` notes name each slot's
+      resource; `--writers` the frame's writers):
+      - 195:17 (2dc364df5d3278b8) and 195:32 (940c2635dc1312f4) **contain
+        no shadow-compare sample** (no `image_sample_c`): the sun's
+        visibility is not tested there; it must arrive in an input they load.
+        Their inputs by slot (table [5], base 881013): depth #7812, packed
+        normals #2971 (1280x720 BGRA8, noise-like pictures: an encoding),
+        linear depth #2920 (-9200..10000), #2924, #7714, #7706-#7709 (the
+        stages' own targets), #16521, #7668/#7666/#7664 and many buffers;
+        the unaimable tile order (see above) keeps a lane from showing which
+        one carries the sun's shadow. Not found.
+      - 207:583's table offset 0x1400 (and 0x0afc, the earlier "sun shadow
+        mask" label) is **#7813** (1280x720 f61 render target): its only
+        writer in the frame is `ClearRenderTarget` at 183:450, no draw or
+        dispatch writes it (`--writers 7813`; `--flow 183..207` shows no draw
+        bound to it), zero at the frame's start too. The program only does
+        `v45 = max(v45, mask)` with it (v45 is already 1 at the bunk), so it
+        is not what darkens the bunk, but **a render target that is cleared
+        and never drawn into is a missing pass**: a draw that should fill
+        it is absent from the frame or not replayed. Open: which draws the
+        title issues into it (candidates: draws dropped for pipelines our
+        replay refuses; `--listing` counts), and whether it is the "lit-
+        surface mask" item below.
+      - **#7813 is not shown to be a missing pass** (2026-12-04). The
+        capture is the title's own command stream: `--flow 1..300
+        --flow-draws` names #7813 nowhere (no target, no table entry), the
+        clear 183:450 is its only writer, the replay refuses no pipeline
+        ("0 refused"), and no other resource has its bytes (the only
+        neighbour, #7814, is 160x90x13). The draws right after the clear
+        (183:474, 183:483: 36 and 42 indices, viewport 40x23, no render
+        target) write unordered views, not it. The reader is the 207
+        variants only: `v45 = max(v45, mask)`, where v45 is 1.0 when a
+        per-pixel condition (0x0258) holds, then `v75 = v71 * v45` and
+        `1 - v45` blend a per-light factor (0x1a7c-0x1ac8). So the mask
+        matters only for pixels whose condition is false, and at the bunk
+        v45 is already 1: written or not, the bunk would not change.
+        Which pixels have v45 = 0 is not measured.
+      - **The "sun shadow mask" of the older notes is #2932** (wrec-19 mean
+        0.0343: the lit level, `.034-.046`; so this capture is a lit one, the
+        sampler fix is in). Decoded (R9G9B9E5) at the pixels, after 195:59:
+        bunk, papers, wall (200,300), wall (900,150) and window are 0 in
+        #2931 and #2932; the shirt has #2931 (0.069, 0.030, 0.027) and #2932
+        (0.115, 0.048, 0.040); the girl and the yard only #2931 (0.057 and
+        0.053 red). Only the shirt, girl and yard get sun in the room's
+        picture, no wall or bunk does.
+      - **195:58 picks its source by a per-pixel class that is the
+        stencil plane of #7812** (`image_load` at 0x11ec, table offset 0x100
+        = slot 881048 = #7812's stencil view). Aimed at the pixels (195:58 is
+        deterministic: group = (x/8, y/4), thread = (y%4)*8 + x%8; 8x4 groups
+        in plain row order, unlike 205:51's Morton order): **bunk and wall
+        have stencil 4 and read #7708 (0x1474; 0 at both) and never reach
+        the #7707 read at 0x1830; the shirt has stencil 28 and reads both
+        (0)**. #7707, written by the tile programs 195:17/195:32, is
+        **(0.859, 0.508, 0.531) at the bunk pixel**, the only non-zero value
+        of these targets in the room, a warm rose like the reference's
+        shadows, and nothing reads it for stencil 4. #7708 is 0 at bunk and
+        wall; at the window pixel (500,150) #7708 is (8.1, 2.1, 0.7) (warm
+        sun) and #7700 (0.16, 0.04, 0.01). Open: what #7707 is (it is read
+        by 195:39/195:45/195:58), why the tile program wrote a rose value
+        for a pixel whose class does not read it, and whether stencil 4 is
+        right for walls and the bunk (the stencil is written by the
+        geometry draws; compare with the pixels that do read #7707).
+        Measured next (2026-12-04, wrec-19, offline): see the next bullets.
+      - **The stencil classes (#7812, 1280x720 stencil plane, dumped)**:
+        4 on 73% of the picture (walls, bunk, papers, floor, the girl's hair,
+        furniture), 28 on 19% (the girl's shirt and skin, the people in the
+        yard, the large foreground shape on the right), 0 on 8% (sky seen
+        through the window), 1 (0.6%), and a few of 57/60/129. So the
+        195:58 choice is: static world (4) reads #7708 only, characters
+        (28) read #7708 and #7707. Both samples in the room (bunk, wall) are
+        class 4; the shirt is 28.
+      - **What the sun programs 195:17/195:32 read** (`--extract 195:17
+        --picked`, slots from table offset: slot = 338832 + offset/32):
+        the main depth (#2667, `image_load` at 0xac0: zero = no geometry,
+        the gate writes zeros), its stencil (0x740), the normals (#7729: a
+        valid picture of the whole scene), a terrain height map (#15539
+        1536x1748, the island, copied from staging by 22 commands,
+        `image_sample_lz`), two static assets (#15550 1024x2048 with 12 mips,
+        #15994 2048x2048), #2913 (2048x120), and buffers #2915 (3680
+        records of 56 bytes: 14 half-floats), #2916, #2923, #7238 and the tile
+        lists #7715/#7722. **None is a per-frame sun shadow map**: no
+        cascade depth and no texture the shadow passes write is bound, which
+        agrees with the shaders having no compare. (#2932, mean 0.034, is the
+        later denoise of #7707/#7708, not an input.) The two programs
+        together dispatch 17640 + 11160 = 28800 groups of 8x4 pixels =
+        3600 tiles of 16x16: every tile of the screen is covered. The tile
+        list #7715 (atomic append, so its order differs between runs) names
+        3599 distinct tiles; the bunk's tile, the wall's and the shirt's are
+        all in it.
+      - **A wall pixel through 195:17** (`--values 195:17 --lane 8000,0,0,5`:
+        pixel (5,240), left wall, depth 0.048, stencil raw 8 in #2667): it
+        passes the depth gate and the sun term comes out **0** (the `R9G9B9E5`
+        store at 0x1eec is 0). Why: (1) the far-field terms are ramps over
+        the distance (clamp(d*0.000667 - 0.333), clamp(d*0.002 - 5.6)) and d
+        is 1.04, so they are 0 for any near pixel; (2) the near term sums
+        up to three records (cell indices 280 and two more, weights 0.08,
+        0.0074...) of **#2915 (56 bytes each, 14 half-floats, a 3x4 matrix
+        applied to the pixel's position and normal, then clamped and
+        square-rooted)**, and **every record it reads is all zero**. So the
+        zeros come from the data, not from the arithmetic.
+      - **#2915 (what holds the zeros)**: 3680 records; 1709 are non-zero
+        when list 192 starts, list 192 changes 64 of them (35 become
+        non-zero, 29 become zero; the two dispatches 192:5920/5926 change
+        none; 192:5937 does the rest) and 1715 are non-zero at 195:17.
+        Record 280 is zero before and after: it is not written by this frame
+        at all, so it holds what the capture gave it. The CPU wrote the whole
+        buffer before submission 0 (`--writers`), `--missing` finds nothing
+        missing for wrec-19, so the capture agrees that the bytes are what it
+        recorded. **Unverified: whether the real game's record 280 is zero.**
+        The next checks: (a) the same record in another recording (wrec-35)
+        and in a later frame: if it is non-zero there, the capture's
+        starting state is what is wrong; (b) what 192:5937 (shader
+        17e736204a05a105, 1840 groups of two records) and its neighbours in
+        list 192 write for the records the room's pixels name, since only
+        64 of 3680 change per frame.
+      - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
+        same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
+        the girl (#7707) and at the window (#7708); the two programs change
+        2.5% of #7707's pixels, 11% of #7708's and 12.7% of #7706's. The
+        pictures show what #7707 is: stale shapes of the people with sheared
+        blocks (it is a history target), and #7708 is lit only inside the
+        window opening (yard, buildings, people) and black in the whole
+        room. So the rose value at the bunk is a leftover or an unchanged
+        result, and no class-4 pixel of the room has sun in #7708.
+      - **Base-colour swap, done offline on the palette** (not a replay):
+        evaluating the 256x16 LUT (#16524) as the shader does, the bunk's
+        base colour (0.78, 0.80, 0.80, near white-grey) gives (0.000, 0.041,
+        0.045) (dark teal), the papers' (0.83, 0.82, 0.86) give (0.000, 0.129,
+        0.147), the wall's (0.69, 0.68, 0.66) give (0.000, 0.002, 0.003); an
+        orange-red paint colour such as (0.80, 0.35, 0.10) gives (0.253,
+        0.098, 0.010) and the shirt's own (0.80, 0.36, 0.20) gives (0.168,
+        0.026, 0.010). So a bunk whose base colour were the reference's
+        orange-red would come out about 3.8 times brighter (1.9 stops) and
+        warm, against the 3.6 stops missing; the rest is the light. The
+        lighting arithmetic is fine; whether the base colour at the bunk is
+        wrong is the thing to check (item 3 of `reference-differences`: the
+        bunk's base-colour target is white-grey/blue-grey, the reference's
+        bunk is orange-red). Unverified: a replay with the bunk's base
+        colour replaced (needs a way to change a texture's contents in
+        `replay`).
+      Also open: the palette (0x07fc), which gives the bunk its near-black,
+      red-less albedo. Nothing here is a code fix; no title run;
+      `cargo xtask scenes` not run. A copy of the 5cf00dc39042edaf
+      container was put into wrec-35's `containers` folder (outside the
+      repository) so `--values` runs on that capture.
 - [ ] The lit-surface mask is a multiplier, 1 = lit: every reader multiplies by
       it (measured); the meaning is inferred.
 - [ ] Old saved pipelines darken a shot: needs repeating. One-run brightness
