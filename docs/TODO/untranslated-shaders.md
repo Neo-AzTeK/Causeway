@@ -20,9 +20,47 @@ status: open
       program changes form; nothing newly runs. Tests: a synthetic
       program past the limit translates only as compute and draws (GPU
       test, 288 and 576 primitive slots).
-- [ ] Lane mask read as data: a select on the SCC a waterfall loop leaves is
-      done (the large meshes' vertex programs translate). Other programs may
-      refuse it for other patterns.
+- [x] Lane mask read as data: a select on the SCC a waterfall loop leaves is
+      done (the large meshes' vertex programs translate). Other patterns:
+      none left — the pack census of 2026-12-04 (after the stride fix) finds
+      no refusal for a lane mask read as data; the whole pack emits all
+      8765 mesh programs and 14212 of 14247 vertex and pixel.
+- [x] Structured buffer of unknown stride, the bulk: a byte-address buffer
+      (stride 1) counts the raw host view's bytes as its records. Ported
+      from the unmerged `claude/untranslated-5a0f47` (whose UAVsAtEveryStage
+      fix was already on main); the pack census: all mesh programs emit,
+      the unknown-stride refusals drop from 65 to 4. Left, not seen in
+      runs: a record query through a non-idxen load (4, rtdirectional
+      shadows compute).
+- [ ] A descriptor read only as data (36 pixel programs, e.g.
+      PS_PuddleDetect): they read a descriptor's size dwords (dword 1 bits
+      30-31 and dword 2's width and height packing, dwords 3 and 4) that
+      `descriptor_data` can rebuild — but only when a resource use names the
+      view's kind, and these loads have none: the program samples other
+      descriptors of the same table at other dynamic indices (a small
+      buffer's data dwords are the indices), so the "same address, loaded
+      again" link finds no use. Lead: name the kind without a use (the
+      words read are the image size packing), or link a use at another
+      dynamic index of the same table.
+- [ ] A descriptor's address or format read as data (6 compute programs,
+      rtdirectional shadows): buffer dwords 0 and 1 (the base address)
+      read as data, then joined with other values and read behind a
+      whole-wave section into an exec mask. The value exists (the host's
+      view addresses, as the BVH pattern serves); serving it eagerly
+      breaks the proof machinery — which today keeps a provable
+      `Missing` correct — and the join lowering (three proof tests
+      miscompile or fail). Lead: carry a materializable value through
+      the join and unread proofs, not only a provable `Missing`.
+- [ ] A whole-wave section step the simulation does not follow (5 compute
+      programs, e.g. water_shading CS_TransmissionVolumetrics): each needs
+      its pattern in `wave`'s simulation.
+- [ ] A constant buffer's descriptor read as data (1, rtdirectional
+      shadows compute).
+- [x] An address in an SGPR that is no root parameter: all 195 are the
+      geometry stage, which no host pipeline runs (only vertex, mesh,
+      pixel and compute translate) — a census artifact, not an
+      untranslated program. If a title pipeline ever binds a geometry
+      stage, that is a new problem.
 - [x] Barycentrics read as numbers, on a host without `SV_Barycentrics`: the
       two pixel programs that did this (a bloom downsample and a grid
       sample, post-processing, not the hair) translate now when the host
@@ -33,15 +71,14 @@ status: open
       that does read a barycentric as a number there stays refused
       ("barycentrics read directly"). Census with
       `VICTORY_CENSUS_NO_BARYCENTRICS=1`: none refused for it.
-- [ ] Without a lead yet: structured buffer of unknown stride, a descriptor
-      read as data in other programs, a lane mask read as data, a whole-wave
-      section step the simulation does not follow, an address in an SGPR that
-      is no root parameter (many programs). Counted on main, 2026-12-04, the
-      372 formerly failing containers: 195 SGPR address, 65 unknown stride
-      (61 of the 65 translate on the unmerged `claude/untranslated-5a0f47`
-      handover, `E:/Causeway-tools/notes/untranslated-shaders.md`), 36
-      descriptor as data, 6 descriptor address, 5 whole-wave step, 1
-      constant-buffer descriptor.
+- [ ] Without a lead yet: a descriptor read as data in other programs
+      (36, the pixel size queries above), the descriptor address joins
+      (6, above), a whole-wave section step (5, above), a constant
+      buffer's descriptor (1, above). Counted on main, 2026-12-04, the
+      whole pack (26503 containers): 8765 of 8765 mesh, 14212 of 14247
+      vertex and pixel, 2665 of 2682 compute emit; refused: 195 geometry
+      (census artifact), 36, 6, 5, 4 stride, 1. The 372 formerly failing
+      containers: mesh 58 of 58 emit (was 0).
 - [x] The lighting stage's compute programs that did not translate do now,
       checked offline with the validator, not yet in a title run (one of them
       has a mesh-vertex-like output and may be the producer mid-size BVH
