@@ -441,6 +441,44 @@ impl HostPipeline {
                 return Some(native);
             }
         }
+        // Native Vulkan compute: a single compute stage that translates to
+        // SPIR-V needs no D3D12 PSO (try_dispatch_native_vulkan uses the
+        // shader's SPIR-V directly); skip the eager vkd3d-proton compile.
+        if !crate::caps::compute_disabled() && g.is_none() && shaders.len() == 1 {
+            let cs = &shaders[0];
+            if cs.stage == "compute" && cs.spirv().is_some() && cs.translated().is_some() {
+                return Some(HostPipeline {
+                    compute: true,
+                    mesh: false,
+                    pso: None,
+                    root: None,
+                    stages: vec![Stage {
+                        shader: cs.clone(),
+                        user_data: None,
+                        root_cbvs: Vec::new(),
+                        root_srvs: Vec::new(),
+                        root_uavs: Vec::new(),
+                        memory: None,
+                        memory_dirty: None,
+                        view_addresses: None,
+                        samplers: None,
+                        counted: false,
+                    }],
+                    name: format!("{shaders:?} (native)"),
+                    rectangles: false,
+                    slots: 0,
+                    fallback: false,
+                    inputs: Vec::new(),
+                    marks: None,
+                    scratch: Vec::new(),
+                    emulated: None,
+                    native_only: true,
+                    vk_blend_enable: 1,
+                    vk_cull_mode: 0,
+                    vk_depth_write: 1,
+                });
+            }
+        }
         // D3D12 build (compute, mesh, or SPIR-V-untranslatable graphics).
         let made = Self::build(shaders, g, false, Pass::Title);
         if made.is_some() || !fallback::enabled() {

@@ -2165,9 +2165,14 @@ impl State {
                 let buf = u64::from(w[0]) | (u64::from(w[1] & 0xffff) << 32);
                 dump("ps cbuffer +32", buf + 32, 32);
                 let sh = crate::shadow::find(buf, 1).map(|s| (s.start, s.len));
-                // SAFETY: diagnostics only; the address came from a live view.
-                let raw: [u32; 24] = unsafe { (buf as *const [u32; 24]).read_unaligned() };
-                tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, raw = ?raw, "native Vulkan graphics cbuffer source");
+                // SAFETY: diagnostics only; skip null/zero buffers (the title
+                // may not have filled the cbuffer yet).
+                if buf != 0 {
+                    let raw: [u32; 24] = unsafe { (buf as *const [u32; 24]).read_unaligned() };
+                    tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, raw = ?raw, "native Vulkan graphics cbuffer source");
+                } else {
+                    tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, "native Vulkan graphics cbuffer source (null)");
+                }
             }
             for &(slot, _, addr) in &vbufs {
                 tracing::info!(slot, "native Vulkan graphics vertex slot");
@@ -2437,6 +2442,12 @@ impl State {
             return;
         }
         if self.try_dispatch_native_vulkan(p, [x, y, z]) {
+            return;
+        }
+        // A native-only compute pipeline has no D3D12 PSO; do not fall back to
+        // the D3D12 bind path (it would deref a null pso).
+        if p.native_only {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // Diagnostic: identified the swapchain plane writer as compute pipeline
