@@ -2349,6 +2349,8 @@ fn buffer_srv(
     let align = alignment(element, stride);
     // The copy its own bytes are in, its first element on `align` there.
     let start = address + buffer.FirstElement * element;
+    #[cfg(feature = "diagnostics")]
+    crate::writer::view(stride, start, u64::from(buffer.NumElements) * element);
     let Some((shadow, own)) =
         for_view(start, u64::from(buffer.NumElements) * element, align)
     else {

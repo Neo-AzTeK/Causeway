@@ -2,12 +2,16 @@
 //! title buffers of those lengths. Each such buffer (and every other address
 //! showing its pages) is kept read-only in 4 KiB blocks; a write faults into
 //! [`crate::watch`]'s handler, which hands it here: the block opens, the
-//! block opened before closes, and the writing instruction is recorded once
+//! one opened two blocks before closes, and the writing instruction is recorded once
 //! per buffer and instruction, with its registers and the return addresses
 //! on its stack that lie in the same allocation (an image: its base and the
 //! offsets, which are the RVAs). A thread logs the records once a second,
 //! off the faulting thread. A writer sweeping the buffer costs one fault
-//! per block; a later write to another block faults again.
+//! per block; a later write to another block faults again. The block opened
+//! before the latest stays open, so a write across a block boundary goes
+//! through.
+//! `VICTORY_WRITER_STRIDE=<stride>,...` (hex) watches the same way the title
+//! memory that buffer views of structures of those sizes read.
 //!
 //! Only blocks found read-write are closed (again once a second, as pages
 //! get mapped and shown elsewhere): blocks a disk load left without
@@ -18,6 +22,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const BLOCK: usize = 4 << 10;
+/// No block.
+const NONE: usize = usize::MAX;
 /// Buffers watched at most.
 const BUFFERS: usize = 16;
 /// Instructions recorded at most.
@@ -56,8 +62,10 @@ struct Record {
 /// The fault path only reads and changes what is there: `records` has its
 /// whole capacity from the first buffer on, so a fault never allocates.
 struct State {
-    /// Each buffer's start and length, and the block it last opened.
-    buffers: Vec<(usize, usize, Option<usize>)>,
+    /// Each buffer's start and length, and the blocks it last opened, the
+    /// latest first ([`NONE`]: none): two stay open, so that one write
+    /// across a block boundary goes through.
+    buffers: Vec<(usize, usize, [usize; 2])>,
     windows: Vec<Window>,
     records: Vec<Record>,
 }
@@ -69,27 +77,60 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 static ANY: AtomicBool = AtomicBool::new(false);
 
+/// The hex numbers of a switch's comma-separated list.
+fn numbers(name: &str) -> Vec<usize> {
+    std::env::var(name)
+        .map(|v| {
+            v.split(',').filter_map(|n| usize::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()
+        })
+        .unwrap_or_default()
+}
+
 fn lengths() -> &'static [usize] {
     static LENS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
-    LENS.get_or_init(|| {
-        std::env::var("VICTORY_WRITER")
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|n| usize::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
+    LENS.get_or_init(|| numbers("VICTORY_WRITER"))
+}
+
+fn strides() -> &'static [usize] {
+    static STRIDES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    STRIDES.get_or_init(|| numbers("VICTORY_WRITER_STRIDE"))
 }
 
 /// A title buffer exists at `start` (`len` bytes): watched if its length is
-/// one asked for. Its pages are often mapped after it is made, and shown at
-/// other addresses later, so a thread looks again once a second
-/// ([`refresh`]).
+/// one asked for.
 pub(crate) fn buffer(start: usize, len: usize) {
-    if !lengths().contains(&len) {
+    if lengths().contains(&len) {
+        watch(start, len);
+    }
+}
+
+/// A buffer view of structures of `stride` bytes reads `[start, start +
+/// len)` of title memory: watched if its stride is one asked for
+/// (`VICTORY_WRITER_STRIDE`). Tables inside a larger allocation of the
+/// title's have no buffer of their own; the views the shaders read them by
+/// name them.
+pub(crate) fn view(stride: u32, start: u64, len: u64) {
+    if strides().is_empty() || stride == 0 {
         return;
     }
+    // Each stride seen once, so a stride asked for that no view has shows.
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&stride) {
+            seen.push(stride);
+            tracing::info!(stride, start = format_args!("{start:#x}"), len, "VICTORY_WRITER: a view of this stride");
+        }
+    }
+    if strides().contains(&(stride as usize)) && len != 0 {
+        watch(start as usize, len as usize);
+    }
+}
+
+/// Watches `[start, start + len)`. Its pages are often mapped after it is
+/// known, and shown at other addresses later, so a thread looks again once
+/// a second ([`refresh`]).
+fn watch(start: usize, len: usize) {
     {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if s.buffers.iter().any(|b| b.0 == start) {
@@ -102,7 +143,7 @@ pub(crate) fn buffer(start: usize, len: usize) {
         if s.records.capacity() == 0 {
             s.records.reserve_exact(RECORDS);
         }
-        s.buffers.push((start, len, None));
+        s.buffers.push((start, len, [NONE; 2]));
     }
     crate::watch::install();
     crate::safecopy::on();
@@ -166,7 +207,7 @@ fn refresh() {
     }
     s.windows = windows;
     for w in &s.windows {
-        let keep = s.buffers.iter().find(|b| b.0 == w.buffer).and_then(|b| b.2).unwrap_or(usize::MAX);
+        let keep = s.buffers.iter().find(|b| b.0 == w.buffer).map_or([NONE; 2], |b| b.2);
         close_writable(w.at, w.len, keep);
     }
 }
@@ -210,8 +251,8 @@ fn census(at: usize, len: usize) -> String {
 }
 
 /// Makes the read-write blocks of `[at, at + len)` read-only, except the
-/// block at `keep`.
-fn close_writable(at: usize, len: usize, keep: usize) {
+/// blocks at `keep` ([`NONE`]: none).
+fn close_writable(at: usize, len: usize, keep: [usize; 2]) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -235,12 +276,14 @@ fn close_writable(at: usize, len: usize, keep: usize) {
                     unsafe { VirtualProtect(from as *const _, to - from, closed, &mut old) };
                 }
             };
-            if (p..run_end).contains(&keep) {
-                close(p, keep);
-                close(keep + BLOCK, run_end);
-            } else {
-                close(p, run_end);
+            let mut from = p;
+            let mut kept: Vec<usize> = keep.into_iter().filter(|k| (p..run_end).contains(k)).collect();
+            kept.sort_unstable();
+            for k in kept {
+                close(from, k);
+                from = from.max(k + BLOCK);
             }
+            close(from, run_end);
         }
         p = run_end.max(p + BLOCK);
     }
@@ -270,17 +313,23 @@ pub(crate) fn fault(at: usize, context: &windows_sys::Win32::System::Diagnostics
         // SAFETY: as above, with the block's modifiers kept.
         unsafe { VirtualProtect(block as *const _, BLOCK, PAGE_READWRITE | (old & !0xff), &mut old) };
     }
-    // The rest of this block's 64 KiB page (the watch opens whole pages) and
-    // the block opened before close again.
+    // The rest of this block's 64 KiB page (the watch opens whole pages)
+    // closes again, but for the block opened before: a write across their
+    // boundary needs both.
     let page = at & !(crate::watch::PAGE - 1);
     let from = page.max(w.at);
     let to = (page + crate::watch::PAGE).min(w.at + w.len);
-    close_writable(from, to - from, block);
-    if let Some(b) = s.buffers.iter_mut().find(|b| b.0 == start) {
-        if let Some(before) = b.2.filter(|&before| before != block) {
-            close_writable(before, BLOCK, usize::MAX);
+    let latest = s.buffers.iter().find(|b| b.0 == start).map_or(NONE, |b| b.2[0]);
+    close_writable(from, to - from, [block, latest]);
+    if let Some(b) = s.buffers.iter_mut().find(|b| b.0 == start)
+        && b.2[0] != block
+    {
+        // The block opened before stays open with this one; the one before
+        // it closes.
+        if b.2[1] != NONE && b.2[1] != block {
+            close_writable(b.2[1], BLOCK, [NONE; 2]);
         }
-        b.2 = Some(block);
+        b.2 = [block, b.2[0]];
     }
     let rip = context.Rip as usize;
     let found = s.records.iter().position(|r| r.rip == rip && r.buffer == start);
