@@ -3,6 +3,7 @@
 //! from them as a stream.
 
 use std::ffi::{CString, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -231,8 +232,35 @@ pub(super) unsafe fn stream(
 }
 
 /// A pipeline library and the name of a pipeline in it; whether one was
-/// stored is set under the lock (calls on the library are made under it).
-pub(super) type Library<'a> = (&'a ID3D12PipelineLibrary1, &'a windows::core::HSTRING, &'a std::sync::Mutex<bool>);
+/// stored is set under the lock. Loads share it (the library is
+/// free-threaded, and they are most of a load from a warm cache); a store
+/// holds it alone. The time each step took is added to `times`.
+pub(super) type Library<'a> = (&'a ID3D12PipelineLibrary1, &'a windows::core::HSTRING, &'a std::sync::RwLock<bool>, &'a Times);
+
+/// Time spent on pipelines, by step, summed over the threads (microseconds),
+/// and how many of each.
+#[derive(Default)]
+pub(super) struct Times {
+    pub loaded: [AtomicU64; 2],
+    pub missed: [AtomicU64; 2],
+    pub made: [AtomicU64; 2],
+    pub stored: [AtomicU64; 2],
+}
+
+impl Times {
+    fn add(step: &[AtomicU64; 2], since: std::time::Instant) {
+        step[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+        step[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// As a note: each step's count and seconds.
+    pub fn text(&self) -> String {
+        let one = |name: &str, s: &[AtomicU64; 2]| {
+            format!("{} {name} ({:.1} s)", s[1].load(Ordering::Relaxed), s[0].load(Ordering::Relaxed) as f64 / 1e6)
+        };
+        [one("loaded from a library", &self.loaded), one("not in it", &self.missed), one("made", &self.made), one("stored", &self.stored)].join(", ")
+    }
+}
 
 /// A pipeline made again: from `library` when it has it, else made and
 /// stored there.
@@ -313,21 +341,30 @@ pub(super) fn make(
         SizeInBytes: words.len() * 8,
         pPipelineStateSubobjectStream: words.as_mut_ptr().cast(),
     };
-    if let Some((library, name, lock)) = library {
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((library, name, lock, times)) = library {
+        let began = std::time::Instant::now();
+        let _held = lock.read().unwrap_or_else(|e| e.into_inner());
         // SAFETY: as below.
         if let Ok(p) = unsafe { library.LoadPipeline::<_, ID3D12PipelineState>(name, &desc) } {
+            Times::add(&times.loaded, began);
             return Ok(p);
         }
+        Times::add(&times.missed, began);
     }
+    let began = std::time::Instant::now();
     // SAFETY: a stream of whole subobjects; all it points at is alive.
     let made: windows::core::Result<ID3D12PipelineState> =
         unsafe { device.CreatePipelineState(&desc) };
-    if let (Ok(p), Some((library, name, lock))) = (&made, library) {
-        let mut stored = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a live pipeline, named once.
-        if unsafe { library.StorePipeline(name, p) }.is_ok() {
-            *stored = true;
+    if let Some((library, name, lock, times)) = library {
+        Times::add(&times.made, began);
+        if let Ok(p) = &made {
+            let began = std::time::Instant::now();
+            let mut stored = lock.write().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a live pipeline, named once.
+            if unsafe { library.StorePipeline(name, p) }.is_ok() {
+                *stored = true;
+            }
+            Times::add(&times.stored, began);
         }
     }
     made.map_err(|e| e.to_string())

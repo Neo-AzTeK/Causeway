@@ -122,7 +122,202 @@ fn slots(bytes: &[u8]) -> Vec<u32> {
     out
 }
 
+/// The file in a capture's folder that keeps what was measured, so that a
+/// later question takes it without a device ([`saved`], [`save`]).
+pub const SAVED: &str = "picked.txt";
+
+/// The layout of [`SAVED`].
+const FORMAT: u32 = 1;
+
+/// The folder beside a capture that the marking shaders are translated
+/// into, once (`done` in it when they are all there).
+pub const SHADERS: &str = "picked-shaders";
+
+/// What a capture's measurement depends on, as one hash: the files of the
+/// capture (each `.bin`'s name, length and time of change), the marking
+/// shaders ([`SHADERS`]: when they were made, and the translator's build
+/// that made them, as `done` says) and the replay's source. A file kept
+/// under another key is stale; with no marking shaders there is no key.
+pub fn key(capture: &Path) -> Result<Option<String>> {
+    let done = capture.with_file_name(SHADERS).join("done");
+    let Ok(made) = std::fs::metadata(&done).and_then(|m| m.modified()) else {
+        return Ok(None);
+    };
+    let by = std::fs::read(&done)?;
+    let mut h = blake3::Hasher::new();
+    let mut field = |bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    field(&FORMAT.to_le_bytes());
+    field(&by);
+    field(&made.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()).to_le_bytes());
+    field(env!("VICTORY_REPLAY_SOURCE_HASH").as_bytes());
+    let mut files: Vec<(String, u64, u128)> = Vec::new();
+    for entry in std::fs::read_dir(capture).with_context(|| capture.display().to_string())? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".bin") {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        let changed = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        files.push((name, meta.len(), changed));
+    }
+    files.sort();
+    for (name, len, changed) in &files {
+        field(name.as_bytes());
+        field(&len.to_le_bytes());
+        field(&changed.to_le_bytes());
+    }
+    Ok(Some(h.finalize().to_hex().to_string()))
+}
+
+/// A capture's kept measurement: the list ranges measured and what their
+/// commands took.
+#[derive(Debug, Default, PartialEq)]
+pub struct Saved {
+    /// How many lists the frame has (a range reaching past the last one
+    /// covers the rest).
+    pub frame_lists: u32,
+    pub lists: Vec<(u32, u32)>,
+    pub picked: Picked,
+}
+
+impl Saved {
+    /// Whether every list of `lists` was measured.
+    pub fn covers(&self, lists: (u32, u32)) -> bool {
+        let lists = (lists.0, lists.1.min(self.frame_lists.saturating_sub(1)));
+        let mut ranges = self.lists.clone();
+        ranges.sort_unstable();
+        let mut from = u64::from(lists.0);
+        for (a, b) in ranges {
+            if u64::from(a) > from {
+                break;
+            }
+            from = from.max(u64::from(b) + 1);
+        }
+        from > u64::from(lists.1)
+    }
+
+    /// The commands of `lists` alone, as a measurement of those gives them.
+    pub fn of(&self, lists: (u32, u32)) -> Picked {
+        self.picked
+            .iter()
+            .filter(|((l, _), _)| (lists.0..=lists.1).contains(l))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
+    }
+
+    /// `picked`, measured over `lists`, added (it replaces what those lists
+    /// held).
+    pub fn add(&mut self, lists: (u32, u32), picked: &Picked) {
+        self.picked.retain(|(l, _), _| !(lists.0..=lists.1).contains(l));
+        self.picked.extend(picked.iter().map(|(k, v)| (*k, v.clone())));
+        self.lists.retain(|&(a, b)| a < lists.0 || b > lists.1);
+        self.lists.push(lists);
+    }
+
+    /// As [`SAVED`] holds it: a head (format, key), a line per range
+    /// measured, a line per command (`<list>:<command>` and its slots, runs
+    /// as `<first>-<last>`).
+    fn text(&self, key: &str) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!("victory picked {FORMAT}\nkey {key}\nframe {} lists\n", self.frame_lists);
+        for (a, b) in &self.lists {
+            let _ = writeln!(out, "measured {a}..{b}");
+        }
+        let mut at: Vec<_> = self.picked.keys().copied().collect();
+        at.sort_unstable();
+        for k in at {
+            let _ = write!(out, "{}:{}", k.0, k.1);
+            let slots = &self.picked[&k];
+            let mut i = 0;
+            while i < slots.len() {
+                let mut j = i;
+                while j + 1 < slots.len() && slots[j + 1] == slots[j] + 1 {
+                    j += 1;
+                }
+                let _ = if j > i { write!(out, " {}-{}", slots[i], slots[j]) } else { write!(out, " {}", slots[i]) };
+                i = j + 1;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// [`Saved::text`] read back, if its key is `key` (else `None`: stale).
+    fn parse(text: &str, key: &str) -> Result<Option<Saved>> {
+        let mut lines = text.lines();
+        if lines.next() != Some(&format!("victory picked {FORMAT}")) {
+            return Ok(None);
+        }
+        if lines.next() != Some(&format!("key {key}")) {
+            return Ok(None);
+        }
+        let mut saved = Saved::default();
+        for line in lines {
+            let bad = || format!("{SAVED}: {line}");
+            if let Some(n) = line.strip_prefix("frame ").and_then(|l| l.strip_suffix(" lists")) {
+                saved.frame_lists = n.parse().with_context(bad)?;
+                continue;
+            }
+            if let Some(range) = line.strip_prefix("measured ") {
+                let (a, b) = range.split_once("..").with_context(bad)?;
+                saved.lists.push((a.parse().with_context(bad)?, b.parse().with_context(bad)?));
+                continue;
+            }
+            let mut words = line.split(' ');
+            let (l, c) = words.next().and_then(|w| w.split_once(':')).with_context(bad)?;
+            let mut slots = Vec::new();
+            for w in words {
+                match w.split_once('-') {
+                    Some((a, b)) => slots.extend(a.parse::<u32>().with_context(bad)?..=b.parse().with_context(bad)?),
+                    None => slots.push(w.parse().with_context(bad)?),
+                }
+            }
+            saved.picked.insert((l.parse().with_context(bad)?, c.parse().with_context(bad)?), slots);
+        }
+        Ok(Some(saved))
+    }
+}
+
+/// The capture's kept measurement, if there is one under its present key.
+pub fn saved(capture: &Path) -> Result<Option<Saved>> {
+    let text = match std::fs::read_to_string(capture.join(SAVED)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context(SAVED),
+    };
+    match key(capture)? {
+        Some(key) => Saved::parse(&text, &key),
+        None => Ok(None),
+    }
+}
+
+/// Keeps `picked`, measured over `lists` of a frame of `frame_lists`, in
+/// the capture's [`SAVED`], with what is kept there under the same key.
+pub fn save(capture: &Path, frame_lists: u32, lists: (u32, u32), picked: &Picked) -> Result<()> {
+    let key = key(capture)?.with_context(|| format!("no {SHADERS}/done beside the capture"))?;
+    let mut all = saved(capture)?.unwrap_or_default();
+    all.frame_lists = frame_lists;
+    all.add(lists, picked);
+    let path = capture.join(SAVED);
+    let part = path.with_extension("part");
+    std::fs::write(&part, all.text(&key))?;
+    std::fs::rename(&part, &path)?;
+    Ok(())
+}
+
 impl Player {
+    /// How many lists the frame has.
+    pub fn lists(&self) -> u32 {
+        self.frame.lists.len() as u32
+    }
+
     /// Runs the frame once and says which heap slots each draw and dispatch
     /// of `lists` took (module notes).
     pub fn picked(&mut self, o: &Options, lists: (u32, u32)) -> Result<Picked> {
@@ -207,6 +402,32 @@ mod tests {
         assert_eq!(asked, vec![(0, 1)], "the dispatch keeps its number");
         assert_eq!(made[0][0][0], root, "no command added");
         assert!(matches!(made[0][0][4], Cmd::Dispatch { .. }), "cleared before");
+    }
+
+    #[test]
+    fn a_saved_measurement_reads_back_under_its_key_alone() {
+        let mut s = Saved { frame_lists: 5, ..Saved::default() };
+        let picked: Picked = [((3, 7), vec![0, 1, 2, 5, 9, 10]), ((3, 9), vec![]), ((4, 0), vec![4])].into();
+        s.add((3, 4), &picked);
+        let text = s.text("k");
+        assert!(text.contains("\n3:7 0-2 5 9-10\n3:9\n4:0 4\n"), "{text}");
+        assert_eq!(Saved::parse(&text, "k").unwrap(), Some(s));
+        assert_eq!(Saved::parse(&text, "other").unwrap(), None, "stale");
+    }
+
+    #[test]
+    fn ranges_measured_cover_what_they_join() {
+        let mut s = Saved { frame_lists: 30, ..Saved::default() };
+        s.add((0, 9), &[((2, 1), vec![1]), ((8, 0), vec![2])].into());
+        s.add((10, 20), &HashMap::new());
+        assert!(s.covers((0, 20)) && s.covers((5, 12)));
+        assert!(!s.covers((0, 21)) && !s.covers((0, u32::MAX)));
+        s.add((21, 29), &HashMap::new());
+        assert!(s.covers((0, u32::MAX)), "ranges that reach the frame's last list");
+        assert_eq!(s.of((5, 9)), [((8, 0), vec![2])].into());
+        s.add((0, u32::MAX), &[((2, 1), vec![3])].into());
+        assert!(s.covers((0, u32::MAX)));
+        assert_eq!(s.picked, [((2, 1), vec![3])].into(), "the later measurement replaces the lists it covers");
     }
 
     #[test]

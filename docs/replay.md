@@ -159,6 +159,23 @@ replays at 73.6 to 86.8 dB). Recorded and replayed with (Git Bash):
     # then, as often as wanted:
     cargo xtask alone -- target/diag/victory.exe replay C:/Users/theod/causeway-captures/wrec-10/capture-1 --loops 3
 
+Pipeline libraries: `pipelines.cache` keeps the capture's pipelines as
+recorded; `pipelines-marked.cache` (same folder) the same with the read
+marks' view in their root signatures (`--picked`, `--values`); a shader
+folder given with `done` in it (`picked-shaders`) keeps the pipelines made
+with its shaders in its own `pipelines.cache`. A library is written every
+30 s while pipelines are made, so a load stopped early keeps what it made.
+Loads from a library run in parallel (on every logical processor); the load
+note `pipelines on <n> threads in <s> s: ...` says how many came from a
+library, how many were made and the threads' time in each. On wrec-19 (1390
+pipelines, 2026-12-04), from a warm `pipelines.cache`: pipelines 82.9 s
+before (loads one at a time under one lock, six threads), 32.3 s after on
+six threads (twelve not measured for it); the whole load 93.9 s, then
+44.0 s. With the marking shaders the driver's own cache keeps
+nothing: 1133 pipelines took 1127 s of compiling on six threads, two runs
+alike, until they were kept in `picked-shaders/pipelines.cache` (24.6 s
+from it).
+
 Record to a fast disk (C: is NVMe there; on E:, a hard disk at 87 MB/s, the
 card-memory part was given up after the 20 s limit of then); a capture
 replays from either. The world there reaches only ~w74 within a 300 s run
@@ -355,6 +372,30 @@ kept against 490 MB with `--reach 4096`, `sim` 62.8 dB against 60.5 (the rest
 is the replay's own spread from run to run). Reads of title memory by address
 are not marked. Needs a capture whose bitmap exists (read marks on, the
 default).
+
+What a run measures is kept in `picked.txt` in the capture's folder (the
+lists measured, then one line per command, `<list>:<command>` and its slots)
+and later `--picked` questions of those lists are answered from it, with no
+device: `--readers`/`--writers` in under a second, `--extract` with its one
+run. Runs over other lists add to it, so a frame over 2 GB of copies is
+measured in parts (`--lists 0..100`, then `--lists 101..300` on wrec-19) and
+a question of the whole frame is then answered from the file. Its key is the
+capture's `.bin` files (name, length, time of change), `picked-shaders/done`
+and the replay's source (`src/replay`, hashed at build time): a file under
+another key is measured again. A run with an experiment (`--pso`, `--root`,
+`--skip-*`, `--until`, ...) neither reads nor keeps it. `--measure-again`
+measures anyway and keeps the new result. The answers from the file are the
+measured run's, line for line: `--readers`/`--writers` of #2913, #7813 and
+#2915 on wrec-19, lists 0..100 (24 lines) and 101..300 (60 lines, 45 of
+them `[picked, measured]`), 2026-12-04.
+
+Times on wrec-19 (GTX 1070, 2026-12-04):
+
+| question | before | after |
+|---|---|---|
+| `--readers`/`--writers` `--picked`, measured (lists 0..100 or 101..300) | over 300 s (pipelines compiled each run: 1213 with the marking shaders) | 80-90 s (pipelines 25 s from the libraries) |
+| the same again, or the whole frame once both parts are kept | the same | 0.3 s, no device |
+| `--extract 207:583 --picked` | two runs (a measuring one, then the extract's) | 56 s (one run; the slots from the file) |
 
 ## What the capture lacks: `--missing`
 
@@ -648,7 +689,7 @@ Times on wrec-19 (GTX 1070, nothing else on the card, 2026-12-04; a line
 
 | run | before | after |
 |---|---|---|
-| one lane of `207:583` on the capture | 266 s (load 259 s, trace 1.8 s) | the same |
+| one lane of `207:583` on the capture | 266 s (load 259 s, trace 1.8 s) | the same; with the marked pipelines kept (`pipelines-marked.cache`, see above): load 84 s, the same 1957 values (207 s the run that keeps them) |
 | three lanes of `207:583` on the capture | three runs, 3 x 260 s | 251 s (load 244 s, trace 1.7 s) |
 | two lanes of `205:51` (a dispatch) on the capture | two runs | 256 s |
 | one lane of `207:583` on its extract (72 MB of inputs, 5 s to make) | refused | 54 s (load 53 s, trace under 0.1 s) |
