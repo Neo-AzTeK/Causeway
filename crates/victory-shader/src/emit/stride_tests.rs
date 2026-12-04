@@ -174,16 +174,43 @@ fn build_marking(
     (reads, all): (bool, bool),
     value_probe: Option<super::ValueProbes>,
 ) -> HostShader {
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 8,
+    build_stage(
+        words,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
+        HwStage::Cs,
+        false,
+        false,
+        (reads, all),
+        value_probe,
+        StageIo::Cs(ComputeIo {
             rsrc2: 3 << 1,
             threads: [threads, 1, 1],
         }),
+    )
+}
+
+/// [`build`] of any stage, made as `wave64` and with view marks or read
+/// marks; the validator runs on what it made.
+#[allow(clippy::too_many_arguments)]
+fn build_stage(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    stage: HwStage,
+    wave64: bool,
+    view_marks: bool,
+    (view_reads, view_reads_all): (bool, bool),
+    value_probe: Option<super::ValueProbes>,
+    stage_io: StageIo,
+) -> HostShader {
+    let native = NativeProgram {
+        stage,
+        wave64,
+        vgprs: 8,
+        layout,
+        used,
+        io: stage_io,
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -206,13 +233,13 @@ fn build_marking(
         prims: Vec::new(),
         mesh_stride: 0,
         min_lod_clamp: false,
-        view_marks: false,
-        view_reads: reads,
-        view_reads_all: all,
+        view_marks,
+        view_reads,
+        view_reads_all,
     })
     .expect("lower");
     let shader = HostShader {
-        stage: HwStage::Cs,
+        stage,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         static_samplers: lowered
@@ -817,4 +844,125 @@ fn the_value_probe_records_what_its_lane_wrote() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A byte-address buffer (stride 1 in the resource table) whose record count
+/// the program reads from its descriptor (the compiler's `GetDimensions`):
+/// its size in bytes.
+#[test]
+fn a_byte_address_buffers_record_count_is_its_size_in_bytes() {
+    let words: &[u32] = &[
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100,
+        0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+        0xF408_0200,
+        0xFA00_0020, // s_load_dwordx4 s[8:11], s[0:1], 0x20
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8001_0100, // buffer_load_dword v1, v0, s[4:7], 0 offen
+        0x7E04_0206, // v_mov_b32 v2, s6 (the descriptor's record count)
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut input = entry(ResourceType::Srv, 4, 0);
+    input.stride = 1;
+    let mut output = entry(ResourceType::Uav, 4, 0);
+    output.table_offset_dwords = 8; // the next host slot
+    let shader = build(words, vec![param(RootType::Table, 0)], vec![input, output], 4);
+    let data: Vec<u32> = (0..6).collect();
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::RawUav(4),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0], vec![24; 4], "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A vertex program writing a buffer (here a byte-address one, stride 1)
+/// validates. With view marks it declares the written-pages bitmap, and
+/// DXIL wants `UAVsAtEveryStage` for a declared UAV outside pixel and
+/// compute programs. One that only reads declares neither.
+#[test]
+fn a_vertex_program_writing_a_buffer_declares_uavs_at_every_stage() {
+    let load_store: &[u32] = &[
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100,
+        0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+        0xF408_0200,
+        0xFA00_0020, // s_load_dwordx4 s[8:11], s[0:1], 0x20
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8001_0100, // buffer_load_dword v1, v0, s[4:7], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8002_0103, // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let load_only = [&load_store[..10], &[0xBF81_0000]].concat();
+    for wave64 in [false, true] {
+        for (words, writes) in [(load_store, true), (&load_only[..], false)] {
+            let mut input = entry(ResourceType::Srv, 4, 0);
+            input.stride = 1;
+            let mut used = vec![input];
+            if writes {
+                let mut output = entry(ResourceType::Uav, 4, 0);
+                output.table_offset_dwords = 8;
+                used.push(output);
+            }
+            let io = StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            };
+            // `build_stage` runs the validator.
+            let shader = build_stage(
+                words,
+                vec![param(RootType::Table, 0)],
+                used,
+                HwStage::Vs,
+                wave64,
+                true,
+                (false, false),
+                None,
+                io,
+            );
+            let parts = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+            let sfi0 = parts.part(crate::dxbc::FourCC::SFI0).unwrap();
+            let features = u64::from_le_bytes(sfi0.data.try_into().unwrap());
+            assert_eq!(features & 4 != 0, writes, "wave64 {wave64}: {features:#x}");
+        }
+    }
 }

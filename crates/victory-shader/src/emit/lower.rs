@@ -5108,10 +5108,11 @@ impl<'a> Lower<'a> {
                 {
                     (10 | u, 0x409)
                 } else {
-                    // The host view is raw: its size is in bytes.
+                    // The host view is raw: its size is in bytes, which a
+                    // byte-address buffer (stride 1) counts as its records.
                     if *idxen && format.is_none() && stride >= 4 && stride.is_multiple_of(4) {
                         records = stride;
-                    } else if stride != 0 {
+                    } else if stride > 1 {
                         return Err("a structured buffer of unknown stride");
                     }
                     (11 | u, 0)
