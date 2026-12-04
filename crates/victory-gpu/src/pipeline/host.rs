@@ -423,9 +423,9 @@ pub(crate) struct HostPipeline {
     pub(crate) vk_dst_blend_alpha: u32,
     pub(crate) vk_blend_op_alpha: u32,
     pub(crate) vk_write_mask: u32,
-    /// The lazily-built D3D12 pipeline/root for `native_only` pipelines.
+    /// The lazily-built D3D12 pipeline for `native_only` pipelines.
     #[allow(dead_code)]
-    lazy: std::sync::OnceLock<Option<(ID3D12PipelineState, ID3D12RootSignature)>>,
+    lazy: std::sync::OnceLock<Option<Box<HostPipeline>>>,
     /// The graphics state a native-only pipeline was built from, so the D3D12
     /// pipeline can be built lazily if the native path cannot run the draw.
     lazy_state: Option<GraphicsState>,
@@ -434,16 +434,15 @@ pub(crate) struct HostPipeline {
 impl HostPipeline {
     /// The D3D12 pipeline for a native-only pipeline, built on first use: a
     /// draw the native path cannot run runs here instead of being dropped.
-    pub(crate) fn ensure_d3d12(&self) -> Option<&(ID3D12PipelineState, ID3D12RootSignature)> {
+    pub(crate) fn ensure_d3d12(&self) -> Option<&HostPipeline> {
         self.lazy
             .get_or_init(|| {
                 let g = self.lazy_state.as_ref()?;
                 let shaders: Vec<Arc<Shader>> =
                     self.stages.iter().map(|s| s.shader.clone()).collect();
-                let p = Self::build(&shaders, Some(g), false, Pass::Title)?;
-                Some((p.pso?, p.root?))
+                Self::build(&shaders, Some(g), false, Pass::Title).map(Box::new)
             })
-            .as_ref()
+            .as_deref()
     }
 }
 

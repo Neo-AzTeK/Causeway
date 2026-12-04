@@ -654,12 +654,17 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
-        // A native-Vulkan-only pipeline has no D3D12 PSO; the native execute
-        // path already ran before this. Do not touch the D3D12 list.
-        if p.native_only {
-            not_run("native Vulkan-only pipeline");
-            return false;
-        }
+        // A native-Vulkan-only pipeline has no D3D12 PSO; substitute the lazily
+        // built D3D12 pipeline so the draw runs instead of being dropped.
+        let p = if p.native_only {
+            let Some(fallback) = p.ensure_d3d12() else {
+                not_run("native Vulkan-only pipeline");
+                return false;
+            };
+            fallback
+        } else {
+            p
+        };
         let _ = self.try_prepare_native_vulkan_graphics(p, 37, if self.depth != 0 { 126 } else { 0 });
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
@@ -751,17 +756,10 @@ impl State {
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
-        // A native-only pipeline has no D3D12 root; build it lazily so the draw
-        // runs on D3D12 instead of being dropped. Skip if it cannot be built.
-        let lazy;
-        let root_sig = if let Some(r) = p.root.as_ref() {
-            r
-        } else {
-            let Some((pso, root)) = p.ensure_d3d12() else {
-                return false;
-            };
-            lazy = (pso, root);
-            &lazy.1
+        // A native-only pipeline has no D3D12 root; the caller substitutes the
+        // lazy fallback before this. Skip if still missing.
+        let Some(root_sig) = p.root.as_ref() else {
+            return false;
         };
         let root = root_sig.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
@@ -1833,11 +1831,13 @@ impl State {
                 }
             }
         }
-        // One-shot reason a native-only pipeline falls back (returns false).
+        // Log the first 10 reasons a native-only pipeline falls back.
         let native_reason = |why: &str| {
             if p.native_only {
-                static NATIVE_REASON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !NATIVE_REASON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                static NATIVE_REASON: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let n = NATIVE_REASON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 10 {
                     tracing::warn!(pipeline = p.name, reason = why, "native_only pipeline returned false");
                 }
             }
