@@ -204,7 +204,9 @@
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
 //! * **Mesh shaders as compute** ([`Options::mesh_as_compute`]), for
-//!   hosts without mesh shaders: the mesh program is made
+//!   hosts without mesh shaders, and always for a mesh program past
+//!   what a host's mesh stage takes ([`MeshIo::beyond_host`]): the
+//!   mesh program is made
 //!   as a compute shader of the same group, which writes its vertices and
 //!   triangles to two raw root UAVs in [`MESH_SPACE`] instead of
 //!   outputting them. Group `g` (counted from the dispatch's first),
@@ -369,6 +371,8 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
+    /// The stage the host runs the DXIL as: a mesh program made as compute
+    /// is `Cs`.
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
     pub dxil: Vec<u8>,
@@ -488,7 +492,9 @@ pub struct Options {
     pub min_lod_clamp: bool,
     /// A mesh program is made as a compute shader writing its vertices and
     /// triangles (module notes, "Mesh shaders as compute"), for hosts
-    /// without mesh shaders. Other stages are unchanged.
+    /// without mesh shaders; a program past what a host's mesh stage takes
+    /// ([`crate::native::MeshIo::beyond_host`]) is made as compute
+    /// whatever the host has. Other stages are unchanged.
     pub mesh_as_compute: bool,
     /// The host runs waves of 64 (`caps::wave64_native`): a console wave of
     /// 64 is asked for as such. Left off, a program that can be placed runs as
@@ -829,7 +835,12 @@ fn emit_once(
     for e in &mut prims {
         e.interp = 1;
     }
-    let mesh_compute = options.mesh_as_compute && native.stage == HwStage::Ms;
+    // A mesh program past what a host's mesh stage takes is made as
+    // compute whatever the options say (`MeshIo::beyond_host`): no host
+    // runs it as a mesh shader. Per-primitive outputs are refused.
+    let mesh_compute = native.stage == HwStage::Ms
+        && (options.mesh_as_compute
+            || matches!(&native.io, crate::native::StageIo::Ms(ms) if ms.beyond_host()));
     if mesh_compute && !prims.is_empty() {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -900,7 +911,8 @@ fn emit_once(
         l => l?,
     };
     Ok(HostShader {
-        stage: native.stage,
+        // The stage the host runs: a mesh program made as compute is one.
+        stage: if mesh_compute { HwStage::Cs } else { native.stage },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1556,9 +1568,14 @@ mod tests {
                 let lanes = if wave64 { 64u32 } else { 32 };
                 // Last: twice as many primitive slots as lanes, the ones no
                 // lane exports culled.
-                for (prim, culled, per_lane) in
-                    [(TRIANGLE, false, 1), (TRIANGLE | EDGE_FLAGS | CULL, true, 1), (TRIANGLE, false, 2)]
-                {
+                for (prim, culled, per_lane) in [
+                    (TRIANGLE, false, 1),
+                    (TRIANGLE | EDGE_FLAGS | CULL, true, 1),
+                    (TRIANGLE, false, 2),
+                    // Nine slots a lane: 288 or 576 primitives, past the
+                    // 256 a host's mesh stage takes.
+                    (TRIANGLE, false, 9),
+                ] {
                     let what = format!("{label}, wave64 {wave64}, {prim:#x}, {per_lane} slots a lane");
                     let prims = lanes * per_lane;
                     // The group number arrives times the group's lanes (no
@@ -1704,6 +1721,37 @@ mod tests {
         }
         if ran == 0 {
             eprintln!("no SM 6.6 device; skipped");
+        }
+    }
+
+    /// A mesh program past what a host's mesh stage takes — nine primitive
+    /// slots a lane, 288 or 576 — is made as compute whatever the options
+    /// say: no host runs it as a mesh shader, and a host without mesh
+    /// shaders gets the same program. Within the limits the options decide.
+    #[test]
+    fn mesh_past_the_hosts_size_limit_is_made_as_compute() {
+        for wave64 in [false, true] {
+            let what = format!("wave64 {wave64}");
+            let compute = triangle_mesh_with(
+                TRIANGLE,
+                wave64,
+                false,
+                9,
+                Options {
+                    mesh_as_compute: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let either =
+                triangle_mesh_with(TRIANGLE, wave64, false, 9, Options::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(either.1.stage, HwStage::Cs, "{what}");
+            assert_eq!(either.1, compute.1, "{what}");
+            let within =
+                triangle_mesh_with(TRIANGLE, wave64, false, 1, Options::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(within.1.stage, HwStage::Ms, "{what}");
         }
     }
 

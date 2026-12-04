@@ -7,7 +7,9 @@
 //! directly indexed heaps.
 //!
 //! Emulated mesh pipelines: where the host has no mesh
-//! shaders (`caps::mesh_shaders`), a title mesh pipeline is
+//! shaders (`caps::mesh_shaders`), or a title mesh pipeline's mesh
+//! program is made as compute because it is past what a host's mesh
+//! stage takes, it is
 //! two host pipelines ([`EmulatedMesh`]): the mesh program made as compute,
 //! which writes its vertices and triangles to scratch buffers, and a
 //! graphics pipeline of the vertex shader made for it with the title's
@@ -19,6 +21,7 @@ use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
 use victory_shader::emit::{MEMORY_SPACE, MESH_SPACE, required_waves,ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use victory_shader::native::HwStage;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -488,8 +491,15 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
-        // Keep native mesh shaders where the caps say the host has them.
-        if mesh.is_some() && pass == Pass::Title && !mesh_shaders(&host()?.caps) {
+        // Keep native mesh shaders where the caps say the host has them;
+        // a program past what a host's mesh stage takes is made as compute
+        // (`victory_shader::emit`, "Mesh shaders as compute"), emulated for
+        // it as for a host without mesh shaders.
+        let mesh_compute = mesh.is_some_and(|ms| {
+            pass == Pass::Title
+                && pass.translation(ms).is_some_and(|t| t.host.stage == HwStage::Cs)
+        });
+        if mesh.is_some() && pass == Pass::Title && (mesh_compute || !mesh_shaders(&host()?.caps)) {
             return Self::emulated(shaders, g, flat);
         }
         let mesh_draw = matches!(pass, Pass::MeshDraw(_));

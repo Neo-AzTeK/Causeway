@@ -301,6 +301,16 @@ pub struct MeshIo {
     pub lds_bytes: u32,
 }
 
+impl MeshIo {
+    /// Whether the program passes what a host's mesh stage takes (D3D12
+    /// mesh shader tier 1: 128 threads a group, 256 vertices and 256
+    /// primitives): no host runs it as a mesh shader, so it is made as
+    /// compute whatever the host has.
+    pub fn beyond_host(&self) -> bool {
+        self.threads > 128 || self.max_vertices > 256 || self.max_primitives > 256
+    }
+}
+
 /// A compute program's dispatch settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputeIo {

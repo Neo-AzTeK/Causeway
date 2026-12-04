@@ -477,7 +477,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     victory_gpu::shader_cache::host_shader(container, device, false);
                                 // A mesh program also as hosts without mesh
                                 // shaders make it: which one runs is the
-                                // host's.
+                                // host's, except a program past what a
+                                // host's mesh stage takes, which is made
+                                // as compute either way (its translation
+                                // says `Cs`, so it is not translated
+                                // twice).
                                 let mesh = both && done.as_ref().is_ok_and(|s| s.stage == HwStage::Ms);
                                 let (done, cached) = if mesh {
                                     let compute = Device { mesh_as_compute: true, ..device };
