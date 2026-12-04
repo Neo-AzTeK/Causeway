@@ -9,9 +9,13 @@ Not a ranked problem.
       the other build's folder as it is (`picked::folder`, followed by
       `picked.txt`'s key). Old folders stay beside the capture; the new
       one's `pipelines.cache` starts empty, so the first `--picked` of a
-      build pays the marking pipelines again. Not tried on a capture yet
-      (the retranslation path; the folder choice is unit-tested).
-      Captures with an empty `done` (wrec-12, 19, 35, 38) retranslate.
+      build pays the marking pipelines again. Proven end to end on
+      pre-1's capture (2026-12-04, 7 pipelines): a folder whose `done`
+      names another build is left as it is, each build translated into
+      its own `picked-shaders-<build>` (two builds beside it, both kept),
+      the question answered with `[picked, measured]`, and the same
+      question again from `picked.txt` with no device. Captures with an
+      empty `done` (wrec-12, 19, 35, 38) take the same path.
 - [x] Why the driver's own shader cache keeps none of the marking shaders'
       pipelines, and whether it holds for the title's own pipelines.
       Answered (2026-12-04, GTX 1070): the driver reports
