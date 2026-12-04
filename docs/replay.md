@@ -174,7 +174,13 @@ six threads (twelve not measured for it); the whole load 93.9 s, then
 44.0 s. With the marking shaders the driver's own cache keeps
 nothing: 1133 pipelines took 1127 s of compiling on six threads, two runs
 alike, until they were kept in `picked-shaders/pipelines.cache` (24.6 s
-from it).
+from it). Not a fault of ours or a setting to find: the driver (GTX 1070,
+2026-12-04) reports `D3D12_FEATURE_SHADER_CACHE` flags 0x73 — cached-PSO
+blobs, pipeline libraries, a driver-managed cache, session delete — and
+neither `AUTOMATIC_INPROC_CACHE` nor `AUTOMATIC_DISK_CACHE`, so by its
+own report it keeps no automatic cache of D3D12 compiles at all: what one
+process compiles, another makes again (the title's own pipelines in a
+run are the same; `docs/TODO/replay-tools.md`).
 
 Record to a fast disk (C: is NVMe there; on E:, a hard disk at 87 MB/s, the
 card-memory part was given up after the 20 s limit of then); a capture
