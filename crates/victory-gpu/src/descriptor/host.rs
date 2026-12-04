@@ -2209,13 +2209,39 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 }
 
 /// Writes slot `index`'s view address into the view addresses at `data`:
-/// a buffer view's title address (dword 0 low, dword 1 bits 0-15 high);
-/// zeros for anything else.
+/// a buffer view's title address, or an acceleration structure view's
+/// (dword 0 low, dword 1 bits 0-15 high); zeros for anything else.
 fn write_address(data: usize, index: usize, view: Option<&View>) {
-    let address = view.and_then(buffer_range).map_or(0, |(a, _)| a);
+    let address = view
+        .and_then(|v| acceleration_structure(v).or_else(|| buffer_range(v).map(|(a, _)| a)))
+        .unwrap_or(0);
     let words = [address as u32, (address >> 32) as u32 & 0xFFFF];
     // SAFETY: the mapped view addresses hold 8 bytes per slot of the heap.
     unsafe { ((data + 8 * index) as *mut [u32; 2]).write_unaligned(words) };
+}
+
+/// The title address of the acceleration structure a shader resource view
+/// names (its description's location, with no resource): programs that
+/// walk the structure themselves read it from the descriptor's words.
+fn acceleration_structure(view: &View) -> Option<u64> {
+    let words: &[u32] = match view {
+        View::Shader(_, Some(words)) => words,
+        View::Placed(false, _, desc) => desc,
+        _ => return None,
+    };
+    if words[1] != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 {
+        return None;
+    }
+    let address = u64::from(words[4]) | u64::from(words[5]) << 32;
+    #[cfg(feature = "diagnostics")]
+    {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            let placed = matches!(view, View::Placed(..));
+            tracing::info!(placed, address = format_args!("{address:#x}"), "acceleration structure view");
+        }
+    }
+    Some(address)
 }
 
 /// The title memory a buffer shader or unordered access view reads: its
@@ -2974,6 +3000,23 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An acceleration structure view (no resource) gives its location as
+    /// the slot's view address, as programs that walk it read it.
+    #[test]
+    fn an_acceleration_structure_view_gives_its_location() {
+        let mut desc = [0u32; 10];
+        desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        (desc[4], desc[5]) = (0x8765_4300, 0x12);
+        let mut out = [0xffff_ffffu32; 4];
+        let data = out.as_mut_ptr() as usize;
+        write_address(data, 1, Some(&View::Shader(0, Some(desc))));
+        assert_eq!(out, [0xffff_ffff, 0xffff_ffff, 0x8765_4300, 0x12]);
+        // Another kind of view of no resource has no address.
+        desc[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        write_address(data, 0, Some(&View::Shader(0, Some(desc))));
+        assert_eq!(out[..2], [0, 0]);
+    }
 
     /// While a slot is made, its view and its bindless entry share one
     /// copy lookup; outside that, nothing is kept.
