@@ -1642,6 +1642,72 @@ impl State {
         let Some(&rt_key) = self.targets.first() else {
             return false;
         };
+        // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6
+        // (two triangles) in a sparse scratch buffer, mirroring the D3D12
+        // fallback's `rectangles()` expansion.
+        let rect_scratch: Option<(Vec<(u32, u64, u64)>, u32)> = if self.topology == RECTANGLES
+            && !self.completes_rectangles()
+            && indexed_params.is_none()
+        {
+            let p_inputs: Vec<(u32, u32)> = p
+                .inputs
+                .iter()
+                .filter(|e| !e.per_instance)
+                .map(|e| (e.offset, e.format))
+                .collect();
+            let rects = vertices / 3;
+            let mut out: Vec<(u32, u64, u64)> = Vec::new();
+            let mut ok = rects > 0;
+            for slot in 0..32usize {
+                let elems: Vec<(u32, u32)> = p
+                    .inputs
+                    .iter()
+                    .filter(|e| e.slot as usize == slot && !e.per_instance)
+                    .map(|e| (e.offset, e.format))
+                    .collect();
+                if elems.is_empty() {
+                    continue;
+                }
+                let v = self.vertex[slot];
+                let stride = u64::from(v.stride);
+                let from = v.address;
+                if v.address == 0 || stride == 0 || u64::from(vertices) * stride > u64::from(v.size) {
+                    ok = false;
+                    break;
+                }
+                let Some(sp) = crate::vk::sparse() else {
+                    ok = false;
+                    break;
+                };
+                let src_len = (u64::from(rects) * 3 * stride) as usize;
+                let dst_len = (u64::from(rects) * 6 * stride) as usize;
+                let mut src = vec![0u8; src_len];
+                if !sp.read_mapped(from, &mut src) {
+                    ok = false;
+                    break;
+                }
+                let mut dst = vec![0u8; dst_len];
+                crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elems);
+                let begin = sp.bda_base;
+                if !sp.ensure_mapped(begin, dst_len) {
+                    ok = false;
+                    break;
+                }
+                if !sp.write_mapped(begin, &dst) {
+                    ok = false;
+                    break;
+                }
+                out.push((slot as u32, sp.buffer, begin));
+            }
+            let _ = p_inputs;
+            if ok { Some((out, rects * 6)) } else { None }
+        } else {
+            None
+        };
+        let (vertices, vbufs_override): (u32, Option<Vec<(u32, u64, u64)>>) = match &rect_scratch {
+            Some((vbufs, count)) => (*count, Some(vbufs.clone())),
+            None => (vertices, None),
+        };
         let (w, h, color_fmt) = crate::resource::host_resource(rt_key as crate::object::This)
             .map(|r| {
                 // SAFETY: valid D3D12 resource handle.
@@ -1818,6 +1884,48 @@ impl State {
                 "571fe570756bc393" | "02c6cf86ca283ce1"
             )
         });
+        if crate::queue::is_shown_plane(rt_key) {
+            let idx = indexed.as_ref().map(|i| {
+                let mut b = [0u8; 24];
+                let n = if let Some(sp) = crate::vk::sparse() {
+                    let _ = sp.read_mapped(i.offset, &mut b);
+                    6
+                } else {
+                    0
+                };
+                let vals: Vec<u32> = b.chunks_exact(4).take(n).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                (i.index_type, vals)
+            });
+            let vslots: Vec<String> = self
+                .vertex
+                .iter()
+                .enumerate()
+                .map(|(slot, v)| {
+                    let first: Vec<f32> = if let Some(sp) = crate::vk::sparse() {
+                        let mut b = [0u8; 64];
+                        if v.address != 0 && sp.read_mapped(v.address, &mut b) {
+                            b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    format!("slot{slot} addr={:#x} stride={} size={} first={:?}", v.address, v.stride, v.size, first)
+                })
+                .collect();
+            tracing::info!(
+                frame = crate::queue::presented(),
+                pipeline = %p.name,
+                topology = self.topology,
+                vertices,
+                instances,
+                indexed = ?idx,
+                vslots = ?vslots,
+                push = ?push.iter().map(|d| format!("{d:#x}")).collect::<Vec<_>>(),
+                "native Vulkan swapchain-plane draw"
+            );
+        }
         if target {
             let mapped: Vec<String> = {
                 let mut v: Vec<String> = vbufs.iter().map(|&(_, _, o)| format!("vbuf {o:#x}")).collect();
@@ -1887,7 +1995,7 @@ impl State {
             vertices,
             instances,
             indexed,
-            &vbufs,
+            vbufs_override.as_ref().unwrap_or(&vbufs),
         );
         if target {
             tracing::info!(flush_after = vk.flush_graphics_batch(), "native Vulkan target draw flushed");

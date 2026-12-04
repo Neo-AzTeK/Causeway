@@ -3669,7 +3669,7 @@ fn emit_stage_bda_with_vs(
                             // 16-bit half, then pack h0 | (h1 << 16).
                             let mut halves = [0u32; 2];
                             for k in 0..2u32 {
-                                let mut h = s0;
+                                let mut h = if k == 0 { s0 } else { s1 };
                                 if (v.opsel >> k) & 1 != 0 {
                                     let sh = b.c_u32(16);
                                     let t = b.alloc_id();
