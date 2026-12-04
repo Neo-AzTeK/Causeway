@@ -2406,6 +2406,7 @@ impl State {
         static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
         if ok {
             crate::queue::set_last_graphics_rt(rt_key);
+            vk.mark_render_target_dirty(rt_key);
         }
         let n = NATIVE_DRAWS.fetch_add(1, Ordering::Relaxed);
         if n < 20 || n % 2000 == 0 {

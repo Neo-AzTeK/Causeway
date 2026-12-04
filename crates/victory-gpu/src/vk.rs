@@ -1343,6 +1343,9 @@ pub struct VkContext {
     queue_lock: Mutex<()>,
     pending_graphics: Mutex<bool>,
     pending_batch: Mutex<PendingBatch>,
+    /// Per-render-target dirty generation, bumped on every clear/graphics/compute
+    /// write, so `present()` can skip the 4K readback on unchanged planes.
+    rt_dirty: Mutex<HashMap<usize, u64>>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
     render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
@@ -1783,6 +1786,7 @@ impl VkContext {
             queue_lock: Mutex::new(()),
             pending_graphics: Mutex::new(false),
             pending_batch: Mutex::new(PendingBatch::default()),
+            rt_dirty: Mutex::new(HashMap::new()),
             pipeline_cache: Mutex::new(HashMap::new()),
             graphics_cache: Mutex::new(HashMap::new()),
             render_targets: Mutex::new(HashMap::new()),
@@ -2214,6 +2218,19 @@ impl VkContext {
         }
     }
 
+    /// Bumps the dirty generation of a render target (a clear/draw/compute wrote
+    /// it), so `present()` knows to read it back.
+    pub fn mark_render_target_dirty(&self, key: usize) {
+        let mut d = self.rt_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        *d.entry(key).or_insert(0) += 1;
+    }
+
+    /// The current dirty generation of a render target (`0` if never written).
+    pub fn render_target_generation(&self, key: usize) -> u64 {
+        let d = self.rt_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        d.get(&key).copied().unwrap_or(0)
+    }
+
     /// A 1x1 black sampled-image view, bound into descriptor slots the title
     /// left null so a shader's `binding N` never reads an uninitialized slot.
     pub fn fallback_image_view(&self) -> u64 {
@@ -2238,6 +2255,7 @@ impl VkContext {
         }) else {
             return false;
         };
+        self.mark_render_target_dirty(key);
         let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
         unsafe {

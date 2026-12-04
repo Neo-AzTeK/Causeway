@@ -537,7 +537,27 @@ extern "system" fn present(
                 for &(r, texture, state) in &shown {
                     use windows::core::Interface;
                     record_shown_plane(r as usize, texture.as_raw() as usize);
+                    // Skip the 33 MB 4K readback + 8.3M-pixel scan on planes the
+                    // GPU did not touch this frame (idle/loading frames), unless a
+                    // one-shot PPM dump for this frame range is still pending.
+                    let rt_gen = vk.render_target_generation(r as usize);
+                    let rkey = r as usize;
+                    static LAST_GEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+                        std::sync::OnceLock::new();
+                    let dump_pending = (36..=42).contains(&frame)
+                        || (frame >= 39 && frame < 60)
+                        || (frame >= 45 && frame < 60)
+                        || (frame >= 75 && frame < 80)
+                        || (frame >= 200 && frame < 205);
+                    let changed = {
+                        let map = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                        let prev = g.get(&rkey).copied().unwrap_or(0);
+                        g.insert(rkey, rt_gen);
+                        rt_gen != prev
+                    };
                     if vk.has_render_target(r as usize)
+                        && (changed || dump_pending)
                         && let Some((rgba, w, h)) = vk.readback_render_target(r as usize)
                     {
                         let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
