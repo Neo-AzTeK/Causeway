@@ -410,12 +410,38 @@ items are not explained.
            queries the title makes are all answered. The live probe agrees:
            lightroom-13 (`VICTORY_PROBE_COUNT`, fix on) gives [0, 0, 1] for
            record 107 in all 79 frames.
-        **Next**: find the title's CPU code that writes the material table's
-        first word (the table is a sub-allocation of a 4 MB title heap, so
-        `VICTORY_WRITER`, keyed on buffer lengths, cannot pick it: it needs a
-        mode keyed on an address range, or on the view b58eb3 binds as t340)
-        and what decides record 107. Not measured: the picture with the room
-        fixed.
+        3. **What decides record 107: the title's shader files, by design**
+           (2026-12-04; `VICTORY_WRITER_STRIDE=74` in `lightroom-18`,
+           `VICTORY_WATCH` in `lightroom-19`, static reading of the title's
+           code; offsets are from the title image). The table's words are
+           copied from material records built by title+0x4ee0570: word 0 is
+           `record << 22 | flags`, the record taken from a per-shader table
+           (title+0x8420a48, 48 bytes per shader, the shader's index at
+           shader+0xd14). At shader registration (title+0x325d7c2) a shader
+           gets the next record only if its file says it has ray-tracing
+           programs (shader+0xcfc, a count read from the file plus one, set
+           at title+0x247b7a4) and it has the technique 0xb7ab1f82; else
+           its record stays 0x3ff. A run registers 361 such shaders of 934,
+           one per argument record. Four shaders are registered whatever
+           their file says, and their records are kept in globals:
+           title+0x6adb3dc = 107 (shader 0xeefa3297), +0x6adb3d4 = 84,
+           +0x6adb3d8 = 118, +0x6adb3e0 = 174. Record 107 is the builder's
+           fallback: a material whose shader has no record (0x3ff), whose
+           shader-table flags miss 0xb8000 and whose kind is not 0x10, gets
+           107 (title+0x4ee0c55); title+0xb47aa0 marks 107 for dispatch
+           every frame. In wrec-39 one material (entry 83/87, word
+           0xffc08041) has no record, and its flag 0x20000 keeps it at none.
+           No HLE call, import or feature query is on this path: the
+           ray-tracing count and the technique come from the title's shader
+           files. So the vote's empty queue follows from the structure's
+           contents: no geometry in it has a shader without its own
+           ray-tracing programs. **Next**: which is wrong, the contents or
+           the premise? Either the console's structure holds geometry ours
+           lacks (instances the title's CPU leaves out, such as a room's
+           proxies drawn with a shader without ray-tracing programs), or
+           lights get their room some other way than the 38b8a084 vote
+           (check the other 360 hit programs' dumps for an atomic on the
+           vote buffers). Not measured: the picture with the room fixed.
       - **#7707 at the bunk is not this frame's**: #7707 and #7708 hold the
         same bits before 195:17 and after 195:32 at the bunk (0x709c0bae), at
         the girl (#7707) and at the window (#7708); the two programs change
