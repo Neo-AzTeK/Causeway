@@ -1478,6 +1478,7 @@ impl State {
                 }
             }
         }
+        vk.alloc_current_desc_set();
         if vk.queue_compute_dispatch_images(
             shader.container_hash,
             &spv.words,
@@ -2000,6 +2001,9 @@ impl State {
             }
         }
         let fallback_view = vk.fallback_image_view();
+        // Fresh descriptor set for this draw so its image writes do not clobber
+        // other draws recorded earlier in the same batch.
+        vk.alloc_current_desc_set();
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..64u64 {

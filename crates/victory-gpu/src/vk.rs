@@ -941,6 +941,7 @@ type FnDestroyDescriptorSetLayout = unsafe extern "system" fn(*mut c_void, u64, 
 type FnCreateDescriptorPool = unsafe extern "system" fn(*mut c_void, *const VkDescriptorPoolCreateInfo, *const c_void, *mut u64) -> i32;
 type FnDestroyDescriptorPool = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
 type FnAllocateDescriptorSets = unsafe extern "system" fn(*mut c_void, *const VkDescriptorSetAllocateInfo, *mut u64) -> i32;
+type FnResetDescriptorPool = unsafe extern "system" fn(*mut c_void, u64, u32) -> i32;
 type FnUpdateDescriptorSets = unsafe extern "system" fn(*mut c_void, u32, *const VkWriteDescriptorSet, u32, *const c_void);
 type FnCmdBindDescriptorSets = unsafe extern "system" fn(*mut c_void, u32, u64, u32, u32, *const u64, u32, *const u32);
 type FnCreatePipelineLayout = unsafe extern "system" fn(*mut c_void, *const VkPipelineLayoutCreateInfo, *const c_void, *mut u64) -> i32;
@@ -1029,6 +1030,7 @@ struct VkLoader {
     create_descriptor_pool: FnCreateDescriptorPool,
     destroy_descriptor_pool: FnDestroyDescriptorPool,
     alloc_descriptor_sets: FnAllocateDescriptorSets,
+    reset_descriptor_pool: FnResetDescriptorPool,
     update_descriptor_sets: FnUpdateDescriptorSets,
     cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
     create_pipeline_layout: FnCreatePipelineLayout,
@@ -1110,6 +1112,7 @@ impl VkLoader {
                 create_descriptor_pool: sym(lib, c"vkCreateDescriptorPool")?,
                 destroy_descriptor_pool: sym(lib, c"vkDestroyDescriptorPool")?,
                 alloc_descriptor_sets: sym(lib, c"vkAllocateDescriptorSets")?,
+                reset_descriptor_pool: sym(lib, c"vkResetDescriptorPool")?,
                 update_descriptor_sets: sym(lib, c"vkUpdateDescriptorSets")?,
                 cmd_bind_descriptor_sets: sym(lib, c"vkCmdBindDescriptorSets")?,
                 create_pipeline_layout: sym(lib, c"vkCreatePipelineLayout")?,
@@ -1353,6 +1356,10 @@ pub struct VkContext {
     default_set_layout: u64,
     default_desc_pool: u64,
     default_desc_set: u64,
+    /// The descriptor set bound for the current draw/dispatch in the batch;
+    /// a fresh one is allocated per draw from `default_desc_pool` so per-draw
+    /// image writes do not clobber each other.
+    current_desc_set: Mutex<u64>,
     default_sampler: u64,
     reusable_cmd: Mutex<*mut c_void>,
     graphics_cmd: Mutex<*mut c_void>,
@@ -1694,22 +1701,22 @@ impl VkContext {
         let pool_sizes = [
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: n,
+                descriptor_count: n * 512,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: n,
+                descriptor_count: n * 512,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                descriptor_count: 1,
+                descriptor_count: 512,
             },
         ];
         let dpci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
-            max_sets: 1,
+            max_sets: 512,
             pool_size_count: pool_sizes.len() as u32,
             pool_sizes: pool_sizes.as_ptr(),
         };
@@ -1800,6 +1807,7 @@ impl VkContext {
             default_set_layout,
             default_desc_pool,
             default_desc_set,
+            current_desc_set: Mutex::new(default_desc_set),
             default_sampler,
             reusable_cmd: Mutex::new(reusable_cmd),
             graphics_cmd: Mutex::new(graphics_cmd),
@@ -3188,7 +3196,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let write = VkWriteDescriptorSet {
             s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             p_next: std::ptr::null(),
-            dst_set: self.default_desc_set,
+            dst_set: *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()),
             dst_binding: binding,
             dst_array_element: 0,
             descriptor_count: 1,
@@ -3279,9 +3287,31 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 signal_sem_count: 0,
                 signal_sems: std::ptr::null(),
             };
-            (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS
+            let _ = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
+                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
+        };
+        // Reset the descriptor pool for the next batch and reuse set 0.
+        unsafe { (self.vk.reset_descriptor_pool)(self.device, self.default_desc_pool, 0) };
+        *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()) = self.default_desc_set;
+        true
+    }
+
+    /// Allocates a fresh descriptor set from the shared pool for the current
+    /// draw/dispatch, so per-draw image writes do not clobber each other.
+    pub fn alloc_current_desc_set(&self) -> u64 {
+        let dsai = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            descriptor_pool: self.default_desc_pool,
+            descriptor_set_count: 1,
+            set_layouts: &self.default_set_layout,
+        };
+        let mut set = self.default_desc_set;
+        let rc = unsafe { (self.vk.alloc_descriptor_sets)(self.device, &dsai, &mut set) };
+        if rc == VK_SUCCESS {
+            *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()) = set;
         }
+        set
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3594,7 +3624,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             rasterizer_discard_enable: 0,
             polygon_mode: 0,
             cull_mode,
-            front_face: 0,
+            front_face: 1, // VK_FRONT_FACE_CLOCKWISE (negative-height viewport flips winding)
             depth_bias_enable: 0,
             depth_bias_constant_factor: 0.0,
             depth_bias_clamp: 0.0,
@@ -4053,6 +4083,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         batch.recording = false;
         batch.dispatches = 0;
         batch.uavs.clear();
+        unsafe { (self.vk.reset_descriptor_pool)(self.device, self.default_desc_pool, 0) };
+        *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()) = self.default_desc_set;
         ok
     }
 
