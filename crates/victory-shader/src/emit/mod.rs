@@ -362,8 +362,9 @@ pub fn loop_limit() -> u32 {
 
 /// With the `diagnostics` feature, `VICTORY_PROBE_PLAIN_SUBSTORES=1`: byte
 /// and half stores to buffers become a plain load, merge and store of their
-/// dword in place of two atomics on it. Wrong where lanes write one dword
-/// at once: it measures what those atomics cost (`docs/memory.md`).
+/// dword in place of a compare-exchange loop on it. Wrong where lanes
+/// write one dword at once: it measures what that loop costs
+/// (`docs/memory.md`).
 /// Part of the translation, so the shader cache keys on it.
 pub fn plain_substores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

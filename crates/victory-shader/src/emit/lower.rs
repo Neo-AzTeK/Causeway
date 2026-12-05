@@ -3494,6 +3494,33 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// A byte or half written into its dword as the console's sub-dword
+    /// stores do: the dword's other bits are kept and, when lanes write the
+    /// same field at once, one lane's value is left whole. A compare-exchange
+    /// loop from `first` (the dword as read): each round puts `x` (shifted)
+    /// into the bits `keep` clears, and `cas(expected, new)` returns what the
+    /// dword held; it ends once that was `expected`. Every round ends one
+    /// contender's loop, so the loop is finite without a limit.
+    fn merge_field(
+        &mut self,
+        first: V,
+        keep: V,
+        x: V,
+        mut cas: impl FnMut(&mut Self, usize, V, V) -> V,
+    ) {
+        let (pre, head, exit) = (self.cur, self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(head));
+        let i32t = self.s.t.i32;
+        let expected = self.s.m.phi(head, i32t);
+        let kept = self.s.m.bin(head, Bin::And, expected, keep);
+        let new = self.s.m.bin(head, Bin::Or, kept, x);
+        let held = cas(self, head, expected, new);
+        let done = self.s.m.cmp(head, pred::EQ, held, expected);
+        self.s.m.set_phi(expected, vec![(first, pre), (held, head)]);
+        self.s.m.terminate(head, Term::CondBr(done, exit, head));
+        self.cur = exit;
+    }
+
     /// Code that depends on the lane layout: wave operations, and in compute
     /// the console's wave size (lanes are thread ids in group order there).
     /// Pixel lanes match only within a quad.
@@ -4232,11 +4259,9 @@ impl<'a> Lower<'a> {
             } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
                 vec![(offset, width(name))]
             } else {
-                // A byte or half (`_d16_hi`: the high half of the data) into
-                // its dword through atomics, so lanes writing the other parts
-                // of the dword keep theirs.
-                // shortcut: lanes writing the same part in one instruction
-                // leave the OR of theirs (the console keeps one).
+                // A byte or half (`_d16_hi`: the high half of the data) merged
+                // into its dword (`merge_field`), so lanes writing the other
+                // parts of the dword keep theirs.
                 let bits = match rest.trim_end_matches("_d16_hi") {
                     "_b8" => 8,
                     "_b16" => 16,
@@ -4258,9 +4283,10 @@ impl<'a> Lower<'a> {
                 let keep = self.s.m.bin(c, Bin::Xor, part, ones);
                 let p = dword(self, offset);
                 let at = self.begin_guarded(guard);
-                use super::bitcode::Rmw;
-                self.s.m.atomic(self.cur, Rmw::And, p, keep);
-                self.s.m.atomic(self.cur, Rmw::Or, p, set);
+                let first = self.s.m.load(self.cur, p);
+                self.merge_field(first, keep, set, |l, block, expected, new| {
+                    l.s.m.cmpxchg(block, p, expected, new)
+                });
                 self.end_guarded(at, &[]);
                 return Ok(());
             };
@@ -9879,8 +9905,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let (true, Some((width, _))) = (store, sub) {
-            // The field of the dword holding it, by two atomics on that dword
-            // (clear, then set): other lanes' fields in it are left alone.
+            // The field of the dword holding it, merged in by compare-exchange
+            // (`merge_field`): other lanes' fields in it are left alone.
             // shortcut: the field is taken not to cross a dword.
             if index.is_some() {
                 return Err("a byte or half buffer store by index");
@@ -9913,12 +9939,12 @@ impl<'a> Lower<'a> {
                 self.end_guarded(begin, &[]);
                 return Ok(());
             }
-            let i32t = self.s.t.i32;
-            for (op, v) in [(1, keep), (2, x)] {
-                let args = [h, self.s.m.i32(op), at, iu, iu, v];
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
-            }
+            let first = self.raw_dword(h, at);
+            self.merge_field(first, keep, x, |l, block, expected, new| {
+                let i32t = l.s.t.i32;
+                let args = [h, at, iu, iu, expected, new];
+                l.s.op(block, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &args)
+            });
             self.mark_view_write(h, at, 4, None);
             self.end_guarded(begin, &[]);
             return Ok(());

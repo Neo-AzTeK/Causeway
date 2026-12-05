@@ -136,6 +136,23 @@ const HALF_STORE_WAVE32: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// User data: s2 a table with a raw UAV. Lane `l` stores the byte
+/// `1 << (l >> 2)` at byte `l & 3`: eight lanes race for each byte of dword 0.
+const RACING_BYTES_WAVE32: &[u32] = &[
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x3602_0083, // v_and_b32 v1, 3, v0
+    0x2C04_0082, // v_lshrrev_b32 v2, 2, v0
+    0x7E06_0281, // v_mov_b32 v3, 1
+    0x3404_0702, // v_lshlrev_b32 v2, v2, v3
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE060_1000,
+    0x8004_0201, // buffer_store_byte v2, v1, s[16:19], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
 fn param(root: RootType, user_data: u8) -> RootParam {
     RootParam {
         root,
@@ -698,6 +715,51 @@ fn half_buffer_stores_leave_the_other_half_alone() {
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
         let want: Vec<u32> = (0..16).map(|k| (2 * k) | ((2 * k + 1) << 16)).collect();
         assert_eq!(words[0], want, "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// `buffer_store_byte` with lanes racing for one byte: the byte ends with
+/// one lane's value whole, as on the console, not a mix of theirs.
+#[test]
+fn byte_buffer_stores_racing_for_a_byte_leave_one_lanes_value() {
+    let shader = build(
+        RACING_BYTES_WAVE32,
+        vec![param(RootType::Table, 2)],
+        vec![entry(ResourceType::Uav, 4, 2)],
+        32,
+    );
+    let views = [View::RawUav(4)];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for (k, byte) in words[0][0].to_le_bytes().into_iter().enumerate() {
+            assert_eq!(byte.count_ones(), 1, "{label}: byte {k} is {byte:#04x}");
+        }
+        assert_eq!(&words[0][1..], &[0; 3], "{label}");
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");

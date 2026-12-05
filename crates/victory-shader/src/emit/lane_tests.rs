@@ -528,6 +528,37 @@ fn a_group_of_one_wave64_shares_lds_on_hosts_with_waves_of_32() {
     }
 }
 
+/// `ds_write_b8` with eight lanes racing for each byte of one dword: each
+/// byte ends with one lane's value whole, as on the console.
+#[test]
+fn lds_bytes_lanes_race_for_keep_one_lanes_value() {
+    let body = [
+        0x3602_0083, // v_and_b32 v1, 3, v0
+        0x2C04_0082, // v_lshrrev_b32 v2, 2, v0
+        0x7E06_0281, // v_mov_b32 v3, 1
+        0x3404_0702, // v_lshlrev_b32 v2, v2, v3
+        0xD878_0000,
+        0x0000_0201, // ds_write_b8 v1, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7E22_0280, // v_mov_b32 v17, 0
+        0xD8D8_0000,
+        0x0800_0011, // ds_read_b32 v8, v17
+        0xBF8C_0000, // s_waitcnt 0
+    ];
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader = translate_group(&words, (ResourceType::Srv, 8, 0), true, 32, 1).unwrap();
+    check(&shader);
+    let dummy = [[0.0f32; 4]];
+    for (label, out) in run(&shader, &[View::Texture(1, 1, &dummy), View::RawUav(32)]) {
+        let dword = out[0][0];
+        assert!(out[0].iter().all(|&w| w == dword), "{label}: lanes read {:x?}", out[0]);
+        for (k, byte) in dword.to_le_bytes().into_iter().enumerate() {
+            assert_eq!(byte.count_ones(), 1, "{label}: byte {k} is {byte:#04x}");
+        }
+    }
+}
+
 #[test]
 fn wave64_lanes_that_stay_inside_32_run_on_hosts_with_waves_of_32() {
     // Each lane takes its neighbour's id, within a pair.
