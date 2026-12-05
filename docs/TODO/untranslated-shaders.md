@@ -32,16 +32,27 @@ status: open
       the unknown-stride refusals drop from 65 to 4. Left, not seen in
       runs: a record query through a non-idxen load (4, rtdirectional
       shadows compute).
-- [ ] A descriptor read only as data (36 pixel programs, e.g.
+- [x] A descriptor read only as data (36 pixel programs, e.g.
       PS_PuddleDetect): they read a descriptor's size dwords (dword 1 bits
       30-31 and dword 2's width and height packing, dwords 3 and 4) that
       `descriptor_data` can rebuild — but only when a resource use names the
       view's kind, and these loads have none: the program samples other
       descriptors of the same table at other dynamic indices (a small
       buffer's data dwords are the indices), so the "same address, loaded
-      again" link finds no use. Lead: name the kind without a use (the
-      words read are the image size packing), or link a use at another
-      dynamic index of the same table.
+      again" link finds no use. Done: with no use of the load, the kind now
+      comes from the table itself — an image use of another entry of the
+      same table (or heap) names the view's kind, and the sizes come from
+      the queried entry's own view (`getDimensions` on its handle). The
+      words before the sizes are that entry's address in title memory (the
+      host's view addresses), dword 1 keeping the width's bits at 30-31
+      under the address high, as the console descriptor holds them: some
+      compute programs read the same load as a pointer (the BVH pattern),
+      and the first cut (sizes only) broke 24 of them. The test host now
+      binds the view-address table with synthetic addresses (it bound only
+      the stride table before, so reads were undefined). Census of
+      2026-12-05, the whole pack (26084 containers): 14247 of 14247 vertex
+      and pixel (was 14212), 2666 of 2682 compute (was 2665), 8765 of 8765
+      mesh; refused: 195 geometry (census artifact), 6, 5, 4 stride, 1.
 - [ ] A descriptor's address or format read as data (6 compute programs,
       rtdirectional shadows): buffer dwords 0 and 1 (the base address)
       read as data, then joined with other values and read behind a
@@ -71,14 +82,13 @@ status: open
       that does read a barycentric as a number there stays refused
       ("barycentrics read directly"). Census with
       `VICTORY_CENSUS_NO_BARYCENTRICS=1`: none refused for it.
-- [ ] Without a lead yet: a descriptor read as data in other programs
-      (36, the pixel size queries above), the descriptor address joins
-      (6, above), a whole-wave section step (5, above), a constant
-      buffer's descriptor (1, above). Counted on main, 2026-12-04, the
-      whole pack (26503 containers): 8765 of 8765 mesh, 14212 of 14247
-      vertex and pixel, 2665 of 2682 compute emit; refused: 195 geometry
-      (census artifact), 36, 6, 5, 4 stride, 1. The 372 formerly failing
-      containers: mesh 58 of 58 emit (was 0).
+- [ ] Without a lead yet: the descriptor address joins (6, above), a
+      whole-wave section step (5, above), a constant buffer's descriptor
+      (1, above). Counted on main, 2026-12-05, the whole pack (26084
+      containers): 8765 of 8765 mesh, 14247 of 14247 vertex and pixel, 2666
+      of 2682 compute emit; refused: 195 geometry (census artifact), 6, 5,
+      4 stride, 1. The 372 formerly failing containers: mesh 58 of 58 emit
+      (was 0).
 - [x] The lighting stage's compute programs that did not translate do now,
       checked offline with the validator, not yet in a title run (one of them
       has a mesh-vertex-like output and may be the producer mid-size BVH

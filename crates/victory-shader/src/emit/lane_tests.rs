@@ -2675,3 +2675,42 @@ fn permlanex16_refuses_what_it_cannot_do() {
         assert!(why.as_deref().is_some_and(|w| w.contains("permlanex16 operand")), "{why:?}");
     }
 }
+
+/// A size query of a table entry no instruction uses as a resource (here
+/// dword 1's width bits): the view's kind is the table's, named by an image
+/// use of another entry, and the words come from the queried entry's own
+/// view (7 wide: (7 - 1) << 30), dword 1 holding the entry's address high
+/// (the test host's synthetic 0x2000) under them, as the console descriptor
+/// does.
+#[test]
+fn a_size_query_of_an_unused_entry_takes_the_tables_kind() {
+    let body = [
+        0xF408_0602,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[4:5], 0x0 (no use)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E10_0219, // v_mov_b32 v8, s25 (dword 1: the width's high bits)
+        0xF40C_0302,
+        0xFA00_0040, // s_load_dwordx8 s[12:19], s[4:5], 0x40 (the third entry)
+        0xF408_0203,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0 (the sampler)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ];
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader = build(&words, ResourceType::Srv, true);
+    let wide = [[0.25f32; 4]; 7];
+    let dummy = [[0.0f32; 4]; 3];
+    let views = [
+        View::Texture(7, 1, &wide),
+        View::RawUav(32),
+        View::Texture(3, 1, &dummy),
+    ];
+    let want: Vec<u32> = vec![6u32 << 30 | 0x2000; 32];
+    for (label, out) in run(&shader, &views) {
+        assert_eq!(out[0], want, "{label}");
+    }
+}
