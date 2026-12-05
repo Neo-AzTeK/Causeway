@@ -48,6 +48,10 @@ pack holds are on the early list.
       pipelines the seed's early list lacked (that run's title went where
       the seed's had not). Machine not quiet (another session's build), and
       the run crashed later (`image-uncommitted-write`, not this change).
+- [x] Gates and comparisons (2026-12-05): `queue gate` gives every smoke
+      `--prebuild` unless `--no-prebuild`; `compare` cannot judge a run
+      against a baseline that differs in it (`run.txt`'s `prebuild` line).
+      Unit tests only; no gate pass run with it yet.
 - [x] Merged constant loads (`s_buffer_load` four dwords a call instead of
       one) on the 29-program sample: DXIL -6%, driver time 210.7 s ->
       207.2 s (-2%, noise). Not kept: the driver's time is not in those
@@ -57,12 +61,13 @@ pack holds are on the early list.
 
 ## Next
 
-- [ ] Use `--prebuild` on both sides of gates and comparisons whose
-      translator differs from the seed cache's (`docs/debugging.md`, smoke
-      "Pre-build"). Not yet the default: it
-      costs minutes when the translator changed (278-332 s here), and the
-      pre-built list is tagged by the build (profile and features too), so
-      a release-built pre-build does not spare a diagnostics run's.
+- [ ] Use `--prebuild` on both sides of comparisons whose translator
+      differs from the seed cache's (`docs/debugging.md`, smoke
+      "Pre-build"). Not the default of `smoke`: it costs minutes when the
+      translator changed (278-332 s here), and the pre-built list is tagged
+      by the build (profile and features too), so a release-built pre-build
+      does not spare a diagnostics run's. Not yet measured: the pre-build's
+      seconds in a gate pass whose sides share the seed's translator.
 - [ ] The early list knows only what earlier runs drew: a run that goes
       elsewhere still makes some in its world (cb-pre2: 7). It grows with
       each run (`EARLY_MAX` 8192); `cache-cb-pre2` holds cs-branch10's and

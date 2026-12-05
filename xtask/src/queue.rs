@@ -398,6 +398,11 @@ struct Gate {
     /// One line for each run's `--why`.
     #[arg(long, default_value = "merge gate")]
     why: String,
+    /// Each smoke makes its pipelines in its world instead of pre-building
+    /// them (`smoke --prebuild`, the default here): a side whose translator
+    /// differs from the seed cache's then drains them for minutes there.
+    #[arg(long)]
+    no_prebuild: bool,
     /// Passed to every `cargo xtask smoke` (`--exe`, `--data-from`, `--seconds`,
     /// `--console`, `--env`, `--quiet`): the same for baseline and branches.
     #[arg(last = true)]
@@ -429,6 +434,9 @@ fn gate_plan(g: &Gate) -> Vec<Step> {
             ["xtask", "smoke", "--gate", "--out"].iter().map(|s| (*s).to_owned()).collect();
         args.push(run_of(name));
         args.extend(["--why".into(), format!("{} ({reference})", g.why)]);
+        if !g.no_prebuild && !g.smoke.iter().any(|a| a == "--prebuild") {
+            args.push("--prebuild".into());
+        }
         args.extend(g.smoke.iter().cloned());
         Step { name: format!("smoke {reference}"), dir: Some(format!("wt-{name}")), args }
     };
@@ -498,6 +506,7 @@ fn gate(root: &Path, g: &Gate) -> Result<()> {
         baseline: g.baseline.clone(),
         out_dir: out.clone(),
         why: g.why.clone(),
+        no_prebuild: g.no_prebuild,
         smoke: g.smoke.clone(),
     };
     let label = format!("gate pass: {} against {}", g.branches.join(", "), g.baseline);
@@ -795,6 +804,7 @@ mod tests {
             baseline: "main".into(),
             out_dir: PathBuf::from("out"),
             why: "merge gate".into(),
+            no_prebuild: false,
             smoke: vec!["--seconds".into(), "300".into()],
         };
         let plan = gate_plan(&g);
@@ -807,6 +817,28 @@ mod tests {
         let compare = &plan[2];
         assert!(compare.args.iter().any(|a| a.ends_with("main-baseline")), "{compare:?}");
         assert!(plan[1].args.contains(&"300".to_owned()), "same length for every run");
+    }
+
+    #[test]
+    fn every_side_of_a_gate_pass_pre_builds_or_none() {
+        let gate = |no_prebuild, smoke: &[&str]| Gate {
+            branches: vec!["fix/a".into()],
+            baseline: "main".into(),
+            out_dir: PathBuf::from("out"),
+            why: "merge gate".into(),
+            no_prebuild,
+            smoke: smoke.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let prebuilds = |g: &Gate| -> Vec<usize> {
+            gate_plan(g)
+                .iter()
+                .filter(|s| s.args[1] == "smoke")
+                .map(|s| s.args.iter().filter(|a| *a == "--prebuild").count())
+                .collect()
+        };
+        assert_eq!(prebuilds(&gate(false, &[])), [1, 1], "by default");
+        assert_eq!(prebuilds(&gate(false, &["--prebuild"])), [1, 1], "given once, not twice");
+        assert_eq!(prebuilds(&gate(true, &[])), [0, 0]);
     }
 
     #[test]

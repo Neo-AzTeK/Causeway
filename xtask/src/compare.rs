@@ -58,6 +58,9 @@ struct Loaded {
     untranslated: std::collections::BTreeMap<String, String>,
     /// The shaders it met (`first bind` log lines): hashes.
     met: std::collections::BTreeSet<String>,
+    /// Its pipelines were pre-built before it started (`run.txt` has a
+    /// `prebuild` line): it makes fewer of them in its world.
+    prebuilt: bool,
 }
 
 /// The hashes of the shaders a log says were bound (`first bind ... hash=`).
@@ -131,6 +134,7 @@ impl Loaded {
         let record = Record::beside(&log);
         let mut loaded = Self::from_text(&name, &String::from_utf8_lossy(&bytes), detail, record.as_ref());
         loaded.untranslated = std::fs::read_to_string(&report).map(|j| untranslated_of(&j)).unwrap_or_default();
+        loaded.prebuilt = log.parent().is_some_and(|d| prebuilt_of(&d.join("run.txt")));
         Ok(loaded)
     }
 
@@ -144,6 +148,7 @@ impl Loaded {
             load,
             untranslated: Default::default(),
             met: met_of(text),
+            prebuilt: false,
         }
     }
 
@@ -462,6 +467,31 @@ fn busy_reason(run: &Loaded, bases: &[Loaded]) -> Option<String> {
     (!why.is_empty()).then(|| why.join(" and "))
 }
 
+/// Whether the run's `run.txt` says its pipelines were pre-built.
+fn prebuilt_of(run_txt: &Path) -> bool {
+    std::fs::read_to_string(run_txt).is_ok_and(|t| t.lines().any(|l| l.starts_with("prebuild ")))
+}
+
+/// Baselines whose pipelines were made otherwise than the run's: one side
+/// pre-built them, the other made them in its world, which costs it frames
+/// and draws whatever the change.
+fn prebuild_unlike(run: &Loaded, bases: &[Loaded]) -> Vec<String> {
+    let word = |b: bool| if b { "pre-built" } else { "not pre-built" };
+    bases
+        .iter()
+        .filter(|b| b.prebuilt != run.prebuilt)
+        .map(|b| {
+            format!(
+                "{} {} and {} {}: give --prebuild to both sides or neither",
+                run.name,
+                word(run.prebuilt),
+                b.name,
+                word(b.prebuilt)
+            )
+        })
+        .collect()
+}
+
 /// What stops any judgement of speed, whatever the rows say.
 fn too_short(run: &Loaded, bases: &[Loaded]) -> Vec<String> {
     let mut out = Vec::new();
@@ -480,6 +510,7 @@ fn compare(run: &Loaded, bases: &[Loaded], any: bool) -> Outcome {
     let mut cells: Vec<Vec<String>> = Vec::new();
     let (mut regressions, mut improvements) = (Vec::new(), Vec::new());
     let mut unjudged = too_short(run, bases);
+    unjudged.extend(prebuild_unlike(run, bases));
     for row in &rows {
         let lines = matches!(row.judge, Judge::Spread { .. } | Judge::Info);
         let verdicts: Vec<Verdict> =
@@ -824,6 +855,31 @@ mod tests {
         let out = compare(&loaded("r", &same_log(20)), &base(), true);
         assert!(out.failures().is_empty(), "{}", out.text);
         assert!(out.text.contains("load not recorded"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_pre_build_on_one_side_only_is_not_judged() {
+        let run = || Loaded { prebuilt: true, ..loaded("r", &same_log(20)) };
+        let out = compare(&run(), &[loaded("a", &same_log(20))], true);
+        assert!(out.failures().iter().any(|f| f.contains("r pre-built and a not pre-built")), "{}", out.text);
+        let out = compare(&run(), &[Loaded { prebuilt: true, ..loaded("a", &same_log(20)) }], true);
+        assert!(out.failures().is_empty(), "{}", out.text);
+    }
+
+    #[test]
+    fn the_pre_build_is_read_from_run_txt() {
+        let dir = std::env::temp_dir().join(format!("causeway-compare-prebuild-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.txt");
+        std::fs::write(&file, "why x
+prebuild 38 s
+").unwrap();
+        assert!(prebuilt_of(&file));
+        std::fs::write(&file, "why x
+").unwrap();
+        assert!(!prebuilt_of(&file));
+        assert!(!prebuilt_of(&dir.join("missing.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
