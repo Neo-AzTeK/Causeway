@@ -65,4 +65,14 @@ graphics path.
   still detiles+memcpys per draw — keying the sampled-image cache on a real
   write-generation would remove it.
 - T5 (skip mirrored D3D12 clears/copies in list.rs when the native mirror ran)
-  not done — the D3D12/vkd3d mirror still records and submits in parallel.
+  done, behind `skip_mirrored_ops` (off with `VICTORY_OFF=skip_mirrored_ops`;
+  the native mirror itself always runs, as before). `clear_rtv`/`clear_dsv`
+  run the native clear first and skip the D3D12 barrier, view and record when
+  there are no rectangles (and no stencil); `copy_resource` and a
+  whole-resource `copy_texture_region` (no box, mip 0 both sides) skip the
+  D3D12 upload, state barriers and record when the native blit ran. The
+  D3D12 copies go stale — as they already do at the first native draw into
+  the target; readbacks re-upload what they read. victory-gpu under Wine:
+  325 pass, 14 fail — the same 14 with the change stashed (0x80004005 at
+  device/texture calls, two native-VK BDA tests, a page-size assert;
+  environmental here). Intro-line and dump numbers not measured yet.

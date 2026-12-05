@@ -517,12 +517,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if refused_copy(unsafe { to.GetDesc() }.Format.0 as u32, unsafe { from.GetDesc() }.Format.0 as u32) {
                 return;
             }
-            if crate::texture::title_written(from) {
-                crate::texture::upload(list, src, from);
-            }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
-            crate::texture::host_written_by(list, dst, None);
+            // The native mirror blit runs as before, now first: a whole-target
+            // copy of a native render target. When it ran, the D3D12 record
+            // that only fed the D3D12 copy is skipped (`skip_mirrored_ops`):
+            // the upload, the state barriers and `CopyResource`; readbacks
+            // upload what they read again. The D3D12 copy goes stale, as it
+            // already does at the first native draw into the target.
+            let mut native_only = false;
             if let Some(vk) = crate::vk::global() {
                 vk.invalidate_sampled_image(dst as usize);
                 let src_key = src as usize;
@@ -532,9 +533,18 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                         .map(|r| unsafe { r.GetDesc() })
                         .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
                         .unwrap_or((0, 0, 37));
-                    vk.copy_render_target(src_key, dst_key, dw, dh, dfmt);
+                    native_only = vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
+                        && crate::switch::kept("skip_mirrored_ops");
                 }
             }
+            if !native_only && crate::texture::title_written(from) {
+                crate::texture::upload(list, src, from);
+            }
+            if !native_only {
+                ensure_state(list, dst, COPY_DEST);
+                ensure_state(list, src, COPY_SOURCE);
+            }
+            crate::texture::host_written_by(list, dst, None);
             if crate::queue::is_shown_plane(dst as usize) {
                 static COPY_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 if COPY_PLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
@@ -544,8 +554,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            if !native_only {
+                // SAFETY: an open list and live textures.
+                unsafe { list.list.CopyResource(to, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -642,6 +654,42 @@ extern "system" fn copy_texture_region(
                 );
             }
         }
+        // The native mirror blit runs as before, now first: a whole-target
+        // blit of a native render target. When it ran and the copy is the
+        // whole resource (no box, mip 0 on both sides), the D3D12 record
+        // that only fed the D3D12 copy is skipped (`skip_mirrored_ops`):
+        // the upload, the state barriers and `CopyTextureRegion`; readbacks
+        // upload what they read again. Boxed or per-mip copies keep their
+        // D3D12 record, and the D3D12 copy goes stale, as it already does at
+        // the first native draw into the target.
+        let whole = src.kind != FOOTPRINT
+            && dst.kind != FOOTPRINT
+            && source_box.is_null()
+            && src.subresource() == 0
+            && dst.subresource() == 0;
+        let mut native_only = false;
+        if let Some(vk) = crate::vk::global() {
+            let dst_key = dst.resource as usize;
+            vk.invalidate_sampled_image(dst_key);
+            let src_key = src.resource as usize;
+            if src.kind != FOOTPRINT && vk.has_render_target(src_key) {
+                let (dw, dh, dfmt) = crate::resource::host_resource(dst.resource)
+                    .map(|r| unsafe { r.GetDesc() })
+                    .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
+                    .unwrap_or((0, 0, 37));
+                native_only = whole
+                    && vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
+                    && crate::switch::kept("skip_mirrored_ops");
+            }
+        }
+        if native_only {
+            crate::texture::host_written_by(
+                list,
+                dst.resource,
+                (dst.kind != FOOTPRINT).then(|| dst.subresource()),
+            );
+            return;
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
@@ -718,18 +766,6 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
-        if let Some(vk) = crate::vk::global() {
-            let dst_key = dst.resource as usize;
-            vk.invalidate_sampled_image(dst_key);
-            let src_key = src.resource as usize;
-            if src.kind != FOOTPRINT && vk.has_render_target(src_key) {
-                let (dw, dh, dfmt) = crate::resource::host_resource(dst.resource)
-                    .map(|r| unsafe { r.GetDesc() })
-                    .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
-                    .unwrap_or((0, 0, 37));
-                vk.copy_render_target(src_key, dst_key, dw, dh, dfmt);
-            }
-        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1011,6 +1047,26 @@ extern "system" fn clear_rtv(
         if !crate::resource::renderable(texture) {
             return;
         }
+        // The native mirror clear runs as before, now first: a whole-target
+        // clear. With no rectangles it is the whole op, so the D3D12 record
+        // is skipped (`skip_mirrored_ops`): the state barrier, the view and
+        // `ClearRenderTargetView`, which no native draw reads; the D3D12
+        // copy goes stale, as it already does at the first native draw into
+        // the target. With rectangles both run, as before.
+        let native_clear = || {
+            if crate::caps::native_graphics_active()
+                && let Some(vk) = crate::vk::global()
+                && vk.has_render_target(record.resource as usize)
+            {
+                vk.clear_render_target(record.resource as usize, *color)
+            } else {
+                false
+            }
+        };
+        let skip = rects.is_none() && crate::switch::kept("skip_mirrored_ops");
+        if skip && native_clear() {
+            return;
+        }
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(texture, record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -1025,11 +1081,8 @@ extern "system" fn clear_rtv(
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("clear target {:#x} to {color:?}", record.resource as usize));
-            if let Some(vk) = crate::vk::global()
-                && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
-                && vk.has_render_target(record.resource as usize)
-            {
-                vk.clear_render_target(record.resource as usize, *color);
+            if !skip {
+                let _ = native_clear();
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
@@ -1067,24 +1120,40 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        // The native mirror clears depth, whole-target, as before now first.
+        // With no rectangles and no stencil asked it is the whole op, so the
+        // D3D12 record is skipped (`skip_mirrored_ops`): the state barrier,
+        // the view and `ClearDepthStencilView`; the D3D12 copy goes stale, as
+        // it already does at the first native draw into the target.
+        let native_clear = || {
+            if crate::caps::native_graphics_active()
+                && let Some(vk) = crate::vk::global()
+                && flags & 1 != 0
+                && vk.has_depth_target(record.resource as usize)
+            {
+                vk.clear_depth_target(record.resource as usize, depth)
+            } else {
+                false
+            }
+        };
+        let skip = rects.is_none() && flags & 2 == 0 && crate::switch::kept("skip_mirrored_ops");
+        if skip && native_clear() {
+            return;
+        }
         ensure_state(list, record.resource, DEPTH_WRITE);
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             format!("clear depth {:#x} flags {flags} depth {depth} stencil {stencil}", record.resource as usize)
         });
+        if !skip {
+            let _ = native_clear();
+        }
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
-        if let Some(vk) = crate::vk::global()
-            && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
-            && flags & 1 != 0
-            && vk.has_depth_target(record.resource as usize)
-        {
-            vk.clear_depth_target(record.resource as usize, depth);
-        }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
