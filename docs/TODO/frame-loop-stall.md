@@ -57,6 +57,15 @@ wd-bound-1 confirms the acquire is not where the frame loop hangs in this
 failure shape: no timeout fired; the waiters were in `WaitOnAddress` on our
 mutexes.
 
+The fence-timeout drop is an untested path (no run has fired it) and leaves
+two wedged-state hazards behind, accepted while the queue is wedged anyway:
+`present_sem` stays signaled with no present to consume it — the next
+present's submit signals it again, which Vulkan calls invalid — and the next
+present resets `s.fence` and re-begins the command buffer of a submission
+that may still be pending. If a run ever fires the timeout, judge those two
+before trusting what follows (recreating the swapchain's semaphores and
+fence would clear both).
+
 ## The waiters rotate locks; the watched lock never sticks (wd-pool-1/2)
 
 The detile `POOL` now carries a holder/waiter probe (this session: the

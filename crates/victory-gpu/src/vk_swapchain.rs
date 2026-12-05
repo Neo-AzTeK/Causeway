@@ -109,8 +109,17 @@ type FnCmdBlit = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32,
 /// `VICTORY_BOUND_PRESENT_WAITS` the wait is exactly as asked (a `timeout`
 /// of `u64::MAX`, the old behaviour); with it, a wait that keeps timing out
 /// is retried `10` times `per_try` apart, logging the first, and its
-/// `VK_TIMEOUT` (2) result is returned so the caller can fail the frame
+/// [`VK_TIMEOUT`] result is returned so the caller can fail the frame
 /// instead of hanging it.
+///
+/// A caller that drops its frame on `VK_TIMEOUT` after its submit leaves
+/// two wedged-state hazards behind, accepted while the queue is wedged
+/// anyway (the frame loop is meant to go on; the switch is off by default
+/// and no run has fired it yet): `present_sem` stays signaled with no
+/// present to consume it — the next submit signals it again, which Vulkan
+/// calls invalid — and the next present resets `s.fence` and re-begins the
+/// command buffer of a submission that may still be pending. Both are
+/// listed in `docs/TODO/frame-loop-stall.md`.
 fn bounded_wait(mut call: impl FnMut(u64) -> i32, per_try: u64) -> i32 {
     if !crate::switch::on("VICTORY_BOUND_PRESENT_WAITS") {
         return call(u64::MAX);
@@ -118,7 +127,7 @@ fn bounded_wait(mut call: impl FnMut(u64) -> i32, per_try: u64) -> i32 {
     let mut rc = 0;
     for try_ in 0..10 {
         rc = call(per_try);
-        if rc != 2 {
+        if rc != super::VK_TIMEOUT {
             return rc;
         }
         if try_ == 0 {
@@ -317,7 +326,7 @@ impl super::VkContext {
         // A fence that never signals must not hang the frame loop either;
         // the wedged submission is left in flight and the frame dropped.
         // SAFETY: a plain fence wait; only the timeout varies.
-        if bounded_wait(|timeout| unsafe { wait(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == 2 {
+        if bounded_wait(|timeout| unsafe { wait(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
             return false;
         }
         let pi = VkPresentInfoKHR {
@@ -487,7 +496,7 @@ impl super::VkContext {
         // hanging it; the swap image view of a wedged frame is leaked, not
         // destroyed while the submission may still run.
         // SAFETY: a plain fence wait; only the timeout varies.
-        if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == 2 {
+        if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
             return false;
         }
         // The view is only safe to destroy once the submission using it completed.
