@@ -565,9 +565,6 @@ extern "system" fn present(
                     static SKIPPED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> =
                         std::sync::OnceLock::new();
                     let skip = {
-                        if native {
-                            true
-                        } else {
                         let map = SKIPPED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                         let mut s = map.lock().unwrap_or_else(|e| e.into_inner());
                         let c = s.get(&rkey).copied().unwrap_or(0);
@@ -583,7 +580,6 @@ extern "system" fn present(
                         } else {
                             s.insert(rkey, 0);
                             false
-                        }
                         }
                     };
                     let rb_start = std::time::Instant::now();
@@ -679,8 +675,8 @@ extern "system" fn present(
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
-                        if lit > 0 && !crate::caps::native_graphics_active() {
-                            let uploaded = if crate::caps::native_graphics_active() { true } else { host.upload_rgba_to_texture(texture, state, w, h, &rgba) };
+                        if lit > 0 {
+                            let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                             if active_log || LIT_LOGS.load(Ordering::Relaxed) < 6 {
                                 tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan plane upload");
                             }
@@ -699,8 +695,8 @@ extern "system" fn present(
                             if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }
-                            if lit > 0 && !crate::caps::native_graphics_active() {
-                                let uploaded = if crate::caps::native_graphics_active() { true } else { host.upload_rgba_to_texture(texture, state, w, h, &rgba) };
+                            if lit > 0 {
+                                let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                                 if active_log {
                                     tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan compute plane upload");
                                 }
