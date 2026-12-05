@@ -2,47 +2,70 @@
 
 rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
 re-check, milestone 2's world)
-status: identified from crash-stacks-1 and wd-on/off-1; no fix yet
+status: root cause identified: Wine's RtlWaitOnAddress loses wakeups
 
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
 `victory-pipelines-N` workers. The title's watchdog then ends the run ~30 s
 after the storm drains (correct: the title really is hung by then — with the
 pause fix, wd-off-1's watchdog slept through the whole storm in one
-lengthened sleep and killed only after it). When the stall begins decides the
-run: vk-sync-4 stalled at ~6.5 min (end of its window, run still valid);
-t5-on-1 ~25 s in; wd-off-1 ~23 s in.
+lengthened sleep and killed only after it). When the stall begins decides
+the run: vk-sync-4 stalled at ~6.5 min (end of its window, run still valid);
+t5-on-1 ~25 s in; wd-off-1 ~23 s in; wd-bound-1 (bounded present waits on)
+~25 s in.
 
-## Evidence (crash-stacks-1 dump 1, +40 s, already stalled)
+## Root cause: lost wakeups in Wine's RtlWaitOnAddress
 
-- Title worker 448 (priority 15) is inside `present_render_targets`
-  (`vk_swapchain.rs`) in a `winevulkan` call — the candidates there that can
-  block: `vkAcquireNextImageKHR` with a `u64::MAX` timeout, `wait_for_fences`
-  with `u64::MAX`, or `queue_present` — an unbounded wait either way.
-- Title worker 444 (priority 9) runs a draw (via the job pool) whose
-  post-composing `copy_render_target` → `flush_graphics_batch` is blocked on
-  a `vk.rs` mutex (`lock_contended`, flush+0x340; which of
-  `pending_graphics`/`graphics_cmd`/`queue_lock` is not pinned down yet).
-  `flush_graphics_batch` holds all three across `vkQueueSubmit` +
-  `vkQueueWaitIdle`, so any blocked Vulkan call inside a flush starves every
-  later native draw.
-- ~21 workers idle in the job-pool wait; the storm keeps the translation
-  workers busy; no GPU fault in wd-off-1 (kernel log clean) — the stall is
-  host/driver-side, not a GPU crash. wd-on-1's stall was cut short by a real
-  GPU hang (amdgpu ring reset failed → MODE1 reset) — that run had also
-  started 27 s after the GPU recovered from texture-cache page faults that
-  the victory-gpu Wine test run caused (kernel log 21:58; do not judge a
-  smoke run that follows a test run that faulted the GPU).
+wd-bound-1 stalled with `VICTORY_STACKS=25,40,55,70,85,100`: six dumps over
+75 s of stall, 102 threads each, and in every one:
+
+- Title worker 444 (a draw job) parks on the detile buffer `POOL`
+  (`Mutex::lock<[Vec<detile::Buffer>; 2]>` from `clear_render_target` — a
+  video-format RT clear goes through the detile machinery) via
+  `WaitOnAddress` (`kernelbase+0x77a19` = `WaitOnAddress+0x49` →
+  `ntdll+0x3ef2d` = `RtlWaitOnAddress+0x14d` →
+  `ntdll+0x10cb4` = `ZwWaitForAlertByThreadId+0x14`).
+- Title worker 448 (the present job) parks the same way on a lock inside
+  `present_render_targets` (Rust's futex mutex again).
+- **No thread in any dump holds either mutex** — no frame in the pool
+  region, no other `lock_contended`, the translation workers deep in
+  `victory_shader` all six times. Two free mutexes, two waiters parked
+  forever: a lost wake.
+
+That is Wine's known alert bug: the wake an `RtlWakeAddress*` leaves pending
+when it races a waiter (WineHQ bug 50448, "intermittent temporary hangs";
+the fix and its conformance test are in Proton-GE/JE since 2026-10 —
+GloriousEggroll/proton-ge-custom#912 — but not in this machine's Wine 11.23).
+Rust std's `Mutex` parks through `WaitOnAddress`, so every lock we take is
+exposed. The earlier crash-stacks-1 picture (a draw blocked on a `vk.rs`
+mutex, the present in the unbounded acquire) is the same bug: the mutexes
+were free, the wakes lost; the acquire starved behind them. Two synthetic
+hammer reproducers (32 threads/2M rounds; 100 threads with priorities and
+sleeps/240M rounds) complete cleanly under this Wine, so the race needs the
+real workload's interleaving — the diagnosis is by the dumps plus the known
+bug, not by a reproducer.
+
+## Bounded waits (VICTORY_BOUND_PRESENT_WAITS, off by default)
+
+Both present paths' acquire and fence wait retry 10 × 200 ms under the
+switch, log the first timeout, and drop the frame instead of hanging it.
+wd-bound-1 confirms the acquire is not where the frame loop hangs in this
+failure shape: no timeout fired; the waiters were in `WaitOnAddress` on our
+mutexes.
 
 ## Next
 
-1. Pin the blocked mutex (flush+0x340) and the blocking `winevulkan` call in
-   448's stack (a deeper `VICTORY_STACKS` run while stalled, or disassembly
-   of the diag exe if target reads ever allow it).
-2. Suspect the two swapchains: the mirrored D3D12 (vkd3d-proton) swapchain
-   and the native one present to the same window every frame; if the D3D12
-   present starves the native `vkAcquireNextImageKHR`, the fix may be to
-   stop presenting the D3D12 side on the native path (a step-3 item anyway).
-3. Bound the unbounded waits (`vkAcquireNextImageKHR`, `wait_for_fences` in
-   present) behind a switch with a retry+log, to tell a transient starvation
-   from a permanent one.
+1. Run the title under a Wine with the `RtlWaitOnAddress` fix (Proton-GE/JE,
+   or system Wine patched with the PR's ntdll fix): the stall should go
+   away, unblocking every measurement below. That is an environment change,
+   not a repo one.
+2. If the Wine cannot change: take the hottest locks off the alert path —
+   a critical section (Wine's `RtlpWaitForCriticalSection` waits on a
+   server semaphore, not the alert) or a spin-with-backoff, behind a
+   switch; the dumps name the two that hung (detile `POOL`, the lock
+   inside `present_render_targets`), but any `std::sync::Mutex` under
+   contention can hit it.
+3. Note: wd-on-1's GPU hang (amdgpu MODE1 reset) was a separate hardware
+   flake, and that run had also started 27 s after the victory-gpu Wine
+   test run faulted the GPU (texture-cache page faults, kernel log) — do
+   not judge a smoke run that follows a test run.

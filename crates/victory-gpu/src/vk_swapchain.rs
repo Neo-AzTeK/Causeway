@@ -104,6 +104,34 @@ type FnQueuePresent = unsafe extern "system" fn(*mut c_void, *const VkPresentInf
 type FnCreateSem = unsafe extern "system" fn(*mut c_void, *const VkSemaphoreCreateInfo, *const c_void, *mut u64) -> i32;
 type FnCmdBlit = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32, *const VkImageBlit, u32);
 
+/// A present's acquire or fence wait, which the driver would hold forever
+/// (`frame-loop-stall`: the frame loop hangs behind it). Without
+/// `VICTORY_BOUND_PRESENT_WAITS` the wait is exactly as asked (a `timeout`
+/// of `u64::MAX`, the old behaviour); with it, a wait that keeps timing out
+/// is retried `10` times `per_try` apart, logging the first, and its
+/// `VK_TIMEOUT` (2) result is returned so the caller can fail the frame
+/// instead of hanging it.
+fn bounded_wait(mut call: impl FnMut(u64) -> i32, per_try: u64) -> i32 {
+    if !crate::switch::on("VICTORY_BOUND_PRESENT_WAITS") {
+        return call(u64::MAX);
+    }
+    let mut rc = 0;
+    for try_ in 0..10 {
+        rc = call(per_try);
+        if rc != 2 {
+            return rc;
+        }
+        if try_ == 0 {
+            tracing::warn!(per_try_ms = per_try / 1_000_000, "a present wait timed out; retrying");
+        }
+    }
+    tracing::warn!("a present wait kept timing out; the frame is dropped instead of hanging");
+    rc
+}
+
+/// One bounded wait step: 200 ms.
+const WAIT_TRY: u64 = 200 * 1_000_000;
+
 impl super::VkContext {
     /// Locks the queue and the swapchain, creating or recreating the
     /// swapchain for `hwnd` when needed, and returns the guards with the
@@ -235,7 +263,10 @@ impl super::VkContext {
         let cmd_barrier = vk.cmd_pipeline_barrier;
         let submit = vk.queue_submit;
         let mut image_idx = 0u32;
-        let ar = unsafe { acquire(self.device, s.swapchain, u64::MAX, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) };
+        let ar = bounded_wait(
+            |timeout| unsafe { acquire(self.device, s.swapchain, timeout, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) },
+            WAIT_TRY,
+        );
         if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
         let swap_image = s.images[image_idx as usize];
         let (sw, sh) = (s.width, s.height);
@@ -279,7 +310,11 @@ impl super::VkContext {
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
         if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
-        let _ = unsafe { wait(self.device, 1, &s.fence, 1, u64::MAX) };
+        // A fence that never signals must not hang the frame loop either;
+        // the wedged submission is left in flight and the frame dropped.
+        if bounded_wait(|timeout| unsafe { wait(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == 2 {
+            return false;
+        }
         let pi = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
             wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
@@ -360,7 +395,10 @@ impl super::VkContext {
         let cmd_barrier = vk.cmd_pipeline_barrier;
         let submit = vk.queue_submit;
         let mut image_idx = 0u32;
-        let ar = unsafe { acquire(self.device, s.swapchain, u64::MAX, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) };
+        let ar = bounded_wait(
+            |timeout| unsafe { acquire(self.device, s.swapchain, timeout, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) },
+            WAIT_TRY,
+        );
         if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
         let swap_image = s.images[image_idx as usize];
         let (sw, sh) = (s.width, s.height);
@@ -436,7 +474,12 @@ impl super::VkContext {
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
         if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
-        let _ = unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, u64::MAX) };
+        // As above: a fence that never signals drops the frame instead of
+        // hanging it; the swap image view of a wedged frame is leaked, not
+        // destroyed while the submission may still run.
+        if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == 2 {
+            return false;
+        }
         // The view is only safe to destroy once the submission using it completed.
         self.destroy_image_view(swap_view);
         let pi = VkPresentInfoKHR {
