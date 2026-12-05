@@ -2995,7 +2995,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             image: img, subresource_range: range,
         };
         let (sw, sh) = self.render_targets.lock().unwrap_or_else(|e| e.into_inner()).get(&src_key).map(|&(_,_,_,w,h,_)| (w,h)).unwrap_or((dst_w, dst_h));
-        let bi = VkCommandBufferBeginInfo { s_type: 6, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null() };
+        let bi = VkCommandBufferBeginInfo { s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null() };
         let ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = (self.vk.begin_cmd_buf)(cmd, &bi);
@@ -3009,7 +3009,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             (self.vk.cmd_blit_image)(cmd, src_img, 6, dst_img, 7, 1, &blit as *const _ as *const c_void, 1);
             (self.vk.cmd_pipeline_barrier)(cmd, 0x1000, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(6,2,src_img,0x800,0x100), b(7,2,dst_img,0x1000,0x100)].as_ptr());
             let _ = (self.vk.end_cmd_buf)(cmd);
-            let _ = (self.vk.queue_submit)(self.queue, 1, &VkSubmitInfo { s_type: 4, p_next: std::ptr::null(), wait_sem_count: 0, wait_sems: std::ptr::null(), wait_dst_stage_mask: std::ptr::null(), command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 0, signal_sems: std::ptr::null() }, self.batch_fence);
+            let _ = (self.vk.queue_submit)(self.queue, 1, &VkSubmitInfo { s_type: 4, p_next: std::ptr::null(), wait_sem_count: 0, wait_sems: std::ptr::null(), wait_dst_stage_mask: std::ptr::null(), command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 0, signal_sems: std::ptr::null() }, 0);
             let _ = (self.vk.queue_wait_idle)(self.queue);
         }
         drop(ql);

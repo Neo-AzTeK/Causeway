@@ -2024,11 +2024,12 @@ impl State {
         // other draws recorded earlier in the same batch.
         vk.alloc_current_desc_set();
         let mut sampled_rt_images: Vec<u64> = Vec::new();
-        'bind_srv: for root in &self.graphics {
+        let mut placed_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..64u64 {
                 if offset as u32 >= cap {
-                    break 'bind_srv;
+                    break;
                 }
                 // Preserve the root-table slot index so `binding N` in the shader
                 // reads the descriptor at table offset N; null slots get a 1x1
@@ -2068,7 +2069,10 @@ impl State {
                         placed = true;
                     }
                 }
-                if !placed && fallback_view != 0 {
+                if placed {
+                    placed_slots.insert(slot);
+                }
+                if !placed && fallback_view != 0 && !placed_slots.contains(&slot) {
                     vk.update_descriptor_set_image(slot, 2, fallback_view, 0, 5);
                     vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
                 }
