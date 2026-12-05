@@ -26,6 +26,7 @@ pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
+pub use native::{StageIo, VsInput};
 
 /// The BLAKE3 (hex) of what the translator is compiled from (`build.rs`).
 /// Builds with the same one translate alike at the same

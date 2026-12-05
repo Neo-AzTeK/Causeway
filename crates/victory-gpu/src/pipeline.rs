@@ -129,6 +129,9 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// The vertex shader's input signature (`StageIo::Vs` inputs), empty for
+    /// non-vertex stages; used to assign SPIR-V `Location`s by semantic.
+    pub(crate) vs_inputs: Vec<victory_shader::native::VsInput>,
 }
 
 #[cfg(windows)]
@@ -384,11 +387,18 @@ fn with_resources(
                     HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
                 )
             })
-            .map(|p| p.used)
+            .map(|p| {
+                let vs_inputs = match &p.io {
+                    victory_shader::StageIo::Vs { inputs, .. } => inputs.clone(),
+                    _ => Vec::new(),
+                };
+                (p.used, vs_inputs)
+            })
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => Default::default(),
     };
-    Ok(Translated { host, used })
+    let (used, vs_inputs) = used;
+    Ok(Translated { host, used, vs_inputs })
 }
 
 #[repr(C)]

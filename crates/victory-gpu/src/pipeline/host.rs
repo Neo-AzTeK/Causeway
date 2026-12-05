@@ -295,6 +295,8 @@ impl GraphicsState {
                     offset,
                     format,
                     per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                    semantic: unsafe { CStr::from_ptr(e.SemanticName.0.cast()) }.to_string_lossy().into_owned(),
+                    semantic_index: e.SemanticIndex,
                 }
             })
             .collect()
@@ -302,12 +304,16 @@ impl GraphicsState {
 }
 
 /// One input element: vertex buffer slot, byte offset, format.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Input {
     pub(crate) slot: u32,
     pub(crate) offset: u32,
     pub(crate) format: u32,
     pub(crate) per_instance: bool,
+    /// Semantic name from `D3D12_INPUT_ELEMENT_DESC::SemanticName`.
+    pub(crate) semantic: String,
+    /// Semantic index from `D3D12_INPUT_ELEMENT_DESC::SemanticIndex`.
+    pub(crate) semantic_index: u32,
 }
 
 /// The console's own primitive topology types.
