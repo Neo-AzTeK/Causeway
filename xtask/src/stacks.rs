@@ -5,6 +5,9 @@
 //! A title thread is one started in the title's image (`victory-image`). A
 //! dump frame reads `#<i> <module>+<rva>[ <function>+<offset>]`; functions
 //! come from the diagnostics build's PDB (`victory-loader` `stacks.rs`).
+//! Other log lines interleave with a dump (other threads log while it
+//! prints), so a thread's frames end only at the next thread line or dump
+//! header, never at an unrelated line.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,14 +81,15 @@ fn read(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Removes terminal colour codes (`ESC [ ... m`).
+/// Removes terminal colour codes (`ESC [ ... m`) and NUL bytes, which the
+/// stack walker can leave in a function name.
 fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             chars.by_ref().find(|&c| c == 'm');
-        } else {
+        } else if c != '\0' {
             out.push(c);
         }
     }
@@ -128,9 +132,9 @@ fn samples(log: &str) -> Vec<Sample> {
                         .join(" "),
                 );
             }
-        } else if !trimmed.is_empty() {
-            finish(&mut current, dump, &mut out);
         }
+        // Any other line is log noise interleaved with the dump: it does
+        // not end the thread being read.
     }
     finish(&mut current, dump, &mut out);
     out
@@ -220,6 +224,39 @@ VIctory: stacks of 1 threads
                     thread: "12".into(),
                     state: "runs",
                     ours: vec![dynamic, bind]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn interleaved_log_lines_and_nuls_do_not_end_a_thread() {
+        let log = "\
+VIctory: stacks of 2 threads
+  thread 7 \"\" start victory-image-ab.dll+0x10 priority 8 (base 8)
+2026-11-27T10:00:00Z INFO victory_gpu::pipeline: PROBE translating
+0118:fixme:dbghelp:elf_search_auxv can't find symbol in module
+    #0  ntdll.dll+0x16a054 ZwWaitForAlertByThreadId+0x14
+    #1  victory.exe+0x60c884 std::sys::sync::mutex::futex::Mutex::lock\0_contended+0x80
+    #2  victory.exe+0x20ac15 victory_gpu::descriptor::host::HostHeap::dynamic+0x55
+  thread 8 \"\" start victory-image-ab.dll+0x10 priority 8 (base 8)
+    #0  victory.exe+0x1 victory_gpu::pipeline::make+0x1
+";
+        let got = samples(log);
+        assert_eq!(
+            got,
+            [
+                Sample {
+                    dump: 1,
+                    thread: "7".into(),
+                    state: "waits lock",
+                    ours: vec!["victory_gpu::descriptor::host::HostHeap::dynamic".to_string()]
+                },
+                Sample {
+                    dump: 1,
+                    thread: "8".into(),
+                    state: "runs",
+                    ours: vec!["victory_gpu::pipeline::make".to_string()]
                 },
             ]
         );
