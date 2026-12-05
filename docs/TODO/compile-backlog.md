@@ -58,7 +58,8 @@ pack holds are on the early list.
 ## Next
 
 - [ ] Use `--prebuild` on both sides of gates and comparisons whose
-      translator differs from the seed cache's. Not yet the default: it
+      translator differs from the seed cache's (`docs/debugging.md`, smoke
+      "Pre-build"). Not yet the default: it
       costs minutes when the translator changed (278-332 s here), and the
       pre-built list is tagged by the build (profile and features too), so
       a release-built pre-build does not spare a diagnostics run's.
@@ -69,7 +70,13 @@ pack holds are on the early list.
 - [ ] Seed a cache for comparisons from a run whose digest shows none being
       made at its end: `cache-cb-pre1` (0 at its last line; the translator
       of a58536fd, diagnostics build). Not yet used as one.
-- [ ] Driver time per program: whether the exact min/max forms can be
-      shorter with the same results (one zero fix-up per med3, not five)
-      is a translator question; measure it with the census sample
-      (`VICTORY_CENSUS_NAMES`, `--pipelines`) and the BVH builder library.
+- [ ] Driver time per program, bounded (2026-12-05): with plain host
+      min/max and no denormal flush (wrong results, timing only) the BVH
+      builder program takes 7.6 s instead of 12.8 s (DXIL 0.71 MB instead
+      of 1.38 MB) and the 29-program sample 187.5 s instead of 210.7 s
+      (-11%). The exact forms are spread thin: ~900 med3 (~4,500 of the
+      8,256 min/max), a zero fix-up on every min/max (~58k instructions)
+      and a flush on ~10k operands (~50k). A shorter exact med3 saves ~6%
+      of that program; the rest would cost host-independent results. Not
+      done: the pre-build already makes these before the world. Worth it
+      only if runs without the pre-build matter again.
