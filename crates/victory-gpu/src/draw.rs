@@ -1421,6 +1421,16 @@ impl State {
                     return false;
                 }
             }
+            // Patch any raw "vVIE" handles in the compute root tables so a
+            // compute shader never dereferences them and triggers a TCP GPUVM
+            // fault, mirroring the graphics path.
+            for root in &self.compute {
+                if let Root::Table(addr) = *root
+                    && addr != 0
+                {
+                    Self::patch_vvie_descriptors(&sparse, addr, 65536);
+                }
+            }
         }
         let uav_readbacks: Vec<(u64, usize)> = root_ranges
             .iter()
@@ -1792,6 +1802,7 @@ impl State {
         vertices: u32,
         instances: u32,
         indexed_params: Option<(u32, i32, u32)>,
+        first_vertex: u32,
     ) -> bool {
         // Log the first 10 reasons a native-only pipeline falls back.
         let native_reason = |why: &str| {
@@ -1843,6 +1854,11 @@ impl State {
             let rects = vertices / 3;
             let mut out: Vec<(u32, u64, u64)> = Vec::new();
             let mut ok = rects > 0;
+            // Ring allocator for the expanded scratch: round each allocation up
+            // to 64 bytes inside 0x2000..0xF000, flushing the graphics batch and
+            // resetting when the next slot would overflow, so batched RECTLIST
+            // draws / multiple slots never overwrite each other.
+            let mut next = 0x2000u64;
             for slot in 0..32usize {
                 let elems: Vec<(u32, u32)> = p
                     .inputs
@@ -1855,8 +1871,11 @@ impl State {
                 }
                 let v = self.vertex[slot];
                 let stride = u64::from(v.stride);
-                let from = v.address;
-                if v.address == 0 || stride == 0 || u64::from(vertices) * stride > u64::from(v.size) {
+                let from = v.address + u64::from(first_vertex) * stride;
+                if v.address == 0
+                    || stride == 0
+                    || u64::from(first_vertex + vertices) * stride > u64::from(v.size)
+                {
                     ok = false;
                     break;
                 }
@@ -1866,14 +1885,24 @@ impl State {
                 };
                 let src_len = (u64::from(rects) * 3 * stride) as usize;
                 let dst_len = (u64::from(rects) * 6 * stride) as usize;
+                let alloc = (dst_len as u64).div_ceil(64) * 64;
+                if next + alloc > 0xF000 {
+                    let _ = vk.flush_graphics_batch();
+                    next = 0x2000;
+                }
+                let begin = next;
+                next += alloc;
                 let mut src = vec![0u8; src_len];
+                if !Self::upload_title_range(sp, from, src_len, true) {
+                    ok = false;
+                    break;
+                }
                 if !sp.read_mapped(from, &mut src) {
                     ok = false;
                     break;
                 }
                 let mut dst = vec![0u8; dst_len];
                 crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elems);
-                let begin = 8192u64;
                 if !sp.ensure_mapped(begin, dst_len) {
                     ok = false;
                     break;
@@ -1889,8 +1918,35 @@ impl State {
         } else {
             None
         };
+        // A RECTLIST draw that could not be expanded must not run with raw,
+        // unexpanded vertices.
+        if self.topology == RECTANGLES && indexed_params.is_none() && rect_scratch.is_none() {
+            native_reason("rectlist expansion failed");
+            return false;
+        }
+        // Merge the scratch overrides with any remaining (e.g. instanced) slots
+        // from `vbufs` rather than discarding the non-overridden ones.
         let (vertices, vbufs_override): (u32, Option<Vec<(u32, u64, u64)>>) = match &rect_scratch {
-            Some((vbufs, count)) => (*count, Some(vbufs.clone())),
+            Some((scratch, count)) => {
+                let mut merged: Vec<(u32, u64, u64)> = scratch.clone();
+                if let Some(sparse) = crate::vk::sparse() {
+                    let overridden: std::collections::HashSet<u32> =
+                        scratch.iter().map(|&(s, _, _)| s).collect();
+                    for (slot, v) in self.vertex.iter().enumerate() {
+                        let slot = slot as u32;
+                        if overridden.contains(&slot) {
+                            continue;
+                        }
+                        if v.address != 0
+                            && v.size != 0
+                            && Self::upload_title_range(sparse, v.address, v.size as usize, true)
+                        {
+                            merged.push((slot, sparse.buffer, v.address));
+                        }
+                    }
+                }
+                (*count, Some(merged))
+            }
             None => (vertices, None),
         };
         let (w, h, color_fmt) = crate::resource::host_resource(rt_key as crate::object::This)
@@ -3314,10 +3370,9 @@ impl State {
         // Rectangles: completed by the pipeline's geometry shader, else
         // expanded into vertex buffers of their own.
         let rects = self.topology == RECTANGLES && !self.completes_rectangles();
-        if !rects
-            && self.pipeline != 0
+        if self.pipeline != 0
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && self.try_execute_native_vulkan_graphics(p, vertices, instances, None)
+            && self.try_execute_native_vulkan_graphics(p, vertices, instances, None, first)
         {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
@@ -3447,7 +3502,7 @@ impl State {
         if !rects
             && self.pipeline != 0
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)))
+            && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)), 0)
         {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
