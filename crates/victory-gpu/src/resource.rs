@@ -2351,6 +2351,23 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     host
 }
 
+/// A title texture's host copy as it is: neither made nor raised, which
+/// [`host_copy`] does on the caller's thread (making one is a driver call of
+/// about a millisecond: [`made_or_later`] leaves it to the texture makers).
+#[cfg(windows)]
+pub(crate) fn host_copy_as_is(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.clone()
+}
+
+/// Raises a copy taken by [`host_copy_as_is`], as [`host_copy`] does.
+#[cfg(windows)]
+pub(crate) fn raise_copy(texture: &std::sync::Arc<HostTexture>) {
+    texture.raise(LOW);
+}
+
 /// Resource flags as the host has them.
 #[cfg(windows)]
 const TARGET: u32 = 1;
