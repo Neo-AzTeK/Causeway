@@ -1,6 +1,8 @@
 //! A descriptor load the code reads as numbers: its size dwords rebuilt
 //! from the host view, or a buffer view's address.
 
+use std::collections::HashMap;
+
 use super::super::bitcode::{Attr, Bin, V};
 use super::{Lower, Val, Why};
 use crate::gfx10::{Fields, Operand};
@@ -9,6 +11,25 @@ use crate::native::{ResourceType, RootType};
 use crate::resource::{Address, Role, Site, Source};
 
 impl Lower<'_> {
+    /// The first resource descriptor, in the program's order, built from
+    /// the load at `site`, and the load's dword it starts at. Indexed once
+    /// per lowering: a scan per descriptor load, for each of the loads at
+    /// the same address, took seconds on programs of a thousand loads.
+    fn resource_use(&self, site: Site) -> Option<(Site, u8)> {
+        let uses = self.resource_uses.get_or_init(|| {
+            let mut uses = HashMap::new();
+            for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                for l in d.source.leaves() {
+                    if let Source::Loaded { load, first } = *l {
+                        uses.entry(load).or_insert((d.site, first));
+                    }
+                }
+            }
+            uses
+        });
+        uses.get(&site).copied()
+    }
+
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
     /// the code also reads as numbers: the console compiler computes sizes
     /// from descriptor bits (an image's width, height, depth, levels; a
@@ -45,19 +66,7 @@ impl Lower<'_> {
         // query of an entry no instruction uses, from an image use of
         // another entry of the same table (it queries one entry's sizes and
         // samples another).
-        let use_of = |site: Site| {
-            self.x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let use_of = |site: Site| self.resource_use(site);
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;

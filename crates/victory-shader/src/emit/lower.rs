@@ -215,6 +215,50 @@ pub(crate) fn lower_rounds(
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
+/// Phi values known to hold constants on a path ([`Lower::dead_on_edge`]),
+/// sorted by value: the paths meeting at a block agree in one merge, where
+/// a hash map took a lookup per entry (seconds per lowering on programs of
+/// thousands of blocks).
+#[derive(Clone, Default)]
+struct Consts(Vec<(Value, u32)>);
+
+impl Consts {
+    fn get(&self, v: Value) -> Option<u32> {
+        self.0.binary_search_by_key(&v, |e| e.0).ok().map(|i| self.0[i].1)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Each value given known as its constant, or no longer known.
+    fn set_all(&mut self, values: impl IntoIterator<Item = (Value, Option<u32>)>) {
+        for (v, k) in values {
+            match (self.0.binary_search_by_key(&v, |e| e.0), k) {
+                (Ok(i), Some(k)) => self.0[i].1 = k,
+                (Ok(i), None) => {
+                    self.0.remove(i);
+                }
+                (Err(i), Some(k)) => self.0.insert(i, (v, k)),
+                (Err(_), None) => {}
+            }
+        }
+    }
+
+    /// The entries of `self` that `other` holds too, with the same constant.
+    fn agreed(&self, other: &Consts) -> Consts {
+        let mut out = Vec::with_capacity(self.0.len().min(other.0.len()));
+        let mut theirs = other.0.iter().peekable();
+        for &(v, k) in &self.0 {
+            while theirs.next_if(|e| e.0 < v).is_some() {}
+            if theirs.peek().is_some_and(|e| **e == (v, k)) {
+                out.push((v, k));
+            }
+        }
+        Consts(out)
+    }
+}
+
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
@@ -296,6 +340,9 @@ struct Lower<'a> {
     /// a read ([`Lower::get`]) or a join edge ([`Lower::fill_phis`])
     /// needs it.
     materializable: HashMap<Value, (Site, u8, u8)>,
+    /// Per descriptor load, the first resource descriptor built from it
+    /// and the load's dword it starts at ([`Lower::resource_use`]).
+    resource_uses: std::cell::OnceCell<HashMap<Site, (Site, u8)>>,
     floats: HashMap<Value, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
@@ -921,6 +968,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             materializable: HashMap::new(),
+            resource_uses: std::cell::OnceCell::new(),
             floats: HashMap::new(),
             low16: HashMap::new(),
             block: vec![None; p.blocks.len()],
@@ -10567,10 +10615,10 @@ impl<'a> Lower<'a> {
         // The branch conditions the lane met on its way (forward edges only,
         // the last few: fewer are weaker, so sound), as `live_edges` keeps.
         let seed = self.edge_known(Vec::new(), p.blocks[b].preds[n], b);
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]), seed)];
+        let mut work = vec![(b, n, Consts::default(), BTreeSet::from([reg]), seed)];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<Seen, HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<Seen, Consts> = HashMap::new();
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs, path)) = work.pop() {
             let block = &p.blocks[b];
@@ -10579,12 +10627,7 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|phi| (phi.value, self.konst(&env, phi.args[n])))
                 .collect();
-            for (v, k) in known {
-                match k {
-                    Some(k) => env.insert(v, k),
-                    None => env.remove(&v),
-                };
-            }
+            env.set_all(known);
             for phi in &block.phis {
                 if regs.contains(&phi.reg) {
                     tainted.insert(phi.value);
@@ -10592,11 +10635,7 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone(), path.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
-                    .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
-                    .map(|(&v, &k)| (v, k))
-                    .collect();
+                let agreed = old.agreed(&env);
                 if agreed.len() == old.len() {
                     continue;
                 }
@@ -10729,7 +10768,7 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    fn touches(&self, b: Bool, env: &Consts, tainted: &HashSet<Value>) -> bool {
         let mut stack = vec![b];
         let mut seen = HashSet::new();
         while let Some(b) = stack.pop() {
@@ -10763,7 +10802,7 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
+        env: &Consts,
         memo: &mut HashMap<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
@@ -10801,8 +10840,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
-        if let Some(&k) = env.get(&v) {
+    fn konst(&self, env: &Consts, v: Value) -> Option<u32> {
+        if let Some(k) = env.get(v) {
             return Some(k);
         }
         let inst = self.def_inst(v)?;
@@ -10821,7 +10860,7 @@ impl<'a> Lower<'a> {
         self.konst_operand(env, inst, op)
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    fn konst_operand(&self, env: &Consts, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
@@ -10835,7 +10874,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &Consts, v: Value) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
@@ -11152,6 +11191,46 @@ mod tests {
         // A named limit replaces every stage's.
         assert_eq!(loop_bound(64, 128, 1), 64);
         assert_eq!(loop_bound(100_000, 128, 1), 100_000);
+    }
+
+    #[test]
+    fn path_constants_agree_as_maps_do() {
+        use super::Consts;
+        use crate::ir::Value;
+        use std::collections::HashMap;
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..2000 {
+            let (mut a, mut b) = (Consts::default(), Consts::default());
+            let (mut ma, mut mb) = (HashMap::new(), HashMap::new());
+            for (c, m) in [(&mut a, &mut ma), (&mut b, &mut mb)] {
+                let changes: Vec<_> = (0..next() % 24)
+                    .map(|_| (Value(next() % 16), (next() % 3 != 0).then(|| next() % 3)))
+                    .collect();
+                for &(v, k) in &changes {
+                    match k {
+                        Some(k) => m.insert(v, k),
+                        None => m.remove(&v),
+                    };
+                }
+                c.set_all(changes);
+            }
+            for v in (0..16).map(Value) {
+                assert_eq!(a.get(v), ma.get(&v).copied());
+            }
+            let agreed = a.agreed(&b);
+            let want: HashMap<Value, u32> =
+                ma.iter().filter(|&(v, k)| mb.get(v) == Some(k)).map(|(&v, &k)| (v, k)).collect();
+            assert_eq!(agreed.len(), want.len());
+            for v in (0..16).map(Value) {
+                assert_eq!(agreed.get(v), want.get(&v).copied());
+            }
+        }
     }
 
     #[test]
