@@ -2,7 +2,8 @@
 
 rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
 re-check, milestone 2's world)
-status: root cause identified: Wine's RtlWaitOnAddress loses wakeups
+status: wait sites pinned; a Wine alert fix did not clear it; the holder is
+still unseen — instrument the locks next
 
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
@@ -12,38 +13,41 @@ pause fix, wd-off-1's watchdog slept through the whole storm in one
 lengthened sleep and killed only after it). When the stall begins decides
 the run: vk-sync-4 stalled at ~6.5 min (end of its window, run still valid);
 t5-on-1 ~25 s in; wd-off-1 ~23 s in; wd-bound-1 (bounded present waits on)
-~25 s in.
+~25 s in; ge-off-2 (GE-Proton11-16) ~23 s in.
 
-## Root cause: lost wakeups in Wine's RtlWaitOnAddress
+## The two wait sites, pinned (same victory.exe build in wd-bound-1 and
+## ge-off-2)
 
-wd-bound-1 stalled with `VICTORY_STACKS=25,40,55,70,85,100`: six dumps over
-75 s of stall, 102 threads each, and in every one:
+- A draw job parks on `Mutex::lock` at `victory.exe+0x36d0a3` (the detile
+  buffer `POOL`'s lock stub in wd-bound-1's symbols), reached from
+  `clear_render_target` (wd-bound-1) or the upload path at
+  `victory.exe+0x3a0277` (ge-off-2) — inside
+  `try_execute_native_vulkan_graphics`.
+- The present job parks on a lock at `present_render_targets+0x1a3d`
+  (`victory.exe+0x392e1d`), before its acquire (no
+  `VICTORY_BOUND_PRESENT_WAITS` timeout fired in wd-bound-1).
+- Both park through `WaitOnAddress` → `RtlWaitOnAddress` →
+  `ZwWaitForAlertByThreadId` (offsets pinned against Wine 11.23's export
+  tables; GE's kernelbase differs).
+- **No thread in any dump holds either mutex**: no frame in either lock's
+  region, no other `lock_contended`, every thread walked (none unwound
+  badly), the translation workers deep in `victory_shader` every time.
+  Two free-looking mutexes, two waiters parked for minutes.
 
-- Title worker 444 (a draw job) parks on the detile buffer `POOL`
-  (`Mutex::lock<[Vec<detile::Buffer>; 2]>` from `clear_render_target` — a
-  video-format RT clear goes through the detile machinery) via
-  `WaitOnAddress` (`kernelbase+0x77a19` = `WaitOnAddress+0x49` →
-  `ntdll+0x3ef2d` = `RtlWaitOnAddress+0x14d` →
-  `ntdll+0x10cb4` = `ZwWaitForAlertByThreadId+0x14`).
-- Title worker 448 (the present job) parks the same way on a lock inside
-  `present_render_targets` (Rust's futex mutex again).
-- **No thread in any dump holds either mutex** — no frame in the pool
-  region, no other `lock_contended`, the translation workers deep in
-  `victory_shader` all six times. Two free mutexes, two waiters parked
-  forever: a lost wake.
+## A Wine alert fix did not clear it
 
-That is Wine's known alert bug: the wake an `RtlWakeAddress*` leaves pending
-when it races a waiter (WineHQ bug 50448, "intermittent temporary hangs";
-the fix and its conformance test are in Proton-GE/JE since 2026-10 —
-GloriousEggroll/proton-ge-custom#912 — but not in this machine's Wine 11.23).
-Rust std's `Mutex` parks through `WaitOnAddress`, so every lock we take is
-exposed. The earlier crash-stacks-1 picture (a draw blocked on a `vk.rs`
-mutex, the present in the unbounded acquire) is the same bug: the mutexes
-were free, the wakes lost; the acquire starved behind them. Two synthetic
-hammer reproducers (32 threads/2M rounds; 100 threads with priorities and
-sleeps/240M rounds) complete cleanly under this Wine, so the race needs the
-real workload's interleaving — the diagnosis is by the dumps plus the known
-bug, not by a reproducer.
+`cargo xtask smoke --wine` (this session) runs the title under another
+Wine; GE-Proton11-16 (first alert fix: GE-Proton11-12, Nov 2026 —
+proton-ge-custom#912, WineHQ bug 50448) stalls the same way: the same two
+wait sites, no holder, ~23 s in (run ge-off-2; prefix
+`~/victory-data/prefixes/ge-1`, a copy of the repo's with GE's
+`libvkd3d-*.dll` added to its system32). So either the stall is another
+variant of the alert races (bug 50448 is broader than the stale-alert fix),
+or a stray write corrupts a lock word and the "owner" is fictional. The
+earlier WineHQ-only reading is retired; the lost-wakeup class stays a
+suspect, not the conclusion. Two synthetic hammer reproducers (32
+threads/64M rounds; 100 threads with priorities/240M rounds) complete
+cleanly under both wines: the race needs the real workload's interleaving.
 
 ## Bounded waits (VICTORY_BOUND_PRESENT_WAITS, off by default)
 
@@ -55,21 +59,20 @@ mutexes.
 
 ## Next
 
-1. Get a Wine with the `RtlWaitOnAddress` fix and run under it: the machine's
-   options are out (system Wine 11.23 and the local Steam Protons predate the
-   2026-10 fix — Proton 10.0 is a Sept 2025 build), so fetch a GE-Proton
-   release that includes proton-ge-custom#912, and teach the smoke harness
-   to launch under a chosen wine (`smoke.rs` runs `victory.exe` directly, so
-   the OS's binfmt wine is what runs today; it needs a `--wine` path that
-   wraps the launch — with the machine-lock and GPU-process watching kept
-   intact). The stall should then go away, unblocking every measurement.
-2. Alternatively, or if a patched Wine still stalls: take the hottest locks
-   off the alert path — a critical section (Wine's
-   `RtlpWaitForCriticalSection` waits on a server semaphore, not the alert)
-   or a spin-with-backoff, behind a switch; the dumps name the two that hung
-   (detile `POOL`, the lock inside `present_render_targets`), but any
-   `std::sync::Mutex` under contention can hit it.
-3. Note: wd-on-1's GPU hang (amdgpu MODE1 reset) was a separate hardware
+1. Instrument the two named locks (detile `POOL`, the lock at
+   `present_render_targets+0x1a3d` — and the `vk.rs` locks it may be):
+   record the holder's thread id and acquire site when taken, and log any
+   lock held (or waited on) over a few seconds, under a diagnostics
+   switch. That names the holder the dumps cannot — or proves the word is
+   corrupt (no holder ever recorded), which points at a stray write.
+2. If the word is corrupt: the prime suspects are the raw-pointer GPU
+   writes of the native path (bad GPUVA → host write) and any
+   `unsafe` slice write near the pools; a guard page around the lock word
+   would catch the writer.
+3. Keep the `--wine` comparisons available: GE vs system on the same
+   prefix recipe is one variable, and the vkd3d-proton stack stays
+   identical (the prefix overrides d3d12/dxgi native).
+4. Note: wd-on-1's GPU hang (amdgpu MODE1 reset) was a separate hardware
    flake, and that run had also started 27 s after the victory-gpu Wine
    test run faulted the GPU (texture-cache page faults, kernel log) — do
    not judge a smoke run that follows a test run.

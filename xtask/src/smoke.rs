@@ -70,6 +70,11 @@ pub struct Smoke {
     /// A diagnostics build to run instead of building one.
     #[arg(long)]
     exe_victory: Option<PathBuf>,
+    /// The `wine` that runs the diagnostics build, for a Wine other than
+    /// the OS's binfmt one (a Proton's `files/bin/wine`); its prefix still
+    /// comes from the environment (`WINEPREFIX`).
+    #[arg(long, requires = "exe_victory")]
+    wine: Option<PathBuf>,
     /// The console model the title sees (`victory run --console`): it picks
     /// resolution and memory budgets by it. Series S by default, as `run`.
     #[arg(long, default_value = "series-s", value_parser = ["series-x", "series-s"], conflicts_with = "log")]
@@ -238,6 +243,7 @@ fn write_run_info(
     out: &Path,
     console: &str,
     config: &Path,
+    wine: Option<&Path>,
     env: &[(String, OsString)],
 ) -> Result<()> {
     let (commit, branch) = git_state(root);
@@ -251,6 +257,9 @@ fn write_run_info(
         if dirty { "yes" } else { "no" },
         config.display()
     );
+    if let Some(wine) = wine {
+        text += &format!("wine {}\n", wine.display());
+    }
     for (name, value) in env {
         text += &format!("env {name}={}\n", value.to_string_lossy().replace(['\r', '\n'], " "));
     }
@@ -382,7 +391,16 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
 
     let log = out.join("log.txt");
     let file = File::create(&log).context("creating log.txt")?;
-    let mut command = Command::new(&victory);
+    let mut command = match &args.wine {
+        // The diagnostics build runs under this wine; without one the OS's
+        // binfmt runs it, as before.
+        Some(wine) => {
+            let mut command = Command::new(wine);
+            command.arg(&victory);
+            command
+        }
+        None => Command::new(&victory),
+    };
     clean(&mut command, std::env::vars_os().map(|(name, _)| name));
     // What the game process is meant to see: the runner's own, then the
     // owner's `--env` (which win); the digest checks the log against these.
@@ -403,7 +421,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         set.retain(|(n, _)| n != name);
         set.push((name.clone(), value.into()));
     }
-    write_run_info(root, &out, &args.console, &config, &set)?;
+    write_run_info(root, &out, &args.console, &config, args.wine.as_deref(), &set)?;
     for (name, value) in &set {
         command.env(name, value);
     }
@@ -1361,6 +1379,7 @@ mod tests {
             quiet: false,
             keys: None,
             exe_victory: None,
+            wine: None,
             console: "series-x".into(),
             log: Some(root.join("README.md")),
             envs: vec![],
