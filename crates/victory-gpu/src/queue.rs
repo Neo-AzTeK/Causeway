@@ -528,7 +528,7 @@ extern "system" fn present(
                 // the world is well underway, so we can tell whether any
                 // offscreen shader output is lit (presentation/format bug) or
                 // every RT is zero (shader/graphics-state bug).
-                if frame_drawn > 500 {
+                if frame_drawn > 500 || frame == 205 {
                     static RT_DUMP: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
                     if !RT_DUMP.swap(true, Ordering::Relaxed) {
@@ -674,8 +674,8 @@ extern "system" fn present(
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
-                        if lit > 0 {
-                            let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                        if lit > 0 && !crate::caps::native_graphics_active() {
+                            let uploaded = if crate::caps::native_graphics_active() { true } else { host.upload_rgba_to_texture(texture, state, w, h, &rgba) };
                             if active_log || LIT_LOGS.load(Ordering::Relaxed) < 6 {
                                 tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan plane upload");
                             }
@@ -694,8 +694,8 @@ extern "system" fn present(
                             if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }
-                            if lit > 0 {
-                                let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
+                            if lit > 0 && !crate::caps::native_graphics_active() {
+                                let uploaded = if crate::caps::native_graphics_active() { true } else { host.upload_rgba_to_texture(texture, state, w, h, &rgba) };
                                 if active_log {
                                     tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan compute plane upload");
                                 }
@@ -715,8 +715,16 @@ extern "system" fn present(
                 Some(vk) if crate::caps::native_graphics_active() => {
                     crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
-                    match shown.first() {
-                        Some(&(r, _, _)) => vk.present_render_target(hwnd, r as usize),
+                    let pick = shown.first().map(|x| *x).or_else(|| shown.iter().rev().next().map(|x| *x));
+                    let key = pick
+                        .filter(|&(r, _, _)| vk.has_render_target(r as usize))
+                        .map(|(r, _, _)| r as usize)
+                        .or_else(|| {
+                            let g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
+                            (g != 0).then_some(g)
+                        });
+                    match key {
+                        Some(k) => vk.present_render_target(hwnd, k),
                         None => false,
                     }
                 }

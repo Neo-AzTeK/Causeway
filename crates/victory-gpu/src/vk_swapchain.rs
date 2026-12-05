@@ -225,7 +225,7 @@ impl super::VkContext {
         unsafe {
             let _ = reset(self.device, 1, &self.batch_fence);
             let _ = begin(cmd, &bi);
-            cmd_barrier(cmd, 0x1, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(genl, src_opt, src_image, 0x20, 0), b(0, dst_opt, swap_image, 0, 0x400)].as_ptr());
+            cmd_barrier(cmd, 0x1, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(color, src_opt, src_image, 0x100, 0x800), b(0, dst_opt, swap_image, 0, 0x400)].as_ptr());
             let blit = VkImageBlit {
                 src_subresource: VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
                 src_offsets: [[0, 0, 0], [src_w as i32, src_h as i32, 1]],
@@ -233,7 +233,7 @@ impl super::VkContext {
                 dst_offsets: [[0, 0, 0], [sw as i32, sh as i32, 1]],
             };
             cmd_blit(cmd, src_image, src_opt, swap_image, dst_opt, 1, &blit, 1);
-            cmd_barrier(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, color, src_image, 0, 0x20), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
+            cmd_barrier(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, color, src_image, 0x800, 0x100), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
             let _ = end(cmd);
         }
         let si = super::VkSubmitInfo {
