@@ -15,7 +15,7 @@
 //! With `early` (`translate --cache --pipelines --early`) only the records
 //! the cache's early list names are made: the pipelines earlier runs drew
 //! or dispatched with, which a run would otherwise make in its first
-//! minutes (`docs/TODO/compile-backlog.md`), and no other container is
+//! minutes (`docs/TODO/fixed/compile-backlog.md`), and no other container is
 //! translated. A run whose translator changed then starts with none of
 //! them still to make, for the cost of what it uses, not of the pack.
 

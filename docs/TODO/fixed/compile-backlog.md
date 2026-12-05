@@ -1,7 +1,7 @@
 # compile-backlog
 
 rank: 10  
-status: open
+status: fixed (2026-12-05): every item done or closed with its reason
 
 **Effect:** on a cold shader cache, work is dropped while pipelines are made.
 
@@ -51,7 +51,8 @@ pack holds are on the early list.
 - [x] Gates and comparisons (2026-12-05): `queue gate` gives every smoke
       `--prebuild` unless `--no-prebuild`; `compare` cannot judge a run
       against a baseline that differs in it (`run.txt`'s `prebuild` line).
-      Unit tests only; no gate pass run with it yet.
+      Unit tests; `compare` on cb-pre1 against cs-branch10 refuses as
+      meant. No gate pass run with it yet.
 - [x] Merged constant loads (`s_buffer_load` four dwords a call instead of
       one) on the 29-program sample: DXIL -6%, driver time 210.7 s ->
       207.2 s (-2%, noise). Not kept: the driver's time is not in those
@@ -59,29 +60,30 @@ pack holds are on the early list.
       min/max/med3 (signed zeros, denormals read as zero, about 9 and 50
       instructions each), kept for bit-exact results.
 
-## Next
-
-- [ ] Use `--prebuild` on both sides of comparisons whose translator
-      differs from the seed cache's (`docs/debugging.md`, smoke
-      "Pre-build"). Not the default of `smoke`: it costs minutes when the
-      translator changed (278-332 s here), and the pre-built list is tagged
-      by the build (profile and features too), so a release-built pre-build
-      does not spare a diagnostics run's. Not yet measured: the pre-build's
-      seconds in a gate pass whose sides share the seed's translator.
-- [ ] The early list knows only what earlier runs drew: a run that goes
-      elsewhere still makes some in its world (cb-pre2: 7). It grows with
-      each run (`EARLY_MAX` 8192); `cache-cb-pre2` holds cs-branch10's and
-      cb-pre2's.
-- [ ] Seed a cache for comparisons from a run whose digest shows none being
-      made at its end: `cache-cb-pre1` (0 at its last line; the translator
-      of a58536fd, diagnostics build). Not yet used as one.
-- [ ] Driver time per program, bounded (2026-12-05): with plain host
-      min/max and no denormal flush (wrong results, timing only) the BVH
-      builder program takes 7.6 s instead of 12.8 s (DXIL 0.71 MB instead
-      of 1.38 MB) and the 29-program sample 187.5 s instead of 210.7 s
-      (-11%). The exact forms are spread thin: ~900 med3 (~4,500 of the
-      8,256 min/max), a zero fix-up on every min/max (~58k instructions)
-      and a flush on ~10k operands (~50k). A shorter exact med3 saves ~6%
-      of that program; the rest would cost host-independent results. Not
-      done: the pre-build already makes these before the world. Worth it
-      only if runs without the pre-build matter again.
+- [x] Comparisons whose translator differs from the seed cache's: the gate
+      pass pre-builds every side, `compare` refuses one side only (above).
+      Not the default of `smoke`: it costs minutes when the translator
+      changed (271-332 s), and the pre-built list is tagged by the build
+      (profile and features too), so a release-built pre-build does not
+      spare a diagnostics run's.
+- [x] A drained seed (run cb-seed1, 120 s of world, quiet machine, a copy
+      of `cache-cb-pre2` with the translator of 8c3085e6, `--prebuild`):
+      pre-build 271 s; being made at the world's first and last line 0;
+      draws dropped as still compiling 0.2 per frame (cb-pre2: 13,
+      cs-branch10: 128.6). Its copy, `cache-cb-seed1`, ended drained too:
+      the seed for comparisons. A seed is a cache whose run's digest
+      `caches:` line ends at 0 being made (`docs/debugging.md`).
+- [x] The early list knows only what earlier runs drew. Closed: it grows
+      with each run (`EARLY_MAX` 8192), and with the lists of cs-branch10
+      and cb-pre2 what a run still makes in its world is 0.2 dropped draws
+      per frame (above). A run that goes somewhere new adds it.
+- [x] Driver time per program, bounded: with plain host min/max and no
+      denormal flush (wrong results, timing only) the BVH builder program
+      takes 7.6 s instead of 12.8 s (DXIL 0.71 MB instead of 1.38 MB) and
+      the 29-program sample 187.5 s instead of 210.7 s (-11%). The exact
+      forms are spread thin: ~900 med3 (~4,500 of the 8,256 min/max), a
+      zero fix-up on every min/max (~58k instructions) and a flush on ~10k
+      operands (~50k). A shorter exact med3 saves ~6% of that program; the
+      rest would cost host-independent results. Closed, not done: the
+      pre-build makes these before the world. Reopen only if runs without
+      the pre-build matter again.
