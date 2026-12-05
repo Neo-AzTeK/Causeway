@@ -1,7 +1,7 @@
 # texture-pool
 
-Not a ranked problem: a task toward `placed-texture-slots` and the video
-memory budget (`docs/memory.md`, step 5).
+Not a ranked problem: a task toward the video memory budget
+(`fixed/placed-texture-slots` keeps its null reads) (`docs/memory.md`, step 5).
 
 **Why:** host textures made exceed the adapter's video memory. Idle ones are
 lowered, and evicted only when no heap slot holds them, since the GPU reaching
@@ -53,6 +53,6 @@ heap of its own (`take` wants one heap).
 - [ ] Under vkd3d-proton a tile mapping call costs a fixed amount far above
       its per-tile cost (`memory-probes`): grow and give back once per
       texture each, so count calls per frame on a world run.
-- [ ] Run: video memory under budget, null reads toward the 5% goal of
-      `placed-texture-slots`, no device removal. Compare the pool line with
+- [ ] Run: video memory under budget, null reads no higher than
+      without the pool (`fixed/placed-texture-slots`), no device removal. Compare the pool line with
       the reserved-texture line of the same run.

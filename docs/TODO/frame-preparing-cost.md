@@ -13,6 +13,10 @@ status: open
       (5.5 s summed over title threads, binding included). The copystat
       line now splits off records refreshed and clamped (unrun): measure.
 
+- [ ] Reserved textures: preparing rose with them on (2026-11-29, measured
+      with residency without waiting switched on together). The per-texture
+      look it was traced to is gone with the ready list; confirm by A/B,
+      `VICTORY_RESERVED_TEXTURES=0` alone, same commit, 3 runs a side.
 - [ ] Build textures from loads, tile by tile, in its order: events first
       (`docs/memory.md`).
 - [ ] Find what holds idle host textures (CPU-only heap slots, retired lists),
