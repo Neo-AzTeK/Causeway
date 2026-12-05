@@ -148,6 +148,10 @@ impl super::VkContext {
             if let Some(old) = sc.take() {
                 unsafe { destroy_swap(self.device, old.swapchain, std::ptr::null()) };
                 unsafe { destroy_surface(self.instance, old.surface, std::ptr::null()) };
+                unsafe { (vk.destroy_fence)(self.device, old.fence, std::ptr::null()) };
+                let destroy_sem: FnDestroySurface = unsafe { std::mem::transmute(gd(self.device, c"vkDestroySemaphore".as_ptr())) };
+                unsafe { destroy_sem(self.device, old.acquire_sem, std::ptr::null()) };
+                unsafe { destroy_sem(self.device, old.present_sem, std::ptr::null()) };
             }
             let mut ci = VkWin32SurfaceCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
@@ -171,6 +175,13 @@ impl super::VkContext {
             let mut fmts = vec![VkSurfaceFormatKHR { format: 0, color_space: 0 }; nfmt as usize];
             unsafe { get_formats(self.phys_dev, surface, &mut nfmt, fmts.as_mut_ptr()) };
             let fmt = fmts.iter().find(|f| f.format == 44 || f.format == 37).map(|f| f.format).unwrap_or(44);
+            type FnGetModes = unsafe extern "system" fn(*mut c_void, u64, *mut u32, *mut u32) -> i32;
+            let get_modes: FnGetModes = unsafe { std::mem::transmute(gi(self.instance, c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr())) };
+            let mut nmodes = 0u32;
+            unsafe { get_modes(self.phys_dev, surface, &mut nmodes, std::ptr::null_mut()) };
+            let mut modes = vec![0u32; nmodes as usize];
+            unsafe { get_modes(self.phys_dev, surface, &mut nmodes, modes.as_mut_ptr()) };
+            let present_mode = if modes.contains(&1) { 1 } else if modes.contains(&0) { 0 } else { 2 };
             let mut sci = VkSwapchainCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
                 p_next: std::ptr::null(), flags: 0, surface,
@@ -178,7 +189,7 @@ impl super::VkContext {
                 image_color_space: 0, image_extent: [w, h], image_array_layers: 1,
                 image_usage: 0x12, image_sharing_mode: 0, queue_family_index_count: 0,
                 p_queue_family_indices: std::ptr::null(), pre_transform: caps.current_transform,
-                composite_alpha: 0x1, present_mode: 0, clipped: 1, old_swapchain: 0,
+                composite_alpha: 0x1, present_mode, clipped: 1, old_swapchain: 0,
             };
             let mut swapchain = 0u64;
             let rc = unsafe { create_swap(self.device, &mut sci, std::ptr::null(), &mut swapchain) };
@@ -217,7 +228,8 @@ impl super::VkContext {
             old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
             image: img, subresource_range: range,
         };
-        let cmd = *self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
         let begin = vk.begin_cmd_buf;
         let end = vk.end_cmd_buf;
         let reset = vk.reset_fences;
