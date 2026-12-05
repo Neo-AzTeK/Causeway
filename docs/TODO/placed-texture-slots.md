@@ -13,14 +13,16 @@ cb-pre1, psa-1); memory-bound on 8 GB.
 
 - [ ] Goal: at most 5% null reads, from the world's first frame. Steady world
       meets it; the first ~50 world frames do not (13% over the first 60).
-- [ ] Name where serving the queue spends its time: at the world's start
-      `serve_textures` costs 200-750 ms a frame (all title threads) for
-      300-1,000 slots, while `make_slot` takes 5-130 ms of it. The queue
-      line now splits it (lock, picking, memory line, texture lookups,
-      residency, slots; slots left for their maker). Run psa-2 (branch
-      `placed-slots-ahead`, commit 7875e12e) measures it: read its
-      "serving since the last queue line" lines first, then merge the
-      counters.
+- [x] Where serving the queue spends its time (psa-2, world start, per 5 s
+      line, all title threads): writing slots whose batch became resident
+      (`write_resident`, slot making included) 145-1,680 ms, asking for
+      residency 67-584 ms, host texture lookups 110-355 ms; lock, picking
+      and memory line under 35 ms. 7,500-15,000 calls a line, all but a few
+      after the frame's first; no slot waits for its texture's maker.
+- [ ] Next: why `write_resident` costs that much (it runs on every call:
+      the lock and a partition of every residing batch each time; time
+      `make_slot` within it apart), then the cost of `make_resident_now` per
+      batch of 32. Cut those before raising `SERVED_PER_FRAME`.
 - [ ] Then raise `SERVED_PER_FRAME` for read slots, or cut the part that
       costs: the 256-a-frame cap binds at the world's start (700-1,024 read
       slots made per line, 1,700-3,200 read ones waiting).
