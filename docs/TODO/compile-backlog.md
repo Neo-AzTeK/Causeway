@@ -48,7 +48,8 @@ pack holds are on the early list.
       list names (made in the run, 3.2 draws per frame dropped while one
       was being made): name them from its log.
 - [ ] Seed a cache for comparisons from a run whose digest shows none being
-      made at its end (a longer run, or a second one from its copy).
+      made at its end: `cache-cb-pre1` (cb-pre1: 0 at its last line; the
+      translator of a58536fd, diagnostics build). Not yet used as one.
 - [ ] Cold makes stay CPU-bound: the census's `slowest pipeline` lines on
       the whole pack would show whether any translator change (merged
       loads: the programs read memory one dword at a time, about 4000
