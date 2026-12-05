@@ -124,8 +124,10 @@ pub(crate) struct Parts<'a> {
 type Seen = (usize, BTreeSet<Reg>, Vec<(Bool, bool)>);
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// Phis whose incoming values have no DXIL form were read: redo with them
+    /// missing. Every such phi of the pass, in its order (never empty): one
+    /// lowering each would take as many rounds as there are.
+    Retry(Vec<(Value, Why)>),
     Fail(ShaderError),
 }
 
@@ -193,18 +195,19 @@ pub(crate) fn lower_rounds(
                 virt = false;
                 bad.clear();
             }
-            Err(Stop::Retry(v, why)) if tried && bad.contains_key(&v) => {
-                failed = Some(why.to_owned());
+            Err(Stop::Retry(found)) if tried && bad.contains_key(&found[0].0) => {
+                failed = Some(found[0].1.to_owned());
                 virt = false;
                 bad.clear();
             }
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(found)) => {
+                if found.iter().any(|&(v, _)| bad.contains_key(&v)) {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
                     });
                 }
+                bad.extend(found);
             }
             Err(Stop::Fail(e)) => return Err(e),
         }
@@ -10883,17 +10886,30 @@ impl<'a> Lower<'a> {
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        // What was known on each visit, as a sorted set: a join is visited
+        // over and over (hundreds of thousands of times in large programs),
+        // so whether an earlier visit knew less is looked up by the subsets of
+        // what is known now (at most 2^MAX_KNOWN), not by going through them.
+        let mut seen = HashMap::<Value, HashSet<Vec<(Bool, bool)>>>::new();
         while let Some((v, known)) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
             let done = seen.entry(v).or_default();
+            let mut set = known.clone();
+            set.sort_unstable();
+            set.dedup();
             // Known of fewer lanes than before: nothing new is live.
-            if done.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+            if (0..1usize << set.len()).any(|bits| {
+                let subset: Vec<_> = (0..set.len())
+                    .filter(|&c| bits >> c & 1 != 0)
+                    .map(|c| set[c])
+                    .collect();
+                done.contains(&subset)
+            }) {
                 continue;
             }
-            done.push(known.clone());
+            done.insert(set);
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
@@ -10993,10 +11009,15 @@ impl<'a> Lower<'a> {
             }
         }
         let proofs = super::unread::Proofs::new(votes, self.long_proofs);
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+        // Every phi to redo with its value missing, not only the first: what
+        // one phi's join decides reads no other's, so the pass goes on past
+        // one to redo (its joins are dropped with the round).
+        let mut retry = Vec::new();
+        'phis: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             let mut incoming = Vec::new();
+            let mut redo = |why: Why| retry.push((phi.value, why));
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -11024,7 +11045,8 @@ impl<'a> Lower<'a> {
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        redo("an SCC joined with SGPR values");
+                        continue 'phis;
                     }
                     // A lane mask joined with data at a join every lane
                     // enters along one edge: the register holds the mask's
@@ -11035,7 +11057,13 @@ impl<'a> Lower<'a> {
                         && (self.x.st.masks.contains_key(&arg) || self.x.st.highs.contains_key(&arg))
                         && self.uniform_join(b) =>
                     {
-                        self.mask_dword(arg).map_err(|w| Stop::Retry(phi.value, w))?
+                        match self.mask_dword(arg) {
+                            Ok(x) => x,
+                            Err(w) => {
+                                redo(w);
+                                continue 'phis;
+                            }
+                        }
                     }
                     // A buffer view's address, joined with other values:
                     // built on this edge, at its end, where the phi reads it
@@ -11047,13 +11075,21 @@ impl<'a> Lower<'a> {
                         let here = std::mem::replace(&mut self.cur, qb);
                         let x = self.address_dword(load, first, word);
                         self.cur = here;
-                        x.map_err(|_| Stop::Retry(phi.value, why))?
+                        match x {
+                            Ok(x) => x,
+                            Err(_) => {
+                                redo(why);
+                                continue 'phis;
+                            }
+                        }
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        redo(why);
+                        continue 'phis;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        redo("a join of mismatched values");
+                        continue 'phis;
                     }
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
@@ -11061,6 +11097,9 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb, q));
             }
             self.join(v, b, incoming);
+        }
+        if !retry.is_empty() {
+            return Err(Stop::Retry(retry));
         }
         for (phi, b, incoming) in std::mem::take(&mut self.descriptor_joins) {
             self.join(phi, b, incoming);

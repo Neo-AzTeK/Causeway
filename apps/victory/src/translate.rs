@@ -91,7 +91,13 @@ struct Tally {
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
+    /// The containers that took longest, slowest first: they set how long
+    /// the census takes once the others are done.
+    slowest: Vec<(std::time::Duration, String)>,
 }
+
+/// How many of the slowest containers the census names.
+const SLOWEST: usize = 8;
 
 impl Tally {
     fn fail(&mut self, reason: String, example: impl FnOnce() -> String) {
@@ -107,7 +113,20 @@ impl Tally {
             .0 += 1;
     }
 
+    /// Keeps `label` if it is among the `SLOWEST` containers so far.
+    fn timed(&mut self, took: std::time::Duration, label: impl FnOnce() -> String) {
+        if self.slowest.len() == SLOWEST && self.slowest[SLOWEST - 1].0 >= took {
+            return;
+        }
+        self.slowest.push((took, label()));
+        self.slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+        self.slowest.truncate(SLOWEST);
+    }
+
     fn merge(&mut self, other: Tally) {
+        for (took, label) in other.slowest {
+            self.timed(took, || label);
+        }
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
@@ -260,7 +279,11 @@ pub fn run(
                                 if trace {
                                     eprintln!("TRACE start {me} {}", job.label());
                                 }
+                                let one = std::time::Instant::now();
                                 translate(job, entry.path(), &seen, &mut t, &mut checks);
+                                t.timed(one.elapsed(), || {
+                                    format!("{}{}", entry.path().display(), job.label())
+                                });
                                 if trace {
                                     eprintln!("TRACE end {me}");
                                 }
@@ -380,6 +403,9 @@ pub fn run(
             };
             println!("pair {v} + {p}: {made}");
         }
+    }
+    for (took, label) in &t.slowest {
+        println!("slowest      {:>7.1} s  {label}", took.as_secs_f64());
     }
     let mut lines = t.lines;
     lines.sort();
