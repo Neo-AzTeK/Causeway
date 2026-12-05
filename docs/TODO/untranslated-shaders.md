@@ -66,7 +66,11 @@ status: open
       programs, e.g. water_shading CS_TransmissionVolumetrics): each needs
       its pattern in `wave`'s simulation.
 - [ ] A constant buffer's descriptor read as data (1, rtdirectional
-      shadows compute).
+      shadows compute): probed 2026-12-05 — the refused read is an
+      `s_mov_b32` at 0x39378 (the exec-mask path) of a word a skipped
+      `s_load_dwordx4` of the CB descriptor leaves missing, the same
+      rtdirectional pattern as the 6 address joins below: it needs the
+      same materializable-through-joins machinery, not a CB size table.
 - [x] An address in an SGPR that is no root parameter: all 195 are the
       geometry stage, which no host pipeline runs (only vertex, mesh,
       pixel and compute translate) — a census artifact, not an
