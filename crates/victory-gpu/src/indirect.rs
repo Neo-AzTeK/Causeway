@@ -160,6 +160,7 @@ pub(crate) fn bound(
     if !gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
         return false;
     }
+    list.gpu_op();
     let l = &list.list;
     let constants = [kind, stride, records, u32::from(!crate::switch::kept("budget"))];
     // SAFETY: an open list; our root signature, pipeline and a live buffer
@@ -213,6 +214,7 @@ pub(crate) fn note_spent(charged: u32) {
 /// After the execution: the buffer back to unordered access, where the
 /// title's passes keep using it.
 pub(crate) fn done(list: &HostList, buffer: &ID3D12Resource) {
+    list.gpu_op();
     // SAFETY: an open list and a live buffer.
     unsafe {
         list.list.ResourceBarrier(&[transition(

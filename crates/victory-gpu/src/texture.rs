@@ -1051,6 +1051,7 @@ pub(crate) fn copy_region(
     i: usize,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    list.gpu_op();
     copy_region_on(&list.list, texture, buffer, i, footprint);
 }
 

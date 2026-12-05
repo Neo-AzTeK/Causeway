@@ -500,6 +500,7 @@ mod tests {
         }
         let list = host.new_list().unwrap();
         unsafe {
+            list.gpu_op();
             list.list.CopyBufferRegion(backend.buffer(), b, &upload, 0, TILE_SIZE);
             list.list.CopyBufferRegion(&readback, 0, backend.buffer(), b, TILE_SIZE);
         }
@@ -520,6 +521,7 @@ mod tests {
         assert_eq!(backend.mapped_bytes(), 2 * TILE_SIZE);
         let list = host.new_list().unwrap();
         unsafe {
+            list.gpu_op();
             list.list.CopyBufferRegion(&readback, 0, backend.buffer(), b, TILE_SIZE);
         }
         list.close();

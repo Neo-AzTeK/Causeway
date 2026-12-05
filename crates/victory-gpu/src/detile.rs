@@ -825,6 +825,7 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
+                list.gpu_op();
                 list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
             list.close();

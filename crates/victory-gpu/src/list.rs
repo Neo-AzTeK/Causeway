@@ -433,6 +433,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             #[cfg(feature = "diagnostics")]
             list.note_barrier("barrier (the title's)");
+            list.gpu_op();
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
@@ -556,6 +557,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             if !native_only {
                 // SAFETY: an open list and live textures.
+                list.gpu_op();
                 unsafe { list.list.CopyResource(to, from) };
             }
         } else if let (Some((to, a)), Some((from, b))) = (
@@ -754,6 +756,7 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        list.gpu_op();
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -901,6 +904,7 @@ fn texture_to_buffer(
     let host_box = D3D12_BOX { left, top, front, right, bottom, back };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("read back {:?} to {:?} {f:?}", src.resource, dst.resource));
+    list.gpu_op();
     // SAFETY: an open list; both locations in the host's layout, naming live
     // resources.
     unsafe {
@@ -976,6 +980,7 @@ extern "system" fn resolve(
         crate::texture::host_written_by(list, dst, Some(dst_sub));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+        list.gpu_op();
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -1084,6 +1089,7 @@ extern "system" fn clear_rtv(
             if !skip {
                 let _ = native_clear();
             }
+            list.gpu_op();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -1149,6 +1155,7 @@ extern "system" fn clear_dsv(
         if !skip {
             let _ = native_clear();
         }
+        list.gpu_op();
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list

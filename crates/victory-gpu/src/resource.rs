@@ -4544,6 +4544,7 @@ pub(crate) mod tests {
                         source,
                     )]);
                 }
+                list.gpu_op();
                 list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 if state != source {
                     list.list.ResourceBarrier(&[crate::host::transition(
@@ -4978,6 +4979,7 @@ pub(crate) mod tests {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
+            back.gpu_op();
             back.list.CopyTextureRegion(
                 (&raw const out_to).cast(),
                 0,

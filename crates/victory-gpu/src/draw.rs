@@ -1225,6 +1225,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("clear uav {values:x?} float {float}: {}", describe(Some(&view))));
         // SAFETY: an open list; both slots view the live resource.
+        list.gpu_op();
         unsafe {
             if float {
                 let values = values.map(f32::from_bits);
@@ -2568,6 +2569,7 @@ impl State {
             self.probe_writers(list, true);
         }
         // SAFETY: an open list with everything set.
+        list.gpu_op();
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         {
@@ -2742,6 +2744,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     // SAFETY: an open list with everything set.
+                    list.gpu_op();
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -3496,6 +3499,7 @@ impl State {
                     },
                 };
                 // SAFETY: an open list.
+                list.gpu_op();
                 unsafe { list.list.ResourceBarrier(&[all]) };
                 crate::list::ensure_state(list, r as This, COPY_SOURCE);
                 let read = crate::capture::read_back(&host.device, &list.list, t);
@@ -3666,6 +3670,7 @@ impl State {
                 self.probe_writers(list, false);
             }
             // SAFETY: an open list with everything set.
+            list.gpu_op();
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -3785,6 +3790,7 @@ impl State {
                 self.probe_writers(list, false);
             }
             // SAFETY: an open list with everything set.
+            list.gpu_op();
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -3979,6 +3985,7 @@ impl State {
         self.probe_writers(list, kind == DISPATCH);
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
+        list.gpu_op();
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
