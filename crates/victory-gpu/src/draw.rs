@@ -2099,7 +2099,8 @@ impl State {
                 p.stages.first().map(|s| s.shader.hash.as_str()),
                 p.stages.get(1).map(|s| s.shader.hash.as_str())
             ),
-            (Some("571fe570756bc393"), Some("d166c341988178de"))
+            (Some("58d926085fca4999"), Some("edc1cad8ffb79bc9"))
+                | (Some("571fe570756bc393"), Some("d166c341988178de"))
         ) {
             static SWAP_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SWAP_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
