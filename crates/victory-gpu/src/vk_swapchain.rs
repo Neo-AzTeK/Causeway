@@ -264,6 +264,8 @@ impl super::VkContext {
         let submit = vk.queue_submit;
         let mut image_idx = 0u32;
         let ar = bounded_wait(
+            // SAFETY: a plain acquire: the swapchain, semaphore and out
+            // pointer are live; only the timeout varies.
             |timeout| unsafe { acquire(self.device, s.swapchain, timeout, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) },
             WAIT_TRY,
         );
@@ -309,9 +311,12 @@ impl super::VkContext {
             wait_dst_stage_mask: &super::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
+        // SAFETY: a closed command buffer; the swapchain's semaphore and
+        // fence are ours.
         if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
         // A fence that never signals must not hang the frame loop either;
         // the wedged submission is left in flight and the frame dropped.
+        // SAFETY: a plain fence wait; only the timeout varies.
         if bounded_wait(|timeout| unsafe { wait(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == 2 {
             return false;
         }
@@ -396,6 +401,8 @@ impl super::VkContext {
         let submit = vk.queue_submit;
         let mut image_idx = 0u32;
         let ar = bounded_wait(
+            // SAFETY: a plain acquire: the swapchain, semaphore and out
+            // pointer are live; only the timeout varies.
             |timeout| unsafe { acquire(self.device, s.swapchain, timeout, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) },
             WAIT_TRY,
         );
@@ -473,10 +480,13 @@ impl super::VkContext {
             wait_dst_stage_mask: &super::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
+        // SAFETY: a closed command buffer; the swapchain's semaphore and
+        // fence are ours.
         if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
         // As above: a fence that never signals drops the frame instead of
         // hanging it; the swap image view of a wedged frame is leaked, not
         // destroyed while the submission may still run.
+        // SAFETY: a plain fence wait; only the timeout varies.
         if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == 2 {
             return false;
         }

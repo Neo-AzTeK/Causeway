@@ -531,7 +531,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 let dst_key = dst as usize;
                 if vk.has_render_target(src_key) {
                     let (dw, dh, dfmt) = crate::resource::host_resource(dst)
-                        .map(|r| unsafe { r.GetDesc() })
+                        .map(|r| {
+                            // SAFETY: a live resource.
+                            unsafe { r.GetDesc() }
+                        })
                         .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
                         .unwrap_or((0, 0, 37));
                     native_only = vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
@@ -556,8 +559,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             if !native_only {
-                // SAFETY: an open list and live textures.
                 list.gpu_op();
+                // SAFETY: an open list and live textures.
                 unsafe { list.list.CopyResource(to, from) };
             }
         } else if let (Some((to, a)), Some((from, b))) = (
@@ -676,7 +679,10 @@ extern "system" fn copy_texture_region(
             let src_key = src.resource as usize;
             if src.kind != FOOTPRINT && vk.has_render_target(src_key) {
                 let (dw, dh, dfmt) = crate::resource::host_resource(dst.resource)
-                    .map(|r| unsafe { r.GetDesc() })
+                    .map(|r| {
+                        // SAFETY: a live resource.
+                        unsafe { r.GetDesc() }
+                    })
                     .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
                     .unwrap_or((0, 0, 37));
                 native_only = whole

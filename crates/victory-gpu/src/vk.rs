@@ -1367,6 +1367,9 @@ pub(crate) struct SwapchainState {
     hwnd: *mut c_void,
 }
 
+/// A cached native image: (image, memory, view, width, height, vk_format).
+type NativeImage = (u64, u64, u64, u32, u32, u32);
+
 pub struct VkContext {
     vk: VkLoader,
     instance: *mut c_void,
@@ -1406,10 +1409,10 @@ pub struct VkContext {
     swapchain: Mutex<Option<SwapchainState>>,
     pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
     graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
-    render_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
-    depth_targets: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
+    render_targets: Mutex<HashMap<usize, NativeImage>>,
+    depth_targets: Mutex<HashMap<usize, NativeImage>>,
     /// Cached sampled images: (image, memory, view, width, height, vk_format).
-    sampled_images: Mutex<HashMap<usize, (u64, u64, u64, u32, u32, u32)>>,
+    sampled_images: Mutex<HashMap<usize, NativeImage>>,
     /// Replaced/invalidated sampled images (image, memory, view) waiting for a
     /// queue drain before destruction, so in-flight batches still referencing
     /// their views are not invalidated. Purged after every wait in
@@ -1715,9 +1718,11 @@ impl VkContext {
             flags: 1, // VK_FENCE_CREATE_SIGNALED_BIT
         };
         let mut oneshot_fence = 0u64;
+        // SAFETY: a plain create with a valid out pointer.
         let oneshot_rc = unsafe { (vk.create_fence)(device, &oneshot_fci, std::ptr::null(), &mut oneshot_fence) };
         if oneshot_rc != VK_SUCCESS {
             tracing::warn!(rc = oneshot_rc, "VkContext::new: vkCreateFence (oneshot) failed");
+            // SAFETY: cleanup of the objects this constructor made so far.
             unsafe {
                 (vk.destroy_fence)(device, batch_fence, std::ptr::null());
                 (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
@@ -4566,7 +4571,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
 
     /// Defers destruction of a replaced sampled image (image, memory, view)
     /// until the next queue drain (`purge_retired_images`).
-    fn retire_sampled_image(&self, old: (u64, u64, u64, u32, u32, u32)) {
+    fn retire_sampled_image(&self, old: NativeImage) {
         self.retired_images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4811,7 +4816,11 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             inheritance_info: std::ptr::null(),
         };
-        if !rearmed || unsafe { (self.vk.begin_cmd_buf)(cmd, &bi) } != VK_SUCCESS {
+        if !rearmed {
+            return None;
+        }
+        // SAFETY: `reusable_cmd`, re-armed above so nothing pending uses it.
+        if unsafe { (self.vk.begin_cmd_buf)(cmd, &bi) } != VK_SUCCESS {
             return None;
         }
         Some(VkBatch { ctx: self, cmd_guard, dispatches: 0 })

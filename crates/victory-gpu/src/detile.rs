@@ -174,6 +174,7 @@ fn unix_ms() -> u64 {
 }
 
 fn thread_id() -> u64 {
+    // SAFETY: `GetCurrentThreadId` cannot fail.
     unsafe { GetCurrentThreadId() as u64 }
 }
 

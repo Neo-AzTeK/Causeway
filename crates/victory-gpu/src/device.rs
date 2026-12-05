@@ -406,7 +406,7 @@ extern "system" fn deserialize_pipeline_x<const SLOT: usize>(
     static SEEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
     let seen = if SLOT == 57 { &SEEN[0] } else { &SEEN[1] };
     if !seen.swap(true, Ordering::Relaxed) {
-        let dump = |name: &str, at: *const u8, len: usize| -> Option<String> {
+        let dump = |at: *const u8, len: usize| -> Option<String> {
             if at.is_null() {
                 return None;
             }
@@ -425,10 +425,12 @@ extern "system" fn deserialize_pipeline_x<const SLOT: usize>(
             }
         };
         let mut words = [0u64; 2];
+        // SAFETY: the copy fails on a page it cannot read.
         let read = !desc.is_null()
             && unsafe { crate::safecopy::copy(words.as_mut_ptr().cast(), desc, 16) };
         let (a, b) = (words[0] as *const u8, words[1] as *const u8);
         let mut guid = [0u8; 16];
+        // SAFETY: the copy fails on a page it cannot read.
         let guid = if !iid.is_null()
             && unsafe { crate::safecopy::copy(guid.as_mut_ptr(), iid.cast(), 16) }
         {
@@ -439,9 +441,9 @@ extern "system" fn deserialize_pipeline_x<const SLOT: usize>(
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT * 8),
             desc = ?desc,
-            at_desc = ?read.then(|| dump("desc", desc, 64).unwrap_or_default()),
-            first = ?(read.then(|| dump("first", a, 64))),
-            second = ?(read.then(|| dump("second", b, 64))),
+            at_desc = ?read.then(|| dump(desc, 64).unwrap_or_default()),
+            first = ?(read.then(|| dump(a, 64))),
+            second = ?(read.then(|| dump(b, 64))),
             iid = ?guid,
             out = ?out,
             "pipeline deserialize not implemented: its arguments"
