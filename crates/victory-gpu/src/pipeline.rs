@@ -673,6 +673,9 @@ pub(crate) extern "system" fn create_compute(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    // SAFETY: the title passes `size` bytes of shader code.
+    deserialize::probe::created_compute(code_of(&desc.stage).map(|c| unsafe { &*c }));
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
@@ -828,6 +831,7 @@ mod fallback;
 pub use fallback::counts as fallback_counts;
 #[cfg(windows)]
 pub(crate) use fallback::drew as fallback_drew;
+pub(crate) mod deserialize;
 pub(crate) mod host;
 #[cfg(windows)]
 mod library;

@@ -4333,6 +4333,10 @@ impl Meter {
                 crate::wsfaults::start();
                 crate::wsfaults::log(frames);
             }
+            #[cfg(feature = "diagnostics")]
+            if let Some(line) = crate::pipeline::deserialize::probe::line() {
+                tracing::info!("{line}");
+            }
             let (refused, flat_pipelines, flat_draws) = crate::pipeline::fallback_counts();
             if refused > 0 {
                 tracing::info!(
