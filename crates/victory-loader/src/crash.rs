@@ -851,6 +851,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     #[cfg(feature = "diagnostics")]
     if what == UNHANDLED && matches!(code, EXCEPTION_BREAKPOINT | EXCEPTION_ACCESS_VIOLATION) {
         register_memory(context).into_iter().for_each(&mut line);
+        if let Some(log) = LOG.get() {
+            let dir = log.with_file_name(format!("crash-memory-{}", std::process::id()));
+            let saved = save_register_pages(context, &dir);
+            line(format!("  saved {saved} register pages to {}", dir.display()));
+        }
     }
     if to_file {
         let end = report_end();
@@ -870,16 +875,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
 }
 
-/// A line for each register but `rsp` pointing at readable data: up to its
-/// first eight quadwords, as far as they can be read. Image pages (code,
-/// constants, globals) are left out. Then, where the runtime knows
-/// something of the memory a register or one of those quadwords points at
-/// ([`note_memory_on_crash`]), its line.
+/// The registers a crash report follows: all but `rsp`.
 #[cfg(any(feature = "diagnostics", test))]
-fn register_memory(c: &CONTEXT) -> Vec<String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let registers = [
+fn pointer_registers(c: &CONTEXT) -> [(&'static str, u64); 15] {
+    [
         ("rax", c.Rax),
         ("rbx", c.Rbx),
         ("rcx", c.Rcx),
@@ -895,23 +894,80 @@ fn register_memory(c: &CONTEXT) -> Vec<String> {
         ("r13", c.R13),
         ("r14", c.R14),
         ("r15", c.R15),
-    ];
+    ]
+}
+
+/// Copies `[at, at + into.len())` of this process, whole or not at all:
+/// fails, rather than faults, where it is not readable.
+#[cfg(any(feature = "diagnostics", test))]
+fn read_own(at: u64, into: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0;
+    // SAFETY: fails, rather than faults, where `at` is not readable; writes
+    // at most `into`'s length into it.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            at as *const _,
+            into.as_mut_ptr().cast(),
+            into.len(),
+            &mut read,
+        )
+    };
+    ok != 0 && read == into.len()
+}
+
+/// Writes to `dir`, for each 64 KiB page a register but `rsp` points into
+/// (images left out), the readable run of 4 KiB blocks around that address,
+/// as `<its first address>.bin`; returns how many it wrote. The report's few
+/// words at a register show that something there is wrong, not how far the
+/// damage goes or what was written over it: data a register points into (a
+/// table indexed from its start, a record walked) is read from these. The
+/// files hold title memory: they stay beside the crash log.
+#[cfg(any(feature = "diagnostics", test))]
+fn save_register_pages(c: &CONTEXT, dir: &std::path::Path) -> usize {
+    const BLOCK: u64 = 0x1000;
+    const PAGE: u64 = 0x1_0000;
+    let mut pages = std::collections::BTreeSet::new();
+    let mut saved = 0;
+    for (_, at) in pointer_registers(c) {
+        let (page, here) = (at & !(PAGE - 1), at & !(BLOCK - 1));
+        let mut block = [0; BLOCK as usize];
+        if module_of(at as usize).is_some() || !read_own(here, &mut block) || !pages.insert(page) {
+            continue;
+        }
+        let mut first = here;
+        while first > page && read_own(first - BLOCK, &mut block) {
+            first -= BLOCK;
+        }
+        let mut bytes = Vec::new();
+        let mut next = first;
+        while next - page < PAGE && read_own(next, &mut block) {
+            bytes.extend_from_slice(&block);
+            next += BLOCK;
+        }
+        if std::fs::create_dir_all(dir).is_ok()
+            && std::fs::write(dir.join(format!("{first:#x}.bin")), bytes).is_ok()
+        {
+            saved += 1;
+        }
+    }
+    saved
+}
+
+/// A line for each register but `rsp` pointing at readable data: up to its
+/// first eight quadwords, as far as they can be read. Image pages (code,
+/// constants, globals) are left out. Then, where the runtime knows
+/// something of the memory a register or one of those quadwords points at
+/// ([`note_memory_on_crash`]), its line.
+#[cfg(any(feature = "diagnostics", test))]
+fn register_memory(c: &CONTEXT) -> Vec<String> {
+    let registers = pointer_registers(c);
     // One at a time: a read that runs into unreadable memory fails whole.
     let read = |at: u64| {
-        let mut word = 0u64;
-        let mut read = 0;
-        // SAFETY: fails, rather than faults, where `at` is not readable;
-        // writes at most `word`'s size into it.
-        let ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                at as *const _,
-                (&raw mut word).cast(),
-                size_of::<u64>(),
-                &mut read,
-            )
-        };
-        (ok != 0).then_some(word)
+        let mut word = [0; 8];
+        read_own(at, &mut word).then(|| u64::from_le_bytes(word))
     };
     let word = |at: u64| read(at).map(|w| format!("{w:#x}"));
     let line = |(name, at): (&str, u64)| {
@@ -1272,6 +1328,38 @@ mod tests {
         let mut context: CONTEXT = unsafe { std::mem::zeroed() };
         context.Rsi = page as u64 + 0xff0;
         assert_eq!(register_memory(&context), ["  [rsi] 0xaa 0xbb"]);
+        // SAFETY: releases the reservation made above.
+        unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn register_pages_are_saved_whole_around_the_address() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a reservation of ours (64 KiB aligned) with only its blocks
+        // 1 to 3 committed; the writes are inside them.
+        let page = unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1_0000, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!page.is_null());
+            let committed = page.cast::<u8>().add(0x1000);
+            assert!(!VirtualAlloc(committed.cast(), 0x3000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            committed.write(0x11);
+            committed.add(0x2fff).write(0x33);
+            page
+        };
+        let dir = std::env::temp_dir().join(format!("victory-crash-pages-{}", std::process::id()));
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rdi = page as u64 + 0x2800; // in block 2
+        context.R15 = page as u64 + 0x3000; // the same page: saved once
+        context.Rsi = page as u64 + 0x8000; // reserved only
+        context.R9 = register_pages_are_saved_whole_around_the_address as *const () as u64;
+        assert_eq!(save_register_pages(&context, &dir), 1);
+        let bytes = std::fs::read(dir.join(format!("{:#x}.bin", page as u64 + 0x1000))).unwrap();
+        assert_eq!((bytes.len(), bytes[0], bytes[0x2fff]), (0x3000, 0x11, 0x33));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
         // SAFETY: releases the reservation made above.
         unsafe { VirtualFree(page, 0, MEM_RELEASE) };
     }

@@ -100,7 +100,7 @@ The `device removed` line of a run's log (and its report area) carries what DRED
 
 Each such run may reset the GPU: on the GTX 1070 a reset has been followed by a Windows stop (`host-bugcheck`).
 
-Crashes and host GPU failures append to `crashes.log` in the title's data folder after the title's crash filter returns, followed by latest debug output and report path if saved. An access violation's report names the reservation an uncommitted address lies in and the faulting thread's stack range. On `int3` breakpoints and access violations in diagnostics builds, unhandled reports also log up to eight quadwords at each register target except `rsp` (excluding loaded images; title memory in log/console—do not copy into repo).
+Crashes and host GPU failures append to `crashes.log` in the title's data folder after the title's crash filter returns, followed by latest debug output and report path if saved. An access violation's report names the reservation an uncommitted address lies in and the faulting thread's stack range. On `int3` breakpoints and access violations in diagnostics builds, unhandled reports also log up to eight quadwords at each register target except `rsp` (excluding loaded images; title memory in log/console—do not copy into repo). They also save each such target's 64 KiB page (the readable run around it) to `crash-memory-<pid>/<address>.bin` beside `crashes.log`: how far a bad value's damage goes and what was written there. Title memory: never into the repo.
 
 ## Smoke runs
 

@@ -23,11 +23,8 @@ two of the four crashed after its fix.
 
 ## Next
 
-- [ ] Merge `claude/iuw-rig`'s second commit in the next gate pass: an
-      unhandled crash report saves the 64 KiB pages the registers point into
-      (full check chain passed, no gate smoke yet). Until then a repeat shows
-      only the report's words and the title's minidump.
-- [ ] On the next crash with those pages: how many bytes were overwritten,
+- [ ] On the next crash, read `crash-memory-<pid>/` beside `crashes.log`
+      (whole pages around the registers): how many bytes were overwritten,
       where they start and what they are; compare with the same program in a
       healthy run's memory (problem notes: addresses repeat between runs).
 - [ ] If the bytes do not name the writer, watch the program's pages for
