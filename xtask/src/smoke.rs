@@ -1771,6 +1771,7 @@ dirty unknown
             check: false,
             no_early_stop: false,
             flat_frames: early::FLAT_FRAMES,
+            prebuild: false,
         };
         let error = run(&root, &args).unwrap_err();
         assert!(error.is::<victory_core::PolicyError>(), "{error:#}");

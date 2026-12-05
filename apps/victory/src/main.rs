@@ -277,3 +277,19 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     );
     Ok(all)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early pre-build is a pre-build: without `--cache --pipelines`
+    /// there is nothing for it to limit.
+    #[test]
+    fn early_needs_a_pipeline_warm_up() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["victory", "translate"].iter().chain(args));
+        assert!(parse(&["--cache", "--pipelines", "--early"]).is_ok());
+        assert!(parse(&["--early"]).is_err());
+        assert!(parse(&["--cache", "--early"]).is_err());
+        assert!(parse(&["--pipelines", "--early"]).is_err());
+    }
+}
