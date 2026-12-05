@@ -2940,6 +2940,41 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         }
     }
 
+    /// Read back every render target, log stats, and write PPMs to `dir`.
+    pub fn dump_render_targets_to_ppm(&self, dir: &str) {
+        let keys: Vec<usize> = {
+            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            rts.keys().copied().collect()
+        };
+        let _ = std::fs::create_dir_all(dir);
+        for (idx, key) in keys.iter().enumerate() {
+            let (w, h, fmt) = {
+                let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+                rts.get(key).map(|&(_, _, _, w, h, fmt)| (w, h, fmt)).unwrap_or((0, 0, 0))
+            };
+            match self.readback_render_target(*key) {
+                Some((rgba, _, _)) => {
+                    let non_zero = rgba.iter().filter(|&&b| b != 0).count();
+                    let mut colors = std::collections::HashSet::new();
+                    for px in rgba.chunks_exact(4) {
+                        colors.insert((px[0], px[1], px[2]));
+                    }
+                    let sample = rgba.chunks_exact(4).next().map(|p| (p[0], p[1], p[2], p[3])).unwrap_or((0, 0, 0, 0));
+                    tracing::info!(key, w, h, vk_format = fmt, non_zero_bytes = non_zero, distinct_rgb_colors = colors.len(), ?sample, "native Vulkan render target dump");
+                    let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                    ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                    for px in rgba.chunks_exact(4) {
+                        ppm.extend_from_slice(&px[..3]);
+                    }
+                    let _ = std::fs::write(format!("{dir}/rt_{idx}_{w}x{h}_fmt{fmt}.ppm"), &ppm);
+                }
+                None => {
+                    tracing::info!(key, w, h, vk_format = fmt, readback_ok = false, "native Vulkan render target dump");
+                }
+            }
+        }
+    }
+
     pub fn readback_render_target(&self, key: usize) -> Option<(Vec<u8>, u32, u32)> {
         let mut step = "flush_graphics";
         let _ = self.flush_graphics_batch();

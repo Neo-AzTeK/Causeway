@@ -528,11 +528,11 @@ extern "system" fn present(
                 // the world is well underway, so we can tell whether any
                 // offscreen shader output is lit (presentation/format bug) or
                 // every RT is zero (shader/graphics-state bug).
-                if frame_drawn > 500 || frame == 205 {
+                if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") && frame == 120 {
                     static RT_DUMP: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
                     if !RT_DUMP.swap(true, Ordering::Relaxed) {
-                        vk.dump_render_targets();
+                        vk.dump_render_targets_to_ppm("/tmp/vk_rts");
                     }
                 }
                 for &(r, texture, state) in &shown {
@@ -675,7 +675,7 @@ extern "system" fn present(
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
-                        if lit > 0 {
+                        if lit > 0 && !crate::caps::native_graphics_active() {
                             let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                             if active_log || LIT_LOGS.load(Ordering::Relaxed) < 6 {
                                 tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan plane upload");
@@ -695,7 +695,7 @@ extern "system" fn present(
                             if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }
-                            if lit > 0 {
+                            if lit > 0 && !crate::caps::native_graphics_active() {
                                 let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                                 if active_log {
                                     tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan compute plane upload");
