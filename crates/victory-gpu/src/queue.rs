@@ -457,7 +457,7 @@ extern "system" fn present(
 ) -> HRESULT {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::pause::presented();
-    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") && frame == 40 {
+    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") && frame == 200 {
         if let Some(vk) = crate::vk::global() {
             vk.dump_render_targets_to_ppm("/tmp/vk_rts");
         }
