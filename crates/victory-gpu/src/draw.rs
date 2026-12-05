@@ -1421,14 +1421,18 @@ impl State {
                     return false;
                 }
             }
-            // Patch any raw "vVIE" handles in the compute root tables so a
-            // compute shader never dereferences them and triggers a TCP GPUVM
-            // fault, mirroring the graphics path.
-            for root in &self.compute {
-                if let Root::Table(addr) = *root
-                    && addr != 0
-                {
-                    Self::patch_vvie_descriptors(&sparse, addr, 65536);
+            // Patch only the table descriptors actually used by this compute
+            // shader (32 bytes each) so it never dereferences a raw "vVIE"
+            // handle and triggers a TCP GPUVM fault, without scanning the whole
+            // 64 KiB table.
+            for r in &t.used {
+                if r.root == RootType::Table && r.kind != ResourceType::Sampler {
+                    if let Some(&Root::Table(table)) = self.compute.get(usize::from(r.slot))
+                        && table != 0
+                    {
+                        let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+                        Self::patch_vvie_descriptors(&sparse, desc_addr, 32);
+                    }
                 }
             }
         }
@@ -1857,8 +1861,9 @@ impl State {
             // Ring allocator for the expanded scratch: round each allocation up
             // to 64 bytes inside 0x2000..0xF000, flushing the graphics batch and
             // resetting when the next slot would overflow, so batched RECTLIST
-            // draws / multiple slots never overwrite each other.
-            let mut next = 0x2000u64;
+            // draws / multiple slots never overwrite each other. The cursor is a
+            // static so it persists across batched draws.
+            static RECT_SCRATCH_NEXT: AtomicU64 = AtomicU64::new(0x2000);
             for slot in 0..32usize {
                 let elems: Vec<(u32, u32)> = p
                     .inputs
@@ -1886,12 +1891,14 @@ impl State {
                 let src_len = (u64::from(rects) * 3 * stride) as usize;
                 let dst_len = (u64::from(rects) * 6 * stride) as usize;
                 let alloc = (dst_len as u64).div_ceil(64) * 64;
+                let mut next = RECT_SCRATCH_NEXT.load(Ordering::Relaxed);
                 if next + alloc > 0xF000 {
                     let _ = vk.flush_graphics_batch();
                     next = 0x2000;
                 }
                 let begin = next;
                 next += alloc;
+                RECT_SCRATCH_NEXT.store(next, Ordering::Relaxed);
                 let mut src = vec![0u8; src_len];
                 if !Self::upload_title_range(sp, from, src_len, true) {
                     ok = false;

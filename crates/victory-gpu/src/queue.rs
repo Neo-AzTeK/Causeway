@@ -457,9 +457,21 @@ extern "system" fn present(
 ) -> HRESULT {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::pause::presented();
-    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") && frame == 200 {
-        if let Some(vk) = crate::vk::global() {
-            vk.dump_render_targets_to_ppm("/tmp/vk_rts");
+    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
+        let dump_dir = if frame == 185 {
+            Some("/tmp/vk_rts/f185")
+        } else if frame == 220 {
+            Some("/tmp/vk_rts/f220")
+        } else if frame == 200 {
+            Some("/tmp/vk_rts")
+        } else {
+            None
+        };
+        if let Some(dir) = dump_dir
+            && let Some(vk) = crate::vk::global()
+        {
+            let _ = std::fs::create_dir_all(dir);
+            vk.dump_render_targets_to_ppm(dir);
         }
     }
     if frame.is_power_of_two() || (crate::caps::native_graphics_active() && frame % 100 == 0) {
