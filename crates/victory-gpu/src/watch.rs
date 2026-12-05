@@ -179,6 +179,7 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     GUARDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+
 /// The guard lock, timed while held by the line that took it
 /// (diagnostics: [`held_times`]).
 #[cfg(feature = "diagnostics")]
@@ -889,6 +890,35 @@ pub fn title_memory_freed(at: usize) {
         g.filled.remove(&page);
         if !g.holders.contains_key(&page) {
             g.protected.remove(&page);
+        }
+    }
+    // Every guard record of the range goes: the reservation's protection
+    // died with it, and a later allocation at these addresses must be
+    // guarded for real, not skipped as already protected (`protect`);
+    // trackers of the freed memory must not see the next tenant's writes
+    // as marks, and its aliases must not open or mark them either.
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
+    for page in guarded {
+        g.protected.remove(&page);
+    }
+    let wholes: Vec<usize> = g.whole.range(first..last).copied().collect();
+    for page in wholes {
+        g.whole.remove(&page);
+    }
+    let held: Vec<usize> = g.holders.range(first..last).map(|(&p, _)| p).collect();
+    for page in held {
+        g.holders.remove(&page);
+    }
+    let aliased: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
+    for page in aliased {
+        for other in g.alias_of.remove(&page).unwrap_or_default() {
+            if let Some(links) = g.alias_of.get_mut(&other) {
+                links.retain(|&p| p != page);
+                if links.is_empty() {
+                    g.alias_of.remove(&other);
+                }
+            }
         }
     }
 }
@@ -2236,6 +2266,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn free(p: usize) {
+        // What tracked and guarded it goes first: the reservation's pages
+        // must leave no record behind, or a later allocation at these
+        // addresses is never guarded for real and collects phantom marks
+        // (`title_memory_freed`, as `release` does before its free).
+        super::title_memory_freed(p);
         // SAFETY: an allocation of ours.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }

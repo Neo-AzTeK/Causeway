@@ -2694,6 +2694,11 @@ pub(crate) mod tests {
     #[test]
     fn refused_view_copy_heaps_and_placements_fall_back_to_buffers() {
         let _placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+        // A submission elsewhere cools freed blocks into `free` and copies
+        // every registered buffer (`copy_every_buffer`): either would hand
+        // the copies below a block, so they run before or after, never
+        // beside this test.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(3);
         register(p, p as u64, 3 * PAGE as u64);
         if host().is_none() {
