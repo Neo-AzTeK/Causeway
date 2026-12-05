@@ -329,6 +329,58 @@ static READS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::At
 #[cfg(feature = "diagnostics")]
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Serving the texture queue since the last queue line, summed over title
+/// threads (every heap-indexing draw serves it): nanoseconds by part
+/// ([`Lap`]), then counts: calls, calls past the frame's first (which only
+/// take the lock), slots left for their texture's maker, batches left to
+/// become resident.
+#[cfg(feature = "diagnostics")]
+static SERVE_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+#[cfg(feature = "diagnostics")]
+static SERVE_N: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Parts of [`SERVE_NS`].
+const LAP_WRITE: usize = 0;
+const LAP_LOCK: usize = 1;
+const LAP_PICK: usize = 2;
+const LAP_GIVE_BACK: usize = 3;
+const LAP_ROOM: usize = 4;
+const LAP_LOOKUP: usize = 5;
+const LAP_RESIDE: usize = 6;
+const LAP_SLOTS: usize = 7;
+
+/// Times parts of serving the queue into [`SERVE_NS`] (diagnostics; nothing
+/// without).
+struct Lap(#[cfg(feature = "diagnostics")] std::time::Instant);
+
+impl Lap {
+    fn start() -> Self {
+        Lap(
+            #[cfg(feature = "diagnostics")]
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Adds the time since the last lap to `part`.
+    fn to(&mut self, part: usize) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = std::time::Instant::now();
+            SERVE_NS[part].fetch_add(now.duration_since(self.0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.0 = now;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = part;
+    }
+}
+
+/// Adds `n` to count `i` of [`SERVE_N`] (diagnostics).
+fn serve_count(i: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    SERVE_N[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (i, n);
+}
+
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released.
@@ -1336,8 +1388,11 @@ impl HostHeap {
     /// then uploaded with the others its heap views (`crate::bindless`).
     /// Returns how many were made.
     pub(crate) fn serve_textures(&self, frame: u64) -> usize {
+        serve_count(0, 1);
+        let mut lap = Lap::start();
         let written = self.write_resident();
-        written + self.pick_textures(frame)
+        lap.to(LAP_WRITE);
+        written + self.pick_textures(frame, lap)
     }
 
     /// Writes the slots of batches whose textures are now resident
@@ -1387,10 +1442,12 @@ impl HostHeap {
     /// The picking half of [`HostHeap::serve_textures`]: slots due, their
     /// textures asked to be made resident, their slots written then, or
     /// later once resident ([`HostHeap::write_resident`]).
-    fn pick_textures(&self, frame: u64) -> usize {
+    fn pick_textures(&self, frame: u64, mut lap: Lap) -> usize {
         let picked: Vec<(u32, u64, bool)> = {
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            lap.to(LAP_LOCK);
             if made.served == frame + 1 {
+                serve_count(1, 1);
                 return 0;
             }
             self.take_reads(&mut made, frame);
@@ -1420,9 +1477,13 @@ impl HostHeap {
             due.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
             due.into_iter().map(|((read, _), index, handle)| (index, handle, read)).collect()
         };
+        lap.to(LAP_PICK);
         if self.by_reads.load(std::sync::atomic::Ordering::Relaxed) && !picked.is_empty() && !crate::vram::room() {
+            lap.to(LAP_ROOM);
             self.give_back_unread(frame);
+            lap.to(LAP_GIVE_BACK);
         }
+        lap.to(LAP_ROOM);
         // Read slots come first, up to their own line: a shader reads them
         // null until made, and they are few (`crate::vram::has_room_for_read`).
         // The rest stop at the common line, which leaves lowering alone.
@@ -1434,6 +1495,7 @@ impl HostHeap {
             let (read_room, other_room) = (room(true), room(false));
             let batch: Vec<(u32, u64, bool)> =
                 batch.iter().copied().take_while(|&(_, _, read)| if read { read_room } else { other_room }).collect();
+            lap.to(LAP_ROOM);
             if batch.is_empty() {
                 break;
             }
@@ -1456,23 +1518,30 @@ impl HostHeap {
                 .collect();
             // Textures not made yet are made by the texture makers; their
             // slots wait in the queue meanwhile and are picked once made.
+            let asked = batch.len();
             let (batch, textures): (Vec<_>, Vec<_>) = batch
                 .into_iter()
                 .zip(found)
                 .filter(|(_, t)| t.as_ref().is_none_or(crate::resource::made_or_later))
                 .unzip();
+            serve_count(2, (asked - batch.len()) as u64);
             let textures: Vec<_> = textures.into_iter().flatten().collect();
+            lap.to(LAP_LOOKUP);
             if batch.is_empty() {
                 continue;
             }
             // Asked for, not waited for: a batch not resident yet is written
             // on a later call, and shaders read its slots null until then.
-            match crate::resource::make_resident_now(&textures) {
+            let resident = crate::resource::make_resident_now(&textures);
+            lap.to(LAP_RESIDE);
+            match resident {
                 Some(0) => {}
                 Some(value) => {
                     let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
                     made.residing_slots.extend(batch.iter().map(|b| b.0));
                     made.residing.push((value, batch, textures));
+                    serve_count(3, 1);
+                    lap.to(LAP_RESIDE);
                     continue;
                 }
                 // Not made resident: left waiting, tried again next frame.
@@ -1492,6 +1561,7 @@ impl HostHeap {
                 self.make_slot(index, handle, true, false);
                 served += 1;
             }
+            lap.to(LAP_SLOTS);
         }
         // For the measurement of this queue (how many wait, how many a
         // frame makes, whether memory stops it): every 64th frame, or
@@ -1510,6 +1580,13 @@ impl HostHeap {
                 r[0], r[1], r[2], r[3], r[4], r[5], r[6]
             );
             read_kinds::log();
+            let ns: Vec<f64> =
+                SERVE_NS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
+            let n: Vec<u64> = SERVE_N.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+            tracing::info!(
+                "serving since the last queue line (all title threads): {} calls, {} of them after the frame's first; ms: resident writes {:.1}, lock {:.1}, picking {:.1}, give-back {:.1}, memory line {:.1}, texture lookups {:.1}, residency {:.1}, slots {:.1}; {} slots left for their texture's maker, {} batches left to become resident",
+                n[0], n[1], ns[LAP_WRITE], ns[LAP_LOCK], ns[LAP_PICK], ns[LAP_GIVE_BACK], ns[LAP_ROOM], ns[LAP_LOOKUP], ns[LAP_RESIDE], ns[LAP_SLOTS], n[2], n[3]
+            );
             self.log_held(frame);
             if crate::levels::sampled() {
                 // What making the waiting slots would add (all of them, then
