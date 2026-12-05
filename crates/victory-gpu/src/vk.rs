@@ -1361,6 +1361,7 @@ pub(crate) struct SwapchainState {
     images: Vec<u64>,
     acquire_sem: u64,
     present_sem: u64,
+    fence: u64,
     hwnd: *mut c_void,
 }
 

@@ -178,7 +178,7 @@ impl super::VkContext {
                 image_color_space: 0, image_extent: [w, h], image_array_layers: 1,
                 image_usage: 0x12, image_sharing_mode: 0, queue_family_index_count: 0,
                 p_queue_family_indices: std::ptr::null(), pre_transform: caps.current_transform,
-                composite_alpha: 0x1, present_mode: 2, clipped: 1, old_swapchain: 0,
+                composite_alpha: 0x1, present_mode: 0, clipped: 1, old_swapchain: 0,
             };
             let mut swapchain = 0u64;
             let rc = unsafe { create_swap(self.device, &mut sci, std::ptr::null(), &mut swapchain) };
@@ -191,11 +191,14 @@ impl super::VkContext {
             let mut a = 0u64; let mut p = 0u64;
             unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut a) };
             unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut p) };
+            let fci = super::VkFenceCreateInfo { s_type: 8, p_next: std::ptr::null(), flags: 1 };
+            let mut fence = 0u64;
+            unsafe { (vk.create_fence)(self.device, &fci, std::ptr::null(), &mut fence) };
             static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(format = fmt, w, h, image_count = nimg, "native Vulkan swapchain created");
             }
-            *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, acquire_sem: a, present_sem: p, hwnd });
+            *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, acquire_sem: a, present_sem: p, fence, hwnd });
         }
         let s = sc.as_ref().unwrap();
         let mut image_idx = 0u32;
@@ -223,9 +226,9 @@ impl super::VkContext {
             s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
         };
         unsafe {
-            let _ = reset(self.device, 1, &self.batch_fence);
+            let _ = reset(self.device, 1, &s.fence);
             let _ = begin(cmd, &bi);
-            cmd_barrier(cmd, 0x1, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(color, src_opt, src_image, 0x100, 0x800), b(0, dst_opt, swap_image, 0, 0x400)].as_ptr());
+            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(color, src_opt, src_image, 0x100, 0x800), b(0, dst_opt, swap_image, 0, 0x400)].as_ptr());
             let blit = VkImageBlit {
                 src_subresource: VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
                 src_offsets: [[0, 0, 0], [src_w as i32, src_h as i32, 1]],
@@ -233,7 +236,7 @@ impl super::VkContext {
                 dst_offsets: [[0, 0, 0], [sw as i32, sh as i32, 1]],
             };
             cmd_blit(cmd, src_image, src_opt, swap_image, dst_opt, 1, &blit, 1);
-            cmd_barrier(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, color, src_image, 0x800, 0x100), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
+            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, color, src_image, 0x800, 0x100), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
             let _ = end(cmd);
         }
         let si = super::VkSubmitInfo {
@@ -241,8 +244,8 @@ impl super::VkContext {
             wait_dst_stage_mask: &super::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
-        if unsafe { submit(self.queue, 1, &si, self.batch_fence) } != 0 { return false; }
-        let _ = unsafe { wait(self.device, 1, &self.batch_fence, 1, u64::MAX) };
+        if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
+        let _ = unsafe { wait(self.device, 1, &s.fence, 1, u64::MAX) };
         let pi = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
             wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
