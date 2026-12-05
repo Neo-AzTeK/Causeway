@@ -1560,7 +1560,7 @@ mod tests {
         let made = |stage, shader: victory_shader::emit::HostShader| {
             let s = Arc::new(Shader::new(stage, stage.as_bytes()));
             s.translated
-                .set(Some(Translated { host: shader, used: Vec::new() }))
+                .set(Some(Translated { host: shader, used: Vec::new(), vs_inputs: Vec::new() }))
                 .ok()
                 .unwrap();
             s
@@ -1709,6 +1709,7 @@ mod tests {
             .set(Some(Translated {
                 host: host_vs,
                 used: Vec::new(),
+                vs_inputs: Vec::new(),
             }))
             .ok()
             .unwrap();
