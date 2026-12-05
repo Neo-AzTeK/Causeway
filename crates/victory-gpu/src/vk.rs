@@ -1057,6 +1057,7 @@ struct VkLoader {
     cmd_bind_vertex_buffers: FnCmdBindVertexBuffers,
     cmd_pipeline_barrier: FnCmdPipelineBarrier,
     cmd_copy_image_to_buffer: FnCmdCopyImageToBuffer,
+    cmd_blit_image: unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32, *const c_void, u32),
     cmd_copy_buffer_to_image: FnCmdCopyBufferToImage,
     cmd_clear_depth_stencil_image: FnCmdClearDepthStencilImage,
     create_sampler: FnCreateSampler,
@@ -1141,6 +1142,7 @@ impl VkLoader {
                 cmd_bind_vertex_buffers: sym(lib, c"vkCmdBindVertexBuffers")?,
                 cmd_pipeline_barrier: sym(lib, c"vkCmdPipelineBarrier")?,
                 cmd_copy_image_to_buffer: sym(lib, c"vkCmdCopyImageToBuffer")?,
+                cmd_blit_image: sym(lib, c"vkCmdBlitImage")?,
                 cmd_copy_buffer_to_image: sym(lib, c"vkCmdCopyBufferToImage")?,
                 cmd_clear_depth_stencil_image: sym(lib, c"vkCmdClearDepthStencilImage")?,
                 create_sampler: sym(lib, c"vkCreateSampler")?,
@@ -1727,22 +1729,22 @@ impl VkContext {
         let pool_sizes = [
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: n * 512,
+                descriptor_count: n * 4096,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: n * 512,
+                descriptor_count: n * 4096,
             },
             VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                descriptor_count: 512,
+                descriptor_count: 4096,
             },
         ];
         let dpci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
-            max_sets: 512,
+            max_sets: 4096,
             pool_size_count: pool_sizes.len() as u32,
             pool_sizes: pool_sizes.as_ptr(),
         };
@@ -2975,6 +2977,39 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         }
     }
 
+    /// Blit `src_key` render target to `dst_key` (creating it), in Vulkan.
+    pub fn copy_render_target(&self, src_key: usize, dst_key: usize, dst_w: u32, dst_h: u32, dst_fmt: u32) -> bool {
+        let src_img = self.render_target_image(src_key);
+        let Some(src_img) = src_img else { return false };
+        let _ = self.flush_graphics_batch();
+        if !self.render_targets.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dst_key) {
+            self.get_or_create_render_target(dst_key, dst_w, dst_h, dst_fmt);
+        }
+        let Some(dst_img) = self.render_target_image(dst_key) else { return false };
+        let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        let range = VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let b = |old: u32, new: u32, img: u64, sa: u32, da: u32| VkImageMemoryBarrier {
+            s_type: 45, p_next: std::ptr::null(), src_access_mask: sa, dst_access_mask: da,
+            old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
+            image: img, subresource_range: range,
+        };
+        let (sw, sh) = self.render_targets.lock().unwrap_or_else(|e| e.into_inner()).get(&src_key).map(|&(_,_,_,w,h,_)| (w,h)).unwrap_or((dst_w, dst_h));
+        unsafe {
+            (self.vk.cmd_pipeline_barrier)(cmd, 0x1, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(2,6,src_img,0x100,0), b(0,7,dst_img,0,0x400)].as_ptr());
+            let blit = swapchain::VkImageBlit {
+                src_subresource: swapchain::VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                src_offsets: [[0,0,0],[sw as i32, sh as i32, 1]],
+                dst_subresource: swapchain::VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                dst_offsets: [[0,0,0],[dst_w as i32, dst_h as i32, 1]],
+            };
+            (self.vk.cmd_blit_image)(cmd, src_img, 6, dst_img, 7, 1, &blit as *const _ as *const c_void, 1);
+            (self.vk.cmd_pipeline_barrier)(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(6,2,src_img,0,0x100), b(7,2,dst_img,0x400,0x100)].as_ptr());
+        }
+        self.mark_render_target_dirty(dst_key);
+        true
+    }
+
     pub fn readback_render_target(&self, key: usize) -> Option<(Vec<u8>, u32, u32)> {
         let mut step = "flush_graphics";
         let _ = self.flush_graphics_batch();
@@ -3322,6 +3357,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             instance_count,
             None,
             &[],
+            &[],
         )
     }
 
@@ -3391,6 +3427,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         instance_count: u32,
         indexed: Option<VkIndexedDraw>,
         vertex_buffers: &[(u32, u64, u64)],
+        sampled_rt_images: &[u64],
     ) -> bool {
         let mut pending = self.pending_graphics.lock().unwrap_or_else(|e| e.into_inner());
         let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
@@ -3444,6 +3481,15 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 depth_attachment: if depth_view.is_some() { (&raw const depth_att).cast() } else { std::ptr::null() },
                 stencil_attachment: std::ptr::null(),
             };
+            if !sampled_rt_images.is_empty() {
+                let range = VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+                let barriers: Vec<VkImageMemoryBarrier> = sampled_rt_images.iter().map(|&img| VkImageMemoryBarrier {
+                    s_type: 45, p_next: std::ptr::null(), src_access_mask: 0x100, dst_access_mask: 0x20,
+                    old_layout: 2, new_layout: 5, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
+                    image: img, subresource_range: range,
+                }).collect();
+                (self.vk.cmd_pipeline_barrier)(cmd, 0x400, 0xffffffff, 0, 0, std::ptr::null(), 0, std::ptr::null(), barriers.len() as u32, barriers.as_ptr());
+            }
             (self.vk.cmd_begin_rendering)(cmd, &ri);
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             let cur_set = *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner());
@@ -3496,6 +3542,15 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 (self.vk.cmd_draw)(cmd, vertex_count, instance_count, 0, 0);
             }
             (self.vk.cmd_end_rendering)(cmd);
+            if !sampled_rt_images.is_empty() {
+                let range = VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+                let barriers: Vec<VkImageMemoryBarrier> = sampled_rt_images.iter().map(|&img| VkImageMemoryBarrier {
+                    s_type: 45, p_next: std::ptr::null(), src_access_mask: 0x20, dst_access_mask: 0x100,
+                    old_layout: 5, new_layout: 2, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
+                    image: img, subresource_range: range,
+                }).collect();
+                (self.vk.cmd_pipeline_barrier)(cmd, 0xffffffff, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), barriers.len() as u32, barriers.as_ptr());
+            }
             true
         }
     }
@@ -3998,10 +4053,10 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
         for &(binding, view, _img, is_uav) in images {
             if is_uav {
-                self.update_descriptor_set_image(binding, 33, view, 0, 2); // STORAGE_IMAGE, GENERAL
+                self.update_descriptor_set_image(binding, 3, view, 0, 1); // STORAGE_IMAGE, GENERAL
             } else {
-                self.update_descriptor_set_image(binding, 5, view, self.default_sampler(), 5); // SAMPLED_IMAGE, SHADER_READ_ONLY
-                self.update_descriptor_set_image(n_samp + binding, 6, 0, self.default_sampler(), 0); // SAMPLER
+                self.update_descriptor_set_image(binding, 2, view, self.default_sampler(), 5); // SAMPLED_IMAGE, SHADER_READ_ONLY
+                self.update_descriptor_set_image(n_samp + binding, 0, 0, self.default_sampler(), 0); // SAMPLER
             }
         }
         let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
@@ -5531,7 +5586,7 @@ mod tests {
         assert_eq!((dw, dh), (64, 64));
 
         // Also exercise update_descriptor_set_image for binding 0 (sampled image).
-        ctx.update_descriptor_set_image(0, 0, color_view, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        ctx.update_descriptor_set_image(0, 2, color_view, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
         let vs_words: &[u32] = &[
             (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,

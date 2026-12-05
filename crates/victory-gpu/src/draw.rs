@@ -2023,6 +2023,7 @@ impl State {
         // Fresh descriptor set for this draw so its image writes do not clobber
         // other draws recorded earlier in the same batch.
         vk.alloc_current_desc_set();
+        let mut sampled_rt_images: Vec<u64> = Vec::new();
         'bind_srv: for root in &self.graphics {
             let Root::Table(base) = *root else { continue };
             for offset in 0..64u64 {
@@ -2042,9 +2043,14 @@ impl State {
                 let mut placed = false;
                 if let Some(res_key) = res_key {
                     if let Some(rt_view) = vk.render_target_view(res_key) {
-                        vk.update_descriptor_set_image(slot, 0, rt_view, 0, 5);
-                        vk.update_descriptor_set_image(n_samp + slot, 1, 0, vk.default_sampler(), 5);
+                        vk.update_descriptor_set_image(slot, 2, rt_view, 0, 5);
+                        vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
                         crate::queue::set_last_srv(res_key, rt_view, 0);
+                        if res_key != rt_key
+                            && let Some(img) = vk.render_target_image(res_key)
+                        {
+                            sampled_rt_images.push(img);
+                        }
                         placed = true;
                     } else if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
                         && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt_ex(
@@ -2056,15 +2062,15 @@ impl State {
                             crate::texture::title_written_key(res_key),
                         )
                     {
-                        vk.update_descriptor_set_image(slot, 0, srv_view, 0, 5);
-                        vk.update_descriptor_set_image(n_samp + slot, 1, 0, vk.default_sampler(), 5);
+                        vk.update_descriptor_set_image(slot, 2, srv_view, 0, 5);
+                        vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
                         crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
                         placed = true;
                     }
                 }
                 if !placed && fallback_view != 0 {
-                    vk.update_descriptor_set_image(slot, 0, fallback_view, 0, 5);
-                    vk.update_descriptor_set_image(n_samp + slot, 1, 0, vk.default_sampler(), 5);
+                    vk.update_descriptor_set_image(slot, 2, fallback_view, 0, 5);
+                    vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
                 }
                 bound = bound.max(slot + 1);
             }
@@ -2412,6 +2418,7 @@ impl State {
             instances,
             indexed,
             vbufs_override.as_ref().unwrap_or(&vbufs),
+            &sampled_rt_images,
         );
         if crate::queue::is_shown_plane(rt_key) && (24..=40).contains(&crate::queue::presented()) {
             let _ = vk.flush_graphics_batch();

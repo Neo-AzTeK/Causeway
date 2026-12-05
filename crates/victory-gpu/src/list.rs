@@ -525,6 +525,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::texture::host_written_by(list, dst, None);
             if let Some(vk) = crate::vk::global() {
                 vk.invalidate_sampled_image(dst as usize);
+                let src_key = src as usize;
+                let dst_key = dst as usize;
+                if vk.has_render_target(src_key) {
+                    let (dw, dh, dfmt) = crate::resource::host_resource(dst)
+                        .map(|r| unsafe { r.GetDesc() })
+                        .map(|d| (d.Width as u32, d.Height, d.Format.0 as u32))
+                        .unwrap_or((0, 0, 0));
+                    vk.copy_render_target(src_key, dst_key, dw, dh, dfmt);
+                }
             }
             if crate::queue::is_shown_plane(dst as usize) {
                 static COPY_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -710,7 +719,16 @@ extern "system" fn copy_texture_region(
             )
         };
         if let Some(vk) = crate::vk::global() {
-            vk.invalidate_sampled_image(to_location.resource as usize);
+            let dst_key = to_location.resource as usize;
+            vk.invalidate_sampled_image(dst_key);
+            let src_key = src.resource as usize;
+            if src.kind != FOOTPRINT && vk.has_render_target(src_key) {
+                let (dw, dh, dfmt) = crate::resource::host_resource(to_location.resource)
+                    .map(|r| unsafe { r.GetDesc() })
+                    .map(|d| (d.Width as u32, d.Height, d.Format.0 as u32))
+                    .unwrap_or((0, 0, 0));
+                vk.copy_render_target(src_key, dst_key, dw, dh, dfmt);
+            }
         }
     }
     #[cfg(not(windows))]
