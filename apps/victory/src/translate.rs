@@ -101,6 +101,12 @@ struct Tally {
     /// The containers that took longest, slowest first: they set how long
     /// the census takes once the others are done.
     slowest: Vec<(std::time::Duration, String)>,
+    /// With `--pipelines`: the host pipelines that took the driver longest
+    /// to create, slowest first, and the time all took. The driver's own
+    /// cache answers a pipeline it compiled before at once, so a second
+    /// census of unchanged programs times only its cache.
+    slowest_pipelines: Vec<(std::time::Duration, String)>,
+    pipeline_time: std::time::Duration,
 }
 
 /// How many of the slowest containers the census names.
@@ -122,18 +128,17 @@ impl Tally {
 
     /// Keeps `label` if it is among the `SLOWEST` containers so far.
     fn timed(&mut self, took: std::time::Duration, label: impl FnOnce() -> String) {
-        if self.slowest.len() == SLOWEST && self.slowest[SLOWEST - 1].0 >= took {
-            return;
-        }
-        self.slowest.push((took, label()));
-        self.slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
-        self.slowest.truncate(SLOWEST);
+        keep_slowest(&mut self.slowest, took, label);
     }
 
     fn merge(&mut self, other: Tally) {
         for (took, label) in other.slowest {
             self.timed(took, || label);
         }
+        for (took, label) in other.slowest_pipelines {
+            keep_slowest(&mut self.slowest_pipelines, took, || label);
+        }
+        self.pipeline_time += other.pipeline_time;
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
@@ -190,6 +195,20 @@ impl Tally {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
     }
+}
+
+/// Keeps `label` in `slowest` if it is among the `SLOWEST` so far.
+fn keep_slowest(
+    slowest: &mut Vec<(std::time::Duration, String)>,
+    took: std::time::Duration,
+    label: impl FnOnce() -> String,
+) {
+    if slowest.len() == SLOWEST && slowest[SLOWEST - 1].0 >= took {
+        return;
+    }
+    slowest.push((took, label()));
+    slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+    slowest.truncate(SLOWEST);
 }
 
 /// Emitted shaders by label, shared between threads.
@@ -425,6 +444,15 @@ pub fn run(
     for (took, label) in &t.slowest {
         println!("slowest      {:>7.1} s  {label}", took.as_secs_f64());
     }
+    if pipelines {
+        println!(
+            "pipelines    {:.1} s creating, all threads",
+            t.pipeline_time.as_secs_f64()
+        );
+    }
+    for (took, label) in &t.slowest_pipelines {
+        println!("slowest pipeline {:>7.1} s  {label}", took.as_secs_f64());
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -469,8 +497,9 @@ fn warm_device(pipelines: bool, host: impl FnOnce() -> Option<Device>) -> (Devic
 /// the shader cache `run` reads (`<cache>/shaders`), by the same code, for
 /// the device [`warm_device`] says (with `pipelines` the title's). With
 /// `pipelines`, then the shader pack's pipelines go into the pipeline
-/// library (`prebuild`).
-pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
+/// library (`prebuild`); with `early` only those the early list names, and
+/// no container is translated but theirs.
+pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool, early: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let shaders = victory_core::Config::load()?.cache_subdir("shaders")?;
     let Some(dir) = victory_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
@@ -479,8 +508,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     // The pre-build's key listing (diagnostics) translates nothing.
-    if pipelines && std::env::var_os("VICTORY_PREBUILD_KEYS").is_some() {
-        return crate::prebuild::run(&paths, threads);
+    if pipelines && (early || std::env::var_os("VICTORY_PREBUILD_KEYS").is_some()) {
+        return crate::prebuild::run(&paths, threads, early);
     }
     let (device, both) = warm_device(pipelines, Device::host);
     let started = std::time::Instant::now();
@@ -590,7 +619,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         started.elapsed().as_secs_f64()
     );
     if pipelines {
-        crate::prebuild::run(&paths, threads)?;
+        crate::prebuild::run(&paths, threads, false)?;
     }
     Ok(())
 }
@@ -649,6 +678,16 @@ fn translate(
     checks: &mut Checks,
 ) {
     let example = || format!("{}{}", path.display(), source.label());
+    // `VICTORY_CENSUS_NAMES=<name>[,<name>...]`: only containers whose
+    // label holds one of these.
+    if let Ok(names) = std::env::var("VICTORY_CENSUS_NAMES")
+        && !names.is_empty()
+    {
+        let label = source.label();
+        if !names.split(',').any(|n| label.contains(n.trim())) {
+            return;
+        }
+    }
     let Some(bytes) = source.bytes() else {
         return t.fail("corrupt record".into(), example);
     };
@@ -883,6 +922,7 @@ fn check(
         }
     }
     if let Some((h, stub_ps)) = &checks.host {
+        let started = std::time::Instant::now();
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs if stage == HwStage::Ms => h.mesh_compute_pipeline(&shader).map(drop),
@@ -890,11 +930,19 @@ fn check(
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
+        let took = started.elapsed();
+        t.pipeline_time += took;
+        keep_slowest(&mut t.slowest_pipelines, took, &label);
         match made {
             Ok(()) => {
                 *counter(t, stage, 3) += 1;
                 if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
+                    t.lines.push(format!(
+                        "{}  pipeline created ms={} dxil={}",
+                        label(),
+                        took.as_millis(),
+                        shader.dxil.len()
+                    ));
                 }
             }
             Err(e) => t.fail(format!("pipeline: {e}"), &label),

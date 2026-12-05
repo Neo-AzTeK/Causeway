@@ -102,6 +102,12 @@ enum Command {
         /// (with `--pipelines`, then the shader pack's pipelines).
         #[arg(long, conflicts_with_all = ["validate", "list"])]
         cache: bool,
+        /// With `--cache --pipelines`: only the pipelines of the pack that
+        /// the cache's early list names (those earlier runs drew or
+        /// dispatched with), and no warm-up of the other containers: what
+        /// the next run would otherwise make in its first minutes.
+        #[arg(long, requires_all = ["cache", "pipelines"])]
+        early: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -189,8 +195,9 @@ fn main() -> Result<()> {
             jobs,
             pipelines,
             cache: true,
+            early,
             ..
-        } => translate::warm(paths, jobs, pipelines),
+        } => translate::warm(paths, jobs, pipelines, early),
         Command::Translate {
             paths,
             validate,
@@ -198,6 +205,7 @@ fn main() -> Result<()> {
             list,
             jobs,
             cache: false,
+            early: _,
         } => translate::run(paths, validate, pipelines, list, jobs),
         Command::Run {
             exe,

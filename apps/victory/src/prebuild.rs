@@ -11,6 +11,13 @@
 //! counted by cause and skipped. The library is saved as it grows: an
 //! interrupted pre-build keeps its work, and the next one finds those
 //! pipelines there.
+//!
+//! With `early` (`translate --cache --pipelines --early`) only the records
+//! the cache's early list names are made: the pipelines earlier runs drew
+//! or dispatched with, which a run would otherwise make in its first
+//! minutes (`docs/TODO/compile-backlog.md`), and no other container is
+//! translated. A run whose translator changed then starts with none of
+//! them still to make, for the cost of what it uses, not of the pack.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -36,7 +43,7 @@ enum Job {
     Compute(usize),
 }
 
-pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
+pub fn run(paths: &[PathBuf], threads: usize, early: bool) -> Result<()> {
     let started = Instant::now();
     pipeline::use_pipeline_cache(victory_core::Config::load()?.cache_subdir("pipelines")?);
     // The files that hold shaders (or the pack itself).
@@ -201,12 +208,20 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     let listed = AtomicUsize::new(0);
+    let not_early = AtomicUsize::new(0);
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
         Ok(p) if pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
-        Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
+        Ok(p) => {
+            let later = !pipeline::wanted_early(&p.key());
+            if early && later {
+                not_early.fetch_add(1, Ordering::Relaxed);
+            } else {
+                lock(&todo).push((later, job));
+            }
+        }
         Err(why) => {
             if keys_only.is_some() {
                 lock(&lines).push(format!("-\t{job:?}\t{}\t{why}", shaders_of(job)));
@@ -254,6 +269,9 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         started.elapsed().as_secs_f64(),
         listed + loaded as usize,
     );
+    if early {
+        println!("  {:>7}  not in the early list", not_early.into_inner());
+    }
     for (why, n) in lock(&skipped).iter() {
         println!("  {n:>7}  skipped: {why}");
     }

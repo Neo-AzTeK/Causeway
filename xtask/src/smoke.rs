@@ -120,6 +120,13 @@ pub struct Smoke {
     /// The early stop for a flat picture: world frames in a row.
     #[arg(long, default_value_t = early::FLAT_FRAMES, value_parser = clap::value_parser!(u64).range(1..=100000))]
     flat_frames: u64,
+    /// Before the title starts, makes the pipelines the cache's early list
+    /// names (those earlier runs drew with) by the same build and cache
+    /// (`victory translate --cache --pipelines --early`, output in
+    /// `prebuild.txt`): a run whose translator changed then has none left
+    /// to make in its world. Its time goes to `run.txt` and the digest.
+    #[arg(long, conflicts_with = "log")]
+    prebuild: bool,
 }
 
 fn parse_env(text: &str) -> Result<(String, String), String> {
@@ -264,6 +271,9 @@ prebuilt {}, run by the smoke of {runner}", get("build ").unwrap_or_default());
     }
     if let Some(config) = get("config ") {
         build += &format!("\nconfig: {config}");
+    }
+    if let Some(seconds) = get("prebuild ") {
+        build += &format!("\npre-build of the early list's pipelines: {seconds} (prebuild.txt)");
     }
     if let Some(machine) = get("machine ") {
         build += &format!("
@@ -587,29 +597,6 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         copy_dir(from, &data)?;
     }
 
-    // After the build and the copies, so that nothing of ours is going on when
-    // the title starts. `log.txt` is made after it: it says the title started.
-    let wait = match args.quiet_wait {
-        0 => None,
-        cap => {
-            println!("waiting for a quiet machine ({cap} s at most)");
-            let need = load::Need::gb(args.quiet_commit_gb, args.quiet_ram_gb);
-            let wait = load::wait_quiet(Duration::from_secs(cap), LOOK, need);
-            if let Some(w) = wait {
-                let how = if w.quiet { "quiet" } else { "never quiet, starting anyway" };
-                println!("{how} after {} s", w.seconds);
-            }
-            wait
-        }
-    };
-    let record_path = out.join(load::FILE);
-    std::fs::write(&record_path, load::Record::header(wait)).context("writing load.txt")?;
-    let mut record = std::fs::OpenOptions::new().append(true).open(&record_path)?;
-
-    let log = out.join("log.txt");
-    let file = File::create(&log).context("creating log.txt")?;
-    let mut command = Command::new(&victory);
-    clean(&mut command, std::env::vars_os().map(|(name, _)| name));
     // What the game process is meant to see: the runner's own, then the
     // owner's `--env` (which win); the digest checks the log against these.
     let mut set: Vec<(String, OsString)> = vec![
@@ -634,8 +621,42 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         set.retain(|(n, _)| n != name);
         set.push((name.clone(), value.into()));
     }
+    // Before the quiet wait: it keeps every processor busy for minutes.
+    let prebuilt = match args.prebuild {
+        true => Some(prebuild(&victory, exe, &out, &set)?),
+        false => None,
+    };
+
+    // After the build and the copies, so that nothing of ours is going on when
+    // the title starts. `log.txt` is made after it: it says the title started.
+    let wait = match args.quiet_wait {
+        0 => None,
+        cap => {
+            println!("waiting for a quiet machine ({cap} s at most)");
+            let need = load::Need::gb(args.quiet_commit_gb, args.quiet_ram_gb);
+            let wait = load::wait_quiet(Duration::from_secs(cap), LOOK, need);
+            if let Some(w) = wait {
+                let how = if w.quiet { "quiet" } else { "never quiet, starting anyway" };
+                println!("{how} after {} s", w.seconds);
+            }
+            wait
+        }
+    };
+    let record_path = out.join(load::FILE);
+    std::fs::write(&record_path, load::Record::header(wait)).context("writing load.txt")?;
+    let mut record = std::fs::OpenOptions::new().append(true).open(&record_path)?;
+
     let why = args.why.as_deref().context("--why is required")?;
     write_run_info(root, args.exe_victory.as_deref(), &out, &args.console, &config, &set, (why, args.gate))?;
+    if let Some(seconds) = prebuilt {
+        let mut info = File::options().append(true).open(out.join("run.txt"))?;
+        std::io::Write::write_all(&mut info, format!("prebuild {seconds:.0} s\n").as_bytes())
+            .context("writing run.txt")?;
+    }
+    let log = out.join("log.txt");
+    let file = File::create(&log).context("creating log.txt")?;
+    let mut command = Command::new(&victory);
+    clean(&mut command, std::env::vars_os().map(|(name, _)| name));
     for (name, value) in &set {
         command.env(name, value);
     }
@@ -691,6 +712,35 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
 ").as_bytes())
         .context("writing run.txt")?;
     Ok((log, end))
+}
+
+/// `--prebuild`: `victory translate --cache --pipelines --early` over the
+/// title's folder, with the environment the title gets (its cache and
+/// configuration), output in `prebuild.txt`; the seconds it took.
+fn prebuild(victory: &Path, exe: &Path, out: &Path, set: &[(String, OsString)]) -> Result<f64> {
+    let exe = std::path::absolute(exe)?;
+    let dir = exe.parent().context("the title executable has no folder")?;
+    let file = File::create(out.join("prebuild.txt")).context("creating prebuild.txt")?;
+    let mut command = Command::new(victory);
+    clean(&mut command, std::env::vars_os().map(|(name, _)| name));
+    for (name, value) in set {
+        command.env(name, value);
+    }
+    println!("pre-build: the early list's pipelines (prebuild.txt)");
+    let started = Instant::now();
+    let status = command
+        .arg("translate")
+        .arg(dir)
+        .args(["--cache", "--pipelines", "--early"])
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .status()
+        .with_context(|| format!("running {}", victory.display()))?;
+    ensure!(status.success(), "the pre-build failed ({status}): see prebuild.txt");
+    let seconds = started.elapsed().as_secs_f64();
+    println!("pre-build: {seconds:.0} s");
+    Ok(seconds)
 }
 
 /// What `one_run` says when the machine's lock is held.
