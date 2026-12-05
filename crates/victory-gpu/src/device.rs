@@ -390,6 +390,66 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
 /// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
+/// Device slots 0x1c8 and 0x218, each called once with (description,
+/// `IID_ID3D12PipelineState`, out): the shape of the console's
+/// `DeserializeComputePipelineStateX` / `DeserializeGraphicsPipelineStateX`.
+/// Not implemented (the title goes on without the pipeline); the arguments
+/// are dumped once each, failing reads included, so a run shows what the
+/// description holds before it is written.
+extern "system" fn deserialize_pipeline_x<const SLOT: usize>(
+    _: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let seen = if SLOT == 57 { &SEEN[0] } else { &SEEN[1] };
+    if !seen.swap(true, Ordering::Relaxed) {
+        let dump = |name: &str, at: *const u8, len: usize| -> Option<String> {
+            if at.is_null() {
+                return None;
+            }
+            let mut bytes = vec![0u8; len];
+            // SAFETY: the copy fails on a page it cannot read.
+            if unsafe { crate::safecopy::copy(bytes.as_mut_ptr(), at, len) } {
+                Some(
+                    bytes
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            } else {
+                Some("unmapped".into())
+            }
+        };
+        let mut words = [0u64; 2];
+        let read = !desc.is_null()
+            && unsafe { crate::safecopy::copy(words.as_mut_ptr().cast(), desc, 16) };
+        let (a, b) = (words[0] as *const u8, words[1] as *const u8);
+        let mut guid = [0u8; 16];
+        let guid = if !iid.is_null()
+            && unsafe { crate::safecopy::copy(guid.as_mut_ptr(), iid.cast(), 16) }
+        {
+            Some(guid.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        } else {
+            None
+        };
+        tracing::warn!(
+            slot = format_args!("{:#x}", SLOT * 8),
+            desc = ?desc,
+            at_desc = ?read.then(|| dump("desc", desc, 64).unwrap_or_default()),
+            first = ?(read.then(|| dump("first", a, 64))),
+            second = ?(read.then(|| dump("second", b, 64))),
+            iid = ?guid,
+            out = ?out,
+            "pipeline deserialize not implemented: its arguments"
+        );
+    }
+    E_NOTIMPL
+}
+
 /// Every slot exists so that a call to one we have not written logs it.
 static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
@@ -424,6 +484,8 @@ static FUNCTIONS: Table<160> = {
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
+    f[57] = deserialize_pipeline_x::<57> as *const (); // 0x1c8
+    f[67] = deserialize_pipeline_x::<67> as *const (); // 0x218
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230

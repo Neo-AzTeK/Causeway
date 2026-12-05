@@ -56,8 +56,15 @@ graphics path.
 - Flaky pre-existing crash 0xc0000005 write 0x0 ("host copy of 0x0+0x400000",
   victory-image+0x23cf683) around frames 128-230 in ~half the runs — identical
   signature at baseline (vk-render-32/34); not caused by these commits but
-  hits my runs often enough to note (vk-sync-2/3/5/6 hit it, usually after the
-  intro frames were covered).
+  hits my runs often enough to note (vk-sync-2/3/5/6 hit it, usually after
+  the intro frames were covered). Worse tonight: it ended all nine runs
+  (t5-on/off-1, t5-dump-1/2, t5-skip-on-1/2, deser-diag-1/2, crash-stacks-1),
+  ~+50 s in, during the pipeline-translation storm, with almost no frames
+  between. Not the two unimplemented deserialize slots (`device-methods-missing`:
+  they are called ~51 s before it and the title goes on). The stacks run
+  points at the title's worker pool in a wait our `pause` does not lengthen
+  (`title-watchdog`); it now blocks the skip-empty A/B below, T5's
+  250/275 readback re-check, and milestone 2's world.
 - Skip submitting lists that recorded no D3D12 work (`VICTORY_SKIP_EMPTY_SUBMITS`,
   off by default until measured; commit c1712a2): HostList carries `gpu_ops`,
   set at every record of real D3D12 work (draws, dispatches, indirect, mesh,
