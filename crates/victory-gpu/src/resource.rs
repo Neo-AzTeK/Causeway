@@ -4129,6 +4129,7 @@ pub(crate) mod tests {
 
     #[test]
     fn title_textures_are_resident_once_the_gpu_may_reach_them() {
+        let _tables = crate::memory::tests::tables();
         use super::residency::{LOW, NORMAL, NOT_RESIDENT};
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
@@ -4169,6 +4170,7 @@ pub(crate) mod tests {
     /// taking an evicted one makes it resident again before the next lists.
     #[test]
     fn idle_textures_no_heap_slot_holds_are_evicted_and_a_slot_revives_them() {
+        let _tables = crate::memory::tests::tables();
         use super::residency::{LOW, LOWERED, NOT_RESIDENT};
         use windows::core::Interface;
         let Some(host) = crate::host::host() else {
@@ -4286,6 +4288,7 @@ pub(crate) mod tests {
     /// Below tiled tier 2 it is committed whole.
     #[test]
     fn textures_back_only_the_levels_the_title_maps() {
+        let _tables = crate::memory::tests::tables();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -4385,6 +4388,7 @@ pub(crate) mod tests {
     /// next use raises it again.
     #[test]
     fn idle_textures_are_lowered_not_evicted() {
+        let _tables = crate::memory::tests::tables();
         use super::residency::{LOWERED, NORMAL};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
@@ -4663,6 +4667,7 @@ pub(crate) mod tests {
 
     #[test]
     fn textures_lose_the_uses_the_host_lacks() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -4757,6 +4762,7 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn buffer_data_reaches_the_host_texture() {
+        let _tables = crate::memory::tests::tables();
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(host) = crate::host::host() else {
             return; // no host GPU here

@@ -3299,6 +3299,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// never written, over what the shader wrote.
     #[test]
     fn root_views_reach_their_copy_and_read_zeros_past_it() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -3483,6 +3484,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// bridged by a copy at the read.
     #[test]
     fn a_texture_written_in_one_format_reads_in_another_through_a_placed_view() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -3558,6 +3560,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// the other one.
     #[test]
     fn a_view_in_the_titles_format_of_a_stand_in_takes_the_stand_in() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -3619,6 +3622,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// 16 bits.
     #[test]
     fn a_depth_texture_written_through_unordered_views_reads_as_depth() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -3775,6 +3779,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// every depth slice, -1), and a shader view reads it.
     #[test]
     fn unordered_1d_and_3d_textures_keep_their_writes() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };

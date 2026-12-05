@@ -1198,6 +1198,7 @@ pub(crate) mod tests {
     /// writes stay watched.
     #[test]
     fn unified_title_memory_is_used_through_its_chunk_mirror() {
+        let _tables = crate::memory::tests::tables();
         use windows_sys::Win32::System::Memory as mem;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         if !crate::um::title::active() {
@@ -1247,6 +1248,7 @@ pub(crate) mod tests {
 
     #[test]
     fn title_style_memory_is_used_by_the_gpu_in_place() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1358,6 +1360,7 @@ pub(crate) mod tests {
     /// most of the world's copies could go (they copy views like this).
     #[test]
     fn a_physical_page_view_is_opened_or_refused() {
+        let _tables = crate::memory::tests::tables();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
@@ -1590,6 +1593,7 @@ pub(crate) mod tests {
     /// page keeps its bytes.
     #[test]
     fn a_list_recorded_before_a_remap_sees_the_new_page() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1616,6 +1620,7 @@ pub(crate) mod tests {
     /// address shows (the console's GPU faults on the unmapped address).
     #[test]
     fn a_list_recorded_before_an_unmap_writes_nothing_where_the_old_page_went() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1640,6 +1645,7 @@ pub(crate) mod tests {
     /// another page there: the write follows the address too.
     #[test]
     fn an_undeclared_write_after_a_remap_follows_the_address() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1677,6 +1683,7 @@ pub(crate) mod tests {
     /// copy-back's is.
     #[test]
     fn a_write_in_place_is_seen_where_else_the_page_is_shown() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1714,6 +1721,7 @@ pub(crate) mod tests {
     /// section's bytes, not an earlier one's.
     #[test]
     fn a_new_section_is_not_taken_for_a_closed_one() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1757,6 +1765,7 @@ pub(crate) mod tests {
     /// host copy's refresh at submission would.
     #[test]
     fn a_page_loaded_after_the_list_was_recorded_is_filled_before_it_runs() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1808,6 +1817,7 @@ pub(crate) mod tests {
     /// on the old page does not keep it from being lent).
     #[test]
     fn an_old_page_unmapped_at_one_address_is_still_lent_for_another() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1852,6 +1862,7 @@ pub(crate) mod tests {
     /// page the address stops showing, which nothing would let go again.
     #[test]
     fn a_copy_opened_during_an_unmap_is_not_placed_on_the_old_page() {
+        let _tables = crate::memory::tests::tables();
         if crate::host::host().is_none() {
             eprintln!("skipped: no host GPU");
             return;
@@ -1876,6 +1887,7 @@ pub(crate) mod tests {
     /// other's old page (all lent bytes are read before any is written).
     #[test]
     fn a_list_recorded_before_pages_swap_sees_each_new_page() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;
@@ -1908,6 +1920,7 @@ pub(crate) mod tests {
     /// (they must not be relied on: the in-place copy is retired then).
     #[test]
     fn a_view_unmapped_under_an_open_heap() {
+        let _tables = crate::memory::tests::tables();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER,
@@ -2015,6 +2028,7 @@ pub(crate) mod tests {
     /// copy lives (if Windows refuses it) and is done once it is gone.
     #[test]
     fn a_pool_is_used_in_place_and_released_after() {
+        let _tables = crate::memory::tests::tables();
         if crate::host::host().is_none() {
             eprintln!("skipped: no host GPU");
             return;
@@ -2036,8 +2050,22 @@ pub(crate) mod tests {
         let held = super::held_releases() > before;
         eprintln!("release under an open heap: {}", if held { "held" } else { "done" });
         drop(opened);
-        super::retry_releases();
-        assert_eq!(super::held_releases(), before, "released once the copy is gone");
+        // The heap's Release lets Windows take the reservation back, but the
+        // driver may hand its pages over only at its next quiet point: ask
+        // again after each settle, as `unmap_once_retired` does.
+        let mut released = false;
+        for _ in 0..500 {
+            super::retry_releases();
+            if super::held_releases() == before {
+                released = true;
+                break;
+            }
+            if let Some(host) = crate::host::host() {
+                host.settle();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(released, "released once the copy is gone");
     }
 
     /// The pool window is the whole private allocation; views are not

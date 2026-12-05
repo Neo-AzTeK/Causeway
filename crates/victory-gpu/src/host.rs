@@ -566,6 +566,7 @@ mod tests {
     /// otherwise ends the title as hung.
     #[test]
     fn a_submission_is_held_time_for_the_title() {
+        let _tables = crate::memory::tests::tables();
         use std::sync::atomic::Ordering;
         let Some(host) = super::host() else {
             eprintln!("skipped: no host GPU");
@@ -649,6 +650,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_list_stamps_past_one_chunk_and_reads_each_stamp_back() {
+        let _tables = crate::memory::tests::tables();
         use super::{STAMPS, Stamps, host};
         let Some(host) = host() else {
             println!("skipped: no host GPU");
@@ -742,6 +744,7 @@ mod tests {
     /// zeroes the bitmap, so the next submission reads none.
     #[test]
     fn marks_are_in_video_memory_read_back_and_zeroed() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = host() else {
             return; // no host GPU here
         };
@@ -780,6 +783,7 @@ mod tests {
     /// or one the title waits on, then they run together, in order.
     #[test]
     fn title_lists_nothing_waits_on_run_with_the_next() {
+        let _tables = crate::memory::tests::tables();
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         let Some(host) = host() else {
@@ -833,6 +837,7 @@ mod tests {
 
     #[test]
     fn a_submission_left_running_completes_before_the_signals_held_for_it() {
+        let _tables = crate::memory::tests::tables();
         use crate::object::{This, slot};
         use std::sync::Arc;
         use std::sync::atomic::AtomicU64;
@@ -886,6 +891,7 @@ mod tests {
 
     #[test]
     fn list_scratch_grows_to_fit_and_reuses_fenced_chunks() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = host() else { return };
         let list = host.new_list().unwrap();
         let first = list.scratch(1).unwrap();
@@ -1012,6 +1018,7 @@ mod tests {
     /// list the runtime records under another object.
     #[test]
     fn is_node_reads_the_name_the_runtime_copied() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = host() else { return };
         let Ok(list) = host.new_list() else { return };
         let mut wide: Vec<u16> = list_name(list.id).encode_utf16().collect();

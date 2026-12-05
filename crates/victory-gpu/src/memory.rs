@@ -1553,11 +1553,14 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Held by tests whose submissions make page tables name copies, and
-    /// by tests that let an in-place copy go and unmap its view at once: a
-    /// table keeps the copies it names (and their views) until the next
-    /// submission rewrites it, so another test's table may still pin a view
-    /// that test expects to unmap.
+    /// Held by every test whose lists a submission runs, and by tests that
+    /// let an in-place copy go and unmap its view at once: a submission
+    /// rewrites page tables that name every copy there is (a table keeps
+    /// the copies it names, and their views, until the next submission
+    /// rewrites it), makes raised textures resident, clears the views'
+    /// written-pages bitmap and retries held pool releases, so a test
+    /// expecting any of that state to be its own needs the others' lists
+    /// to run before or after it, never beside it.
     pub(crate) fn tables() -> std::sync::MutexGuard<'static, ()> {
         static TABLES: std::sync::Mutex<()> = std::sync::Mutex::new(());
         TABLES.lock().unwrap_or_else(|e| e.into_inner())

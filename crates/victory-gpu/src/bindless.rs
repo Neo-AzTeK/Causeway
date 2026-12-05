@@ -907,6 +907,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// copy.
     #[test]
     fn heap_views_are_current() {
+        let _tables = crate::memory::tests::tables();
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
         let write = |base: u32, texel: u8| {
@@ -933,6 +934,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// texels, not the null view's zeros.
     #[test]
     fn placed_textures_picked_by_index_are_read() {
+        let _tables = crate::memory::tests::tables();
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
         placed_rounds(src, dst, tex);
@@ -973,6 +975,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// is written on a later serve, and reads the texels then.
     #[test]
     fn placed_textures_made_and_resident_later_are_read() {
+        let _tables = crate::memory::tests::tables();
         crate::resource::TEXTURES_ASYNC.set(true);
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
@@ -990,6 +993,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// heaps through a pool view): every round must reach the shader.
     #[test]
     fn heap_views_follow_writes_through_another_mapping() {
+        let _tables = crate::memory::tests::tables();
         let (a, b) = crate::watch::tests::twin_views(2);
         let src = resource_at(a, 1, 256, 1, 0, 1);
         let tex = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);

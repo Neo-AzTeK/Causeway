@@ -2709,7 +2709,11 @@ pub(crate) mod tests {
             let (copy, own) = copy_at(k);
             refuse.store(false, Relaxed);
             blocks().free.extend(free);
-            assert!(own && copy.block.is_none(), "a buffer of its own");
+            assert!(
+                own && copy.block.is_none(),
+                "a buffer of its own: own {own}, a block {}",
+                copy.block.is_some()
+            );
             assert!(NOT_PLACED.load(Relaxed), "the refusal is kept");
             assert_eq!(copy.host_len(), 4000u64.next_multiple_of(256));
             let start = p + 4 + 16 * k as usize;
@@ -3149,6 +3153,10 @@ pub(crate) mod tests {
     #[cfg(feature = "diagnostics")]
     fn video_memory_writes_back(batched: bool) {
         use windows::Win32::Graphics::Direct3D12::*;
+        // Its fetches run lists on the host queue, and its copy-back batch
+        // (`crate::vramcopy::begin_back`) is the process's: not one of the
+        // two tests at a time.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(2);
         let len = 2 * PAGE;
         // SAFETY: our pool.
@@ -3289,6 +3297,10 @@ pub(crate) mod tests {
     }
 
     fn marked_pages_go_back(upload: bool) {
+        // The bitmap's marks are process-wide, and another test's submission
+        // takes them (and copies their pages back) between the bits being
+        // set here and taken below.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(3);
         let len = 3 * PAGE;
         register(p, p as u64, len as u64);
@@ -3328,8 +3340,16 @@ pub(crate) mod tests {
         assert_eq!((read(PAGE + 20), read(PAGE + 40)), (0xbb, 0x11), "both writers' bytes, page 1");
         assert_eq!((read(2 * PAGE + 30), read(2 * PAGE + 50)), (0, 0x22), "page 2 not marked");
         // SAFETY: dwords of the mapped bitmap.
-        let left: u32 = (base / 32..=(base + 1) / 32).map(|w| unsafe { *bits.add(w) }).fold(0, |a, w| a | w);
-        assert_eq!(left, 0, "bits cleared");
+        let left: u32 = [base, base + 1]
+            .into_iter()
+            .map(|n| {
+                // SAFETY: a dword of the mapped bitmap; only this test's
+                // bit of it: another test's copy has marks in the same
+                // dword, set and cleared beside ours.
+                unsafe { *bits.add(n / 32) & (1 << (n % 32)) }
+            })
+            .fold(0, |a, w| a | w);
+        assert_eq!(left, 0, "our bits cleared");
         assert_eq!(copy.copy_back(p, len), 0, "nothing kept to compare");
         unregister(p, p as u64);
     }
@@ -3340,6 +3360,7 @@ pub(crate) mod tests {
     /// the title's write if they were marked first.
     #[test]
     fn a_marked_page_goes_back_beside_an_in_place_write_declared_over_it() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;

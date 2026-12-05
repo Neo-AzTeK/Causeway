@@ -339,6 +339,7 @@ mod tests {
     /// let four; of 600 garbage mesh dispatches 16, not 31.
     #[test]
     fn rejected_records_do_not_wrap_the_budget() {
+        let _tables = crate::memory::tests::tables();
         let Some(draws) = clamped(0, &[u32::MAX], 128, 1) else {
             return; // no host GPU here
         };
@@ -351,6 +352,7 @@ mod tests {
     /// one stored as (5, 0, 0) runs five groups, not none.
     #[test]
     fn mesh_records_are_one_dimensional() {
+        let _tables = crate::memory::tests::tables();
         let Some(meshes) = clamped_words(10, &[5, 0, 0, 7, 3, 9], 2, 1) else {
             return; // no host GPU here
         };
@@ -362,6 +364,7 @@ mod tests {
     /// small records that all fit all run.
     #[test]
     fn the_budget_goes_to_the_first_records() {
+        let _tables = crate::memory::tests::tables();
         let Some(draws) = clamped(0, &[3 << 18, 1, 0, 0], 200, 1) else {
             return; // no host GPU here
         };
@@ -376,6 +379,7 @@ mod tests {
     /// ones after it run empty.
     #[test]
     fn a_record_that_does_not_fit_ends_the_budget() {
+        let _tables = crate::memory::tests::tables();
         let mut words = [1 << 24, 3, 0, 0].repeat(3);
         words.extend([3, 1, 0, 0].repeat(6));
         let Some(draws) = clamped(0, &words, 8, 1) else {
@@ -389,6 +393,7 @@ mod tests {
     /// finds it spent, and they all run empty.
     #[test]
     fn a_spent_budget_stays_spent() {
+        let _tables = crate::memory::tests::tables();
         let Some(twice) = clamped(1, &[u32::MAX], 64, 2) else {
             return; // no host GPU here
         };
