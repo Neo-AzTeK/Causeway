@@ -727,6 +727,9 @@ extern "system" fn present(
             // swapchain (avoids the dual-swapchain HWND collision); the native
             // present already ran (or the plane was not ready yet).
             let result = if crate::caps::native_graphics_active() {
+                // Preserve host.present's GPU-settle side effect (prevents the
+                // title's null-write crash) without creating the D3D12 swapchain.
+                host.settle();
                 Some(true)
             } else if native_presented {
                 Some(true)
