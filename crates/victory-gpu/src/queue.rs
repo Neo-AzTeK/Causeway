@@ -458,12 +458,10 @@ extern "system" fn present(
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::pause::presented();
     if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
-        let dump_dir = if frame == 185 {
-            Some("/tmp/vk_rts/f185")
-        } else if frame == 220 {
-            Some("/tmp/vk_rts/f220")
-        } else if frame == 200 {
-            Some("/tmp/vk_rts")
+        let dump_dir = if frame == 250 {
+            Some("/tmp/vk_rts/f250")
+        } else if frame == 275 {
+            Some("/tmp/vk_rts/f275")
         } else {
             None
         };
