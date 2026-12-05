@@ -58,6 +58,25 @@ graphics path.
   signature at baseline (vk-render-32/34); not caused by these commits but
   hits my runs often enough to note (vk-sync-2/3/5/6 hit it, usually after the
   intro frames were covered).
+- Skip submitting lists that recorded no D3D12 work (`VICTORY_SKIP_EMPTY_SUBMITS`,
+  off by default until measured; commit c1712a2): HostList carries `gpu_ops`,
+  set at every record of real D3D12 work (draws, dispatches, indirect, mesh,
+  copies, clears, resolves, immediate barriers — `HostList::transition` marks
+  when its caller records one or the twin route ran; `indirect::bound/done`
+  and the title's barrier sync mark too); submit leaves a clear list out of
+  `ExecuteCommandLists` and still signals the fence, and groups of skipped
+  lists drop out (run indices kept beside groups; `run_of_group` gone).
+  victory-gpu under Wine: 324 pass, the known environmental 14 fail, with the
+  switch off and on alike. The first switch-on run had 12 more failures —
+  real misses: `indirect::bound/done` unmarked, and tests that record
+  directly on `list.list` (marks, merge, title-memory copy-back, detile,
+  reserved-VA, resource) now mark too; also a submission of no lists must
+  not signal (only with the switch on does an all-skipped submission
+  signal once, on an empty group). Intro A/B not measured: the flaky
+  pre-existing crash above hit every run (t5-on-1, t5-off-1, t5-dump-1/2,
+  t5-skip-on-1/2: write 0x0, victory-image+0x23cf683, frames ~60-512)
+  before enough intro lines; it is now the blocker for every native-path
+  measurement, this A/B and milestone 2's world alike.
 - Perf-run intro line is 55-79 ms, above the 50 ms target: remaining cost is
   per-draw `bind-srvs-prep` (~4 ms) and first-draw-of-frame table upload
   (~5 ms), plus the per-frame present flush/readback; the per-draw video
