@@ -1042,6 +1042,23 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     Ok(out)
 }
 
+/// The input semantics of a shader container: (semantic name, semantic
+/// index, signature row) of the arbitrary (non-system-value) elements, in
+/// signature order. The row is the `Location` the SPIR-V generator assigns
+/// that semantic (one `Location` per row), so a `D3D12_INPUT_ELEMENT_DESC`
+/// of the same name and index binds there.
+pub fn vs_input_semantics(container: &[u8]) -> Result<Vec<(String, u32, u32)>, ShaderError> {
+    let c = Container::parse(container)?;
+    let Some(part) = c.part(FourCC::ISG1) else {
+        return Ok(Vec::new());
+    };
+    Ok(signature(part.data)?
+        .into_iter()
+        .filter(|e| e.kind == 0)
+        .filter_map(|e| e.row.map(|row| (e.name, e.index, row)))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::bitcode::Attr;

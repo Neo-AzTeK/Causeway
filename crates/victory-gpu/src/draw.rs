@@ -1742,32 +1742,46 @@ impl State {
             }
         }
         let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
-        let mut attrs = Vec::with_capacity(p.inputs.len());
+        let mut attrs: Vec<crate::vk::VkVertexInputAttributeDescription> =
+            Vec::with_capacity(p.inputs.len());
         let mut bindings: Vec<crate::vk::VkVertexInputBindingDescription> = Vec::new();
-        // The vertex shader's input signature assigns each attribute a
-        // `Location` = its signature row (spirv.rs:1392). Match each input
-        // element to a `VsInput` by semantic index (== row) so COLOR and
-        // TEXCOORD land on the right Location; skip elements the VS does not
-        // read. Fall back to the enumeration index only when the VS signature
-        // is unavailable.
+        // The vertex shader's SPIR-V assigns each input a `Location` equal
+        // to its signature row (spirv.rs:1392), and the container's `ISG1`
+        // signature names the semantic of each row. Bind each input
+        // element to that row by semantic name (case-insensitive, as D3D12
+        // matches) and semantic index — the index alone is not the row:
+        // POSITION0, COLOR0 and TEXCOORD0 all have index 0 — skipping
+        // elements the vertex shader does not read (their `Location` is
+        // not in its SPIR-V) and ones that would repeat a `Location`.
+        // Fall back to the enumeration index only when the signature is
+        // unavailable.
         let vs_inputs = p
             .stages
             .first()
             .and_then(|s| s.shader.translated())
             .map(|t| t.vs_inputs.as_slice())
             .unwrap_or(&[]);
+        let semantics = vs.vs_input_semantics();
+        let mut ins: Vec<String> = Vec::with_capacity(p.inputs.len());
         for (loc, inp) in p.inputs.iter().enumerate() {
-            let location = if vs_inputs.is_empty() {
+            let location = if semantics.is_empty() {
                 loc as u32
             } else {
-                match vs_inputs
-                    .iter()
-                    .find(|vi| u32::from(vi.row) == inp.semantic_index)
+                let Some((_, _, row)) = semantics.iter().find(|(name, index, _)| {
+                    name.eq_ignore_ascii_case(&inp.semantic) && *index == inp.semantic_index
+                }) else {
+                    continue;
+                };
+                if !vs_inputs.is_empty()
+                    && !vs_inputs.iter().any(|vi| u32::from(vi.row) == *row)
                 {
-                    Some(vi) => u32::from(vi.row),
-                    None => continue,
+                    continue;
                 }
+                *row
             };
+            if attrs.iter().any(|a| a.location == location) {
+                continue;
+            }
             let vk_fmt = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
                 .map_or(109, |(f, _, _)| f);
             attrs.push(crate::vk::VkVertexInputAttributeDescription {
@@ -1776,6 +1790,10 @@ impl State {
                 format: vk_fmt,
                 offset: inp.offset,
             });
+            ins.push(format!(
+                "loc{location} slot{} off{} fmt{}->vk{} inst{}",
+                inp.slot, inp.offset, inp.format, vk_fmt, inp.per_instance
+            ));
             if !bindings.iter().any(|b| b.binding == inp.slot) {
                 let stride = self
                     .vertex
@@ -1794,16 +1812,6 @@ impl State {
         let mut pl = PREP_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
         if !pl.contains(&vs.container_hash) {
             pl.push(vs.container_hash);
-            let ins: Vec<String> = p
-                .inputs
-                .iter()
-                .enumerate()
-                .map(|(loc, inp)| {
-                    let vk = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
-                        .map_or(109, |(f, _, _)| f);
-                    format!("loc{loc} slot{} off{} fmt{}->vk{} inst{}", inp.slot, inp.offset, inp.format, vk, inp.per_instance)
-                })
-                .collect();
             let binds: Vec<String> = bindings
                 .iter()
                 .map(|b| format!("binding{} stride{}", b.binding, b.stride))

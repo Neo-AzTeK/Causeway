@@ -148,6 +148,13 @@ impl Shader {
             .as_ref()
     }
 
+    /// The container's `ISG1` input semantics: (semantic name, semantic
+    /// index, signature row), empty when it has none; the row is the SPIR-V
+    /// `Location` a native pipeline binds that semantic at.
+    pub(crate) fn vs_input_semantics(&self) -> Vec<(String, u32, u32)> {
+        victory_shader::emit::vs_input_semantics(&self.container).unwrap_or_default()
+    }
+
     /// Direct SPIR-V 1.5 translation (`PhysicalStorageBuffer64`), made lazily
     /// for compute, vertex, and pixel shaders when native Vulkan is active.
     pub(crate) fn spirv(&self) -> Option<&victory_shader::emit::spirv::SpirvShader> {
