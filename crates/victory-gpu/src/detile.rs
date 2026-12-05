@@ -15,11 +15,14 @@
 //! shortcut: elements under 4 bytes (the shader moves whole dwords) are
 //! detiled on the CPU, and so is everything if the shader is not made.
 
+#[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+#[cfg(feature = "diagnostics")]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(feature = "diagnostics")]
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::s;
 
@@ -159,20 +162,29 @@ static POOL: Mutex<[Vec<Buffer>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 /// since when. The frame-loop stall parks a draw on this lock with no
 /// holder in any stack dump (`docs/TODO/frame-loop-stall.md`); the watcher
 /// thread this data feeds names the holder the dumps miss, or proves there
-/// is none.
+/// is none. Diagnostics builds only: the probe costs a `try_lock` and two
+/// `SeqCst` stores per take, which the default build does not pay.
+#[cfg(feature = "diagnostics")]
 static POOL_HOLDER: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static POOL_SITE: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostics")]
 static POOL_HELD_SINCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static POOL_WAITER: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static POOL_WAITED_SINCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static POOL_WAITED_LOGGED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+#[cfg(feature = "diagnostics")]
 fn thread_id() -> u64 {
     // SAFETY: `GetCurrentThreadId` cannot fail.
     unsafe { GetCurrentThreadId() as u64 }
@@ -181,6 +193,7 @@ fn thread_id() -> u64 {
 /// [`POOL`], naming holder and waiter for the watcher. Several waiters
 /// overwrite each other's record; the dumps say how many park here, and
 /// the watcher says whether any of them has a holder to wait for.
+#[cfg(feature = "diagnostics")]
 fn pool_lock(site: u32) -> PoolGuard {
     watch_pool();
     let started = Instant::now();
@@ -204,9 +217,16 @@ fn pool_lock(site: u32) -> PoolGuard {
     PoolGuard(Some(guard))
 }
 
+/// [`POOL`], plain: without the diagnostics feature there is no probe.
+#[cfg(not(feature = "diagnostics"))]
+fn pool_lock(_site: u32) -> PoolGuard {
+    PoolGuard(Some(POOL.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
 /// The watcher: logs a wait over `SLOW` (ms) once per waiter, with the
 /// holder named — or the absence of one, which points past a deadlock at a
 /// lost wake or a corrupted lock word.
+#[cfg(feature = "diagnostics")]
 fn watch_pool() {
     const SLOW: u64 = 5_000;
     static WATCH: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -260,6 +280,7 @@ impl std::ops::DerefMut for PoolGuard {
 impl Drop for PoolGuard {
     fn drop(&mut self) {
         self.0.take();
+        #[cfg(feature = "diagnostics")]
         POOL_HOLDER.store(0, Ordering::SeqCst);
     }
 }
