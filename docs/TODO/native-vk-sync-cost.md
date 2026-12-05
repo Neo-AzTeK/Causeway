@@ -1,28 +1,68 @@
 # Native-Vulkan per-op GPU drains and re-uploads (intro 500-1700 ms/frame)
 
 rank: 1 (with vk-intro-present.md milestone 2)
-status: in progress (T1-T3)
+status: T1-T4 done and verified (vk-sync-4/6); ~4-10x on the intro line
 
-Baseline run vk-render-36 (VICTORY_DUMP_VK_RTS=1): copystat "draws and
-dispatches 5 in 597-954 ms" per frame, host meter 1.2-1.5 fps. Causes (see
-commit message of the fixing series): per-op `vkQueueWaitIdle`/fence waits in
-`vk.rs`, video textures re-created + re-uploaded per draw
+Baseline run vk-render-36 (VICTORY_DUMP_VK_RTS=1, frames to 300): copystat
+"draws and dispatches 5 in 597-1712 ms" per frame, host meter 1.0-1.5 fps
+(650-1017 ms/frame). Causes: per-op `vkQueueWaitIdle`/fence waits in `vk.rs`,
+video textures re-created + re-uploaded per draw
 (`get_or_upload_sampled_image_fmt_ex` with `force`), whole-shadow-region
 copies in the compute path, per-draw 64 KiB root-table re-uploads in the
 graphics path.
 
-## Log
+## Fixes (commits ea4151d, 57d09a8, 1342492)
 
-- T1 (vk.rs): drop queue_wait_idle where no CPU readback follows
-  (flush_mappings per-chunk, clear_render_target, clear_depth_target,
-  transition_image_layout, copy_render_target, sampled-image upload);
-  uploads now submit with a per-staging-slot fence instead of a queue drain.
-  Result: pending.
-- T2 (vk.rs): forced refresh reuses the cached VkImage (same dims/format)
-  and re-uploads into it; replaced images are retired until after a queue
-  drain. Result: pending.
-- T3 (draw.rs): compute path copies a 64 KiB window around each used
-  descriptor/CBV instead of the whole shadow region; graphics path skips
-  root-table 64 KiB ranges already uploaded this frame. Result: pending.
+- T1 (vk.rs): one-shot submits (clear, depth clear, layout transition, RT
+  blit, texture upload) no longer `vkQueueWaitIdle` — queue-ordered with
+  later batch submits; `reusable_cmd` is protected by a new `oneshot_fence`
+  waited/reset before each re-begin (re-recording a pending cb is invalid).
+  Upload uses a round-robin of persistent host-visible staging slots guarded
+  by that fence (no alloc/map/submit/wait/free per upload). `flush_mappings`
+  drops the per-256-chunk wait (binds are queue-ordered with later submits).
+  Readbacks/present keep their waits; replaced images are retired until after
+  a drain (purged in flush/readback under `reusable_cmd`).
+- T2 (vk.rs): forced refresh REUSES the cached VkImage (same dims/format) and
+  re-uploads into it batched; only dims/format changes re-create.
+- T3 (draw.rs): compute path maps the whole shadow region but copies only a
+  64 KiB window around each used descriptor/CBV (or exactly the view's
+  addr+size); observed 182 MB region -> ~196 KB per dispatch. Graphics path
+  skips a 64 KiB root table already uploaded this presented frame.
 - T4 (draw.rs): VICTORY_DUMP_VK_RTS composing-draw readback sampled at most
-  once per N frames. Result: pending.
+  once per 25 frames (250/275 stay covered).
+- VICTORY_VK_TIMING=1: env-gated section stopwatch in the native hot path
+  (draw.rs `vk_mark`): per draw ~4 ms bind-srvs-prep, ~5 ms tables (first draw
+  of the frame), ~0.05 ms execute.
+
+## Measured (copystat "draws and dispatches N in X ms" / host meter fps)
+
+- r36 baseline (DUMP=1): 5 in 597-1712 ms; 1.0-1.5 fps.
+- vk-sync-4 (perf, no dump, TIMING=1, frames to 400+): 5 in 55-79 ms; 10-22 fps.
+- vk-sync-6 (DUMP=1, frames to 300): 5 in 165-303 ms; 2.9-6.0 fps (dump-mode
+  readbacks still sampled only at 250/275+25k frames).
+- Correctness vk-sync-6: "target after composing draw" frame=250 lit=8294400
+  colors=10488, frame=275 lit=8294400 colors=473724 (r36: frame=275 lit=8294400
+  colors=13739); one-shot dumps: fmt43 24.9-33.2M non-zero bytes, fmt37 planes
+  24.9-33.2M non-zero; 353 present_render_targets composite; 0 GPUVM faults,
+  0 Vulkan validation errors. Intro presents lit — milestone 1 not regressed.
+- vk-sync-1: INVALID (launched while the wineprefix registry was corrupted by
+  a killed run: "no host D3D12 device 0x80070057", no BDA context) — numbers
+  not used. Valid runs require: "host D3D12 device ready"=1, "BDA context
+  ready"=1, "native Vulkan graphics draw">0, and for dump runs
+  "present_render_targets composite">0.
+
+## Remaining
+
+- Flaky pre-existing crash 0xc0000005 write 0x0 ("host copy of 0x0+0x400000",
+  victory-image+0x23cf683) around frames 128-230 in ~half the runs — identical
+  signature at baseline (vk-render-32/34); not caused by these commits but
+  hits my runs often enough to note (vk-sync-2/3/5/6 hit it, usually after the
+  intro frames were covered).
+- Perf-run intro line is 55-79 ms, above the 50 ms target: remaining cost is
+  per-draw `bind-srvs-prep` (~4 ms) and first-draw-of-frame table upload
+  (~5 ms), plus the per-frame present flush/readback; the per-draw video
+  texture re-upload (force=true for title-written textures on every draw)
+  still detiles+memcpys per draw — keying the sampled-image cache on a real
+  write-generation would remove it.
+- T5 (skip mirrored D3D12 clears/copies in list.rs when the native mirror ran)
+  not done — the D3D12/vkd3d mirror still records and submits in parallel.
