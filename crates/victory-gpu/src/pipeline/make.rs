@@ -373,8 +373,9 @@ fn queue(p: Arc<Pending>, now: bool) {
             .count()
     });
     if workers == 0 {
-        // No worker: made here instead.
+        // No worker: made here instead, held like the workers' makes.
         if !p.taken.swap(true, Ordering::Relaxed) {
+            let _held = crate::pause::hold();
             p.make();
             WAITING.fetch_sub(1, Ordering::Relaxed);
         }
@@ -426,7 +427,13 @@ fn work() {
         if p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
-        p.make();
+        {
+            // Made while the title waits it out (loading), like the makes a
+            // draw waits for: time the title did not get, so held, or its
+            // watchdog counts it as the title's own and ends it.
+            let _held = crate::pause::hold();
+            p.make();
+        }
         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
             drained();
         } else {
