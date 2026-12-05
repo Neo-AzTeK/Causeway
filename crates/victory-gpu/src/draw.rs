@@ -1909,13 +1909,11 @@ impl State {
         )
     }
 
-    /// Executes a graphics draw natively via `execute_graphics_pass_full`
-    /// on sparse 2D color/depth `VkImageView`s when `VICTORY_NATIVE_VK_GRAPHICS=1`.
-    /// Whether `VICTORY_VK_TIMING=1` (env-gated stopwatch for the native hot
-    /// path, so a slow frame can be broken down without a profiler).
+    /// Whether `VICTORY_VK_TIMING` is on (env-gated stopwatch for the native
+    /// hot path, so a slow frame can be broken down without a profiler).
     fn vk_timing_on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_VK_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")))
+        *ON.get_or_init(|| crate::switch::on("VICTORY_VK_TIMING"))
     }
 
     /// Logs each labelled section's milliseconds (first 200 marks only).
@@ -1933,6 +1931,8 @@ impl State {
         *t = Some(std::time::Instant::now());
     }
 
+    /// Executes a graphics draw natively via `execute_graphics_pass_full`
+    /// on sparse 2D color/depth `VkImageView`s when `VICTORY_NATIVE_VK_GRAPHICS=1`.
     fn try_execute_native_vulkan_graphics(
         &self,
         p: &HostPipeline,
