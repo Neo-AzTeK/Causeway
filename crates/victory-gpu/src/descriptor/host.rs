@@ -216,26 +216,6 @@ const SERVED_BATCH: usize = 32;
 /// frame's share every frame.
 const RETRY_FRAMES: u64 = 30;
 
-/// Whether, with read marks, the queue also makes slots no shader has read
-/// yet, after the read ones and while video memory has room for textures
-/// made ahead ([`crate::vram::room`]): made only once read, the slots a
-/// scene's shaders first pick read null for the frames the queue takes to
-/// reach them (a world's first frames read about half their slots null,
-/// while the loading frames before it left the queue idle with room).
-/// Those made ahead that shaders then do not read are given back once
-/// memory is short ([`HostHeap::give_back_unread`]) and not made ahead
-/// again. `VICTORY_QUEUE_AHEAD=0`: read slots only, as before.
-fn ahead_with_marks() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let off = std::env::var_os("VICTORY_QUEUE_AHEAD").is_some_and(|v| v == "0");
-        if off {
-            tracing::warn!("VICTORY_QUEUE_AHEAD=0: with read marks, the texture queue makes read slots only");
-        }
-        !off
-    })
-}
-
 /// Longest wait between two texture queue lines (diagnostics), in ms.
 #[cfg(feature = "diagnostics")]
 const QUEUE_LINE_MS: u128 = 5_000;
@@ -345,10 +325,6 @@ pub(crate) fn note_reads(slots: Vec<u32>) {
 /// as other views.
 #[cfg(feature = "diagnostics")]
 static READS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
-/// Slots the queue made that no shader had read yet, since the last queue
-/// line ([`ahead_with_marks`]).
-#[cfg(feature = "diagnostics")]
-static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Slots given back since the last queue line ([`HostHeap::give_back_unread`]).
 #[cfg(feature = "diagnostics")]
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1400,8 +1376,6 @@ impl HostHeap {
                     read_kinds::note(&resource);
                 }
                 READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                AHEAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // Made as for a draw: the slot leaves the queue there.
             self.make_slot(index, handle, true, false);
@@ -1426,14 +1400,14 @@ impl HostHeap {
             }
             made.served = frame + 1;
             // Slots shaders were seen reading first (read marks), then the
-            // newest write: those no shader read yet are made ahead, under
-            // the lower line below ([`ahead_with_marks`]; without it, a slot
-            // is made one frame after a shader first reads it).
-            let unread = !self.by_reads.load(std::sync::atomic::Ordering::Relaxed) || ahead_with_marks();
+            // newest write. With read marks, only slots shaders read: what
+            // no shader picked is not made ahead (it is, one frame after a
+            // shader first reads it).
+            let marks = self.by_reads.load(std::sync::atomic::Ordering::Relaxed);
             let mut due: Vec<((bool, u64), u32, u64)> = made
                 .queue
                 .iter()
-                .filter(|(index, w)| w.due <= frame && (w.read || unread) && !made.residing_slots.contains(index))
+                .filter(|(index, w)| w.due <= frame && (w.read || !marks) && !made.residing_slots.contains(index))
                 // Read slots of kinds the switch leaves out wait, before the
                 // frame's share is cut (diagnostics).
                 .filter(|(_, w)| read_kinds::allowed_slot(w))
@@ -1513,8 +1487,6 @@ impl HostHeap {
                         read_kinds::note(&resource);
                     }
                     READS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    AHEAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 // Made as for a draw: the slot leaves the queue there.
                 self.make_slot(index, handle, true, false);
@@ -1531,8 +1503,7 @@ impl HostHeap {
                 self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| (w.handle, w.read)).collect();
             let waiting = handles.len();
             let given_back = GIVEN_BACK.swap(0, std::sync::atomic::Ordering::Relaxed);
-            let ahead = AHEAD.swap(0, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(frame, waiting, served, ahead, given_back, room = crate::vram::room(), "texture queue");
+            tracing::info!(frame, waiting, served, given_back, room = crate::vram::room(), "texture queue");
             let r: Vec<u64> = READS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
             tracing::info!(
                 "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read; not waiting: {} no record (null), {} texture views, {} other views",
@@ -3264,43 +3235,6 @@ mod tests {
         assert!(order.0 > order.1);
         assert_eq!(heap.serve_textures(frame + TABLED_GRACE), 2, "slots 1 and 3");
         assert_eq!(heap.queued(), 3, "all wait again, none made");
-    }
-
-    /// With read marks, a slot no shader has read yet is still tried by the
-    /// queue, ahead of any read (`ahead_with_marks`), while video memory has
-    /// room (tests run without the monitor: always); one given back waits
-    /// for a read, not made ahead again.
-    #[test]
-    fn with_read_marks_unread_slots_are_made_ahead_unless_given_back() {
-        let Some(heap) = HostHeap::new(false, 4) else {
-            eprintln!("skipped: no host GPU");
-            return;
-        };
-        if !heap.by_reads.load(std::sync::atomic::Ordering::Relaxed) || !ahead_with_marks() {
-            eprintln!("skipped: read marks or the queue's ahead making switched off");
-            return;
-        }
-        let mut slots = vec![[0u32; 8]; 4];
-        let base = slots.as_mut_ptr() as u64;
-        let handle = |i: u32| base + u64::from(i) * 32;
-        let made = || MADE.with(std::cell::Cell::get);
-        let frame = crate::frame::current();
-
-        place(handle(1), 4);
-        place(handle(2), 4);
-        heap.sync(0, 4, handle);
-        {
-            // Slot 2 as given back (`give_back_unread`).
-            let mut m = heap.made.lock().unwrap();
-            m.queue.get_mut(&2).unwrap().due = u64::MAX;
-            assert!(!m.queue[&1].read, "no shader read slot 1");
-        }
-        let before = made();
-        assert_eq!(heap.serve_textures(frame), 1, "slot 1 tried unread");
-        assert_eq!(made() - before, 1);
-        let m = heap.made.lock().unwrap();
-        assert_eq!(m.queue[&1].due, frame + RETRY_FRAMES, "not made (no memory): waits again");
-        assert_eq!(m.queue[&2].due, u64::MAX, "slot 2 left for a read");
     }
 
     /// A slot holding a view of a texture the title placed is left null for
