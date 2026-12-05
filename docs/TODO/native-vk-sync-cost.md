@@ -75,4 +75,15 @@ graphics path.
   the target; readbacks re-upload what they read. victory-gpu under Wine:
   325 pass, 14 fail — the same 14 with the change stashed (0x80004005 at
   device/texture calls, two native-VK BDA tests, a page-size assert;
-  environmental here). Intro-line and dump numbers not measured yet.
+  environmental here). Runs t5-on-1 (T5) / t5-off-1 (`VICTORY_OFF=` it) /
+  t5-dump-1,2 (dump mode), all judged against vk-sync-4/6: intro line and
+  drawn/dispatched counts per presented frame unchanged against baseline
+  (draws/dispatches line 65-100 ms, both sides of the switch within noise;
+  frame 300: 176/44 vs 175/44), 0 present failures, no new validation
+  errors. The D3D12-side slice the skip can reach is 2-3 ms of a 76-133 ms
+  intro frame (host meter: preparing 0.7-1.2, GPU 1.2-2.0, copy-back
+  0.1-0.3), so no measurable intro gain, as the remaining-cost note above
+  says. Unverified: the composing-draw readback colors at frames 250/275
+  (vk-sync-6's lit evidence) — every dump run died in the flaky
+  pre-existing crash below before frame 250 (t5-dump-1 at 200,
+  t5-dump-2 at ~60, another `victory-image` write-0x0 rva).
