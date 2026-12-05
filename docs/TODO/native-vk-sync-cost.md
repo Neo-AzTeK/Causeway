@@ -53,18 +53,20 @@ graphics path.
 
 ## Remaining
 
-- Flaky pre-existing crash 0xc0000005 write 0x0 ("host copy of 0x0+0x400000",
-  victory-image+0x23cf683) around frames 128-230 in ~half the runs — identical
-  signature at baseline (vk-render-32/34); not caused by these commits but
-  hits my runs often enough to note (vk-sync-2/3/5/6 hit it, usually after
-  the intro frames were covered). Worse tonight: it ended all nine runs
-  (t5-on/off-1, t5-dump-1/2, t5-skip-on-1/2, deser-diag-1/2, crash-stacks-1),
-  ~+50 s in, during the pipeline-translation storm, with almost no frames
-  between. Not the two unimplemented deserialize slots (`device-methods-missing`:
-  they are called ~51 s before it and the title goes on). The stacks run
-  points at the title's worker pool in a wait our `pause` does not lengthen
-  (`title-watchdog`); it now blocks the skip-empty A/B below, T5's
-  250/275 readback re-check, and milestone 2's world.
+- The crash 0xc0000005 write 0x0 ("host copy of 0x0+0x400000",
+  `victory-image+0x23cf683`) is the title's hang watchdog finishing off a run
+  whose frame loop already stalled (`frame-loop-stall`, now rank 1): the
+  stall stops every run's frames mid-storm (t5-on/off-1, t5-dump-1/2 at
+  ~25-60 s, wd-off-1 at ~23 s; vk-sync-4 only at ~6.5 min, so its numbers
+  stand), the watchdog waits out the translation storm (the workers' makes
+  now hold, 1197000 — wd-off-1's watchdog slept through the whole storm in
+  one lengthened sleep) and ends the hung title ~30 s after it drains. The
+  watchdog itself is understood and covered (`title-watchdog`); the stall is
+  the blocker for the skip-empty A/B below, T5's 250/275 readback re-check,
+  and milestone 2's world. Separate hardware flake: wd-on-1's GPU hung for
+  real (amdgpu MODE1 reset), and that run had started right after the Wine
+  test suite faulted the GPU — do not judge a smoke run that follows a test
+  run.
 - Skip submitting lists that recorded no D3D12 work (`VICTORY_SKIP_EMPTY_SUBMITS`,
   off by default until measured; commit c1712a2): HostList carries `gpu_ops`,
   set at every record of real D3D12 work (draws, dispatches, indirect, mesh,
@@ -79,11 +81,9 @@ graphics path.
   directly on `list.list` (marks, merge, title-memory copy-back, detile,
   reserved-VA, resource) now mark too; also a submission of no lists must
   not signal (only with the switch on does an all-skipped submission
-  signal once, on an empty group). Intro A/B not measured: the flaky
-  pre-existing crash above hit every run (t5-on-1, t5-off-1, t5-dump-1/2,
-  t5-skip-on-1/2: write 0x0, victory-image+0x23cf683, frames ~60-512)
-  before enough intro lines; it is now the blocker for every native-path
-  measurement, this A/B and milestone 2's world alike.
+  signal once, on an empty group). Intro A/B not measured: every run dies in
+  the frame-loop stall above before enough intro lines (t5-on/off-1,
+  t5-dump-1/2, t5-skip-on-1/2 at frames ~60-512; wd-on/off-1 at ~25 s).
 - Perf-run intro line is 55-79 ms, above the 50 ms target: remaining cost is
   per-draw `bind-srvs-prep` (~4 ms) and first-draw-of-frame table upload
   (~5 ms), plus the per-frame present flush/readback; the per-draw video
