@@ -42,7 +42,9 @@ graphics path.
   readbacks still sampled only at 250/275+25k frames).
 - Correctness vk-sync-6: "target after composing draw" frame=250 lit=8294400
   colors=10488, frame=275 lit=8294400 colors=473724 (r36: frame=275 lit=8294400
-  colors=13739); one-shot dumps: fmt43 24.9-33.2M non-zero bytes, fmt37 planes
+  colors=13739 — the colors count differs 34x from r36 and no run since has
+  said whether that difference is expected; unjudged, see "Remaining");
+  one-shot dumps: fmt43 24.9-33.2M non-zero bytes, fmt37 planes
   24.9-33.2M non-zero; 353 present_render_targets composite; 0 GPUVM faults,
   0 Vulkan validation errors. Intro presents lit — milestone 1 not regressed.
 - vk-sync-1: INVALID (launched while the wineprefix registry was corrupted by
@@ -53,6 +55,14 @@ graphics path.
 
 ## Remaining
 
+- Accepted shortcuts of T3/T4 (marked `// shortcut:` in draw.rs): the compute
+  path copies a 64 KiB window per used root descriptor/CBV, so a root CBV
+  larger than 64 KiB reads the sparse mirror past the window (stale unless an
+  earlier copy covered it); the graphics path uploads each 64 KiB root table
+  once per presented frame, so a table the title rewrites mid-frame is read
+  stale by the frame's later draws. Neither case is known to occur in the
+  intro; both would show as a wrong bind or a GPUVM fault. Unjudged: the
+  frame-275 colors difference from r36 above.
 - The crash 0xc0000005 write 0x0 ("host copy of 0x0+0x400000",
   `victory-image+0x23cf683`) is the title's hang watchdog finishing off a run
   whose frame loop already stalled (`frame-loop-stall`, now rank 1): the

@@ -1370,7 +1370,12 @@ impl State {
                             && r.kind == ResourceType::Uav
                     });
                     let end = shadow.start + shadow.len;
-                    let win = (*addr).clamp(shadow.start, end - 1) & !0xFFFF;
+                    // shortcut: only a 64 KiB window around the root
+                    // descriptor is copied, not the whole shadow region: a
+                    // root CBV the shader reads past the window (larger than
+                    // 64 KiB) takes those bytes from whatever an earlier copy
+                    // left in the sparse mirror.
+                    let win = ((*addr).clamp(shadow.start, end - 1) & !0xFFFF).max(shadow.start);
                     let win_end = (win + 65536).min(end);
                     root_ranges.push((shadow.start, shadow.len as usize, win, (win_end - win) as usize, uav));
                 }
@@ -1386,8 +1391,11 @@ impl State {
             let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
             if let Some(desc_shadow) = crate::shadow::find(desc_addr, 32) {
                 let end = desc_shadow.start + desc_shadow.len;
-                let win = desc_addr.clamp(desc_shadow.start, end - 1) & !0xFFFF;
-                let win_end = (win + 65536).min(end);
+                // The same 64 KiB window, but it always covers the 32-byte
+                // descriptor itself: its offset is 4-byte granular, so it can
+                // straddle the window's 64 KiB edge.
+                let win = (desc_addr.clamp(desc_shadow.start, end - 1) & !0xFFFF).max(desc_shadow.start);
+                let win_end = (win + 65536).min(end).max(desc_addr + 32);
                 root_ranges.push((desc_shadow.start, desc_shadow.len as usize, win, (win_end - win) as usize, false));
             }
             let Some(raw_view) = crate::descriptor::view(desc_addr) else {
@@ -1685,6 +1693,10 @@ impl State {
     /// the sparse buffer during the current presented frame. Caches the last
     /// upload per table address, so a frame's draws do not re-copy and re-scan
     /// the same 64 KiB table (and its "vVIE" patch) on every draw.
+    ///
+    /// shortcut: a table the title rewrites between two draws of the same
+    /// presented frame is not re-uploaded; the later draws keep reading the
+    /// frame's first copy of it.
     fn table_uploaded_this_frame(addr: u64) -> bool {
         use std::sync::Mutex;
         static LAST: Mutex<Option<(u64, std::collections::HashMap<u64, u64>)>> = Mutex::new(None);
