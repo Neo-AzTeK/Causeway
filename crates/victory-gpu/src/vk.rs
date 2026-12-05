@@ -2986,7 +2986,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             self.get_or_create_render_target(dst_key, dst_w, dst_h, dst_fmt);
         }
         let Some(dst_img) = self.render_target_image(dst_key) else { return false };
-        let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
         let range = VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let b = |old: u32, new: u32, img: u64, sa: u32, da: u32| VkImageMemoryBarrier {
@@ -2995,8 +2995,11 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             image: img, subresource_range: range,
         };
         let (sw, sh) = self.render_targets.lock().unwrap_or_else(|e| e.into_inner()).get(&src_key).map(|&(_,_,_,w,h,_)| (w,h)).unwrap_or((dst_w, dst_h));
+        let bi = VkCommandBufferBeginInfo { s_type: 6, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null() };
+        let ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            (self.vk.cmd_pipeline_barrier)(cmd, 0x1, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(2,6,src_img,0x100,0), b(0,7,dst_img,0,0x400)].as_ptr());
+            let _ = (self.vk.begin_cmd_buf)(cmd, &bi);
+            (self.vk.cmd_pipeline_barrier)(cmd, 0x400, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(2,6,src_img,0x100,0x800), b(2,7,dst_img,0x100,0x1000)].as_ptr());
             let blit = swapchain::VkImageBlit {
                 src_subresource: swapchain::VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
                 src_offsets: [[0,0,0],[sw as i32, sh as i32, 1]],
@@ -3004,8 +3007,12 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 dst_offsets: [[0,0,0],[dst_w as i32, dst_h as i32, 1]],
             };
             (self.vk.cmd_blit_image)(cmd, src_img, 6, dst_img, 7, 1, &blit as *const _ as *const c_void, 1);
-            (self.vk.cmd_pipeline_barrier)(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(6,2,src_img,0,0x100), b(7,2,dst_img,0x400,0x100)].as_ptr());
+            (self.vk.cmd_pipeline_barrier)(cmd, 0x1000, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(6,2,src_img,0x800,0x100), b(7,2,dst_img,0x1000,0x100)].as_ptr());
+            let _ = (self.vk.end_cmd_buf)(cmd);
+            let _ = (self.vk.queue_submit)(self.queue, 1, &VkSubmitInfo { s_type: 4, p_next: std::ptr::null(), wait_sem_count: 0, wait_sems: std::ptr::null(), wait_dst_stage_mask: std::ptr::null(), command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 0, signal_sems: std::ptr::null() }, self.batch_fence);
+            let _ = (self.vk.queue_wait_idle)(self.queue);
         }
+        drop(ql);
         self.mark_render_target_dirty(dst_key);
         true
     }
@@ -3549,7 +3556,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                     old_layout: 5, new_layout: 2, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
                     image: img, subresource_range: range,
                 }).collect();
-                (self.vk.cmd_pipeline_barrier)(cmd, 0xffffffff, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), barriers.len() as u32, barriers.as_ptr());
+                (self.vk.cmd_pipeline_barrier)(cmd, 0x10000, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), barriers.len() as u32, barriers.as_ptr());
             }
             true
         }
