@@ -305,7 +305,9 @@ impl MeshIo {
     /// Whether the program passes what a host's mesh stage takes (D3D12
     /// mesh shader tier 1: 128 threads a group, 256 vertices and 256
     /// primitives): no host runs it as a mesh shader, so it is made as
-    /// compute whatever the host has.
+    /// compute whatever the host has. What its outputs take is the
+    /// signature's, counted where it is emitted
+    /// (`emit::MESH_OUTPUT_BYTES`).
     pub fn beyond_host(&self) -> bool {
         self.threads > 128 || self.max_vertices > 256 || self.max_primitives > 256
     }

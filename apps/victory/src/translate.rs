@@ -86,6 +86,13 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Emitted mesh programs made as compute: past what a host's mesh stage
+    /// takes (`emit`, "Mesh shaders as compute").
+    ms_compute: usize,
+    /// The vertex shaders emitted mesh programs draw with as compute
+    /// (`emit::mesh_vertex_shader`), made and validated.
+    ms_vs: usize,
+    ms_vs_validated: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -172,6 +179,9 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.ms_compute += other.ms_compute;
+        self.ms_vs += other.ms_vs;
+        self.ms_vs_validated += other.ms_vs_validated;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -367,6 +377,14 @@ pub fn run(
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
+    );
+    println!(
+        "             {} emitted mesh programs made as compute (past what a host's mesh stage takes)",
+        t.ms_compute
+    );
+    println!(
+        "             {} vertex shaders made for mesh programs drawn as compute; {} validated",
+        t.ms_vs, t.ms_vs_validated
     );
     if !pairs.is_empty() {
         let kept = lock(&kept);
@@ -653,7 +671,12 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    // `VICTORY_CENSUS_STAGES=Ms,Cs`: only programs of these stages.
+    let stages = std::env::var("VICTORY_CENSUS_STAGES").unwrap_or_default();
     for p in programs {
+        if !stages.is_empty() && !stages.split(',').any(|s| s.trim() == format!("{:?}", p.stage)) {
+            continue;
+        }
         t.programs += 1;
         // One line per program of waves of 64, to match its outcome by label:
         // which stages and group sizes the wave-size census is about.
@@ -742,8 +765,17 @@ fn translate(
                     match emit::emit_with(&container, &p, &program, &s, &i, &r, marks) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
+                            if p.stage == HwStage::Ms && shader.stage == HwStage::Cs {
+                                t.ms_compute += 1;
+                                if t.list {
+                                    t.lines.push(format!("{}  made as compute", label()));
+                                }
+                            }
+                            if p.stage == HwStage::Ms {
+                                vertex_for_mesh(&bytes, t, checks, label);
+                            }
                             if p.wave64
-                                && shader.stage == HwStage::Cs
+                                && p.stage == HwStage::Cs
                                 && emit::required_waves(&shader.dxil)
                                     .is_none_or(|(least, _)| least <= 32)
                             {
@@ -751,7 +783,7 @@ fn translate(
                             }
                             // The form a dispatch counted in threads with a
                             // part group runs (`victory-gpu`'s `DispatchX`).
-                            if shader.stage == HwStage::Cs {
+                            if p.stage == HwStage::Cs {
                                 let counted = emit::Options { thread_totals: true, ..marks };
                                 if let Err(e) = emit::emit_with(&container, &p, &program, &s, &i, &r, counted) {
                                     t.cs_counted_refused += 1;
@@ -770,7 +802,7 @@ fn translate(
                                 }
                                 *t.wave64_why.entry(why).or_default() += 1;
                             }
-                            check(shader, t, checks, label);
+                            check(shader, p.stage, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -791,9 +823,37 @@ fn translate(
     }
 }
 
-/// Validates an emitted shader if asked to.
+/// The vertex shader a mesh program made as compute draws with
+/// (`emit::mesh_vertex_shader`), made for every emitted mesh program (a
+/// host without mesh shaders draws each so) and validated if asked to.
+fn vertex_for_mesh(
+    container: &[u8],
+    t: &mut Tally,
+    checks: &mut Checks,
+    label: impl Fn() -> String,
+) {
+    let mut vs = match emit::mesh_vertex_shader(container) {
+        Ok(vs) => vs.shader,
+        Err(e) => return t.fail(format!("mesh vertex shader: {e}"), label),
+    };
+    t.ms_vs += 1;
+    let Some(v) = checks.validator.as_mut() else {
+        return;
+    };
+    match v.validate(&mut vs.dxil) {
+        Ok(()) => t.ms_vs_validated += 1,
+        Err(text) => {
+            let first = text.lines().find(|l| l.contains("error")).unwrap_or("").to_owned();
+            t.fail(format!("mesh vertex shader validator: {first}"), label);
+        }
+    }
+}
+
+/// Validates an emitted shader if asked to, counted under the console
+/// program's `stage` (a mesh program made as compute is a mesh program's).
 fn check(
     mut shader: emit::HostShader,
+    stage: HwStage,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
@@ -825,13 +885,14 @@ fn check(
     if let Some((h, stub_ps)) = &checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+            HwStage::Cs if stage == HwStage::Ms => h.mesh_compute_pipeline(&shader).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
             Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
+                *counter(t, stage, 3) += 1;
                 if t.list {
                     t.lines.push(format!("{}  pipeline created", label()));
                 }
@@ -847,7 +908,7 @@ fn check(
     };
     match v.validate(&mut shader.dxil) {
         Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
+            *counter(t, stage, 2) += 1;
             if t.list {
                 t.lines.push(format!("{}  validated", label()));
             }

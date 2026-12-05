@@ -523,6 +523,22 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// A mesh program made as compute ([`super::Options::mesh_as_compute`]):
+    /// user data is root parameter 0, its scratch views in
+    /// [`super::MESH_SPACE`] (`u0`, `u1`, `t1`) the last three.
+    pub fn mesh_compute_pipeline(
+        &self,
+        cs: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let space = super::MESH_SPACE;
+        let root = self.root_signature_with(
+            &[(cs, D3D12_SHADER_VISIBILITY_ALL)],
+            &[(0, space, 2), (1, space, 2), (1, space, 1)],
+        )?;
+        let pso = self.compute_pipeline_with(&root, &cs.dxil)?;
+        Ok((root, pso))
+    }
+
     pub fn compute_pipeline_with(
         &self,
         root: &ID3D12RootSignature,

@@ -205,7 +205,8 @@
 //!   console never exports them).
 //! * **Mesh shaders as compute** ([`Options::mesh_as_compute`]), for
 //!   hosts without mesh shaders, and always for a mesh program past
-//!   what a host's mesh stage takes ([`MeshIo::beyond_host`]): the
+//!   what a host's mesh stage takes ([`MeshIo::beyond_host`], the outputs'
+//!   bytes [`MESH_OUTPUT_BYTES`]): the
 //!   mesh program is made
 //!   as a compute shader of the same group, which writes its vertices and
 //!   triangles to two raw root UAVs in [`MESH_SPACE`] instead of
@@ -318,6 +319,25 @@ pub use shader::{
 /// [`loop_limit`] while none is named: each stage then has a lower limit of
 /// its own (`lower::loop_bound`), under this one.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+
+/// What a host's mesh stage takes of a program's outputs, in bytes
+/// (D3D12; the validator's "vertex plus primitive output size"). A
+/// program past it is made as compute ([`mesh_output_bytes`]).
+pub const MESH_OUTPUT_BYTES: u32 = 32768;
+
+/// A mesh program's outputs as the validator counts them against
+/// [`MESH_OUTPUT_BYTES`]: four bytes for each component of each vertex
+/// element times the vertex maximum, and of each primitive element times
+/// the primitive maximum, both maxima rounded up to 32.
+fn mesh_output_bytes(
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    ms: &crate::native::MeshIo,
+) -> u32 {
+    let components = |e: &[container::SigElement]| e.iter().map(|e| u32::from(e.cols)).sum::<u32>();
+    4 * (components(outputs) * ms.max_vertices.next_multiple_of(32)
+        + components(prims) * ms.max_primitives.next_multiple_of(32))
+}
 
 /// The loop limit setting. A named one is the iteration count after which
 /// any stage's loop is left, per lane and per entry into the loop;
@@ -493,8 +513,8 @@ pub struct Options {
     /// A mesh program is made as a compute shader writing its vertices and
     /// triangles (module notes, "Mesh shaders as compute"), for hosts
     /// without mesh shaders; a program past what a host's mesh stage takes
-    /// ([`crate::native::MeshIo::beyond_host`]) is made as compute
-    /// whatever the host has. Other stages are unchanged.
+    /// ([`crate::native::MeshIo::beyond_host`], [`MESH_OUTPUT_BYTES`]) is
+    /// made as compute whatever the host has. Other stages are unchanged.
     pub mesh_as_compute: bool,
     /// The host runs waves of 64 (`caps::wave64_native`): a console wave of
     /// 64 is asked for as such. Left off, a program that can be placed runs as
@@ -836,11 +856,14 @@ fn emit_once(
         e.interp = 1;
     }
     // A mesh program past what a host's mesh stage takes is made as
-    // compute whatever the options say (`MeshIo::beyond_host`): no host
-    // runs it as a mesh shader. Per-primitive outputs are refused.
+    // compute whatever the options say (`MeshIo::beyond_host`, and the
+    // output budget, `mesh_output_bytes`): no host runs it as a mesh
+    // shader. Per-primitive outputs are refused.
     let mesh_compute = native.stage == HwStage::Ms
         && (options.mesh_as_compute
-            || matches!(&native.io, crate::native::StageIo::Ms(ms) if ms.beyond_host()));
+            || matches!(&native.io, crate::native::StageIo::Ms(ms)
+                if ms.beyond_host()
+                    || mesh_output_bytes(&outputs, &prims, ms) > MESH_OUTPUT_BYTES));
     if mesh_compute && !prims.is_empty() {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -1468,6 +1491,21 @@ mod tests {
         options: Options,
     ) -> Result<(Vec<u8>, HostShader), ShaderError> {
         let lanes = if wave64 { 64 } else { 32 };
+        triangle_mesh_sized(prim, wave64, group_z, slots_per_lane, (0, lanes), options)
+    }
+
+    /// [`triangle_mesh_with`] declaring `rows.0` more four-component
+    /// outputs after the position (which no lane writes) and `rows.1`
+    /// vertices.
+    fn triangle_mesh_sized(
+        prim: u32,
+        wave64: bool,
+        group_z: bool,
+        slots_per_lane: u32,
+        rows: (u32, u32),
+        options: Options,
+    ) -> Result<(Vec<u8>, HostShader), ShaderError> {
+        let lanes = if wave64 { 64 } else { 32 };
         // The position's z is the group number (as the console passes it in
         // v5, times the group's lanes) instead of 0.5 when `group_z`.
         let mut words: Vec<u32> = if group_z {
@@ -1508,7 +1546,7 @@ mod tests {
                 outputs: vec![],
                 clip_cntl: 0,
                 threads: lanes,
-                max_vertices: lanes,
+                max_vertices: rows.1,
                 max_primitives: lanes * slots_per_lane,
                 topology: 2,
                 lds_bytes: 0,
@@ -1527,7 +1565,15 @@ mod tests {
             usage: 0xF,
             half: false,
         };
-        let osg1 = container::signature(&[position], false);
+        let more = (1..=rows.0).map(|row| SigElement {
+            name: "TEXCOORD".into(),
+            index: row - 1,
+            kind: 0,
+            row: Some(row),
+            ..position.clone()
+        });
+        let elements: Vec<SigElement> = std::iter::once(position.clone()).chain(more).collect();
+        let osg1 = container::signature(&elements, false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes)?;
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1752,6 +1798,46 @@ mod tests {
                 triangle_mesh_with(TRIANGLE, wave64, false, 1, Options::default())
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(within.1.stage, HwStage::Ms, "{what}");
+        }
+    }
+
+    /// A mesh program whose outputs pass what a host's mesh stage takes
+    /// (vertex elements' components times the vertex maximum, four bytes
+    /// each, past 32768) is made as compute whatever the options say;
+    /// one at the budget stays a mesh shader. Seventeen four-component
+    /// rows of 128 vertices are 34816 bytes, sixteen exactly 32768. Both
+    /// forms pass dxil.dll, where there is one (the mesh form past the
+    /// budget is what it refused: "vertex plus primitive output size").
+    #[test]
+    fn mesh_past_the_hosts_output_budget_is_made_as_compute() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for wave64 in [false, true] {
+            for (extra, stage) in [(15, HwStage::Ms), (16, HwStage::Cs)] {
+                let what = format!("wave64 {wave64}, {} rows", extra + 1);
+                let made = |options| {
+                    triangle_mesh_sized(TRIANGLE, wave64, false, 1, (extra, 128), options)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"))
+                        .1
+                };
+                let shader = made(Options::default());
+                assert_eq!(shader.stage, stage, "{what}");
+                if stage == HwStage::Cs {
+                    let compute = made(Options {
+                        mesh_as_compute: true,
+                        ..Options::default()
+                    });
+                    assert_eq!(shader, compute, "{what}");
+                }
+                #[cfg(windows)]
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut shader.dxil.clone())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                }
+            }
         }
     }
 

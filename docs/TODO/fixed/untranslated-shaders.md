@@ -1,7 +1,7 @@
 # untranslated-shaders
 
 rank: 8  
-status: open
+status: fixed (every vertex, pixel, compute and mesh program of the pack emits and validates; the geometry stage is not translated)
 
 **Effect:** some programs do not translate or are refused by the validator.
 
@@ -126,17 +126,26 @@ status: open
       that does read a barycentric as a number there stays refused
       ("barycentrics read directly"). Census with
       `VICTORY_CENSUS_NO_BARYCENTRICS=1`: none refused for it.
-- [ ] Left: the whole-pack count that closes this file. Before the f64
-      fix, on main 2026-12-05 (26503 containers, notes/census-addrjoin.txt):
-      8765 of 8765 mesh, 14247 of 14247 vertex and pixel, 2677 of 2682
-      compute emitted; refused: 195 geometry (census artifact) and the 5.
-      The failing-set re-count after the fix (notes/tr-f64.txt): 372 of
-      372 translated, compute 60 of 60 emitted and validated — the 5
-      emit and validate. The pack re-count is running into
-      notes/census-f64.txt (expect compute 2682 of 2682, the 195
-      geometry artifact the only refusals); write its numbers here and
-      in notes/untranslated-mesh-compute.md, and close the file's
-      status.
+- [x] The whole-pack count, 2026-12-05 after the f64 fix
+      (notes/census-f64.txt, with the validator): 26084 of 26084 programs
+      translated; 14247 of 14247 vertex and pixel, 2682 of 2682 compute
+      emitted and validated; 8765 of 8765 mesh emitted, 8694 validated;
+      refused only the 195 geometry (census artifact). The 71 mesh
+      programs the validator refused are the item below.
+- [x] Mesh programs past the host's output budget (71: the ped and
+      spatter fire, decal and skin families): vertex plus primitive
+      outputs over 32768 bytes (D3D12's mesh output limit; each element's
+      components times the maxima rounded up to 32, four bytes each). The
+      emitted mesh shader was refused by the validator, so a host with
+      mesh shaders could not make its pipeline (one without, like the GTX
+      1070, already drew them as compute). Fixed: past the budget
+      (`emit::MESH_OUTPUT_BYTES`) a program is made as compute, like
+      `MeshIo::beyond_host`. Mesh-only census (`VICTORY_CENSUS_STAGES=Ms`,
+      notes/census-mesh-budget.txt): 8765 of 8765 validate, exactly the 71
+      made as compute, and the 8765 vertex shaders they draw with as
+      compute validate; with `--pipelines` the 71 compute pipelines are
+      created (notes/census-mesh-pipelines.txt). Regression test:
+      `mesh_past_the_hosts_output_budget_is_made_as_compute`.
 - [x] The lighting stage's compute programs that did not translate do now,
       checked offline with the validator, not yet in a title run (one of them
       has a mesh-vertex-like output and may be the producer mid-size BVH
