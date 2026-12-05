@@ -457,6 +457,11 @@ extern "system" fn present(
 ) -> HRESULT {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::pause::presented();
+    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") && frame == 40 {
+        if let Some(vk) = crate::vk::global() {
+            vk.dump_render_targets_to_ppm("/tmp/vk_rts");
+        }
+    }
     if frame.is_power_of_two() || (crate::caps::native_graphics_active() && frame % 100 == 0) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -528,13 +533,7 @@ extern "system" fn present(
                 // the world is well underway, so we can tell whether any
                 // offscreen shader output is lit (presentation/format bug) or
                 // every RT is zero (shader/graphics-state bug).
-                if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") && frame == 120 {
-                    static RT_DUMP: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !RT_DUMP.swap(true, Ordering::Relaxed) {
-                        vk.dump_render_targets_to_ppm("/tmp/vk_rts");
-                    }
-                }
+
                 for &(r, texture, state) in &shown {
                     use windows::core::Interface;
                     record_shown_plane(r as usize, texture.as_raw() as usize);
@@ -724,8 +723,15 @@ extern "system" fn present(
                             let g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
                             (g != 0).then_some(g)
                         });
+                    let shown_keys: Vec<usize> = shown.iter().map(|&(r, _, _)| r as usize).collect();
+                    let last_g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
                     match key {
-                        Some(k) => vk.present_render_target(hwnd, k),
+                        Some(k) => {
+                            if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
+                                tracing::info!(rt_key = k, ?shown_keys, last_graphics_rt = last_g, "present_render_target blit");
+                            }
+                            vk.present_render_target(hwnd, k)
+                        }
                         None => false,
                     }
                 }
