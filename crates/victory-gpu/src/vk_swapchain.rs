@@ -220,7 +220,7 @@ impl super::VkContext {
         let reset = vk.reset_fences;
         let wait = vk.wait_for_fences;
         let bi = super::VkCommandBufferBeginInfo {
-            s_type: 6, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
+            s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
         };
         unsafe {
             let _ = reset(self.device, 1, &self.batch_fence);

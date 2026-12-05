@@ -545,11 +545,12 @@ extern "system" fn present(
                     let rkey = r as usize;
                     static LAST_GEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
                         std::sync::OnceLock::new();
-                    let dump_pending = (36..=42).contains(&frame)
+                    let native = crate::caps::native_graphics_active();
+                    let dump_pending = !native && ((36..=42).contains(&frame)
                         || (frame >= 39 && frame < 60)
                         || (frame >= 45 && frame < 60)
                         || (frame >= 75 && frame < 80)
-                        || (frame >= 200 && frame < 205);
+                        || (frame >= 200 && frame < 205));
                     let changed = {
                         let map = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                         let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,6 +565,9 @@ extern "system" fn present(
                     static SKIPPED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> =
                         std::sync::OnceLock::new();
                     let skip = {
+                        if native {
+                            true
+                        } else {
                         let map = SKIPPED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                         let mut s = map.lock().unwrap_or_else(|e| e.into_inner());
                         let c = s.get(&rkey).copied().unwrap_or(0);
@@ -579,6 +583,7 @@ extern "system" fn present(
                         } else {
                             s.insert(rkey, 0);
                             false
+                        }
                         }
                     };
                     let rb_start = std::time::Instant::now();
@@ -715,7 +720,7 @@ extern "system" fn present(
                 Some(vk) if crate::caps::native_graphics_active() => {
                     crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
-                    let pick = shown.first().map(|x| *x).or_else(|| shown.iter().rev().next().map(|x| *x));
+                    let pick = shown.iter().rev().next().map(|x| *x).or_else(|| shown.first().map(|x| *x));
                     let key = pick
                         .filter(|&(r, _, _)| vk.has_render_target(r as usize))
                         .map(|(r, _, _)| r as usize)
