@@ -2094,31 +2094,6 @@ impl State {
             })
             .unwrap_or_default();
         used_tex.sort_by_key(|u| (u.user_data, u.table_offset_dwords));
-        if matches!(
-            (
-                p.stages.first().map(|s| s.shader.hash.as_str()),
-                p.stages.get(1).map(|s| s.shader.hash.as_str())
-            ),
-            (Some("58d926085fca4999"), Some("edc1cad8ffb79bc9"))
-                | (Some("571fe570756bc393"), Some("d166c341988178de"))
-        ) {
-            static SWAP_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SWAP_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let keys: Vec<String> = used_tex
-                    .iter()
-                    .filter_map(|u| {
-                        let Some(&Root::Table(base)) = self.graphics.get(usize::from(u.slot)) else { return None };
-                        let v = crate::descriptor::view(base.wrapping_add(u64::from(u.table_offset_dwords) * 4));
-                        let view = v.as_ref().and_then(|v| crate::descriptor::host::placed_texture(v)).or(v);
-                        match view {
-                            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => Some(format!("key={r:#x}")),
-                            _ => Some("nonimage".into()),
-                        }
-                    })
-                    .collect();
-                tracing::warn!(?rt_key, used = ?keys, "swapchain-plane 571fe57 used_tex");
-            }
-        }
         let mut slot = 0u32;
         for u in used_tex {
             if slot >= cap {

@@ -715,7 +715,16 @@ extern "system" fn present(
                 Some(vk) if crate::caps::native_graphics_active() => {
                     crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
-                    let pick = shown.iter().rev().next().map(|x| *x).or_else(|| shown.first().map(|x| *x));
+                    // Prefer the plane that was actually drawn since the last
+                    // present (highest dirty generation); fall back to the top
+                    // shown plane, then LAST_GRAPHICS_RT. This avoids blitting
+                    // an untouched (zeroed) plane over a lit one.
+                    let pick = shown
+                        .iter()
+                        .max_by_key(|&&(r, _, _)| vk.render_target_generation(r as usize))
+                        .map(|x| *x)
+                        .or_else(|| shown.iter().rev().next().map(|x| *x))
+                        .or_else(|| shown.first().map(|x| *x));
                     let key = pick
                         .filter(|&(r, _, _)| vk.has_render_target(r as usize))
                         .map(|(r, _, _)| r as usize)
