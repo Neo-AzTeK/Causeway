@@ -1341,7 +1341,12 @@ impl State {
             return false;
         };
         let mut push = [0u32; 20];
-        let mut root_ranges: Vec<(u64, usize, bool)> = Vec::new();
+        // (map start, map len, copy start, copy len, uav): the whole shadow
+        // region is MAPPED so every tile the shader may touch is defined, but
+        // only a 64 KiB window around the used address is COPIED from title
+        // memory (regions of 182 MB made each dispatch walk tens of thousands
+        // of pages and memcpy the whole buffer).
+        let mut root_ranges: Vec<(u64, usize, u64, usize, bool)> = Vec::new();
         for u in &t.host.user_data {
             if u.root == RootType::Constants || u.root == RootType::Table {
                 if (u.index as usize) < 16 {
@@ -1363,7 +1368,10 @@ impl State {
                             && r.root == RootType::Descriptor
                             && r.kind == ResourceType::Uav
                     });
-                    root_ranges.push((shadow.start, shadow.len as usize, uav));
+                    let end = shadow.start + shadow.len;
+                    let win = (*addr).clamp(shadow.start, end - 1) & !0xFFFF;
+                    let win_end = (win + 65536).min(end);
+                    root_ranges.push((shadow.start, shadow.len as usize, win, (win_end - win) as usize, uav));
                 }
             }
         }
@@ -1376,7 +1384,10 @@ impl State {
             };
             let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
             if let Some(desc_shadow) = crate::shadow::find(desc_addr, 32) {
-                root_ranges.push((desc_shadow.start, desc_shadow.len as usize, false));
+                let end = desc_shadow.start + desc_shadow.len;
+                let win = desc_addr.clamp(desc_shadow.start, end - 1) & !0xFFFF;
+                let win_end = (win + 65536).min(end);
+                root_ranges.push((desc_shadow.start, desc_shadow.len as usize, win, (win_end - win) as usize, false));
             }
             let Some(raw_view) = crate::descriptor::view(desc_addr) else {
                 return false;
@@ -1399,7 +1410,8 @@ impl State {
             let Some(shadow) = crate::shadow::find(addr, 1) else {
                 return false;
             };
-            root_ranges.push((shadow.start, shadow.len as usize, r.kind == ResourceType::Uav));
+            // Copy exactly the view's range (addr, len), not the whole shadow.
+            root_ranges.push((shadow.start, shadow.len as usize, addr, len as usize, r.kind == ResourceType::Uav));
             if r.kind == ResourceType::Uav
                 && let View::Unordered(res, _, _) = view
                 && crate::queue::is_shown_plane(res)
@@ -1426,11 +1438,19 @@ impl State {
                         .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
                 })
                 .unwrap_or(0);
-            for &(start, len, _) in &root_ranges {
-                if len == 0 {
+            for &(mstart, mlen, cstart, clen, _) in &root_ranges {
+                if mlen == 0 {
                     continue;
                 }
-                if !Self::copy_committed_to_sparse(&sparse, start, len, true) {
+                // Map the whole region (no faults on tiles the shader touches),
+                // copy only the needed window.
+                if !sparse.ensure_mapped(mstart, mlen) {
+                    return false;
+                }
+                if clen == 0 {
+                    continue;
+                }
+                if !Self::copy_committed_to_sparse(sparse, cstart, clen, true) {
                     return false;
                 }
             }
@@ -1449,9 +1469,11 @@ impl State {
                 }
             }
         }
+        // UAV write-back still covers the whole mapped region: the shader may
+        // have written anywhere in it.
         let uav_readbacks: Vec<(u64, usize)> = root_ranges
             .iter()
-            .filter_map(|&(start, len, uav)| (uav && len > 0).then_some((start, len)))
+            .filter_map(|&(mstart, mlen, _, _, uav)| (uav && mlen > 0).then_some((mstart, mlen)))
             .collect();
         if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
             let spv_dir = std::path::PathBuf::from(dir).join("spirv");
@@ -1648,6 +1670,29 @@ impl State {
         }
         if patched {
             let _ = sparse.write_mapped(addr, &buf);
+        }
+    }
+
+    /// Whether the 64 KiB root-table range at `addr` was already uploaded into
+    /// the sparse buffer during the current presented frame. Caches the last
+    /// upload per table address, so a frame's draws do not re-copy and re-scan
+    /// the same 64 KiB table (and its "vVIE" patch) on every draw.
+    fn table_uploaded_this_frame(addr: u64) -> bool {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<(u64, std::collections::HashMap<u64, u64>)>> = Mutex::new(None);
+        let frame = crate::queue::presented();
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_frame, map) = g.get_or_insert_with(|| (frame, std::collections::HashMap::new()));
+        if *last_frame != frame {
+            map.clear();
+            *last_frame = frame;
+        }
+        match map.get(&addr) {
+            Some(&f) => f == frame,
+            None => {
+                map.insert(addr, frame);
+                false
+            }
         }
     }
 
@@ -2214,6 +2259,11 @@ impl State {
             for root in &self.graphics {
                 match *root {
                     Root::View(addr) | Root::Table(addr) if addr != 0 => {
+                        // A 64 KiB root table already uploaded this frame is not
+                        // re-copied/re-scanned per draw (cached per address).
+                        if Self::table_uploaded_this_frame(addr) {
+                            continue;
+                        }
                         let _ = Self::upload_title_range(sparse, addr, 65536, false);
                         if matches!(root, Root::Table(_)) {
                             Self::patch_vvie_descriptors(sparse, addr, 65536);
@@ -2354,8 +2404,11 @@ impl State {
         {
             static COMPOSITE_DUMPS: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
-            if COMPOSITE_DUMPS.fetch_add(1, Ordering::Relaxed) < 300
-                && crate::queue::presented() >= 230
+            // Sample at most once per 25 frames (250/275 stay covered) so a
+            // dump run's per-draw flush + 33 MB readback does not dominate the
+            // frame cost being measured.
+            let sampled_frame = crate::queue::presented() >= 230 && crate::queue::presented().is_multiple_of(25);
+            if sampled_frame && COMPOSITE_DUMPS.fetch_add(1, Ordering::Relaxed) < 300
             {
                 let _ = vk.flush_graphics_batch();
                 if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
