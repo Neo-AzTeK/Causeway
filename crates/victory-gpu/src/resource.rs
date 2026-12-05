@@ -1138,6 +1138,17 @@ pub(crate) fn resident_by(value: u64) -> bool {
     (unsafe { r.fence.GetCompletedValue() }) >= value
 }
 
+/// Textures the texture makers made so far ([`made_or_later`]): a change
+/// says some slot waiting for its texture may be written now.
+#[cfg(windows)]
+static MADE_BY_MAKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`MADE_BY_MAKERS`].
+#[cfg(windows)]
+pub(crate) fn made_by_makers() -> u64 {
+    MADE_BY_MAKERS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether `texture`'s host resource is made; if not, the texture makers
 /// make it (threads of their own: making one is a driver call of about a
 /// millisecond, which the texture queue's thread paid for each, up to tens
@@ -1179,6 +1190,7 @@ pub(crate) fn made_or_later(texture: &std::sync::Arc<HostTexture>) -> bool {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&(std::sync::Arc::as_ptr(&t) as usize));
                         }
+                        MADE_BY_MAKERS.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
                 });
             if spawned.is_err() {
@@ -1934,6 +1946,11 @@ impl HostTexture {
     /// castable formats the host took); makes the texture.
     pub(crate) fn castable(&self) -> &[u32] {
         &self.made_now().1
+    }
+
+    /// Whether its host resource is made ([`made_or_later`] asks for it).
+    pub(crate) fn is_made(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// Its host resource if made already.

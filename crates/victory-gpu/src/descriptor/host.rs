@@ -63,6 +63,14 @@ pub(crate) struct HostHeap {
     /// written under its lock: every heap-indexing draw serves the queue,
     /// and takes the lock only once a batch may be resident.
     residing_first: std::sync::atomic::AtomicU64,
+    /// [`Made::served`], read without its lock: calls after a frame's first
+    /// leave at once.
+    served: std::sync::atomic::AtomicU64,
+    /// Whether [`Made::making`] holds slots, and the makers' count
+    /// ([`crate::resource::made_by_makers`]) when last looked at: a call
+    /// takes the lock for them only once a maker made one since.
+    making: std::sync::atomic::AtomicBool,
+    makers_seen: std::sync::atomic::AtomicU64,
     /// Where the search for free dynamic slots starts, which are taken (by
     /// lists not yet reset, pairs, pool slots), where the search from the
     /// range's top end down starts, and how many are taken.
@@ -169,6 +177,12 @@ struct Made {
     /// left out of the picking until then. The textures are held meanwhile.
     residing: Vec<Residing>,
     residing_slots: std::collections::HashSet<u32>,
+    /// Slots the queue picked whose textures the texture makers make
+    /// ([`crate::resource::made_or_later`]), with them: asked to be made
+    /// resident as soon as made ([`HostHeap::write_made`]), not a frame
+    /// later, and left out of the picking until then.
+    making: Vec<((u32, u64, bool), HostCopy)>,
+    making_slots: std::collections::HashSet<u32>,
 }
 
 /// Frames without a read (read marks or a table) after which a slot made
@@ -184,7 +198,7 @@ type HostCopy = std::sync::Arc<crate::resource::HostTexture>;
 
 /// A batch of [`Made::residing`]: the fence value, its slots (index, handle,
 /// read) and their textures.
-type Residing = (u64, Vec<(u32, u64, bool)>, Vec<std::sync::Arc<crate::resource::HostTexture>>);
+type Residing = (u64, Vec<(u32, u64, bool)>, Vec<HostCopy>);
 
 /// A postponed slot in [`Made::queue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,9 +227,11 @@ fn lately(stamp: u32, frame: u64) -> bool {
     stamp != 0 && u64::from((frame as u32).wrapping_sub(stamp - 1)) <= TABLED_FRAMES
 }
 
-/// Slots the queue makes in one frame at most, per heap: making a host
-/// texture and uploading it costs time in the frame that does it.
-const SERVED_PER_FRAME: usize = 256;
+/// Slots the queue makes in one frame at most, per heap: uploading a host
+/// texture costs time in the frame that does it (making one is the texture
+/// makers', `crate::resource::made_or_later`). The world's first frames
+/// take seconds each, with thousands of read slots waiting.
+const SERVED_PER_FRAME: usize = 1024;
 /// Slots the queue makes between two looks at the memory line.
 const SERVED_BATCH: usize = 32;
 /// Slots the queue looks at in one frame at most, per heap: those whose
@@ -581,11 +597,16 @@ impl HostHeap {
                 textures_made: Default::default(),
                 residing: Vec::new(),
                 residing_slots: Default::default(),
+                making: Vec::new(),
+                making_slots: Default::default(),
             }),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
             by_reads: std::sync::atomic::AtomicBool::new(crate::shader_cache::read_marks()),
             residing_first: std::sync::atomic::AtomicU64::new(u64::MAX),
+            served: std::sync::atomic::AtomicU64::new(0),
+            making: std::sync::atomic::AtomicBool::new(false),
+            makers_seen: std::sync::atomic::AtomicU64::new(0),
             next: Mutex::new((0, vec![false; extra as usize], extra.saturating_sub(1), 0)),
             #[cfg(feature = "diagnostics")]
             peak: Mutex::new((0, [0; 7])),
@@ -1404,7 +1425,8 @@ impl HostHeap {
         let mut lap = Lap::start();
         let written = self.write_resident();
         lap.to(LAP_WRITE);
-        written + self.pick_textures(frame, lap)
+        let made = self.write_made(&mut lap);
+        written + made + self.pick_textures(frame, lap)
     }
 
     /// Writes the slots of batches whose textures are now resident
@@ -1457,10 +1479,46 @@ impl HostHeap {
         done.len()
     }
 
+    /// Slots left for their textures' makers ([`Made::making`]) whose
+    /// textures are made now: asked to be made resident, then written as the
+    /// picked ones are ([`HostHeap::make_picked`]). Returns how many were
+    /// written now.
+    fn write_made(&self, lap: &mut Lap) -> usize {
+        use std::sync::atomic::Ordering;
+        if !self.making.load(Ordering::Acquire) {
+            return 0;
+        }
+        let count = crate::resource::made_by_makers();
+        if self.makers_seen.swap(count, Ordering::AcqRel) == count {
+            return 0;
+        }
+        let made: Vec<((u32, u64, bool), Option<HostCopy>)> = {
+            let mut m = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let (done, left): (Vec<_>, Vec<_>) = std::mem::take(&mut m.making).into_iter().partition(|(_, t)| t.is_made());
+            m.making = left;
+            self.making.store(!m.making.is_empty(), Ordering::Release);
+            for ((index, _, _), _) in &done {
+                m.making_slots.remove(index);
+            }
+            // Those still waiting with the handle picked: a slot the title
+            // wrote again or a draw made since is the queue's again.
+            done.into_iter()
+                .filter(|((index, handle, _), _)| m.queue.get(index).is_some_and(|w| w.handle == *handle))
+                .map(|(p, t)| (p, Some(t)))
+                .collect()
+        };
+        lap.to(LAP_LOOKUP);
+        self.make_picked(made, lap)
+    }
+
     /// The picking half of [`HostHeap::serve_textures`]: slots due, their
     /// textures asked to be made resident, their slots written then, or
     /// later once resident ([`HostHeap::write_resident`]).
     fn pick_textures(&self, frame: u64, mut lap: Lap) -> usize {
+        if self.served.load(std::sync::atomic::Ordering::Acquire) == frame + 1 {
+            serve_count(1, 1);
+            return 0;
+        }
         let picked: Vec<(u32, u64, bool)> = {
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             lap.to(LAP_LOCK);
@@ -1468,12 +1526,12 @@ impl HostHeap {
                 serve_count(1, 1);
                 return 0;
             }
+            made.served = frame + 1;
+            self.served.store(frame + 1, std::sync::atomic::Ordering::Release);
             self.take_reads(&mut made, frame);
             if made.queue.is_empty() {
-                made.served = frame + 1;
                 return 0;
             }
-            made.served = frame + 1;
             // Slots shaders were seen reading first (read marks), then the
             // newest write. With read marks, only slots shaders read: what
             // no shader picked is not made ahead (it is, one frame after a
@@ -1482,7 +1540,12 @@ impl HostHeap {
             let mut due: Vec<((bool, u64), u32, u64)> = made
                 .queue
                 .iter()
-                .filter(|(index, w)| w.due <= frame && (w.read || !marks) && !made.residing_slots.contains(index))
+                .filter(|(index, w)| {
+                    w.due <= frame
+                        && (w.read || !marks)
+                        && !made.residing_slots.contains(index)
+                        && !made.making_slots.contains(index)
+                })
                 // Read slots of kinds the switch leaves out wait, before the
                 // frame's share is cut (diagnostics).
                 .filter(|(_, w)| read_kinds::allowed_slot(w))
@@ -1502,11 +1565,6 @@ impl HostHeap {
             lap.to(LAP_GIVE_BACK);
         }
         lap.to(LAP_ROOM);
-        // Read slots come first, up to their own line: a shader reads them
-        // null until made, and they are few (`crate::vram::has_room_for_read`).
-        // The rest stop at the common line, which leaves lowering alone.
-        // Made in batches, the line asked again before each: their
-        // textures become resident at once (below), which the usage shows.
         // The slots whose textures are made (or that have none), up to the
         // frame's share; textures not made yet are made by the texture
         // makers meanwhile, past the share too (threads of their own), and
@@ -1516,7 +1574,7 @@ impl HostHeap {
             let room = |read: bool| if read { crate::vram::room_for_read() } else { crate::vram::room() };
             let (read_room, other_room) = (room(true), room(false));
             let mut kept = Vec::new();
-            let mut left = 0;
+            let mut left = Vec::new();
             for p in picked.into_iter().take_while(|&(_, _, read)| if read { read_room } else { other_room }) {
                 // A placed texture's view, or a shader view (a slot given
                 // back, [`HostHeap::give_back_unread`]).
@@ -1524,16 +1582,88 @@ impl HostHeap {
                     let View::Shader(texture, _) = placed_texture(&view).unwrap_or(view) else { return None };
                     crate::resource::host_copy_as_is(texture as crate::object::This)
                 });
-                if !found.as_ref().is_none_or(crate::resource::made_or_later) {
-                    left += 1;
-                } else if kept.len() < SERVED_PER_FRAME {
-                    kept.push((p, found));
+                match found {
+                    Some(t) if !crate::resource::made_or_later(&t) => left.push((p, t)),
+                    found if kept.len() < SERVED_PER_FRAME => kept.push((p, found)),
+                    _ => {}
                 }
             }
-            serve_count(2, left);
+            serve_count(2, left.len() as u64);
+            if !left.is_empty() {
+                let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                made.making_slots.extend(left.iter().map(|((index, _, _), _)| *index));
+                made.making.extend(left);
+                // Looked at on the next call, whatever the makers' count:
+                // they may have made these before they were listed.
+                self.makers_seen.store(u64::MAX, std::sync::atomic::Ordering::Release);
+                self.making.store(true, std::sync::atomic::Ordering::Release);
+            }
             kept
         };
         lap.to(LAP_LOOKUP);
+        let served = self.make_picked(picked, &mut lap);
+        // For the measurement of this queue (how many wait, how many a
+        // frame makes, whether memory stops it): every 64th frame, or
+        // after [`QUEUE_LINE_MS`] without a line (world frames can take
+        // seconds: every 64th alone left whole world runs without one).
+        #[cfg(feature = "diagnostics")]
+        if queue_line_due(frame) {
+            let handles: Vec<(u64, bool)> =
+                self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| (w.handle, w.read)).collect();
+            let waiting = handles.len();
+            let given_back = GIVEN_BACK.swap(0, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(frame, waiting, served, given_back, room = crate::vram::room(), "texture queue");
+            let r: Vec<u64> = READS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+            tracing::info!(
+                "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read; not waiting: {} no record (null), {} texture views, {} other views",
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6]
+            );
+            read_kinds::log();
+            let ns: Vec<f64> =
+                SERVE_NS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
+            let n: Vec<u64> = SERVE_N.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+            tracing::info!(
+                "serving since the last queue line (all title threads): {} calls, {} of them after the frame's first; ms: resident writes {:.1}, lock {:.1}, picking {:.1}, give-back {:.1}, memory line {:.1}, texture lookups {:.1}, residency {:.1}, slots {:.1}; {} slots left for their texture's maker, {} batches left to become resident",
+                n[0], n[1], ns[LAP_WRITE], ns[LAP_LOCK], ns[LAP_PICK], ns[LAP_GIVE_BACK], ns[LAP_ROOM], ns[LAP_LOOKUP], ns[LAP_RESIDE], ns[LAP_SLOTS], n[2], n[3]
+            );
+            self.log_held(frame);
+            if crate::levels::sampled() {
+                // What making the waiting slots would add (all of them, then
+                // those shaders read): distinct title textures without a
+                // host texture, and their host bytes.
+                for read_only in [false, true] {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let (mut slots, mut new, mut bytes, mut unknown) = (0u64, 0u64, 0u64, 0u64);
+                    for &(h, _) in handles.iter().filter(|h| h.1 || !read_only) {
+                        slots += 1;
+                        let Some(View::Placed(false, resource, desc)) = super::view(h) else { continue };
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        if !seen.insert((address, resource)) {
+                            continue;
+                        }
+                        match crate::resource::placed_cost(address, &resource) {
+                            Some(0) => {}
+                            Some(n) => (new, bytes) = (new + 1, bytes + n),
+                            None => unknown += 1,
+                        }
+                    }
+                    tracing::info!(
+                        "texture queue (probe{}): {slots} slots, {} distinct textures waiting, {new} without a host texture needing {} MB, {unknown} not sized",
+                        if read_only { ", read slots" } else { "" },
+                        seen.len(),
+                        bytes >> 20,
+                    );
+                }
+            }
+        }
+        served
+    }
+
+    /// Makes picked slots ([`HostHeap::pick_textures`], [`HostHeap::write_made`]):
+    /// their textures asked to be made resident, in batches, then their
+    /// slots written, now or once resident ([`HostHeap::write_resident`]).
+    /// Returns how many were written now.
+    fn make_picked(&self, picked: Vec<((u32, u64, bool), Option<HostCopy>)>, lap: &mut Lap) -> usize {
         // Read slots come first, up to their own line: a shader reads them
         // null until made, and they are few (`crate::vram::has_room_for_read`).
         // The rest stop at the common line, which leaves lowering alone.
@@ -1592,60 +1722,6 @@ impl HostHeap {
                 served += 1;
             }
             lap.to(LAP_SLOTS);
-        }
-        // For the measurement of this queue (how many wait, how many a
-        // frame makes, whether memory stops it): every 64th frame, or
-        // after [`QUEUE_LINE_MS`] without a line (world frames can take
-        // seconds: every 64th alone left whole world runs without one).
-        #[cfg(feature = "diagnostics")]
-        if queue_line_due(frame) {
-            let handles: Vec<(u64, bool)> =
-                self.made.lock().unwrap_or_else(|e| e.into_inner()).queue.values().map(|w| (w.handle, w.read)).collect();
-            let waiting = handles.len();
-            let given_back = GIVEN_BACK.swap(0, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(frame, waiting, served, given_back, room = crate::vram::room(), "texture queue");
-            let r: Vec<u64> = READS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
-            tracing::info!(
-                "read marks since the last queue line: {} slots read, {} of them waiting (null), {} not traced, {} made for being read; not waiting: {} no record (null), {} texture views, {} other views",
-                r[0], r[1], r[2], r[3], r[4], r[5], r[6]
-            );
-            read_kinds::log();
-            let ns: Vec<f64> =
-                SERVE_NS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
-            let n: Vec<u64> = SERVE_N.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
-            tracing::info!(
-                "serving since the last queue line (all title threads): {} calls, {} of them after the frame's first; ms: resident writes {:.1}, lock {:.1}, picking {:.1}, give-back {:.1}, memory line {:.1}, texture lookups {:.1}, residency {:.1}, slots {:.1}; {} slots left for their texture's maker, {} batches left to become resident",
-                n[0], n[1], ns[LAP_WRITE], ns[LAP_LOCK], ns[LAP_PICK], ns[LAP_GIVE_BACK], ns[LAP_ROOM], ns[LAP_LOOKUP], ns[LAP_RESIDE], ns[LAP_SLOTS], n[2], n[3]
-            );
-            self.log_held(frame);
-            if crate::levels::sampled() {
-                // What making the waiting slots would add (all of them, then
-                // those shaders read): distinct title textures without a
-                // host texture, and their host bytes.
-                for read_only in [false, true] {
-                    let mut seen = std::collections::BTreeSet::new();
-                    let (mut slots, mut new, mut bytes, mut unknown) = (0u64, 0u64, 0u64, 0u64);
-                    for &(h, _) in handles.iter().filter(|h| h.1 || !read_only) {
-                        slots += 1;
-                        let Some(View::Placed(false, resource, desc)) = super::view(h) else { continue };
-                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                        if !seen.insert((address, resource)) {
-                            continue;
-                        }
-                        match crate::resource::placed_cost(address, &resource) {
-                            Some(0) => {}
-                            Some(n) => (new, bytes) = (new + 1, bytes + n),
-                            None => unknown += 1,
-                        }
-                    }
-                    tracing::info!(
-                        "texture queue (probe{}): {slots} slots, {} distinct textures waiting, {new} without a host texture needing {} MB, {unknown} not sized",
-                        if read_only { ", read slots" } else { "" },
-                        seen.len(),
-                        bytes >> 20,
-                    );
-                }
-            }
         }
         served
     }
