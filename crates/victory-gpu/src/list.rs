@@ -523,6 +523,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             crate::texture::host_written_by(list, dst, None);
+            if let Some(vk) = crate::vk::global() {
+                vk.invalidate_sampled_image(dst as usize);
+            }
             if crate::queue::is_shown_plane(dst as usize) {
                 static COPY_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 if COPY_PLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
@@ -706,6 +709,9 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if let Some(vk) = crate::vk::global() {
+            vk.invalidate_sampled_image(to_location.resource as usize);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
