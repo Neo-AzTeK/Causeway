@@ -191,8 +191,11 @@ copy-back.
 2. **Within the budget** (`vram::has_room_for_copy`): host textures are lowered
    or evicted before buffers fall to system memory. Built; a copy's place is
    fixed when it is made.
-3. **Smaller windows:** loose copies are 4 MiB windows around any address
-   shaders touch, about twice what views ask for. Blocked by `memory-misses`.
+3. **Smaller windows**, dropped: loose copies are 4 MiB windows, about twice
+   what views ask for, but nine tenths of them sit in video memory already.
+   1 MiB windows nearly halved their bytes, all in video memory, but nearly
+   doubled preparing and multiplied bring-back waits by six (more copies,
+   more pages held by two of them); that run also crashed once.
 
 ## Built so far
 
@@ -216,6 +219,7 @@ copy-back.
   unmaps fail and it crashes. Sections opened whole replaced it.
 - Heap slot search as a bitmap: recording fell, frame time did not.
 - A load before each written-page mark's atomic; one atomic per wave: no change.
+- 1 MiB loose windows (step 4, item 3): fewer bytes, a slower frame.
 
 ## Unknowns that decide the order
 

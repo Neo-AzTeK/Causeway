@@ -2103,7 +2103,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(Some(named(at + WINDOW)), pair_of(OURS, &missed), "before a root view");
         // As a root view there finds its copy.
         let window = crate::shadow::find(at + WINDOW, 1).expect("a window");
-        assert_eq!(window.range(), (at + WINDOW, crate::shadow::window()));
+        assert_eq!(window.range(), (at + WINDOW, WINDOW));
         assert_eq!(Some(named(at + WINDOW)), pair_of(OURS, &window), "after it");
         assert_eq!(Some(entry_at(OURS, at + WINDOW + (3 << 16))), pair_of(OURS, &window), "past the missed pages");
         assert_eq!(Some(entry_at(OURS, first)), pair_of(OURS, &missed), "outside the window");
