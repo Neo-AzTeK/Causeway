@@ -37,20 +37,39 @@ pack holds are on the early list.
       `--list` lines, `slowest pipeline` lines); `VICTORY_CENSUS_NAMES`
       keeps only containers whose label holds one of the names.
 
+- [x] The last drops of cb-pre1 were one compute program of the BVH
+      builder library beside the title (not a pack record): 74 KB of
+      container, 1.4 MB of DXIL, 13-28 s in the driver. The pre-build now
+      also makes every compute container no pack record names (a compute
+      pipeline is its container alone): 81 found, 34 on the early list.
+- [x] Cold run cb-pre2 (a fresh copy of cache-cs-branch10, `--prebuild`):
+      pre-build 332 s (1720 made); being made at the world's first line 0.
+      Draws dropped as still compiling 13 per frame for about 12 s: 7 pack
+      pipelines the seed's early list lacked (that run's title went where
+      the seed's had not). Machine not quiet (another session's build), and
+      the run crashed later (`image-uncommitted-write`, not this change).
+- [x] Merged constant loads (`s_buffer_load` four dwords a call instead of
+      one) on the 29-program sample: DXIL -6%, driver time 210.7 s ->
+      207.2 s (-2%, noise). Not kept: the driver's time is not in those
+      calls. What fills the BVH builder program is the exact float
+      min/max/med3 (signed zeros, denormals read as zero, about 9 and 50
+      instructions each), kept for bit-exact results.
+
 ## Next
 
 - [ ] Use `--prebuild` on both sides of gates and comparisons whose
       translator differs from the seed cache's. Not yet the default: it
-      costs minutes when the translator changed, and the pre-built list is
-      tagged by the build (profile and features too), so a release-built
-      pre-build does not spare a diagnostics run's.
-- [ ] The 60 pipelines cb-pre1 still made are not pack records the early
-      list names (made in the run, 3.2 draws per frame dropped while one
-      was being made): name them from its log.
+      costs minutes when the translator changed (278-332 s here), and the
+      pre-built list is tagged by the build (profile and features too), so
+      a release-built pre-build does not spare a diagnostics run's.
+- [ ] The early list knows only what earlier runs drew: a run that goes
+      elsewhere still makes some in its world (cb-pre2: 7). It grows with
+      each run (`EARLY_MAX` 8192); `cache-cb-pre2` holds cs-branch10's and
+      cb-pre2's.
 - [ ] Seed a cache for comparisons from a run whose digest shows none being
-      made at its end: `cache-cb-pre1` (cb-pre1: 0 at its last line; the
-      translator of a58536fd, diagnostics build). Not yet used as one.
-- [ ] Cold makes stay CPU-bound: the census's `slowest pipeline` lines on
-      the whole pack would show whether any translator change (merged
-      loads: the programs read memory one dword at a time, about 4000
-      loads each) shortens the driver's compile.
+      made at its end: `cache-cb-pre1` (0 at its last line; the translator
+      of a58536fd, diagnostics build). Not yet used as one.
+- [ ] Driver time per program: whether the exact min/max forms can be
+      shorter with the same results (one zero fix-up per med3, not five)
+      is a translator question; measure it with the census sample
+      (`VICTORY_CENSUS_NAMES`, `--pipelines`) and the BVH builder library.
