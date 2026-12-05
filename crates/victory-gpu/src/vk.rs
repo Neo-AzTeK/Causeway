@@ -31,7 +31,13 @@ pub const ADDRESS_SPAN: u64 = 1u64 << TITLE_ADDRESS_BITS;
 
 // Vulkan constants (ABI-stable across Vulkan 1.3 / 1.4).
 const VK_SUCCESS: i32 = 0;
+pub(crate) const VK_TIMEOUT: i32 = 2;
 const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+
+/// How long the one-shot fence is waited on before draining the queue
+/// instead: a submit that failed never signals it, and an unbounded wait
+/// would hang the next one-shot op forever.
+const ONESHOT_WAIT: u64 = 5 * 1_000_000_000;
 
 /// The native Vulkan graphics descriptor set holds this many sampled images
 /// (bindings `0..N-1`) and samplers (bindings `N..2N-1`), plus one storage
@@ -1477,6 +1483,11 @@ struct UploadSlot {
 }
 
 /// Round-robin pool of [`UploadSlot`]s, grown to the largest upload so far.
+/// shortcut: the round-robin's depth is what keeps concurrent acquisitions
+/// apart — the fence only covers a slot whose copy was already submitted, so
+/// more uploads in flight between acquire and submit than there are slots
+/// would rewrite a slot under its copier. Four slots cover the two uploaders
+/// the dumps have shown.
 #[derive(Default)]
 struct UploadStaging {
     slots: Vec<UploadSlot>,
@@ -4494,12 +4505,17 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// Waits for the last one-shot submit that used `reusable_cmd` and re-arms
     /// `oneshot_fence`, so that command buffer is never re-recorded while
     /// pending. The per-op `vkQueueWaitIdle` used to guarantee this; the fence
-    /// waits only on that one submit, not on the whole queue.
+    /// waits only on that one submit, not on the whole queue. A submit that
+    /// failed never signals the fence, so the wait is bounded: past it, the
+    /// queue is drained (which also covers a wedged device by failing), and
+    /// the failed submit queued nothing, leaving `reusable_cmd` free.
     fn rearm_oneshot(&self) -> bool {
         // SAFETY: `oneshot_fence` is a created fence; wait-then-reset leaves it
         // unsignaled for the submit that follows.
         unsafe {
-            (self.vk.wait_for_fences)(self.device, 1, &self.oneshot_fence, 1, u64::MAX) == VK_SUCCESS
+            let waited = (self.vk.wait_for_fences)(self.device, 1, &self.oneshot_fence, 1, ONESHOT_WAIT);
+            (waited == VK_SUCCESS
+                || (waited == VK_TIMEOUT && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS))
                 && (self.vk.reset_fences)(self.device, 1, &self.oneshot_fence) == VK_SUCCESS
         }
     }
@@ -4507,10 +4523,16 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// Waits until every submit made so far has completed: `oneshot_fence` is
     /// signaled by the last one-shot submit, and queue order makes that imply
     /// all earlier submits (including the last use of an upload staging slot)
-    /// completed. Used before the host rewrites a staging slot.
+    /// completed. Used before the host rewrites a staging slot. Bounded as
+    /// `rearm_oneshot`: a failed submit never signals, and the drain that
+    /// takes over completes everything queued, so the slot is still safe.
     fn wait_oneshot_signaled(&self) -> bool {
         // SAFETY: `oneshot_fence` is a created fence.
-        unsafe { (self.vk.wait_for_fences)(self.device, 1, &self.oneshot_fence, 1, u64::MAX) == VK_SUCCESS }
+        unsafe {
+            let waited = (self.vk.wait_for_fences)(self.device, 1, &self.oneshot_fence, 1, ONESHOT_WAIT);
+            waited == VK_SUCCESS
+                || (waited == VK_TIMEOUT && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS)
+        }
     }
 
     /// A persistently-mapped upload staging slot of at least `size` bytes whose
@@ -4538,17 +4560,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         st.next = (st.next + 1) % st.slots.len();
         let slot = &mut st.slots[i];
         if slot.buf.size < size {
-            // Grow only after this slot's last use completed.
+            // Grow only after this slot's last use completed, and only once
+            // the replacement is made and mapped: a failure must leave the
+            // old slot usable, not half-destroyed (that would unmap memory 0
+            // on the next grow).
             if !self.wait_oneshot_signaled() {
                 return None;
             }
-            // SAFETY: the memory is mapped (mapped above, never unmapped).
-            unsafe { (self.vk.unmap_mem)(self.device, slot.buf.memory) };
-            let old = std::mem::replace(
-                &mut slot.buf,
-                VkBdaBuffer { buffer: 0, memory: 0, size: 0, bda: 0 },
-            );
-            self.free_buffer(old);
             let buf = self.alloc_host_bda_buffer(size.next_multiple_of(INITIAL))?;
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: `ptr` is a valid out pointer; the buffer is host-visible.
@@ -4558,7 +4576,10 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 self.free_buffer(buf);
                 return None;
             }
-            slot.buf = buf;
+            // SAFETY: the old slot's memory was mapped when made and is
+            // unmapped only here.
+            unsafe { (self.vk.unmap_mem)(self.device, slot.buf.memory) };
+            self.free_buffer(std::mem::replace(&mut slot.buf, buf));
             slot.ptr = ptr;
         }
         // The slot's previous copy was an earlier submit; `oneshot_fence`
