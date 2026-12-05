@@ -701,6 +701,81 @@ fn a_wave64_16_bit_sum_runs_on_two_waves_of_32() {
     }
 }
 
+/// A wave64 double-precision butterfly sum, the water_shading programs'
+/// whole-wave section: each lane's own double, selected under the saved
+/// mask, summed through dpp8, `row_mirror`, `v_permlanex16_b32` and
+/// `v_add_f64`, the total read back from lanes 32 and 0 and left in `s_mov`
+/// copies. The host sums each lane's double with `waveActiveOp.f64`, one
+/// dword of the result where the console program reads one.
+#[test]
+fn a_wave64_double_sum_runs_on_two_waves_of_32() {
+    let body = [
+        0x343A_0090, // v_lshlrev_b32 v29, 16, v0: the low, per lane
+        0x7E3C_02FF,
+        0x3FF0_0000, // v_mov_b32 v30, lit(0x3ff00000): the pair's high dword
+        0xBE90_25C1, // s_or_saveexec_b64 s[16:17], -1
+        0x7E04_0280,
+        0x7E06_0280, // v_mov_b32 v2, 0; v_mov_b32 v3, 0
+        0x8792_1010, // s_and_b64 s[18:19], s[16:17], s[16:17]
+        0xD501_0002,
+        0x004A_3B02, // v_cndmask_b32 v2, v2, v29, s[18:19]
+        0xD501_0003,
+        0x004A_3D03, // v_cndmask_b32 v3, v3, v30, s[18:19]
+        0x7E08_02E9,
+        0xDE54_C102, // v_mov_b32 v4, v2 dpp8:[1,0,3,2,5,4,7,6]
+        0x7E0A_02E9,
+        0xDE54_C103, // v_mov_b32 v5, v3 dpp8:[1,0,3,2,5,4,7,6]
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0x7E08_02E9,
+        0x9360_1202, // v_mov_b32 v4, v2 dpp8:[2,2,0,0,6,6,4,4]
+        0x7E0A_02E9,
+        0x9360_1203, // v_mov_b32 v5, v3 dpp8:[2,2,0,0,6,6,4,4]
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0x7E08_02E9,
+        0x0009_2402, // v_mov_b32 v4, v2 dpp8:[4,4,4,4,0,0,0,0]
+        0x7E0A_02E9,
+        0x0009_2403, // v_mov_b32 v5, v3 dpp8:[4,4,4,4,0,0,0,0]
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0x7E08_02FA,
+        0xFF09_4002, // v_mov_b32 v4, v2 row_mirror bound_ctrl:1
+        0x7E0A_02FA,
+        0xFF09_4003, // v_mov_b32 v5, v3 row_mirror bound_ctrl:1
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0xD778_0004,
+        0x0201_0102, // v_permlanex16_b32 v4, v2, 0, 0
+        0xD778_0005,
+        0x0201_0103, // v_permlanex16_b32 v5, v3, 0, 0
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0xD760_0012,
+        0x0001_4102, // v_readlane_b32 s18, v2, 32
+        0xD760_0013,
+        0x0001_4103, // v_readlane_b32 s19, v3, 32
+        0xD564_0002,
+        0x0002_0412, // v_add_f64 v[2:3], s[18:19], v[2:3]
+        0xD760_0012,
+        0x0001_0102, // v_readlane_b32 s18, v2, 0
+        0xD760_0013,
+        0x0001_0103, // v_readlane_b32 s19, v3, 0
+        0xBE94_0312, // s_mov_b32 s20, s18
+        0xBE95_0313, // s_mov_b32 s21, s19
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        0x7E10_0214, // v_mov_b32 v8, s20 (the total's low dword)
+    ];
+    // Lane l holds 1.0 + l · 2^-36: the sum is exact in any order.
+    let want = (0..64u32)
+        .map(|l| f64::from_bits(0x3FF0_0000_0000_0000 | u64::from(l) << 16))
+        .sum::<f64>();
+    let want = want.to_bits() as u32;
+    if let Some(got) = on_waves_of_32(&body, 64) {
+        assert_eq!(got, vec![want; 64]);
+    }
+}
+
 #[test]
 fn wave64_lane_reads_run_on_two_waves_of_32() {
     let lane = [

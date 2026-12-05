@@ -1555,6 +1555,63 @@ impl<'a> Lower<'a> {
                 let top = self.s.m.bin(c, Bin::And, top, high);
                 return Ok(self.s.m.bin(c, Bin::Or, top, r));
             }
+            // The console's f64 wave sum, its total read back one dword at
+            // a time: the host sums each lane's own double over the active
+            // lanes (a driver's order, not the console's tree — the same
+            // liberty the f32 sums take).
+            Shape::Double(src, hi, mask, high) => {
+                if self.mask_data == MaskData::None {
+                    return Err("a double wave reduction outside compute");
+                }
+                let c = self.cur;
+                let &m = self
+                    .x
+                    .st
+                    .masks
+                    .get(&mask)
+                    .ok_or("a wave reduction's untracked mask")?;
+                let on = self.boolean(m, c)?;
+                let lo = self.i32_of(src)?;
+                let hi = self.i32_of(hi)?;
+                self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
+                let double = self.s.m.double();
+                let d = self.s.op(c, "makeDouble.f64", Attr::ReadNone, double, 101, &[lo, hi]);
+                let z = self.s.m.i32(0);
+                let none = self.s.op(c, "makeDouble.f64", Attr::ReadNone, double, 101, &[z, z]);
+                let x = self.s.m.select(c, on, d, none);
+                let (sum, signed) = (self.s.m.i8(0), self.s.m.i8(0));
+                let r = self.s.op(
+                    c,
+                    "waveActiveOp.f64",
+                    Attr::NoUnwind,
+                    double,
+                    119,
+                    &[x, sum, signed],
+                );
+                // With `virt`, the console wave's sum is the two halves':
+                // one of them is this half's own, the other the other's.
+                let r = if self.virt {
+                    let pair = vec![self.s.t.i32; 2];
+                    let split = self.s.m.named_struct("dx.types.splitdouble", pair);
+                    let s = self.s.op(c, "splitDouble.f64", Attr::ReadNone, split, 102, &[r]);
+                    let (my_lo, my_hi) =
+                        (self.s.m.extract(c, s, 0), self.s.m.extract(c, s, 1));
+                    let (alo, blo) = self.exchange(c, self.cur_ir, my_lo, z)?;
+                    let (ahi, bhi) = self.exchange(c, self.cur_ir, my_hi, z)?;
+                    let mut other = |lo: V, hi: V| {
+                        self.s
+                            .op(c, "makeDouble.f64", Attr::ReadNone, double, 101, &[lo, hi])
+                    };
+                    let (a, b) = (other(alo, ahi), other(blo, bhi));
+                    self.s.m.bin(c, Bin::Add, a, b)
+                } else {
+                    r
+                };
+                let pair = vec![self.s.t.i32; 2];
+                let split = self.s.m.named_struct("dx.types.splitdouble", pair);
+                let s = self.s.op(c, "splitDouble.f64", Attr::ReadNone, split, 102, &[r]);
+                return Ok(self.s.m.extract(c, s, u32::from(high)));
+            }
         };
         // A mesh program's lanes are numbered as the console's, its host
         // waves are not the console's: only a minimum or maximum (the loop

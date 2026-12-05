@@ -32,7 +32,7 @@ status: open
       the unknown-stride refusals drop from 65 to 4. The 4 left were not
       stride questions: their programs read the descriptor's dword 0 (the
       entry's address) into the exec mask, and the load's stride error
-      poisoned it — fixed 2026-12-06 with the address joins above. The
+      poisoned it — fixed 2026-12-05 with the address joins above. The
       non-idxen guard on `records = stride` stays (no program needs it
       loosened).
 - [x] A descriptor read only as data (36 pixel programs, e.g.
@@ -58,7 +58,7 @@ status: open
       mesh; refused: 195 geometry (census artifact), 6, 5, 4 stride, 1.
 - [x] A descriptor's address or format read as data (6 compute programs,
       rtdirectional shadows), the 4 stride programs and the 1 constant
-      buffer one below — all one pattern, fixed 2026-12-06: the program
+      buffer one below — all one pattern, fixed 2026-12-05: the program
       reads a descriptor's dword 0 (the entry's address in title memory),
       joins it with other values and restores it into EXEC behind a
       whole-wave section. A descriptor load no longer poisons all its
@@ -82,20 +82,27 @@ status: open
       section). Failing-set census (notes/tr-addrjoin.txt): compute 55 of
       60 emit (was 44), vertex and pixel 59 of 59, mesh 58 of 58; left:
       the 5 whole-wave programs below.
-- [ ] A whole-wave section step the simulation does not follow (5 compute
+- [x] A whole-wave section step the simulation does not follow (5 compute
       programs, the water_shading family, e.g. CS_TransmissionVolumetrics):
-      each needs its pattern in `wave`'s simulation. Probed 2026-12-06
-      (0xf6c0e2e Cs 6871d6e4b3ac9a10 at 0x7e0): a wave64 **f64** butterfly
-      sum — `s_or_saveexec`, a `v_cndmask` select of the lanes' own values,
-      the dpp8/row_mirror butterfly of `v_add_f64`, `v_permlanex16_b32`
-      pairs, `v_readlane` of lanes 32 and 0, then `s_mov_b32` copies —
-      whose total the program reads after the section (`v_cvt_f32_f64` of
-      it). Missing: the simulation follows no 64-bit operation (the pair's
-      low and high dwords are not independent), it does not follow the
-      `s_mov` copies of a `v_readlane` result (the SOP arm writes
-      `Sym::Unknown` for every scalar write), and there is no shape for an
-      f64 total nor a `waveActiveOp.f64` lowering (whether hosts run it is
-      unproven). The 5 also refuse at the same shape in the failing set.
+      a wave64 **f64** butterfly sum, implemented 2026-12-05. The
+      simulation follows `v_add_f64`: a lane's pair is one `Sym::Red64`
+      (its low and high dwords move together, `combine64` merging the
+      lanes' per-lane halves into lane sets the dpp8, `row_mirror` and
+      `v_permlanex16_b32` steps widen), and the SOP arm follows an
+      `s_mov_b32` copy of a value it knows (the `v_readlane` results the
+      butterfly leaves its total in). The shape is `Shape::Double`:
+      `waveActiveOp.f64` (opcode 119, sum) of `makeDouble.f64` of the
+      lanes' own pair, the console lanes' mask selecting them;
+      `splitDouble.f64` takes the dword the console program reads. On a
+      wave32 host the two halves' totals are exchanged as dwords through
+      group memory, rebuilt as doubles and added — both halves, the f32
+      sum's shape (a first cut that kept only the upper half's slot made
+      the upper host wave add its own total to itself). Regression test:
+      `a_wave64_double_sum_runs_on_two_waves_of_32` (hardware: the whole
+      64-lane sum's low dword, 2064384, on every lane). Failing-set
+      census (notes/tr-f64.txt): compute 60 of 60 (was 55), vertex and
+      pixel 59 of 59, mesh 58 of 58 — the 5 emit and validate; the
+      whole-pack count is the item below.
 - [x] A constant buffer's descriptor read as data (1, rtdirectional
       shadows compute): probed 2026-12-05 — the refused read is an
       `s_mov_b32` at 0x39378 (the exec-mask path) of a word a skipped
@@ -119,13 +126,17 @@ status: open
       that does read a barycentric as a number there stays refused
       ("barycentrics read directly"). Census with
       `VICTORY_CENSUS_NO_BARYCENTRICS=1`: none refused for it.
-- [ ] Left: the whole-wave section step (5, above), the only untranslated
-      family. Counted on main, 2026-12-06, the whole pack (26503
-      containers, notes/census-addrjoin.txt): 8765 of 8765 mesh, 14247 of
-      14247 vertex and pixel, 2677 of 2682 compute emit; refused: 195
-      geometry (census artifact) and the 5. The failing-set census
-      (tr-addrjoin.txt): compute 55 of 60, vertex and pixel 59 of 59,
-      mesh 58 of 58.
+- [ ] Left: the whole-pack count that closes this file. Before the f64
+      fix, on main 2026-12-05 (26503 containers, notes/census-addrjoin.txt):
+      8765 of 8765 mesh, 14247 of 14247 vertex and pixel, 2677 of 2682
+      compute emitted; refused: 195 geometry (census artifact) and the 5.
+      The failing-set re-count after the fix (notes/tr-f64.txt): 372 of
+      372 translated, compute 60 of 60 emitted and validated — the 5
+      emit and validate. The pack re-count is running into
+      notes/census-f64.txt (expect compute 2682 of 2682, the 195
+      geometry artifact the only refusals); write its numbers here and
+      in notes/untranslated-mesh-compute.md, and close the file's
+      status.
 - [x] The lighting stage's compute programs that did not translate do now,
       checked offline with the validator, not yet in a title run (one of them
       has a mesh-vertex-like output and may be the producer mid-size BVH
