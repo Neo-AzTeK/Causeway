@@ -286,6 +286,13 @@ struct Lower<'a> {
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
+    /// Missing in `vals`, but the host's view addresses name the number:
+    /// a buffer descriptor's first dwords, its entry's address in title
+    /// memory, by the load, the dword of it the use starts at (for
+    /// [`Lower::heap_index`]) and the entry's own dword. Built only where
+    /// a read ([`Lower::get`]) or a join edge ([`Lower::fill_phis`])
+    /// needs it.
+    materializable: HashMap<Value, (Site, u8, u8)>,
     floats: HashMap<Value, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
@@ -910,6 +917,7 @@ impl<'a> Lower<'a> {
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
+            materializable: HashMap::new(),
             floats: HashMap::new(),
             low16: HashMap::new(),
             block: vec![None; p.blocks.len()],
@@ -2133,7 +2141,16 @@ impl<'a> Lower<'a> {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
                 return self.mask_dword(v).map(Val::I32);
             }
-            Some(&Val::Missing(w)) => return Err(w),
+            Some(&Val::Missing(w)) => {
+                // A buffer view's address: built here, where the program
+                // reads it (not kept: a later read that lays out before
+                // this one would not see it).
+                if let Some(&(load, first, word)) = self.materializable.get(&v) {
+                    let x = self.address_dword(load, first, word)?;
+                    return Ok(Val::I32(x));
+                }
+                return Err(w);
+            }
             Some(&val) => return Ok(val),
             None => {}
         }
@@ -3036,7 +3053,9 @@ impl<'a> Lower<'a> {
                     let z = self.s.m.i32(0);
                     Ok(self.s.m.cmp(at, pred::NE, x, z))
                 }
-                Val::Missing(w) => Err(w),
+                Val::Missing(w) => {
+                    Err(w)
+                }
             },
             Atom::Phi(id) => {
                 if let Some(&v) = self.mask_phis.get(&id) {
@@ -3059,11 +3078,18 @@ impl<'a> Lower<'a> {
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {
-                let hi = match self.pair_high(v)? {
-                    Some(h) => Some(self.get(h)?),
-                    None => None,
-                };
-                let lo = self.get(v)?;
+                // A buffer view's address read as a mask: built here, at
+                // the join's edge, not where the last block ended.
+                let here = std::mem::replace(&mut self.cur, at);
+                let r = (|| -> Result<(Val, Option<Val>), Why> {
+                    let hi = match self.pair_high(v)? {
+                        Some(h) => Some(self.get(h)?),
+                        None => None,
+                    };
+                    Ok((self.get(v)?, hi))
+                })();
+                self.cur = here;
+                let (lo, hi) = r?;
                 let word = |w: Val| match w {
                     Val::I32(x) => Ok(x),
                     _ => Err("an opaque lane mask"),
@@ -10953,6 +10979,18 @@ impl<'a> Lower<'a> {
                         && self.uniform_join(b) =>
                     {
                         self.mask_dword(arg).map_err(|w| Stop::Retry(phi.value, w))?
+                    }
+                    // A buffer view's address, joined with other values:
+                    // built on this edge, at its end, where the phi reads it
+                    // (the load's own words are no value until then).
+                    (Some(Val::Missing(why)), false)
+                        if read && self.materializable.contains_key(&arg) =>
+                    {
+                        let &(load, first, word) = self.materializable.get(&arg).unwrap();
+                        let here = std::mem::replace(&mut self.cur, qb);
+                        let x = self.address_dword(load, first, word);
+                        self.cur = here;
+                        x.map_err(|_| Stop::Retry(phi.value, why))?
                     }
                     (Some(Val::Missing(why)), _) if read => {
                         return Err(Stop::Retry(phi.value, why));

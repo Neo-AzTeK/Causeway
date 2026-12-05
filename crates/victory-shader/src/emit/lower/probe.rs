@@ -181,9 +181,15 @@ impl Lower<'_> {
                 Reg::Scc => None,
             })
             .collect();
-        // (A value with no DXIL form is not recorded.)
+        // (A value with no DXIL form is not recorded; nor is one the probe
+        // would have to build: building a descriptor's address reads a
+        // table the program itself does not, and the probe must not add
+        // what it follows.)
         let mut values = Vec::new();
         for (reg, v) in wrote {
+            if self.materializable.contains_key(&v) {
+                continue;
+            }
             if let Ok(x) = self.i32_of(v) {
                 values.push((reg, x));
             }
@@ -241,7 +247,13 @@ impl Lower<'_> {
         let mut operands = Vec::new();
         for &(reg, v) in &inst.reads {
             if matches!(reg, Reg::V(_) | Reg::S(_)) && operands.len() < 4 {
-                operands.push(self.i32_of(v)?);
+                // A descriptor's address the probe would have to build is
+                // recorded as nothing, as a value with no DXIL form is.
+                operands.push(if self.materializable.contains_key(&v) {
+                    self.s.m.i32(0)
+                } else {
+                    self.i32_of(v)?
+                });
             }
         }
         let none = self.s.m.i32(0);

@@ -134,6 +134,10 @@ impl Lower<'_> {
         let u = if uav { 0x1000 } else { 0 };
         // Bytes per record of a buffer sized in bytes.
         let mut records = 1;
+        // What stopped a word being built, if any: the words it leaves
+        // read that reason (as before), but the entry's address the first
+        // dwords hold can still be built where a read needs it.
+        let mut failed: Option<Why> = None;
         let (props, image) = match &ui.fields {
             Fields::Image { dim, .. } => {
                 let kind = match dim {
@@ -142,7 +146,10 @@ impl Lower<'_> {
                     2 => 4,
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    _ => {
+                        failed = Some("an image dimension (cube or MSAA)");
+                        0
+                    }
                 };
                 ((kind | u, 0x409), Some(kind))
             }
@@ -158,136 +165,158 @@ impl Lower<'_> {
                     if *idxen && format.is_none() && stride >= 4 && stride.is_multiple_of(4) {
                         records = stride;
                     } else if stride > 1 {
-                        return Err("a structured buffer of unknown stride");
+                        failed = Some("a structured buffer of unknown stride");
                     }
                     (11 | u, 0)
                 };
-                if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    return Err("a constant buffer's descriptor read as data");
+                if failed.is_none() && used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                    failed = Some("a constant buffer's descriptor read as data");
                 }
                 (props, None)
             }
             // A buffer the code reads with scalar loads (`buf[buf.Length - 1]`
             // at a uniform index): raw, whose record count is its size in
             // bytes over the stride the used-resource entry names.
-            Fields::Smem { .. } => {
-                let used = used.ok_or("a scalar-loaded buffer of unknown kind read as data")?;
-                if used.kind == ResourceType::Cbv {
-                    return Err("a constant buffer's descriptor read as data");
+            Fields::Smem { .. } => match used {
+                None => {
+                    failed = Some("a scalar-loaded buffer of unknown kind read as data");
+                    ((11 | u, 0), None)
                 }
-                // Raw and structured sizes differ: a use that is neither a
-                // scalar load nor a raw buffer access (a typed one) of the
-                // same descriptor leaves the kind unknown.
-                let other = self.x.res.descriptors.iter().any(|d| {
-                    let ui = &self.x.p.blocks[d.site.0].insts[d.site.1];
-                    !(matches!(ui.fields, Fields::Smem { .. })
-                        || matches!(ui.fields, Fields::Buffer { format: None, .. })
-                            && !ui.name().contains("_format_"))
-                        && d.source.leaves().into_iter().any(|l| {
-                            matches!(*l, Source::Loaded { load, .. }
-                                if load == site
-                                    || self.scalar.get(&load).is_some_and(|a| {
-                                        address.is_some_and(|b| same(a, b))
-                                    }))
-                        })
-                });
-                if other {
-                    return Err("a scalar memory read as data");
-                }
-                // The host view is raw: its size is in bytes.
-                let props = match used.stride {
-                    0 | 1 => (11 | u, 0),
-                    s if s.is_multiple_of(4) => {
-                        records = s;
-                        (11 | u, 0)
+                Some(used) => {
+                    if used.kind == ResourceType::Cbv {
+                        failed = Some("a constant buffer's descriptor read as data");
                     }
-                    _ => return Err("a scalar-loaded buffer of odd stride read as data"),
-                };
-                (props, None)
-            }
-            _ => return Err("a scalar memory read as data"),
-        };
-        let h = self.handle(site, &src, false, props)?;
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
-        } else {
-            self.s.m.undef(i32t)
-        };
-        let d = self
-            .s
-            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
-        let words: Vec<(u32, V)> = match image {
-            Some(kind) => {
-                let one = self.s.m.i32(1);
-                let w = field(self, 0);
-                let (height, depth) = match kind {
-                    1 => (one, one),
-                    2 => (field(self, 1), one),
-                    6 => (one, field(self, 1)),
-                    _ => (field(self, 1), field(self, 2)),
-                };
-                let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
-                let (w, height, depth, levels) = (
-                    less(self, w),
-                    less(self, height),
-                    less(self, depth),
-                    less(self, levels),
-                );
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (k30, k2, k14, k16, mask) = (
-                    k(self, 30),
-                    k(self, 2),
-                    k(self, 14),
-                    k(self, 16),
-                    k(self, 0x3FFF),
-                );
-                let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
-                let hi = self.s.m.bin(c, Bin::LShr, w, k2);
-                let hi = self.s.m.bin(c, Bin::And, hi, mask);
-                let ht = self.s.m.bin(c, Bin::Shl, height, k14);
-                let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
-                let base = k(self, 0xFAC | ty << 28);
-                let last = self.s.m.bin(c, Bin::Shl, levels, k16);
-                let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
-            }
-            None => {
-                let mut n = field(self, 0);
-                if records > 1 {
-                    let size = self.s.m.i32(records);
-                    n = self.s.m.bin(c, Bin::UDiv, n, size);
+                    // Raw and structured sizes differ: a use that is neither a
+                    // scalar load nor a raw buffer access (a typed one) of the
+                    // same descriptor leaves the kind unknown.
+                    let other = self.x.res.descriptors.iter().any(|d| {
+                        let ui = &self.x.p.blocks[d.site.0].insts[d.site.1];
+                        !(matches!(ui.fields, Fields::Smem { .. })
+                            || matches!(ui.fields, Fields::Buffer { format: None, .. })
+                                && !ui.name().contains("_format_"))
+                            && d.source.leaves().into_iter().any(|l| {
+                                matches!(*l, Source::Loaded { load, .. }
+                                    if load == site
+                                        || self.scalar.get(&load).is_some_and(|a| {
+                                            address.is_some_and(|b| same(a, b))
+                                        }))
+                            })
+                    });
+                    if other {
+                        failed = Some("a scalar memory read as data");
+                    }
+                    // The host view is raw: its size is in bytes.
+                    let props = match used.stride {
+                        0 | 1 => (11 | u, 0),
+                        s if s.is_multiple_of(4) => {
+                            records = s;
+                            (11 | u, 0)
+                        }
+                        _ => {
+                            failed = Some("a scalar-loaded buffer of odd stride read as data");
+                            (11 | u, 0)
+                        }
+                    };
+                    (props, None)
                 }
-                vec![(2, n)]
+            },
+            _ => {
+                failed = Some("a scalar memory read as data");
+                ((11 | u, 0), None)
             }
         };
-        // The kind came from the table, not a use of this load: the words
-        // before the sizes are the entry's address in title memory, as the
-        // host's view addresses name it (another program reads the same
-        // load as a pointer), dword 1 keeping the width's bits at 30-31,
-        // as the console descriptor holds them.
-        let mut words = words;
-        if from_table
-            && let Some((lo, hi)) = (|| {
-                let index = self.heap_index(site, first, false).ok()?;
-                let c = self.cur;
-                let three = self.s.m.i32(3);
-                let at = self.s.m.bin(c, Bin::Shl, index, three);
-                let four = self.s.m.i32(4);
-                let lo_at = at;
-                let hi_at = self.s.m.bin(c, Bin::Add, at, four);
-                let views = self.s.view_addresses_handle();
-                Some((self.raw_dword(views, lo_at), self.raw_dword(views, hi_at)))
-            })()
-        {
-            words.push((0, lo));
-            if let Some(w) = words.iter_mut().find(|w| w.0 == 1) {
-                w.1 = self.s.m.bin(self.cur, Bin::Or, w.1, hi);
+        // A descriptor's first dwords are its entry's address in title
+        // memory, which the host's view addresses name: not built here
+        // (only a read or a join edge builds one, and many are never
+        // read), but named, so they can be. Dword 0 for a buffer or an
+        // image; dword 1 for a buffer only (an image's holds its width's
+        // bits, built above).
+        let image_use = matches!(ui.fields, Fields::Image { .. });
+        let addr = address.map(|a| (a.param, a.offset));
+        let addressable = first == 0
+            && addr.is_some_and(|(param, offset)| {
+                offset % 32 == 0
+                    && matches!(
+                        self.x.native.layout.get(param).map(|p| p.root),
+                        Some(RootType::Table | RootType::ResourceHeap)
+                    )
+            });
+        let mut words: Vec<(u32, V)> = Vec::new();
+        if failed.is_none() {
+            let h = self.handle(site, &src, false, props)?;
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+            let mip = if image.is_some() && !uav {
+                self.s.m.i32(0)
+            } else {
+                self.s.m.undef(i32t)
+            };
+            let d = self
+                .s
+                .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+            words = match image {
+                Some(kind) => {
+                    let one = self.s.m.i32(1);
+                    let w = field(self, 0);
+                    let (height, depth) = match kind {
+                        1 => (one, one),
+                        2 => (field(self, 1), one),
+                        6 => (one, field(self, 1)),
+                        _ => (field(self, 1), field(self, 2)),
+                    };
+                    let levels = if uav { one } else { field(self, 3) };
+                    let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                    let (w, height, depth, levels) = (
+                        less(self, w),
+                        less(self, height),
+                        less(self, depth),
+                        less(self, levels),
+                    );
+                    let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                    let (k30, k2, k14, k16, mask) = (
+                        k(self, 30),
+                        k(self, 2),
+                        k(self, 14),
+                        k(self, 16),
+                        k(self, 0x3FFF),
+                    );
+                    let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
+                    let hi = self.s.m.bin(c, Bin::LShr, w, k2);
+                    let hi = self.s.m.bin(c, Bin::And, hi, mask);
+                    let ht = self.s.m.bin(c, Bin::Shl, height, k14);
+                    let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
+                    let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                    let base = k(self, 0xFAC | ty << 28);
+                    let last = self.s.m.bin(c, Bin::Shl, levels, k16);
+                    let d3 = self.s.m.bin(c, Bin::Or, base, last);
+                    vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                }
+                None => {
+                    let mut n = field(self, 0);
+                    if records > 1 {
+                        let size = self.s.m.i32(records);
+                        n = self.s.m.bin(c, Bin::UDiv, n, size);
+                    }
+                    vec![(2, n)]
+                }
+            };
+            // The kind came from the table, not a use of this load: the words
+            // before the sizes are the entry's address in title memory, as the
+            // host's view addresses name it (another program reads the same
+            // load as a pointer), dword 1 keeping the width's bits at 30-31,
+            // as the console descriptor holds them.
+            if from_table
+                && let Some((lo, hi)) = (|| {
+                    let index = self.heap_index(site, first, false).ok()?;
+                    Some((self.address_at(index, 0), self.address_at(index, 1)))
+                })()
+            {
+                words.push((0, lo));
+                if let Some(w) = words.iter_mut().find(|w| w.0 == 1) {
+                    w.1 = self.s.m.bin(self.cur, Bin::Or, w.1, hi);
+                }
             }
         }
         for k in 0..count {
@@ -296,12 +325,42 @@ impl Lower<'_> {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(OTHER));
+                        if addressable && rel < 2 && (!image_use || rel == 0) {
+                            self.materializable.insert(v, (site, rel as u8, rel as u8));
+                        }
+                        self.vals.insert(v, Val::Missing(failed.unwrap_or(OTHER)));
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// A descriptor entry's address in title memory, dword `word` of it (0
+    /// low, 1 high bits 0-15), from the host's view addresses (`t1` in
+    /// [`super::super::shader::MEMORY_SPACE`], two dwords per heap index):
+    /// the value a program reads where the console descriptor holds the
+    /// buffer's base address. The dword `first` of the load `load` names
+    /// the entry, as [`Lower::heap_index`] takes it.
+    pub(super) fn address_dword(
+        &mut self,
+        load: Site,
+        first: u8,
+        word: u8,
+    ) -> Result<V, Why> {
+        let index = self.heap_index(load, first, false)?;
+        Ok(self.address_at(index, u32::from(word)))
+    }
+
+    /// Dword `word` of the view-address entry `index` holds.
+    fn address_at(&mut self, index: V, word: u32) -> V {
+        let c = self.cur;
+        let three = self.s.m.i32(3);
+        let at = self.s.m.bin(c, Bin::Shl, index, three);
+        let w = self.s.m.i32(4 * word);
+        let at = self.s.m.bin(c, Bin::Add, at, w);
+        let views = self.s.view_addresses_handle();
+        self.raw_dword(views, at)
     }
 
     /// A descriptor load from a table or heap whose dwords the program only

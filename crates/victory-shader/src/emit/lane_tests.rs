@@ -2316,16 +2316,39 @@ fn a_descriptor_word_no_lane_reads_past_a_whole_wave_section_is_no_data() {
 }
 
 #[test]
-fn a_descriptor_word_read_behind_a_whole_wave_section_stays_refused() {
+fn a_descriptor_word_read_behind_a_whole_wave_section_is_the_views_address() {
+    // The console program reads the buffer's base address as a number,
+    // joins it with a constant and reads it past a whole-wave section:
+    // the host's view addresses name the number, built on the join's
+    // edge (the entry at 0x40 is heap index 2, address 0x0BAD0002).
     let words = a_number_where_a_descriptor_was(true);
-    let why = translate_with(&words, ResourceType::Srv, 4, 0, false)
-        .err()
-        .map(|e| e.to_string());
-    assert!(
-        why.as_deref()
-            .is_some_and(|w| w.contains("a descriptor's address or format read as data")),
-        "{why:?}"
-    );
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    for choice in [0u32, 1] {
+        let selector = [choice, 0, 0, 0];
+        let buffer = || View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        };
+        let views = [
+            buffer(),
+            View::RawUav(32),
+            buffer(),
+            buffer(),
+            buffer(),
+            buffer(),
+            View::Cbv(&selector),
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+            let want: Vec<u32> = (0..32)
+                .map(|l| if choice == 0 { 0x0BAD0002 + 700 + l } else { 154 })
+                .collect();
+            assert_eq!(out[0][..32], want, "{label}, choice {choice}");
+        }
+    }
 }
 
 /// As [`a_number_where_a_descriptor_was`], then four branches on bits of

@@ -2259,11 +2259,17 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 }
 
 /// Writes slot `index`'s view address into the view addresses at `data`:
-/// a buffer view's title address, or an acceleration structure view's
-/// (dword 0 low, dword 1 bits 0-15 high); zeros for anything else.
+/// a buffer view's title address, a constant buffer's own, or an
+/// acceleration structure view's (dword 0 low, dword 1 bits 0-15 high);
+/// zeros for anything else.
 fn write_address(data: usize, index: usize, view: Option<&View>) {
     let address = view
-        .and_then(|v| acceleration_structure(v).or_else(|| buffer_range(v).map(|(a, _)| a)))
+        .and_then(|v| match v {
+            // A constant buffer's address, the one its console descriptor
+            // holds: programs read it as a pointer to its data.
+            View::Constant(address, _) => Some(*address),
+            _ => acceleration_structure(v).or_else(|| buffer_range(v).map(|(a, _)| a)),
+        })
         .unwrap_or(0);
     let words = [address as u32, (address >> 32) as u32 & 0xFFFF];
     // SAFETY: the mapped view addresses hold 8 bytes per slot of the heap.
