@@ -18,7 +18,7 @@
 
 - Memory handed to `shadow`/`watch` (buffer view, `for_view`, `find`,
   `register`) is never a `Vec` or stack array: `shadow::loose` write-protects
-  the 4 MiB window around it, and over the host heap that hangs (about every
+  the window around it (`shadow::window`), and over the host heap that hangs (about every
   second run). Use `watch::tests::pool` or `watch::tests::owned_window`.
 - Shader output a test reads from a host copy must not be copied over: any
   submission with a list bound to the page table (`crate::memory`, another

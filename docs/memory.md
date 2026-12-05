@@ -54,8 +54,15 @@ Settled:
 - **H6.6:** a one-off second-long command is device trouble (paging, a GPU
   fault, a device drifting toward removal) landing on whatever runs. Rank
   programs only from runs without a device removal, outliers apart.
-- Sub-dword stores done as two atomics are not the main cost of the wave-64
-  programs.
+- Sub-dword stores done as two atomics were not the main cost of the wave-64
+  programs. They are a compare-exchange loop now, so that lanes racing for
+  one byte leave one value, as on the console.
+- **H6.3** parked: on `main` now the two wave-64 programs cost about a fifth
+  of what they did per dispatch (why is not traced), about 2% of timed GPU
+  work, so waves of 64 are not what a frame waits for on this card. An AMD
+  run would still show what pairing waves costs (`other-machine-runs`).
+- **H6.5:** idle gaps outside timed commands are about 5% of the GPU part
+  (GPU-timing runs on `main`); one run where they were larger did not repeat.
 
 Open, each with its test:
 
@@ -80,11 +87,8 @@ Open, each with its test:
   before. **H5.2:** one heap lock serialises recording threads. **H5.3
   (missing):** buffer descriptors read as addresses through the page table
   would remove most views.
-- **H6.3 (missing):** waves of 64 run as two waves of 32. Run the wave-64
-  programs on a wave-64 adapter (AMD).
 - **H6.4 (impl):** translated code does more per access (page-table lookups,
   bounds). Compare instruction counts for the top programs.
-- **H6.5 (impl):** measured GPU time includes idle gaps between submissions.
 - **H7.1 (design):** the wait after every submission exists for copy-back and
   snapshots; memory with a single home needs neither, so the next submission
   could be prepared while the GPU runs (keeping the order in

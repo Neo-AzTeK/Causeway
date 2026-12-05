@@ -16,4 +16,7 @@ make, for `memory-probes`, `texture-pool` and `memory-model-choice`.
 - [ ] A Series S world run with and without the skip list: does native
       Windows hit `vkd3d-compute-recursion` or `title-null-write`, and is
       the scene there?
+- [ ] On a wave-64 adapter (AMD), a GPU-timing world run
+      (`VICTORY_GPU_TIMING=1`): what the wave-64 programs cost run whole
+      against two waves of 32 (H6.3 in `docs/memory.md`, parked here).
 - [ ] Then the owner's yes or no on `memory-model-choice`.

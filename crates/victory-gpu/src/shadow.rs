@@ -1964,7 +1964,7 @@ pub(crate) fn let_go(at: u64, len: u64) {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    find_in(address, len, WINDOW)
+    find_in(address, len, window())
 }
 
 /// [`find`] for memory shaders reached through a page table with no copy
@@ -2032,10 +2032,15 @@ fn host_copy(size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
 
 /// Titles also use memory outside any buffer object as GPU memory (Grand
 /// Theft Auto VI's interface vertices, from its own allocator). Such memory
-/// gets copies of the aligned windows it touches.
+/// gets copies of the aligned windows it touches: 1 MiB, so that less of
+/// what views never ask for is copied and more copies fit video memory
+/// (`docs/memory.md`, step 4); `VICTORY_OFF=windows`: 4 MiB, as before.
 /// shortcut: copies of windows are never freed; key them to the title's
 /// allocations if memory use grows.
-const WINDOW: u64 = 4 << 20;
+pub(crate) fn window() -> u64 {
+    static WINDOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| if crate::switch::kept("windows") { 1 << 20 } else { 4 << 20 })
+}
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
@@ -2209,6 +2214,19 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());
     }
+    // A copy already holding the range serves it, so that one title page has
+    // as few copies as may be. One made for missed pages alone serves only
+    // missed pages ([`Shadow::missed_pages`]).
+    let whole = window >= self::window();
+    let holding = map
+        .range(..=(address, u64::MAX))
+        .rev()
+        .take(64)
+        .find(|((s, l), c)| s + l >= end && !(whole && c.missed_pages))
+        .map(|(_, c)| c.clone());
+    if holding.is_some() {
+        return holding;
+    }
     if let Some(shadow) = in_place(address, end - address) {
         return Some(shadow);
     }
@@ -2220,7 +2238,8 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
         "loose memory copied to the host"
     );
     // Whole windows are what [`find`] looks up, whoever made them.
-    let missed_pages = !(start.is_multiple_of(WINDOW) && len.is_multiple_of(WINDOW));
+    let w = self::window();
+    let missed_pages = !(start.is_multiple_of(w) && len.is_multiple_of(w));
     let shadow = Shadow::new(buffer, data, (start, len), missed_pages, None, (true, upload));
     map.insert((start, len), shadow.clone());
     changed();
@@ -2296,8 +2315,9 @@ fn root_copy_elsewhere(copy: *const Shadow, own: (u64, u64), address: u64) -> Op
         return (!same).then_some((start, e.end - start));
     }
     drop(map);
-    let start = address & !(WINDOW - 1);
-    let window = (start, (address + 1).next_multiple_of(WINDOW) - start);
+    let w = self::window();
+    let start = address & !(w - 1);
+    let window = (start, (address + 1).next_multiple_of(w) - start);
     (own != window).then_some(window)
 }
 
@@ -2806,6 +2826,30 @@ pub(crate) mod tests {
         assert_eq!(elsewhere(&whole), None);
         assert_eq!(elsewhere(&own), Some((p as u64, 3 * PAGE as u64)));
         unregister(p, p as u64);
+    }
+
+    /// A range of loose memory inside a copy made across two windows finds
+    /// that copy, not one of its own window; a range past it gets its own
+    /// window's.
+    #[test]
+    fn loose_memory_inside_a_copy_finds_that_copy() {
+        if crate::host::host().is_none() {
+            println!("skipped: no host GPU");
+            return;
+        }
+        let w = window();
+        if 3 * w > 4 << 20 {
+            // Past the 4 MiB the test's memory owns (`VICTORY_OFF=windows`).
+            return;
+        }
+        let start = crate::watch::tests::owned_window(1) as u64;
+        // Across the first window's end.
+        let across = find(start + w - 64, 128).expect("a copy");
+        assert_eq!(across.range(), (start, 2 * w));
+        let inside = find(start + w + 16, 4).expect("a copy");
+        assert!(Arc::ptr_eq(&across, &inside), "{:x?}", inside.range());
+        let past = find(start + 2 * w + 16, 4).expect("a copy");
+        assert_eq!(past.range(), (start + 2 * w, w));
     }
 
     #[test]
