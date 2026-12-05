@@ -457,7 +457,7 @@ extern "system" fn present(
 ) -> HRESULT {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::pause::presented();
-    if frame.is_power_of_two() {
+    if frame.is_power_of_two() || (crate::caps::native_graphics_active() && frame % 100 == 0) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
