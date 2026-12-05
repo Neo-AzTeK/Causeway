@@ -55,16 +55,20 @@ mutexes.
 
 ## Next
 
-1. Run the title under a Wine with the `RtlWaitOnAddress` fix (Proton-GE/JE,
-   or system Wine patched with the PR's ntdll fix): the stall should go
-   away, unblocking every measurement below. That is an environment change,
-   not a repo one.
-2. If the Wine cannot change: take the hottest locks off the alert path —
-   a critical section (Wine's `RtlpWaitForCriticalSection` waits on a
-   server semaphore, not the alert) or a spin-with-backoff, behind a
-   switch; the dumps name the two that hung (detile `POOL`, the lock
-   inside `present_render_targets`), but any `std::sync::Mutex` under
-   contention can hit it.
+1. Get a Wine with the `RtlWaitOnAddress` fix and run under it: the machine's
+   options are out (system Wine 11.23 and the local Steam Protons predate the
+   2026-10 fix — Proton 10.0 is a Sept 2025 build), so fetch a GE-Proton
+   release that includes proton-ge-custom#912, and teach the smoke harness
+   to launch under a chosen wine (`smoke.rs` runs `victory.exe` directly, so
+   the OS's binfmt wine is what runs today; it needs a `--wine` path that
+   wraps the launch — with the machine-lock and GPU-process watching kept
+   intact). The stall should then go away, unblocking every measurement.
+2. Alternatively, or if a patched Wine still stalls: take the hottest locks
+   off the alert path — a critical section (Wine's
+   `RtlpWaitForCriticalSection` waits on a server semaphore, not the alert)
+   or a spin-with-backoff, behind a switch; the dumps name the two that hung
+   (detile `POOL`, the lock inside `present_render_targets`), but any
+   `std::sync::Mutex` under contention can hit it.
 3. Note: wd-on-1's GPU hang (amdgpu MODE1 reset) was a separate hardware
    flake, and that run had also started 27 s after the victory-gpu Wine
    test run faulted the GPU (texture-cache page faults, kernel log) — do
