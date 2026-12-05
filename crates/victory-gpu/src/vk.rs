@@ -2328,6 +2328,18 @@ impl VkContext {
         Some((view, width, height))
     }
 
+    /// The Vulkan format of an existing native render target.
+    pub fn render_target_fmt(&self, key: usize) -> Option<u32> {
+        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        rts.get(&key).map(|&(_, _, _, _, _, fmt)| fmt)
+    }
+
+    /// The size of an existing native render target.
+    pub fn render_target_dims(&self, key: usize) -> Option<(u32, u32)> {
+        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        rts.get(&key).map(|&(_, _, _, w, h, _)| (w, h))
+    }
+
     /// Returns the `VkImageView` for an existing native Vulkan render target.
     pub fn render_target_view(&self, key: usize) -> Option<u64> {
         let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -3627,7 +3639,9 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         // Defaults preserve the previous behavior (alpha blend, no cull, depth
         // write when a depth format is present).
         self.compile_graphics_pipeline_full_ex(
-            vs_words, ps_words, push_dwords, color_format, depth_format, topology, bindings, attrs,
+            vs_words, ps_words, push_dwords, color_format, depth_format,
+            u32::from(depth_format != 0), 3,
+            topology, bindings, attrs,
             1, 0, u32::from(depth_format != 0),
             6, 7, 0, 1, 7, 0, 0xf,
         )
@@ -3644,6 +3658,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         push_dwords: u32,
         color_format: u32,
         depth_format: u32,
+        depth_test_enable: u32,
+        depth_compare_op: u32,
         topology: u32,
         bindings: &[VkVertexInputBindingDescription],
         attrs: &[VkVertexInputAttributeDescription],
@@ -3819,9 +3835,11 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
-            depth_test_enable: u32::from(depth_format != 0),
+            // The title pipeline's depth test governs, not the mere presence
+            // of a bound depth target; keep it off without an attachment.
+            depth_test_enable: depth_test_enable.min(u32::from(depth_format != 0)),
             depth_write_enable,
-            depth_compare_op: 3, // VK_COMPARE_OP_LESS_OR_EQUAL
+            depth_compare_op,
             depth_bounds_test_enable: 0,
             stencil_test_enable: 0,
             front: VkStencilOpState::default(),
@@ -3924,6 +3942,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             push_dwords,
             color_format,
             depth_format,
+            u32::from(depth_format != 0),
+            3,
             3,
             &[],
             &[],
@@ -3944,6 +3964,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         push_dwords: u32,
         color_format: u32,
         depth_format: u32,
+        depth_test_enable: u32,
+        depth_compare_op: u32,
         topology: u32,
         bindings: &[VkVertexInputBindingDescription],
         attrs: &[VkVertexInputAttributeDescription],
@@ -3965,6 +3987,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         blend_enable.hash(&mut h);
         cull_mode.hash(&mut h);
         depth_write_enable.hash(&mut h);
+        depth_test_enable.hash(&mut h);
+        depth_compare_op.hash(&mut h);
         src_blend.hash(&mut h);
         dst_blend.hash(&mut h);
         blend_op.hash(&mut h);
@@ -3986,6 +4010,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             push_dwords,
             color_format,
             depth_format,
+            depth_test_enable,
+            depth_compare_op,
             topology,
             bindings,
             attrs,

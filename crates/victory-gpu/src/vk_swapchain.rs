@@ -105,23 +105,20 @@ type FnCreateSem = unsafe extern "system" fn(*mut c_void, *const VkSemaphoreCrea
 type FnCmdBlit = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32, *const VkImageBlit, u32);
 
 impl super::VkContext {
-    pub fn present_render_target(&self, hwnd: *mut c_void, rt_key: usize) -> bool {
-        if hwnd.is_null() { return false; }
-        let (src_image, _, _, _, src_w, src_h) = {
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
-            match rts.get(&rt_key) { Some(&t) => t, None => return false }
-        };
+    /// Locks the queue and the swapchain, creating or recreating the
+    /// swapchain for `hwnd` when needed, and returns the guards with the
+    /// swapchain state. `src_w`/`src_h` size the swapchain when the surface
+    /// does not report an extent.
+    fn swapchain_ready(
+        &self,
+        hwnd: *mut c_void,
+        src_w: u32,
+        src_h: u32,
+    ) -> Option<(
+        std::sync::MutexGuard<'_, ()>,
+        std::sync::MutexGuard<'_, Option<super::SwapchainState>>,
+    )> {
         let vk = &self.vk;
-        // Flush any pending graphics/compute batch so the present command does
-        // not race the reusable command buffer (fixes the GPUVM fault trigger).
-        let _ = self.flush_graphics_batch();
-        let _ = self.flush_compute_batch(None);
-        // Populate TITLE_HWND early if the presenter has not run yet.
-        let hwnd = if hwnd.is_null() {
-            let h = crate::host::TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed);
-            if h == 0 { return false; }
-            h as *mut c_void
-        } else { hwnd };
         let gi = vk.get_instance_proc_addr;
         let gd = vk.get_device_proc_addr;
         let create_win32: FnCreateWin32 = unsafe { std::mem::transmute(gi(self.instance, c"vkCreateWin32SurfaceKHR".as_ptr())) };
@@ -131,12 +128,7 @@ impl super::VkContext {
         let create_swap: FnCreateSwap = unsafe { std::mem::transmute(gd(self.device, c"vkCreateSwapchainKHR".as_ptr())) };
         let destroy_swap: FnDestroySwap = unsafe { std::mem::transmute(gd(self.device, c"vkDestroySwapchainKHR".as_ptr())) };
         let get_swap_imgs: FnGetSwapImgs = unsafe { std::mem::transmute(gd(self.device, c"vkGetSwapchainImagesKHR".as_ptr())) };
-        let acquire: FnAcquire = unsafe { std::mem::transmute(gd(self.device, c"vkAcquireNextImageKHR".as_ptr())) };
-        let queue_present: FnQueuePresent = unsafe { std::mem::transmute(gd(self.device, c"vkQueuePresentKHR".as_ptr())) };
         let create_sem: FnCreateSem = unsafe { std::mem::transmute(gd(self.device, c"vkCreateSemaphore".as_ptr())) };
-        let cmd_blit: FnCmdBlit = unsafe { std::mem::transmute(gd(self.device, c"vkCmdBlitImage".as_ptr())) };
-        let cmd_barrier = vk.cmd_pipeline_barrier;
-        let submit = vk.queue_submit;
         let lock = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut sc = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,7 +153,7 @@ impl super::VkContext {
             };
             let mut surface = 0u64;
             let rc = unsafe { create_win32(self.instance, &mut ci, std::ptr::null(), &mut surface) };
-            if rc != 0 { tracing::warn!(rc, "vkCreateWin32SurfaceKHR failed"); return false; }
+            if rc != 0 { tracing::warn!(rc, "vkCreateWin32SurfaceKHR failed"); return None; }
             let mut caps: VkSurfaceCapabilitiesKHR = unsafe { std::mem::zeroed() };
             unsafe { get_caps(self.phys_dev, surface, &mut caps) };
             // Guard against 0x0 extents; clamp to [min, max].
@@ -193,7 +185,7 @@ impl super::VkContext {
             };
             let mut swapchain = 0u64;
             let rc = unsafe { create_swap(self.device, &mut sci, std::ptr::null(), &mut swapchain) };
-            if rc != 0 { tracing::warn!(rc, "vkCreateSwapchainKHR failed"); unsafe { destroy_surface(self.instance, surface, std::ptr::null()) }; return false; }
+            if rc != 0 { tracing::warn!(rc, "vkCreateSwapchainKHR failed"); unsafe { destroy_surface(self.instance, surface, std::ptr::null()) }; return None; }
             let mut nimg = 0u32;
             unsafe { get_swap_imgs(self.device, swapchain, &mut nimg, std::ptr::null_mut()) };
             let mut images = vec![0u64; nimg as usize];
@@ -211,7 +203,37 @@ impl super::VkContext {
             }
             *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, acquire_sem: a, present_sem: p, fence, hwnd });
         }
+        if sc.as_ref().is_none() { return None; }
+        Some((lock, sc))
+    }
+
+    pub fn present_render_target(&self, hwnd: *mut c_void, rt_key: usize) -> bool {
+        if hwnd.is_null() { return false; }
+        let (src_image, _, _, _, src_w, src_h) = {
+            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            match rts.get(&rt_key) { Some(&t) => t, None => return false }
+        };
+        let vk = &self.vk;
+        // Flush any pending graphics/compute batch so the present command does
+        // not race the reusable command buffer (fixes the GPUVM fault trigger).
+        let _ = self.flush_graphics_batch();
+        let _ = self.flush_compute_batch(None);
+        let hwnd = if hwnd.is_null() {
+            let h = crate::host::TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if h == 0 { return false; }
+            h as *mut c_void
+        } else { hwnd };
+        let (lock, mut sc) = match self.swapchain_ready(hwnd, src_w, src_h) {
+            Some(x) => x,
+            None => return false,
+        };
         let s = sc.as_ref().unwrap();
+        let gd = vk.get_device_proc_addr;
+        let acquire: FnAcquire = unsafe { std::mem::transmute(gd(self.device, c"vkAcquireNextImageKHR".as_ptr())) };
+        let queue_present: FnQueuePresent = unsafe { std::mem::transmute(gd(self.device, c"vkQueuePresentKHR".as_ptr())) };
+        let cmd_blit: FnCmdBlit = unsafe { std::mem::transmute(gd(self.device, c"vkCmdBlitImage".as_ptr())) };
+        let cmd_barrier = vk.cmd_pipeline_barrier;
+        let submit = vk.queue_submit;
         let mut image_idx = 0u32;
         let ar = unsafe { acquire(self.device, s.swapchain, u64::MAX, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) };
         if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
@@ -268,6 +290,315 @@ impl super::VkContext {
         if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
         true
     }
+
+    /// Presents several render targets as one image, bottom plane first:
+    /// each plane is drawn fullscreen over the acquired swapchain image, the
+    /// bottom one opaque and the planes above it alpha-blended, mirroring the
+    /// host's `planes` blend pass on D3D12. `keys` are the shown planes'
+    /// resources, bottom first; those without a native render target are
+    /// skipped.
+    pub fn present_render_targets(&self, hwnd: *mut c_void, keys: &[usize]) -> bool {
+        if hwnd.is_null() || keys.is_empty() { return false; }
+        // The planes' images and views, bottom first.
+        let planes: Vec<(u64, u64)> = {
+            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            keys.iter()
+                .filter_map(|&k| rts.get(&k).map(|&(img, _, view, _, _, _)| (img, view)))
+                .collect()
+        };
+        if planes.is_empty() { return false; }
+        let vk = &self.vk;
+        let _ = self.flush_graphics_batch();
+        let _ = self.flush_compute_batch(None);
+        let hwnd = if hwnd.is_null() {
+            let h = crate::host::TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if h == 0 { return false; }
+            h as *mut c_void
+        } else { hwnd };
+        let (lock, mut sc) = match self.swapchain_ready(hwnd, 3840, 2160) {
+            Some(x) => x,
+            None => return false,
+        };
+        let s = sc.as_ref().unwrap();
+        // Fullscreen-blit pipelines for the swapchain's format, compiled once:
+        // one opaque for the bottom plane, one alpha-blending for the rest.
+        struct BlitPso { fmt: u32, layout: u64, opaque: u64, blend: u64 }
+        static BLIT_PSO: std::sync::Mutex<Option<BlitPso>> = std::sync::Mutex::new(None);
+        static BLIT_VERT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        static BLIT_FRAG: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        let (vs, ps) = (
+            BLIT_VERT.get_or_init(build_blit_vert),
+            BLIT_FRAG.get_or_init(build_blit_frag),
+        );
+        let (layout, pso_opaque, pso_blend) = {
+            let mut g = BLIT_PSO.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_none_or(|b| b.fmt != s.format) {
+                let opaque = self.compile_graphics_pipeline_full_ex(
+                    vs, ps, 0, s.format, 0, 0, 0, 3, &[], &[],
+                    0, 0, 0, 6, 7, 0, 1, 7, 0, 0xf,
+                );
+                let blend = self.compile_graphics_pipeline_full_ex(
+                    vs, ps, 0, s.format, 0, 0, 0, 3, &[], &[],
+                    1, 0, 0, 6, 7, 0, 1, 7, 0, 0xf,
+                );
+                match (opaque, blend) {
+                    (Some((l, po)), Some((_, pb))) => {
+                        *g = Some(BlitPso { fmt: s.format, layout: l, opaque: po, blend: pb });
+                    }
+                    _ => {
+                        tracing::warn!("native Vulkan present: blit pipeline failed");
+                        return false;
+                    }
+                }
+            }
+            let b = g.as_ref().unwrap();
+            (b.layout, b.opaque, b.blend)
+        };
+        let gd = vk.get_device_proc_addr;
+        let acquire: FnAcquire = unsafe { std::mem::transmute(gd(self.device, c"vkAcquireNextImageKHR".as_ptr())) };
+        let queue_present: FnQueuePresent = unsafe { std::mem::transmute(gd(self.device, c"vkQueuePresentKHR".as_ptr())) };
+        let cmd_barrier = vk.cmd_pipeline_barrier;
+        let submit = vk.queue_submit;
+        let mut image_idx = 0u32;
+        let ar = unsafe { acquire(self.device, s.swapchain, u64::MAX, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) };
+        if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
+        let swap_image = s.images[image_idx as usize];
+        let (sw, sh) = (s.width, s.height);
+        let color = super::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        let shader_read = super::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        let present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        let range = super::VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let b = |old: u32, new: u32, img: u64, src_a: u32, dst_a: u32| super::VkImageMemoryBarrier {
+            s_type: 45, p_next: std::ptr::null(), src_access_mask: src_a, dst_access_mask: dst_a,
+            old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
+            image: img, subresource_range: range,
+        };
+        let Some(swap_view) = self.create_image_view_2d(swap_image, s.format) else { return false; };
+        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = *cmd_guard;
+        let bi = super::VkCommandBufferBeginInfo {
+            s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
+        };
+        unsafe {
+            let _ = (vk.reset_fences)(self.device, 1, &s.fence);
+            let _ = (vk.begin_cmd_buf)(cmd, &bi);
+            // The swapchain image to color attachment, the planes to shader read.
+            let mut pre: Vec<super::VkImageMemoryBarrier> = Vec::with_capacity(planes.len() + 1);
+            pre.push(b(0, color, swap_image, 0, 0x100));
+            for &(img, _) in &planes {
+                pre.push(b(color, shader_read, img, 0x100, 0x20));
+            }
+            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), pre.len() as u32, pre.as_ptr());
+            let att = super::VkRenderingAttachmentInfo {
+                s_type: 1_000_044_001, p_next: std::ptr::null(),
+                image_view: swap_view, image_layout: color,
+                resolve_mode: 0, resolve_image_view: 0, resolve_image_layout: 0,
+                load_op: 1, store_op: 0, clear_value: [0.0, 0.0, 0.0, 1.0],
+            };
+            let ri = super::VkRenderingInfo {
+                s_type: 1_000_044_000, p_next: std::ptr::null(), flags: 0,
+                render_area: super::VkRect2D { offset: [0, 0], extent: [sw, sh] },
+                layer_count: 1, view_mask: 0,
+                color_attachment_count: 1, color_attachments: &att,
+                depth_attachment: std::ptr::null(), stencil_attachment: std::ptr::null(),
+            };
+            (vk.cmd_begin_rendering)(cmd, &ri);
+            // A positive-height viewport samples each plane 1:1, like the
+            // vkCmdBlitImage the single-plane present uses.
+            let vp = super::VkViewport { x: 0.0, y: 0.0, width: sw as f32, height: sh as f32, min_depth: 0.0, max_depth: 1.0 };
+            let sciss = super::VkRect2D { offset: [0, 0], extent: [sw, sh] };
+            (vk.cmd_set_viewport)(cmd, 0, 1, &vp);
+            (vk.cmd_set_scissor)(cmd, 0, 1, &sciss);
+            for (i, &(_, view)) in planes.iter().enumerate() {
+                let pso = if i == 0 { pso_opaque } else { pso_blend };
+                (vk.cmd_bind_pipeline)(cmd, super::VK_PIPELINE_BIND_POINT_GRAPHICS, pso);
+                let set = self.alloc_current_desc_set();
+                self.update_descriptor_set_image(0, 2, view, 0, shader_read);
+                self.update_descriptor_set_image(
+                    super::GRAPHICS_MAX_SAMPLED_IMAGES, 0, 0, self.default_sampler(), 0,
+                );
+                (vk.cmd_bind_descriptor_sets)(cmd, super::VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, std::ptr::null());
+                (vk.cmd_draw)(cmd, 3, 1, 0, 0);
+            }
+            (vk.cmd_end_rendering)(cmd);
+            let mut post: Vec<super::VkImageMemoryBarrier> = Vec::with_capacity(planes.len() + 1);
+            for &(img, _) in &planes {
+                post.push(b(shader_read, color, img, 0x20, 0x100));
+            }
+            post.push(b(color, present, swap_image, 0x100, 0));
+            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), post.len() as u32, post.as_ptr());
+            let _ = (vk.end_cmd_buf)(cmd);
+        }
+        drop(cmd_guard);
+        let si = super::VkSubmitInfo {
+            s_type: 4, p_next: std::ptr::null(), wait_sem_count: 1, wait_sems: &s.acquire_sem,
+            wait_dst_stage_mask: &super::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
+        };
+        if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
+        let _ = unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, u64::MAX) };
+        // The view is only safe to destroy once the submission using it completed.
+        self.destroy_image_view(swap_view);
+        let pi = VkPresentInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
+            wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
+            swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
+        };
+        let pr = unsafe { queue_present(self.queue, &pi) };
+        drop(lock);
+        if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
+        true
+    }
+
+}
+
+/// A minimal SPIR-V assembler: writes the module header, appends one
+/// instruction per `inst` call, and pads literal strings. It assembles our
+/// own fullscreen-blit present shaders in code, so no shader blob is stored
+/// in the repository (asset policy, docs/assets.md).
+struct Asm {
+    words: Vec<u32>,
+}
+
+impl Asm {
+    /// Starts a module with the given `bound` (the highest result id + 1).
+    fn new(bound: u32) -> Self {
+        // Magic, version 1.5, generator 0, bound, schema 0.
+        Asm { words: vec![0x0723_0203, 0x0001_0500, 0, bound, 0] }
+    }
+
+    /// Appends the instruction `opcode` with `operands`.
+    fn inst(&mut self, opcode: u16, operands: &[u32]) {
+        self.words.push(((operands.len() as u32 + 1) << 16) | u32::from(opcode));
+        self.words.extend_from_slice(operands);
+    }
+
+    /// The words of the NUL-terminated literal string `s`, padded to 4 bytes.
+    fn strs(&self, s: &str) -> Vec<u32> {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn finish(self) -> Vec<u32> {
+        self.words
+    }
+}
+
+/// Assembles the SPIR-V module of our fullscreen-blit blit_vert shader,
+/// instruction by instruction, in code (no embedded shader blob).
+fn build_blit_vert() -> Vec<u32> {
+    let mut a = Asm::new(50);
+    a.inst(17, &[1]);
+    a.inst(11, &[&[1u32][..], &a.strs("GLSL.std.450")[..], &[][..]].concat());
+    a.inst(14, &[0, 1]);
+    a.inst(15, &[&[0, 4u32][..], &a.strs("main")[..], &[21, 32, 43u32][..]].concat());
+    a.inst(71, &[21, 11, 42]);
+    a.inst(71, &[24, 24]);
+    a.inst(71, &[30, 2]);
+    a.inst(72, &[30, 0, 11, 0]);
+    a.inst(72, &[30, 1, 11, 1]);
+    a.inst(72, &[30, 2, 11, 3]);
+    a.inst(72, &[30, 3, 11, 4]);
+    a.inst(71, &[43, 30, 0]);
+    a.inst(19, &[2]);
+    a.inst(33, &[3, 2]);
+    a.inst(22, &[6, 32]);
+    a.inst(23, &[7, 6, 2]);
+    a.inst(32, &[8, 7, 7]);
+    a.inst(21, &[10, 32, 0]);
+    a.inst(43, &[10, 11, 3]);
+    a.inst(28, &[12, 7, 11]);
+    a.inst(43, &[6, 13, 3212836864]);
+    a.inst(44, &[7, 14, 13, 13]);
+    a.inst(43, &[6, 15, 1077936128]);
+    a.inst(44, &[7, 16, 15, 13]);
+    a.inst(44, &[7, 17, 13, 15]);
+    a.inst(44, &[12, 18, 14, 16, 17]);
+    a.inst(21, &[19, 32, 1]);
+    a.inst(32, &[20, 1, 19]);
+    a.inst(59, &[20, 21, 1]);
+    a.inst(32, &[23, 7, 12]);
+    a.inst(23, &[27, 6, 4]);
+    a.inst(43, &[10, 28, 1]);
+    a.inst(28, &[29, 6, 28]);
+    a.inst(30, &[30, 27, 6, 29, 29]);
+    a.inst(32, &[31, 3, 30]);
+    a.inst(59, &[31, 32, 3]);
+    a.inst(43, &[19, 33, 0]);
+    a.inst(43, &[6, 35, 0]);
+    a.inst(43, &[6, 36, 1065353216]);
+    a.inst(32, &[40, 3, 27]);
+    a.inst(32, &[42, 3, 7]);
+    a.inst(59, &[42, 43, 3]);
+    a.inst(43, &[6, 45, 1056964608]);
+    a.inst(44, &[7, 49, 45, 45]);
+    a.inst(54, &[2, 4, 0, 3]);
+    a.inst(248, &[5]);
+    a.inst(59, &[23, 24, 7, 18]);
+    a.inst(61, &[19, 22, 21]);
+    a.inst(65, &[8, 25, 24, 22]);
+    a.inst(61, &[7, 26, 25]);
+    a.inst(81, &[6, 37, 26, 0]);
+    a.inst(81, &[6, 38, 26, 1]);
+    a.inst(80, &[27, 39, 37, 38, 35, 36]);
+    a.inst(65, &[40, 41, 32, 33]);
+    a.inst(62, &[41, 39]);
+    a.inst(142, &[7, 46, 26, 45]);
+    a.inst(129, &[7, 48, 46, 49]);
+    a.inst(62, &[43, 48]);
+    a.inst(253, &[]);
+    a.inst(56, &[]);
+    a.finish()
+}
+
+/// Assembles the SPIR-V module of our fullscreen-blit blit_frag shader,
+/// instruction by instruction, in code (no embedded shader blob).
+fn build_blit_frag() -> Vec<u32> {
+    let mut a = Asm::new(25);
+    a.inst(17, &[1]);
+    a.inst(11, &[&[1u32][..], &a.strs("GLSL.std.450")[..], &[][..]].concat());
+    a.inst(14, &[0, 1]);
+    a.inst(15, &[&[4, 4u32][..], &a.strs("main")[..], &[9, 12, 16, 22u32][..]].concat());
+    a.inst(16, &[4, 7]);
+    a.inst(71, &[9, 30, 0]);
+    a.inst(71, &[12, 33, 0]);
+    a.inst(71, &[12, 34, 0]);
+    a.inst(71, &[16, 33, 16]);
+    a.inst(71, &[16, 34, 0]);
+    a.inst(71, &[22, 30, 0]);
+    a.inst(19, &[2]);
+    a.inst(33, &[3, 2]);
+    a.inst(22, &[6, 32]);
+    a.inst(23, &[7, 6, 4]);
+    a.inst(32, &[8, 3, 7]);
+    a.inst(59, &[8, 9, 3]);
+    a.inst(25, &[10, 6, 1, 0, 0, 0, 1, 0]);
+    a.inst(32, &[11, 0, 10]);
+    a.inst(59, &[11, 12, 0]);
+    a.inst(26, &[14]);
+    a.inst(32, &[15, 0, 14]);
+    a.inst(59, &[15, 16, 0]);
+    a.inst(27, &[18, 10]);
+    a.inst(23, &[20, 6, 2]);
+    a.inst(32, &[21, 1, 20]);
+    a.inst(59, &[21, 22, 1]);
+    a.inst(54, &[2, 4, 0, 3]);
+    a.inst(248, &[5]);
+    a.inst(61, &[10, 13, 12]);
+    a.inst(61, &[14, 17, 16]);
+    a.inst(86, &[18, 19, 13, 17]);
+    a.inst(61, &[20, 23, 22]);
+    a.inst(87, &[7, 24, 19, 23]);
+    a.inst(62, &[9, 24]);
+    a.inst(253, &[]);
+    a.inst(56, &[]);
+    a.finish()
 }
 
 #[link(name = "kernel32")]

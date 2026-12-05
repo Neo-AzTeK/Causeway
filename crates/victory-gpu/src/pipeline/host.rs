@@ -370,6 +370,14 @@ fn d3d12_to_vk_blend_factor(b: i32) -> u32 {
         _ => 1,
     }
 }
+/// D3D12 `D3D12_COMPARISON_FUNC` (1-based) to `VkCompareOp` (0-based).
+fn d3d12_to_vk_compare_op(f: i32) -> u32 {
+    match f {
+        1..=8 => (f - 1) as u32, // NEVER..ALWAYS
+        _ => 3,                    // LESS_OR_EQUAL
+    }
+}
+
 /// D3D12 `D3D12_BLEND_OP` (1-based) to `VkBlendOp`.
 fn d3d12_to_vk_blend_op(op: i32) -> u32 {
     match op {
@@ -418,10 +426,13 @@ pub(crate) struct HostPipeline {
     /// `pso`/`root` are null and the D3D12 draw path must not run it.
     pub(crate) native_only: bool,
     /// D3D12-derived PSO state for the native Vulkan pipeline: blend enable,
-    /// cull mode (0=none,1=front,2=back), and depth-write enable.
+    /// cull mode (0=none,1=front,2=back), depth-test enable, its compare op,
+    /// and depth-write enable.
     pub(crate) vk_blend_enable: u32,
     pub(crate) vk_cull_mode: u32,
     pub(crate) vk_depth_write: u32,
+    pub(crate) vk_depth_enable: u32,
+    pub(crate) vk_depth_compare: u32,
     pub(crate) vk_src_blend: u32,
     pub(crate) vk_dst_blend: u32,
     pub(crate) vk_blend_op: u32,
@@ -559,6 +570,8 @@ impl HostPipeline {
                     vk_blend_enable: 1,
                     vk_cull_mode: 0,
     vk_depth_write: 1,
+                    vk_depth_enable: 1,
+                    vk_depth_compare: 3,
                     vk_src_blend: 6,
                     vk_dst_blend: 7,
                     vk_blend_op: 0,
@@ -662,6 +675,8 @@ impl HostPipeline {
                 _ => 2,
             },
             vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
+            vk_depth_enable: u32::from(g.depth.DepthEnable.0 != 0),
+            vk_depth_compare: d3d12_to_vk_compare_op(g.depth.DepthFunc.0),
             vk_src_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].SrcBlend.0),
             vk_dst_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].DestBlend.0),
             vk_blend_op: d3d12_to_vk_blend_op(g.blend.RenderTarget[0].BlendOp.0),
@@ -1090,6 +1105,8 @@ impl HostPipeline {
                 vk_blend_enable: 1,
                 vk_cull_mode: 0,
 vk_depth_write: 1,
+                vk_depth_enable: 1,
+                vk_depth_compare: 3,
                     vk_src_blend: 6,
                     vk_dst_blend: 7,
                     vk_blend_op: 0,
@@ -1140,6 +1157,8 @@ vk_depth_write: 1,
                 vk_blend_enable: 1,
                 vk_cull_mode: 0,
 vk_depth_write: 1,
+                vk_depth_enable: 1,
+                vk_depth_compare: 3,
                     vk_src_blend: 6,
                     vk_dst_blend: 7,
                     vk_blend_op: 0,
@@ -1254,6 +1273,8 @@ vk_depth_write: 1,
                 _ => 2,
             },
             vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
+            vk_depth_enable: u32::from(g.depth.DepthEnable.0 != 0),
+            vk_depth_compare: d3d12_to_vk_compare_op(g.depth.DepthFunc.0),
             vk_src_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].SrcBlend.0),
             vk_dst_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].DestBlend.0),
             vk_blend_op: d3d12_to_vk_blend_op(g.blend.RenderTarget[0].BlendOp.0),

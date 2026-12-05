@@ -725,34 +725,36 @@ extern "system" fn present(
                 Some(vk) if crate::caps::native_graphics_active() => {
                     crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
-                    // Prefer the plane that was actually drawn since the last
-                    // present (highest dirty generation); fall back to the top
-                    // shown plane, then LAST_GRAPHICS_RT. This avoids blitting
-                    // an untouched (zeroed) plane over a lit one.
-                    let pick = shown
+                    // Composite every shown plane, bottom first, into the
+                    // swapchain image (the Series S title presents two: its
+                    // scene/video under its interface), like the host's
+                    // `planes` blend pass does on D3D12. Planes without a
+                    // native render target are skipped; when none has one,
+                    // fall back to the last graphics render target.
+                    let mut keys: Vec<usize> = shown
                         .iter()
-                        .max_by_key(|&&(r, _, _)| vk.render_target_generation(r as usize))
-                        .map(|x| *x)
-                        .or_else(|| shown.iter().rev().next().map(|x| *x))
-                        .or_else(|| shown.first().map(|x| *x));
-                    let key = pick
-                        .filter(|&(r, _, _)| vk.has_render_target(r as usize))
-                        .map(|(r, _, _)| r as usize)
-                        .or_else(|| {
-                            let g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
-                            (g != 0).then_some(g)
-                        });
+                        .filter(|&&(r, _, _)| vk.has_render_target(r as usize))
+                        .map(|&(r, _, _)| r as usize)
+                        .collect();
+                    if keys.is_empty() {
+                        let g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
+                        if g != 0 && vk.has_render_target(g) {
+                            keys.push(g);
+                        }
+                    }
                     let shown_keys: Vec<usize> = shown.iter().map(|&(r, _, _)| r as usize).collect();
                     let last_g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
-                    match key {
-                        Some(k) => {
-                            if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
-                                tracing::info!(rt_key = k, ?shown_keys, last_graphics_rt = last_g, "present_render_target blit");
-                            }
-                            vk.present_render_target(hwnd, k)
-                        }
-                        None => false,
+                    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
+                        let detail: Vec<(usize, u64, bool)> = shown
+                            .iter()
+                            .map(|&(r, _, _)| {
+                                let k = r as usize;
+                                (k, vk.render_target_generation(k), vk.has_render_target(k))
+                            })
+                            .collect();
+                        tracing::info!(?keys, ?shown_keys, ?detail, last_graphics_rt = last_g, frame, "present_render_targets composite");
                     }
+                    vk.present_render_targets(hwnd, &keys)
                 }
                 _ => false,
             };

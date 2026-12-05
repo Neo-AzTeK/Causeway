@@ -1826,6 +1826,8 @@ impl State {
             34,
             color_format,
             depth_format,
+            p.vk_depth_enable,
+            p.vk_depth_compare,
             vk_topology,
             &bindings,
             &attrs,
@@ -2050,6 +2052,9 @@ impl State {
         // other draws recorded earlier in the same batch.
         vk.alloc_current_desc_set();
         let mut sampled_rt_images: Vec<u64> = Vec::new();
+        let mut sampled_rt_keys: Vec<usize> = Vec::new();
+        let mut bind_log: Vec<(u32, u8, u32, Option<usize>, bool, Option<(u32, u32, u32)>, bool)> =
+            Vec::new();
         // Bind SRVs in the shader's translated resource order (t.used), which
         // matches spirv.rs's ascending-rsrc binding 0..N-1, not raw table offset.
         let mut used_tex: Vec<&victory_shader::UsedResource> = p
@@ -2097,6 +2102,7 @@ impl State {
                     vk.update_descriptor_set_image(slot, 2, rt_view, 0, 5);
                     vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
                     crate::queue::set_last_srv(res_key, rt_view, 0);
+                    sampled_rt_keys.push(res_key);
                     if res_key != rt_key
                         && let Some(img) = vk.render_target_image(res_key)
                     {
@@ -2119,8 +2125,40 @@ impl State {
                 vk.update_descriptor_set_image(slot, 2, fallback_view, 0, 5);
                 vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
             }
+            bind_log.push((
+                slot,
+                u.slot,
+                u.table_offset_dwords,
+                res_key,
+                res_key.is_some_and(|k| vk.has_render_target(k)),
+                res_key
+                    .and_then(|k| crate::resource::detile_mip0(k as This).map(|(w, h, f, _)| (w, h, f))),
+                placed,
+            ));
             bound = bound.max(slot + 1);
             slot += 1;
+        }
+        // Once per pipeline: how each sampled-image slot resolved, to tell a
+        // texture bound from title memory from one bound from a native
+        // render-target image (an offscreen pass another draw wrote).
+        {
+            static BIND_LOGGED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+            let mut bl = BIND_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+            let ps_hash = p.stages[1].shader.container_hash;
+            if !bl.contains(&ps_hash) {
+                bl.push(ps_hash);
+                let binds: Vec<String> = bind_log
+                    .iter()
+                    .map(|&(slot, root, off, res, rt, detile, placed)| {
+                        format!(
+                            "slot{slot} root{root}+{off}x4 res {res:?} rt={} detile {:?} placed={placed}",
+                            u8::from(rt),
+                            detile
+                        )
+                    })
+                    .collect();
+                tracing::info!(pipeline = %p.name, slots = ?binds, "native Vulkan sampled-image slots");
+            }
         }
         let mut push = [0u32; 34];
         if let Some(t) = p.stages[0].shader.translated() {
@@ -2279,6 +2317,72 @@ impl State {
             vbufs_override.as_ref().unwrap_or(&vbufs),
             &sampled_rt_images,
         );
+        // A draw that samples another pass's offscreen render target and
+        // renders into a shown plane composes that target into the plane
+        // (the Bink intro video into the swapchain plane). Make the transfer
+        // explicit with a native blit as well, so the plane really receives
+        // the content even where reading a native render target as a sampled
+        // image does not produce it.
+        if ok
+            && crate::queue::is_shown_plane(rt_key)
+            && let Some(&src) = sampled_rt_keys
+                .iter()
+                .find(|&&k| k != rt_key && vk.has_render_target(k) && !crate::queue::is_shown_plane(k))
+            && vk.render_target_dims(src) == Some((vw, vh))
+        {
+            let dfmt = vk.render_target_fmt(rt_key).unwrap_or(color_fmt);
+            static COMPOSE_BLIT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if vk.copy_render_target(src, rt_key, vw, vh, dfmt)
+                && COMPOSE_BLIT.fetch_add(1, Ordering::Relaxed) < 20
+            {
+                tracing::info!(
+                    pipeline = %p.name,
+                    src,
+                    rt_key,
+                    "native Vulkan offscreen RT blitted into the shown plane after a composing draw"
+                );
+            }
+        }
+        // Diagnostic: a draw that sampled another pass's render-target image
+        // composes it; read the target back right after it, before later
+        // draws of the frame cover it, to tell a broken sample from one a
+        // later draw hides.
+        if ok
+            && !sampled_rt_images.is_empty()
+            && std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1")
+        {
+            static COMPOSITE_DUMPS: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if COMPOSITE_DUMPS.fetch_add(1, Ordering::Relaxed) < 300
+                && crate::queue::presented() >= 230
+            {
+                let _ = vk.flush_graphics_batch();
+                if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
+                    let lit = rgba
+                        .chunks_exact(4)
+                        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                        .count();
+                    let colors = rgba
+                        .chunks_exact(4)
+                        .map(|p| (p[0], p[1], p[2]))
+                        .collect::<std::collections::HashSet<_>>()
+                        .len();
+                    tracing::info!(
+                        frame = crate::queue::presented(),
+                        pipeline = %p.name,
+                        depth = self.depth,
+                        w,
+                        h,
+                        lit,
+                        colors,
+                        push = ?&push[..],
+                        first = ?&rgba[..rgba.len().min(8)],
+                        "native Vulkan target after composing draw"
+                    );
+                }
+            }
+        }
         if crate::queue::is_shown_plane(rt_key) && (24..=40).contains(&crate::queue::presented()) {
             let _ = vk.flush_graphics_batch();
             if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
