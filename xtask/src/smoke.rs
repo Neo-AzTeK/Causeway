@@ -1238,12 +1238,15 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A look that finds no GPU process.
+    /// A look that finds no GPU process. Only the `windows` tests use it, so
+    /// it stays out of the way of the Linux dead-code check.
+    #[cfg(windows)]
     fn no_gpu() -> Result<Others> {
         Ok(Others::default())
     }
 
     /// Refuses at its first wait: for tests that must not wait.
+    #[cfg(windows)]
     const REFUSE_NOW: Patience = Patience {
         poll: Duration::from_millis(10),
         every: Duration::from_secs(60),

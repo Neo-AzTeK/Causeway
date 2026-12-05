@@ -122,16 +122,17 @@ fn samples(log: &str) -> Vec<Sample> {
                 .nth(1)
                 .is_some_and(|s| s.starts_with("victory-image"));
             current = Some((id, title, Vec::new()));
-        } else if trimmed.starts_with('#') && line.starts_with("    ") {
-            if let Some((_, _, frames)) = &mut current {
-                frames.push(
-                    trimmed
-                        .split_whitespace()
-                        .skip(1)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
-            }
+        } else if trimmed.starts_with('#')
+            && line.starts_with("    ")
+            && let Some((_, _, frames)) = &mut current
+        {
+            frames.push(
+                trimmed
+                    .split_whitespace()
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
         }
         // Any other line is log noise interleaved with the dump: it does
         // not end the thread being read.
