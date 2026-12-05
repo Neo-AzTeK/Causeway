@@ -1378,13 +1378,21 @@ impl State {
             if let Some(desc_shadow) = crate::shadow::find(desc_addr, 32) {
                 root_ranges.push((desc_shadow.start, desc_shadow.len as usize, false));
             }
-            let Some(view) = crate::descriptor::view(desc_addr) else {
+            let Some(raw_view) = crate::descriptor::view(desc_addr) else {
                 return false;
             };
+            let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
             let range = match view {
                 View::Constant(addr, size) => Some((addr, u64::from(size))),
                 ref v => crate::descriptor::host::buffer_range(v),
             };
+            // Texture SRV/UAV (no buffer range): skip, do not drop the dispatch;
+            // these bind via the 2D image loop below.
+            if range.is_none()
+                && matches!(view, View::Shader(..) | View::Unordered(..))
+            {
+                continue;
+            }
             let Some((addr, len)) = range else {
                 return false;
             };
@@ -1439,7 +1447,8 @@ impl State {
             let Root::Table(base) = *root else { continue };
             for offset in 0..64u64 {
                 let desc_addr = base.wrapping_add(offset * 32);
-                let Some(view) = crate::descriptor::view(desc_addr) else { continue };
+                let Some(raw_view) = crate::descriptor::view(desc_addr) else { continue };
+                let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
                 let res_key = match view {
                     View::Shader(r, _) | View::Unordered(r, _, _) => r,
                     _ => continue,
@@ -1792,8 +1801,51 @@ impl State {
             let diag = matches!(
                 (vs, ps),
                 (Some("80cb958cde505e15"), Some("f9bf13c6c099ccec"))
-                    | (Some("f7f331c8c5b3a0d8"), Some("3bfe730f7e24ee1a"))
             );
+            let video_diag = matches!(
+                (vs, ps),
+                (Some("f7f331c8c5b3a0d8"), Some("3bfe730f7e24ee1a"))
+            );
+            if video_diag {
+                static VIDEO_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !VIDEO_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let rt_key = self.targets.first().copied();
+                    let found: Vec<String> = self
+                        .graphics
+                        .iter()
+                        .filter_map(|r| match r {
+                            Root::Table(base) => {
+                                let mut out = Vec::new();
+                                for off in 0..16u64 {
+                                    let v = crate::descriptor::view(base.wrapping_add(off * 32));
+                                    let kind = match &v {
+                                        Some(View::Placed(..)) => "Placed",
+                                        Some(View::Shader(..)) => "Shader",
+                                        Some(View::Unordered(..)) => "Unordered",
+                                        _ => "other",
+                                    };
+                                    if let Some(res) = v.as_ref().and_then(|v| {
+                                        let placed = crate::descriptor::host::placed_texture(v);
+                                        let view = placed.as_ref().unwrap_or(v);
+                                        match view {
+                                            View::Shader(r, _) | View::Unordered(r, _, _) => Some(*r),
+                                            _ => None,
+                                        }
+                                    }) {
+                                        let det = crate::resource::detile_mip0(res as This)
+                                            .map(|(w,h,f,l)| format!("{w}x{h} fmt{f} nz={}", l.iter().filter(|&&b| b!=0).count()))
+                                            .unwrap_or_else(|| "None".into());
+                                        out.push(format!("off{off} {kind} key={res:#x} detile={det}"));
+                                    }
+                                }
+                                Some(out.join(", "))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    tracing::warn!(?rt_key, video = ?&found, "video pipeline f7f331/3bfe730 SRV diag");
+                }
+            }
             if diag {
                 static SRV_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SRV_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2024,60 +2076,75 @@ impl State {
         // other draws recorded earlier in the same batch.
         vk.alloc_current_desc_set();
         let mut sampled_rt_images: Vec<u64> = Vec::new();
-        let mut placed_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for root in &self.graphics {
-            let Root::Table(base) = *root else { continue };
-            for offset in 0..64u64 {
-                if offset as u32 >= cap {
-                    break;
-                }
-                // Preserve the root-table slot index so `binding N` in the shader
-                // reads the descriptor at table offset N; null slots get a 1x1
-                // fallback instead of compacting later textures down.
-                let slot = offset as u32;
-                let view = crate::descriptor::view(base.wrapping_add(offset * 32));
-                let res_key = match view {
-                    Some(crate::descriptor::View::Shader(r, _))
-                    | Some(crate::descriptor::View::Unordered(r, _, _)) => Some(r),
-                    _ => None,
-                };
-                let mut placed = false;
-                if let Some(res_key) = res_key {
-                    if let Some(rt_view) = vk.render_target_view(res_key) {
-                        vk.update_descriptor_set_image(slot, 2, rt_view, 0, 5);
-                        vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
-                        crate::queue::set_last_srv(res_key, rt_view, 0);
-                        if res_key != rt_key
-                            && let Some(img) = vk.render_target_image(res_key)
-                        {
-                            sampled_rt_images.push(img);
-                        }
-                        placed = true;
-                    } else if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
-                        && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt_ex(
-                            res_key,
-                            tw,
-                            th,
-                            vk_fmt,
-                            &linear,
-                            crate::texture::title_written_key(res_key),
-                        )
-                    {
-                        vk.update_descriptor_set_image(slot, 2, srv_view, 0, 5);
-                        vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
-                        crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
-                        placed = true;
-                    }
-                }
-                if placed {
-                    placed_slots.insert(slot);
-                }
-                if !placed && fallback_view != 0 && !placed_slots.contains(&slot) {
-                    vk.update_descriptor_set_image(slot, 2, fallback_view, 0, 5);
-                    vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
-                }
-                bound = bound.max(slot + 1);
+        // Bind SRVs in the shader's translated resource order (t.used), which
+        // matches spirv.rs's ascending-rsrc binding 0..N-1, not raw table offset.
+        let mut used_tex: Vec<&victory_shader::UsedResource> = p
+            .stages
+            .get(1)
+            .and_then(|s| s.shader.translated())
+            .map(|t| {
+                t.used
+                    .iter()
+                    .filter(|u| {
+                        u.root == victory_shader::RootType::Table
+                            && u.kind != victory_shader::ResourceType::Sampler
+                            && u.kind != victory_shader::ResourceType::Cbv
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        used_tex.sort_by_key(|u| (u.user_data, u.table_offset_dwords));
+        let mut slot = 0u32;
+        for u in used_tex {
+            if slot >= cap {
+                break;
             }
+            let Some(&Root::Table(base)) = self.graphics.get(usize::from(u.slot)) else { continue };
+            let off = u64::from(u.table_offset_dwords) * 4;
+            let raw_view = crate::descriptor::view(base.wrapping_add(off));
+            let view = raw_view
+                .as_ref()
+                .and_then(|v| crate::descriptor::host::placed_texture(v))
+                .or(raw_view);
+            let res_key = match view {
+                Some(crate::descriptor::View::Shader(r, _))
+                | Some(crate::descriptor::View::Unordered(r, _, _)) => Some(r),
+                _ => None,
+            };
+            // Buffers are read via BDA, not image slots; skip without consuming a slot.
+            if view.as_ref().is_some_and(|v| crate::descriptor::host::buffer_range(v).is_some()) {
+                continue;
+            }
+            let mut placed = false;
+            if let Some(res_key) = res_key {
+                if let Some(rt_view) = vk.render_target_view(res_key) {
+                    vk.update_descriptor_set_image(slot, 2, rt_view, 0, 5);
+                    vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
+                    crate::queue::set_last_srv(res_key, rt_view, 0);
+                    if res_key != rt_key
+                        && let Some(img) = vk.render_target_image(res_key)
+                    {
+                        sampled_rt_images.push(img);
+                    }
+                    placed = true;
+                } else if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
+                    && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt_ex(
+                        res_key, tw, th, vk_fmt, &linear,
+                        crate::texture::title_written_key(res_key),
+                    )
+                {
+                    vk.update_descriptor_set_image(slot, 2, srv_view, 0, 5);
+                    vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
+                    crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
+                    placed = true;
+                }
+            }
+            if !placed && fallback_view != 0 {
+                vk.update_descriptor_set_image(slot, 2, fallback_view, 0, 5);
+                vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
+            }
+            bound = bound.max(slot + 1);
+            slot += 1;
         }
         if diag {
             static BOUND_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

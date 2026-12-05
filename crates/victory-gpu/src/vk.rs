@@ -2300,15 +2300,17 @@ impl VkContext {
         {
             return Some((view, w, h));
         }
+        let usage = VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | if vk_format != 43 && vk_format != 50 { 0x8 } else { 0 };
         let (img, mem) = self.alloc_image_2d_with_usage(
             width,
             height,
             1,
             vk_format,
-            VK_IMAGE_USAGE_SAMPLED_BIT
-                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            usage,
         )?;
         let Some(view) = self.create_image_view_2d(img, vk_format) else {
             self.destroy_image(img);
