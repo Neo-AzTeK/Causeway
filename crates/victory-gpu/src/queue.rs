@@ -730,6 +730,7 @@ extern "system" fn present(
                 // Preserve host.present's GPU-settle side effect (prevents the
                 // title's null-write crash) without creating the D3D12 swapchain.
                 host.settle();
+                crate::host::pump_pending();
                 Some(true)
             } else if native_presented {
                 Some(true)

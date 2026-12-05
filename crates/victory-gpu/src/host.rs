@@ -5417,6 +5417,19 @@ fn pump() {
     }
 }
 
+/// Non-blocking window message pump, called per native present so the title's
+/// window state stays live (prevents the +0x23cf683 null write).
+pub(crate) fn pump_pending() {
+    let mut message = MSG::default();
+    // SAFETY: peeks this thread's messages without blocking.
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) != windows::core::BOOL(0) {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
 #[cfg(test)]
 mod batch {
     // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
