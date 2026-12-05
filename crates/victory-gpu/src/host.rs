@@ -68,6 +68,8 @@ pub(crate) struct Host {
     messages: Option<ID3D12InfoQueue>,
     next_rtv: AtomicU32,
     presenter: Mutex<Presentation>,
+    /// FPS/draws meter for the native Vulkan present path (no IDXGISwapChain3).
+    native_meter: Mutex<Meter>,
     /// Set once a submission left running (`VICTORY_ASYNC`) has run.
     left_event: HANDLE,
     /// Whether one is left running, and the title fence signals that wait
@@ -407,6 +409,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(Presentation::default()),
+            native_meter: Mutex::new(Meter::new()),
             left_event,
             flight: Mutex::new(Flight::default()),
             landed: std::sync::Condvar::new(),
@@ -4636,6 +4639,12 @@ impl Host {
 
     /// Presents `planes` (back to front, each with its current D3D12 state).
     /// diagnostics builds, whether the frame was black.
+    /// Tick the native-present FPS/draws meter (logs `{fps} fps ... {draws}
+    /// draws/frame` and `dropped by cause:`) without creating a swapchain.
+    pub(crate) fn tick_native_meter(&self, hwnd: HWND) {
+        let mut m = self.native_meter.lock().unwrap_or_else(|e| e.into_inner());
+        m.frame(hwnd);
+    }
     pub(crate) fn present(&self, planes: &[(&ID3D12Resource, u32)], frame: u64) -> Option<bool> {
         let &(top, _) = planes.last()?;
         // SAFETY: live resources.

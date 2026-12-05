@@ -204,17 +204,27 @@ impl super::VkContext {
         let swap_image = s.images[image_idx as usize];
         let (sw, sh) = (s.width, s.height);
         let genl = super::VK_IMAGE_LAYOUT_GENERAL;
+        let color = super::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         let src_opt = super::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         let dst_opt = super::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         let present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         let range = super::VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let b = |old: u32, new: u32, img: u64, src_a: u32, dst_a: u32| super::VkImageMemoryBarrier {
-            s_type: 17, p_next: std::ptr::null(), src_access_mask: src_a, dst_access_mask: dst_a,
+            s_type: 45, p_next: std::ptr::null(), src_access_mask: src_a, dst_access_mask: dst_a,
             old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
             image: img, subresource_range: range,
         };
         let cmd = *self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let begin = vk.begin_cmd_buf;
+        let end = vk.end_cmd_buf;
+        let reset = vk.reset_fences;
+        let wait = vk.wait_for_fences;
+        let bi = super::VkCommandBufferBeginInfo {
+            s_type: 6, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
+        };
         unsafe {
+            let _ = reset(self.device, 1, &self.batch_fence);
+            let _ = begin(cmd, &bi);
             cmd_barrier(cmd, 0x1, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(genl, src_opt, src_image, 0x20, 0), b(0, dst_opt, swap_image, 0, 0x400)].as_ptr());
             let blit = VkImageBlit {
                 src_subresource: VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
@@ -222,8 +232,9 @@ impl super::VkContext {
                 dst_subresource: VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
                 dst_offsets: [[0, 0, 0], [sw as i32, sh as i32, 1]],
             };
-            cmd_blit(cmd, src_image, 0, swap_image, 0, 1, &blit, 1);
-            cmd_barrier(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, genl, src_image, 0, 0x20), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
+            cmd_blit(cmd, src_image, src_opt, swap_image, dst_opt, 1, &blit, 1);
+            cmd_barrier(cmd, 0x2, 0x400, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, color, src_image, 0, 0x20), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
+            let _ = end(cmd);
         }
         let si = super::VkSubmitInfo {
             s_type: 4, p_next: std::ptr::null(), wait_sem_count: 1, wait_sems: &s.acquire_sem,
@@ -231,13 +242,14 @@ impl super::VkContext {
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
         if unsafe { submit(self.queue, 1, &si, self.batch_fence) } != 0 { return false; }
+        let _ = unsafe { wait(self.device, 1, &self.batch_fence, 1, u64::MAX) };
         let pi = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
             wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
             swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
         };
-        drop(lock);
         let pr = unsafe { queue_present(self.queue, &pi) };
+        drop(lock);
         if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
         true
     }

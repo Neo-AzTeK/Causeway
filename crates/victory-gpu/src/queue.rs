@@ -731,6 +731,8 @@ extern "system" fn present(
                 // title's null-write crash) without creating the D3D12 swapchain.
                 host.settle();
                 crate::host::pump_pending();
+                let mhwnd = windows::Win32::Foundation::HWND(crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut _);
+                host.tick_native_meter(mhwnd);
                 Some(true)
             } else if native_presented {
                 Some(true)
