@@ -851,17 +851,29 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     #[cfg(feature = "diagnostics")]
     if what == UNHANDLED && matches!(code, EXCEPTION_BREAKPOINT | EXCEPTION_ACCESS_VIOLATION) {
         register_memory(context).into_iter().for_each(&mut line);
-        if let Some(log) = LOG.get() {
-            let dir = log.with_file_name(format!("crash-memory-{}", std::process::id()));
-            let saved = save_register_pages(context, &dir);
-            line(format!("  saved {saved} register pages to {}", dir.display()));
-        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let pages = LOG
+        .get()
+        .filter(|_| {
+            what == UNHANDLED && matches!(code, EXCEPTION_BREAKPOINT | EXCEPTION_ACCESS_VIOLATION)
+        })
+        .map(|log| log.with_file_name(format!("crash-memory-{}", std::process::id())));
+    #[cfg(feature = "diagnostics")]
+    if let Some(dir) = &pages {
+        line(format!("  register pages go to {}", dir.display()));
     }
     if to_file {
         let end = report_end();
         eprint!("{end}");
         text.push_str(&end);
         append_to_log(&text);
+    }
+    // After the report is in the log: a fault or a hang while saving keeps it.
+    #[cfg(feature = "diagnostics")]
+    if let Some(dir) = &pages {
+        let saved = save_register_pages(context, dir);
+        eprintln!("  saved {saved} register pages");
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
@@ -918,23 +930,28 @@ fn read_own(at: u64, into: &mut [u8]) -> bool {
     ok != 0 && read == into.len()
 }
 
-/// Writes to `dir`, for each 64 KiB page a register but `rsp` points into
-/// (images left out), the readable run of 4 KiB blocks around that address,
-/// as `<its first address>.bin`; returns how many it wrote. The report's few
+/// Writes to `dir`, for each register but `rsp` pointing at readable data
+/// (images left out), the readable run of 4 KiB blocks around that address
+/// within its 64 KiB page, each run once, as `<its first address>.bin`;
+/// returns how many it wrote. The report's few
 /// words at a register show that something there is wrong, not how far the
 /// damage goes or what was written over it: data a register points into (a
 /// table indexed from its start, a record walked) is read from these. The
 /// files hold title memory: they stay beside the crash log.
 #[cfg(any(feature = "diagnostics", test))]
+#[inline(never)] // its block buffer stays off `report`'s frame
 fn save_register_pages(c: &CONTEXT, dir: &std::path::Path) -> usize {
     const BLOCK: u64 = 0x1000;
     const PAGE: u64 = 0x1_0000;
-    let mut pages = std::collections::BTreeSet::new();
+    let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
     let mut saved = 0;
     for (_, at) in pointer_registers(c) {
         let (page, here) = (at & !(PAGE - 1), at & !(BLOCK - 1));
         let mut block = [0; BLOCK as usize];
-        if module_of(at as usize).is_some() || !read_own(here, &mut block) || !pages.insert(page) {
+        if runs.iter().any(|run| run.contains(&here))
+            || module_of(at as usize).is_some()
+            || !read_own(here, &mut block)
+        {
             continue;
         }
         let mut first = here;
@@ -947,6 +964,7 @@ fn save_register_pages(c: &CONTEXT, dir: &std::path::Path) -> usize {
             bytes.extend_from_slice(&block);
             next += BLOCK;
         }
+        runs.push(first..next);
         if std::fs::create_dir_all(dir).is_ok()
             && std::fs::write(dir.join(format!("{first:#x}.bin")), bytes).is_ok()
         {
@@ -1338,7 +1356,7 @@ mod tests {
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         // SAFETY: a reservation of ours (64 KiB aligned) with only its blocks
-        // 1 to 3 committed; the writes are inside them.
+        // 1 to 3 and 5 committed; the writes are inside them.
         let page = unsafe {
             let page = VirtualAlloc(std::ptr::null(), 0x1_0000, MEM_RESERVE, PAGE_READWRITE);
             assert!(!page.is_null());
@@ -1346,19 +1364,25 @@ mod tests {
             assert!(!VirtualAlloc(committed.cast(), 0x3000, MEM_COMMIT, PAGE_READWRITE).is_null());
             committed.write(0x11);
             committed.add(0x2fff).write(0x33);
+            let apart = page.cast::<u8>().add(0x5000);
+            assert!(!VirtualAlloc(apart.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            apart.write(0x55);
             page
         };
         let dir = std::env::temp_dir().join(format!("victory-crash-pages-{}", std::process::id()));
         // SAFETY: a zeroed CONTEXT is valid.
         let mut context: CONTEXT = unsafe { std::mem::zeroed() };
         context.Rdi = page as u64 + 0x2800; // in block 2
-        context.R15 = page as u64 + 0x3000; // the same page: saved once
+        context.R15 = page as u64 + 0x3000; // the same run: saved once
+        context.Rbx = page as u64 + 0x5008; // the same page, another run
         context.Rsi = page as u64 + 0x8000; // reserved only
         context.R9 = register_pages_are_saved_whole_around_the_address as *const () as u64;
-        assert_eq!(save_register_pages(&context, &dir), 1);
+        assert_eq!(save_register_pages(&context, &dir), 2);
         let bytes = std::fs::read(dir.join(format!("{:#x}.bin", page as u64 + 0x1000))).unwrap();
         assert_eq!((bytes.len(), bytes[0], bytes[0x2fff]), (0x3000, 0x11, 0x33));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let bytes = std::fs::read(dir.join(format!("{:#x}.bin", page as u64 + 0x5000))).unwrap();
+        assert_eq!((bytes.len(), bytes[0]), (0x1000, 0x55));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
         // SAFETY: releases the reservation made above.
         unsafe { VirtualFree(page, 0, MEM_RELEASE) };
