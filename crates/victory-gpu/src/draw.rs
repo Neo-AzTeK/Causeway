@@ -1438,6 +1438,8 @@ impl State {
                         .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
                 })
                 .unwrap_or(0);
+            let mut vt = Some(std::time::Instant::now());
+            let mut copied = 0usize;
             for &(mstart, mlen, cstart, clen, _) in &root_ranges {
                 if mlen == 0 {
                     continue;
@@ -1453,6 +1455,11 @@ impl State {
                 if !Self::copy_committed_to_sparse(sparse, cstart, clen, true) {
                     return false;
                 }
+                copied += clen;
+            }
+            Self::vk_mark("dispatch-copies", &mut vt);
+            if copied > 0 && Self::vk_timing_on() {
+                tracing::info!(copied, "vk timing: dispatch copied bytes");
             }
             // Patch only the table descriptors actually used by this compute
             // shader (32 bytes each) so it never dereferences a raw "vVIE"
@@ -1891,6 +1898,28 @@ impl State {
 
     /// Executes a graphics draw natively via `execute_graphics_pass_full`
     /// on sparse 2D color/depth `VkImageView`s when `VICTORY_NATIVE_VK_GRAPHICS=1`.
+    /// Whether `VICTORY_VK_TIMING=1` (env-gated stopwatch for the native hot
+    /// path, so a slow frame can be broken down without a profiler).
+    fn vk_timing_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_VK_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")))
+    }
+
+    /// Logs each labelled section's milliseconds (first 200 marks only).
+    fn vk_mark(label: &'static str, t: &mut Option<std::time::Instant>) {
+        if !Self::vk_timing_on() {
+            return;
+        }
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) >= 200 {
+            return;
+        }
+        if let Some(t0) = t.take() {
+            tracing::info!(label, ms = t0.elapsed().as_secs_f64() * 1000.0, "vk timing");
+        }
+        *t = Some(std::time::Instant::now());
+    }
+
     fn try_execute_native_vulkan_graphics(
         &self,
         p: &HostPipeline,
@@ -1899,6 +1928,7 @@ impl State {
         indexed_params: Option<(u32, i32, u32)>,
         first_vertex: u32,
     ) -> bool {
+        let mut vt = Some(std::time::Instant::now());
         // Log the first 10 reasons a native-only pipeline falls back.
         let native_reason = |why: &str| {
             if p.native_only {
@@ -2121,6 +2151,7 @@ impl State {
         // A texture sampled multiple times occupies only 1 binding slot.
         used_tex.dedup_by_key(|u| (u.slot, u.table_offset_dwords));
         let mut slot = 0u32;
+        Self::vk_mark("bind-srvs-prep", &mut vt);
         for u in used_tex {
             if slot >= cap {
                 break;
@@ -2183,6 +2214,7 @@ impl State {
             bound = bound.max(slot + 1);
             slot += 1;
         }
+        Self::vk_mark("sampled-textures", &mut vt);
         // Once per pipeline: how each sampled-image slot resolved, to tell a
         // texture bound from title memory from one bound from a native
         // render-target image (an offscreen pass another draw wrote).
@@ -2256,6 +2288,7 @@ impl State {
                         .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
                 })
                 .unwrap_or(0);
+            Self::vk_mark("index+vertex", &mut vt);
             for root in &self.graphics {
                 match *root {
                     Root::View(addr) | Root::Table(addr) if addr != 0 => {
@@ -2309,6 +2342,7 @@ impl State {
                 }
             }
         }
+        Self::vk_mark("tables+cbv+vertex", &mut vt);
         static DBG_DRAWS: AtomicU64 = AtomicU64::new(0);
         if DBG_DRAWS.fetch_add(1, Ordering::Relaxed) < 6
             && let Some(sparse) = crate::vk::sparse()
@@ -2353,6 +2387,7 @@ impl State {
                 tracing::info!(slot = i.slot, offset = i.offset, format = i.format, "native Vulkan graphics input");
             }
         }
+        Self::vk_mark("pre-execute", &mut vt);
         let ok = vk.execute_graphics_pass_full(
             layout,
             pso,
@@ -2367,6 +2402,7 @@ impl State {
             vbufs_override.as_ref().unwrap_or(&vbufs),
             &sampled_rt_images,
         );
+        Self::vk_mark("execute_graphics_pass", &mut vt);
         // A draw that samples another pass's offscreen render target and
         // renders into a shown plane composes that target into the plane
         // (the Bink intro video into the swapchain plane). Make the transfer
@@ -2386,6 +2422,7 @@ impl State {
             if vk.copy_render_target(src, rt_key, vw, vh, dfmt)
                 && COMPOSE_BLIT.fetch_add(1, Ordering::Relaxed) < 20
             {
+                Self::vk_mark("compose_blit", &mut vt);
                 tracing::info!(
                     pipeline = %p.name,
                     src,

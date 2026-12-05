@@ -4575,9 +4575,15 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
 
     /// Destroys images retired since the last drain. Call only after the queue
     /// has been waited on (`flush_graphics_batch`, `readback_render_target`),
-    /// so no in-flight command buffer still references their views.
+    /// so no in-flight command buffer still references their views. Holds
+    /// `reusable_cmd` so an upload that read the cache entry before it was
+    /// retired finishes its submit before the image is destroyed.
     fn purge_retired_images(&self) {
         let retired = std::mem::take(&mut *self.retired_images.lock().unwrap_or_else(|e| e.into_inner()));
+        if retired.is_empty() {
+            return;
+        }
+        let _guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         for (img, mem, view) in retired {
             self.destroy_image_view(view);
             self.destroy_image(img);
