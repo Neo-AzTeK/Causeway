@@ -2,8 +2,8 @@
 
 rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
 re-check, milestone 2's world)
-status: wait sites pinned; a Wine alert fix did not clear it; the holder is
-still unseen — instrument the locks next
+status: the waiters rotate locks and no lock sticks while watched — lost
+wakes, not a held lock; runtime lock-watcher next
 
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
@@ -57,18 +57,35 @@ wd-bound-1 confirms the acquire is not where the frame loop hangs in this
 failure shape: no timeout fired; the waiters were in `WaitOnAddress` on our
 mutexes.
 
+## The waiters rotate locks; the watched lock never sticks (wd-pool-1/2)
+
+The detile `POOL` now carries a holder/waiter probe (this session: the
+holder's thread id and site are recorded at take, a watcher thread logs any
+wait over 5 s, and any acquisition over 1 s). Two stalled runs with the
+probe live logged nothing: the pool is never the stuck lock while watched.
+Their dumps show the same two roles parked elsewhere — a draw on a
+`VecDeque` mutex inside `get_or_upload_sampled_image_fmt_ex+0xa77`
+(wd-pool-2; the retire path), the present at `present_render_targets+0x188a`
+(a different offset than the `+0x1a3d` of wd-bound-1/ge-off-2) — and
+wd-pool-1 stalled with the probe silent and no park-on-pool at all. Across
+seven stalled runs the waiters' locks rotate (POOL, clear's lock, the
+upload's lock, present's `+0x1a3d`/`+0x188a`), no holder appears in any
+dump, and the instrumented lock never sticks: the signature of waits whose
+wakes are lost, not of a held lock. GE-Proton11-16's stale-alert fix does
+not cover this variant (bug 50448's family is broader).
+
 ## Next
 
-1. Instrument the two named locks (detile `POOL`, the lock at
-   `present_render_targets+0x1a3d` — and the `vk.rs` locks it may be):
-   record the holder's thread id and acquire site when taken, and log any
-   lock held (or waited on) over a few seconds, under a diagnostics
-   switch. That names the holder the dumps cannot — or proves the word is
-   corrupt (no holder ever recorded), which points at a stray write.
-2. If the word is corrupt: the prime suspects are the raw-pointer GPU
-   writes of the native path (bad GPUVA → host write) and any
-   `unsafe` slice write near the pools; a guard page around the lock word
-   would catch the writer.
+1. A generic lock watcher over the `vk.rs` mutexes the waiters hit
+   (`sampled_images`/`retired_images`, `render_targets`, `reusable_cmd`,
+   `pending_graphics`, `graphics_cmd`, `queue_lock`, the swapchain guards):
+   the POOL probe's pattern — holder named at take, watcher logs "waited
+   with no holder" — applied to all of them at once. That turns the dump
+   evidence into a runtime log line naming the lock.
+2. If the runtime log confirms no-holder waits: take those locks off the
+   `WaitOnAddress` path — Wine's critical sections wait on a server
+   semaphore (`RtlpWaitForCriticalSection`), a different mechanism — behind
+   a switch (`VICTORY_LOCKS=cs`), and A/B a run with it.
 3. Keep the `--wine` comparisons available: GE vs system on the same
    prefix recipe is one variable, and the vkd3d-proton stack stays
    identical (the prefix overrides d3d12/dxgi native).

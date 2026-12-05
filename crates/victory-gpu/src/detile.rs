@@ -15,9 +15,12 @@
 //! shortcut: elements under 4 bytes (the shader moves whole dwords) are
 //! detiled on the CPU, and so is everything if the shader is not made.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::s;
 
 use crate::host::{HostList, host};
@@ -151,6 +154,115 @@ unsafe impl Send for Buffer {}
 /// Idle buffers: in video memory, and upload.
 static POOL: Mutex<[Vec<Buffer>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Who holds [`POOL`] (thread id; 0 = none), where (1 = `Pooled::get`,
+/// 2 = `Pooled::drop`), and since when (unix ms); who waits for it and
+/// since when. The frame-loop stall parks a draw on this lock with no
+/// holder in any stack dump (`docs/TODO/frame-loop-stall.md`); the watcher
+/// thread this data feeds names the holder the dumps miss, or proves there
+/// is none.
+static POOL_HOLDER: AtomicU64 = AtomicU64::new(0);
+static POOL_SITE: AtomicU32 = AtomicU32::new(0);
+static POOL_HELD_SINCE: AtomicU64 = AtomicU64::new(0);
+static POOL_WAITER: AtomicU64 = AtomicU64::new(0);
+static POOL_WAITED_SINCE: AtomicU64 = AtomicU64::new(0);
+static POOL_WAITED_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn thread_id() -> u64 {
+    unsafe { GetCurrentThreadId() as u64 }
+}
+
+/// [`POOL`], naming holder and waiter for the watcher. Several waiters
+/// overwrite each other's record; the dumps say how many park here, and
+/// the watcher says whether any of them has a holder to wait for.
+fn pool_lock(site: u32) -> PoolGuard {
+    watch_pool();
+    let started = Instant::now();
+    let guard = match POOL.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            POOL_WAITER.store(thread_id(), Ordering::SeqCst);
+            POOL_WAITED_SINCE.store(unix_ms(), Ordering::SeqCst);
+            let guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            POOL_WAITER.store(0, Ordering::SeqCst);
+            let waited_ms = started.elapsed().as_millis() as u64;
+            if waited_ms >= 1_000 {
+                tracing::warn!(waited_ms, site, "detile pool slow to take");
+            }
+            guard
+        }
+    };
+    POOL_HOLDER.store(thread_id(), Ordering::SeqCst);
+    POOL_SITE.store(site, Ordering::SeqCst);
+    POOL_HELD_SINCE.store(unix_ms(), Ordering::SeqCst);
+    PoolGuard(Some(guard))
+}
+
+/// The watcher: logs a wait over `SLOW` (ms) once per waiter, with the
+/// holder named — or the absence of one, which points past a deadlock at a
+/// lost wake or a corrupted lock word.
+fn watch_pool() {
+    const SLOW: u64 = 5_000;
+    static WATCH: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    WATCH.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("detile-pool-watch".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let waiter = POOL_WAITER.load(Ordering::SeqCst);
+                if waiter == 0 {
+                    POOL_WAITED_LOGGED.store(0, Ordering::SeqCst);
+                    continue;
+                }
+                let waited = unix_ms().saturating_sub(POOL_WAITED_SINCE.load(Ordering::SeqCst));
+                if waited < SLOW {
+                    continue;
+                }
+                if POOL_WAITED_LOGGED.swap(waiter, Ordering::SeqCst) == waiter {
+                    continue;
+                }
+                let holder = POOL_HOLDER.load(Ordering::SeqCst);
+                let site = POOL_SITE.load(Ordering::SeqCst);
+                if holder == 0 {
+                    tracing::warn!(waiter, waited_ms = waited, site,
+                        "detile pool waited on with no holder: a lost wake or a corrupted lock word");
+                } else {
+                    let held_ms = unix_ms().saturating_sub(POOL_HELD_SINCE.load(Ordering::SeqCst));
+                    tracing::warn!(waiter, waited_ms = waited, holder, site, held_ms,
+                        "detile pool waited on");
+                }
+            });
+    });
+}
+
+/// [`POOL`]'s guard: clears the holder when it goes.
+struct PoolGuard(Option<std::sync::MutexGuard<'static, [Vec<Buffer>; 2]>>);
+
+impl std::ops::Deref for PoolGuard {
+    type Target = [Vec<Buffer>; 2];
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for PoolGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        self.0.take();
+        POOL_HOLDER.store(0, Ordering::SeqCst);
+    }
+}
+
 /// A buffer a list holds; back to the pool when the list is reset.
 pub(crate) struct Pooled(Option<Buffer>);
 
@@ -266,7 +378,7 @@ impl Pooled {
         } else {
             size.max(1 << 16).next_power_of_two()
         };
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = pool_lock(1);
         let idle = &mut pool[usize::from(upload)];
         if let Some((i, _)) = idle
             .iter()
@@ -311,7 +423,7 @@ impl Drop for Pooled {
         if buffer.size > POOLED {
             return;
         }
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = pool_lock(2);
         let idle = &mut pool[usize::from(buffer.data != 0)];
         if idle.iter().map(|b| b.size).sum::<u64>() + buffer.size <= IDLE {
             idle.push(buffer);
