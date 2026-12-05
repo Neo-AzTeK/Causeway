@@ -1128,10 +1128,13 @@ fn emit_stage_bda_with_vs(
     let structurized = structurize_selection_tails(program);
     let program = &structurized;
     let (user_data_base, user_data_dwords, bda_base_slot, push_dwords): (u32, u32, u32, u32) = match stage {
-        SpirvStage::Vertex => (0, 15, 30, 32),
-        SpirvStage::Pixel => (15, 15, 30, 32),
-        SpirvStage::Compute { .. } | SpirvStage::Mesh { .. } => (0, 16, 16, 18),
+        SpirvStage::Vertex => (0, 15, 30, 34),
+        SpirvStage::Pixel => (15, 15, 30, 34),
+        SpirvStage::Compute { .. } | SpirvStage::Mesh { .. } => (0, 16, 16, 20),
     };
+    // Push-constant slot holding the upper 32 bits of the title descriptor-heap
+    // base, so a 32-bit Root::Table pointer reconstructs its full 64-bit VA.
+    let table_hi_slot: u32 = bda_base_slot + 2;
     const LDS_DWORDS: u32 = 16384; // 64 KiB workgroup LDS
 
     let local_size = match stage {
@@ -1215,7 +1218,22 @@ fn emit_stage_bda_with_vs(
     const GRAPHICS_MAX_SAMPLED_IMAGES: usize = 16;
     let mut tex_pairs: Vec<(u8, Value)> = Vec::new();
     let mut samp_pairs: Vec<(u8, Value)> = Vec::new();
+    // Map each SSA Value written by an Smem load to its origin
+    // (base SGPR code, byte offset), so texture bindings can be ordered by
+    // (base_sgpr, table_offset) to match draw.rs's root-table binding order.
+    let mut smem_origin: HashMap<Value, (u8, i32)> = HashMap::new();
     if uses_images {
+        for blk in &program.blocks {
+            for inst in &blk.insts {
+                if let Fields::Smem { base, offset, .. } = &inst.fields
+                    && let Operand::Scalar { code, .. } = base
+                {
+                    for w in &inst.writes {
+                        smem_origin.insert(w.1, (*code, *offset));
+                    }
+                }
+            }
+        }
         for blk in &program.blocks {
             for inst in &blk.insts {
                 if let Fields::Image { rsrc, sampler, .. } = &inst.fields {
@@ -1236,7 +1254,9 @@ fn emit_stage_bda_with_vs(
                 }
             }
         }
-        tex_pairs.sort_by_key(|&(code, _)| code);
+        tex_pairs.sort_by_key(|&(code, v)| {
+            (smem_origin.get(&v).copied().unwrap_or((u8::MAX, i32::MAX)), code)
+        });
         samp_pairs.sort_by_key(|&(code, _)| code);
     }
     let tex_values: Vec<Value> = tex_pairs.iter().map(|&(_, v)| v).collect();
@@ -1497,6 +1517,9 @@ fn emit_stage_bda_with_vs(
     };
     let bda_lo = load_push_u32(&mut b, bda_base_slot);
     let bda_hi = load_push_u32(&mut b, bda_base_slot + 1);
+    // Upper 32 bits of the title descriptor-heap base VA, used to reconstruct
+    // full 64-bit addresses from 32-bit Root::Table pointers.
+    let table_hi = load_push_u32(&mut b, table_hi_slot);
     let bda_lo64 = b.alloc_id();
     push_inst(&mut b.functions, OP_U_CONVERT, &[t_u64, bda_lo64, bda_lo]);
     let bda_hi64 = b.alloc_id();
@@ -2356,6 +2379,15 @@ fn emit_stage_bda_with_vs(
                         let masked = b.alloc_id();
                         push_inst(&mut body, OP_BITWISE_AND, &[t_u32, masked, shi, mask16]);
                         shi = masked;
+                    } else if shi == c_zero {
+                        // 32-bit Root::Table pointer: reconstruct the full 64-bit
+                        // heap VA by substituting the heap base's upper 32 bits
+                        // when the low pointer is non-zero (null stays 0).
+                        let slo_nz = b.alloc_id();
+                        push_inst(&mut body, OP_I_NOT_EQUAL, &[t_bool, slo_nz, slo, c_zero]);
+                        let eff_hi = b.alloc_id();
+                        push_inst(&mut body, OP_SELECT, &[t_u32, eff_hi, slo_nz, table_hi, c_zero]);
+                        shi = eff_hi;
                     }
                     let mut addr = make_u64(&mut b, &mut body, slo, shi);
                     let soff = read_op(&mut b, &vals, inst, *soffset, 0);

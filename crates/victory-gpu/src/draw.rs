@@ -1340,7 +1340,7 @@ impl State {
             once!(pipeline = p.name, "native Vulkan compute skipped: SPIR-V unsupported");
             return false;
         };
-        let mut push = [0u32; 18];
+        let mut push = [0u32; 20];
         let mut root_ranges: Vec<(u64, usize, bool)> = Vec::new();
         for u in &t.host.user_data {
             if u.root == RootType::Constants || u.root == RootType::Table {
@@ -1413,6 +1413,19 @@ impl State {
             };
             push[16] = sparse.bda_base as u32;
             push[17] = (sparse.bda_base >> 32) as u32;
+            // Upper 32 bits of the descriptor-heap base for 32-bit Table ptrs.
+            push[18] = self
+                .compute
+                .iter()
+                .find_map(|r| match *r {
+                    Root::Table(addr) if addr != 0 => Some((addr >> 32) as u32),
+                    _ => None,
+                })
+                .or_else(|| {
+                    (self.heaps[0] != 0)
+                        .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
+                })
+                .unwrap_or(0);
             for &(start, len, _) in &root_ranges {
                 if len == 0 {
                     continue;
@@ -1779,7 +1792,7 @@ impl State {
             ps.container_hash,
             &vs_spv.words,
             &ps_spv.words,
-            32,
+            34,
             color_format,
             depth_format,
             vk_topology,
@@ -2024,6 +2037,8 @@ impl State {
             })
             .unwrap_or_default();
         used_tex.sort_by_key(|u| (u.user_data, u.table_offset_dwords));
+        // A texture sampled multiple times occupies only 1 binding slot.
+        used_tex.dedup_by_key(|u| (u.slot, u.table_offset_dwords));
         let mut slot = 0u32;
         for u in used_tex {
             if slot >= cap {
@@ -2076,7 +2091,7 @@ impl State {
             bound = bound.max(slot + 1);
             slot += 1;
         }
-        let mut push = [0u32; 32];
+        let mut push = [0u32; 34];
         if let Some(t) = p.stages[0].shader.translated() {
             for u in &t.host.user_data {
                 if (u.index as usize) < 15 {
@@ -2114,6 +2129,19 @@ impl State {
         if let Some(sparse) = crate::vk::sparse() {
             push[30] = sparse.bda_base as u32;
             push[31] = (sparse.bda_base >> 32) as u32;
+            // Upper 32 bits of the descriptor-heap base for 32-bit Table ptrs.
+            push[32] = self
+                .graphics
+                .iter()
+                .find_map(|r| match *r {
+                    Root::Table(addr) if addr != 0 => Some((addr >> 32) as u32),
+                    _ => None,
+                })
+                .or_else(|| {
+                    (self.heaps[0] != 0)
+                        .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
+                })
+                .unwrap_or(0);
             for root in &self.graphics {
                 match *root {
                     Root::View(addr) | Root::Table(addr) if addr != 0 => {
