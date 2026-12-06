@@ -367,9 +367,17 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
                     "native Vulkan: queue_bind_sparse (BDA buffer) failed"
                 );
             }
-            // No queue_wait_idle per chunk: binds and later submits are
-            // ordered on the same queue, and the bound tiles are written by
+            // No queue_wait_idle per chunk: the bound tiles are written by
             // the host (host-visible memory), not read back by the CPU.
+        }
+        // The spec orders a bind against later submits only through a
+        // semaphore or a wait; the RECTLIST hang may be a draw reading a
+        // tile whose bind has not run (`docs/TODO/vk-intro-freeze.md`).
+        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_BIND_WAIT") {
+            // SAFETY: the queue is ours, used under `queue_lock`.
+            let t = std::time::Instant::now();
+            let ok = check("sparse bind drain", unsafe { self.ctx.device.queue_wait_idle(self.ctx.queue) }).is_ok();
+            journal::waited("sparse bind drain", t, ok, None);
         }
     }
 }
