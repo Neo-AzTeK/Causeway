@@ -259,7 +259,7 @@ fn left_kind(view: &View) -> usize {
 /// submission shows from the next one on.
 pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-    let taken = UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let taken = UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let holder = match taken {
         // Closed by the last submission, which has run.
         Some(holder) => {
@@ -450,7 +450,7 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         return Some(Uploads(Some(holder), copies, detiles));
     }
     // A list recording nothing is not run (its reset next time is fine).
-    *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(holder);
+    give_back(holder);
     None
 }
 
@@ -466,12 +466,23 @@ fn spread_uploads() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SPREAD_UPLOADS").is_ok_and(|v| v == "1"))
 }
 
-/// The upload list between submissions. A submission takes it out and its
-/// completion puts it back: one submission prepares at a time, after the
-/// last one completed (`Host::execute`). Owned rather than held under a
-/// lock guard, so a completion on another thread can give it back
+/// Upload lists between submissions. A submission takes one out and its
+/// completion puts it back: one prepared while another runs
+/// (`crate::overlap`) takes another. Owned rather than held under a lock
+/// guard, so a completion on another thread can give it back
 /// (`VICTORY_ASYNC`).
-static UPLOAD_LIST: Mutex<Option<Holder>> = Mutex::new(None);
+static UPLOAD_LIST: Mutex<Vec<Holder>> = Mutex::new(Vec::new());
+
+/// Upload lists kept between submissions, at most.
+const UPLOAD_LISTS: usize = 2;
+
+/// Gives an upload list back for a later submission.
+fn give_back(holder: Holder) {
+    let mut free = UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    if free.len() < UPLOAD_LISTS {
+        free.push(holder);
+    }
+}
 
 /// The upload list, boxed: a submission names its lists by address until
 /// it has run, and the holder moves.
@@ -506,7 +517,9 @@ impl Uploads {
 /// The submission has run: the list goes back for the next.
 impl Drop for Uploads {
     fn drop(&mut self) {
-        *UPLOAD_LIST.lock().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+        if let Some(holder) = self.0.take() {
+            give_back(holder);
+        }
     }
 }
 

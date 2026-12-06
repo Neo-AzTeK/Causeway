@@ -58,6 +58,8 @@ pub mod memclass;
 mod memory;
 mod mesh;
 pub mod object;
+#[cfg(windows)]
+mod overlap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod overlapprobe;
 pub mod pause;

@@ -107,9 +107,12 @@ pub(crate) struct Copies {
 // submission at a time.
 unsafe impl Send for Copies {}
 
-/// The copy list between submissions: one submission prepares at a time,
-/// after the last one completed, so it is here when taken.
-static FREE: [Mutex<Option<Copies>>; 2] = [Mutex::new(None), Mutex::new(None)];
+/// Copy lists between submissions, by kind: one prepared while another
+/// runs (`crate::overlap`) takes another.
+static FREE: [Mutex<Vec<Copies>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+
+/// Lists of a kind kept between submissions, at most.
+const KEPT: usize = 2;
 
 impl Copies {
     /// An open, empty copy list, if copies go to the copy queue.
@@ -123,7 +126,7 @@ impl Copies {
     }
 
     fn take_kind(device: &ID3D12Device, kind: Kind) -> Option<Copies> {
-        if let Some(copies) = FREE[kind as usize].lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(copies) = FREE[kind as usize].lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(copies);
         }
         let queue = queue(device, kind)?;
@@ -213,14 +216,18 @@ impl Drop for Copies {
             return;
         }
         self.count = 0;
-        let copies = Copies {
-            allocator: self.allocator.clone(),
-            list: self.list.clone(),
-            queue: self.queue,
-            kind: self.kind,
-            count: 0,
-        };
-        *FREE[self.kind as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(copies);
+        let mut free = FREE[self.kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+        // Past the kept ones it goes (made before the check, its own drop
+        // would come back here).
+        if free.len() < KEPT {
+            free.push(Copies {
+                allocator: self.allocator.clone(),
+                list: self.list.clone(),
+                queue: self.queue,
+                kind: self.kind,
+                count: 0,
+            });
+        }
     }
 }
 

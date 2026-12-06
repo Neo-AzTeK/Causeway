@@ -759,6 +759,7 @@ impl State {
                 return false;
             };
             list.keep(table);
+            list.note_undeclared_writes();
             // SAFETY: an open list; the table lives while the list holds it,
             // the bitmap for good.
             unsafe {
@@ -994,6 +995,7 @@ impl State {
                         l.SetGraphicsRootShaderResourceView(param, table);
                     }
                     if let Some(param) = stage.memory_dirty {
+                        list.note_undeclared_writes();
                         if compute {
                             l.SetComputeRootUnorderedAccessView(param, dirty);
                         } else {

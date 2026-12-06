@@ -1177,6 +1177,10 @@ impl Staging {
 
     fn timed(&self, work: impl FnOnce(&mut Last) -> (usize, bool)) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        // Prepared early (`crate::overlap`): memory the submission left
+        // running writes is read once it is complete.
+        let start = self.memory as usize;
+        crate::overlap::pages(crate::overlap::Reason::Texture, start, start + self.layout.size as usize);
         let started = std::time::Instant::now();
         let (read, changed) = work(&mut self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let preparing = &crate::host::PREPARING;

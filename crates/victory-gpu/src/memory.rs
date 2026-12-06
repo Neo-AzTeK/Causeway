@@ -1459,17 +1459,32 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
         });
     }
     cover_missed();
-    let layout = with_heap(key, |heap| {
-        let mut shared = shared();
-        let host = std::ptr::from_ref(heap) as usize;
-        let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
-        let now = crate::shadow::generation();
-        if s.generation != now {
-            s.rewrite(heap, now);
+    // A table a submission left running reads is rewritten once it is
+    // complete (`crate::overlap`); waited for outside the locks.
+    let wait = crate::overlap::reads_table(key);
+    let look = |wait: bool| {
+        with_heap(key, |heap| {
+            let mut shared = shared();
+            let host = std::ptr::from_ref(heap) as usize;
+            let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
+            let now = crate::shadow::generation();
+            if s.generation != now {
+                if wait {
+                    return Some(None);
+                }
+                s.rewrite(heap, now);
+            }
+            Some(Some(s.layout.clone()))
+        })
+        .flatten()
+    };
+    let layout = match look(wait) {
+        Some(None) => {
+            crate::overlap::land(crate::overlap::Reason::Table);
+            look(false).flatten()
         }
-        Some(s.layout.clone())
-    })
-    .flatten();
+        found => found.flatten(),
+    };
     #[cfg(feature = "diagnostics")]
     if let Some(l) = &layout {
         miss_probe::snapshot(l);

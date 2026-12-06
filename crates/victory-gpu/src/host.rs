@@ -1755,6 +1755,10 @@ struct Deferred {
     read_back: Vec<Box<dyn Fn() + Send>>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Its shaders write memory no step declares (through the page table
+    /// or a view heap's views): a submission of it lets nothing be prepared
+    /// early beside it (`crate::overlap`).
+    undeclared: bool,
     /// Work done once the list has run, before the bottom-of-pipe writes
     /// (title memory shaders wrote at addresses they computed goes back).
     after: Vec<Box<dyn Fn() + Send>>,
@@ -1938,8 +1942,19 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let waiting = std::time::Instant::now();
-        self.wait_landed();
-        let started = std::time::Instant::now();
+        // With `VICTORY_OVERLAP`, one left running is waited for only at the
+        // first step over what it writes (`crate::overlap`).
+        let ours = host().is_some_and(|h| std::ptr::eq(h, self)) && !COMPLETING.get();
+        let early = ours && {
+            let busy = self.flight.lock().unwrap_or_else(|e| e.into_inner()).busy;
+            let lists: Vec<usize> = runs.iter().map(|&r| r as *const HostList as usize).collect();
+            crate::overlap::begin(busy, &lists)
+        };
+        if !early {
+            self.wait_landed();
+        }
+        #[allow(unused_mut)]
+        let mut started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::overlapprobe::begin(started - waiting);
         #[cfg(feature = "diagnostics")]
@@ -2048,6 +2063,12 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         drop(touching);
+        // Prepared early: what follows waits for the one left running (its
+        // lends, residency and marks are the GPU's order). Its wait is not
+        // preparing.
+        if early {
+            started += crate::overlap::finish();
+        }
         // Remapped pages lists reach through in-place copies recorded before
         // the remap take the bytes their addresses show, after the steps
         // above wrote title memory (given back once the GPU is done). One
@@ -2459,6 +2480,8 @@ impl Host {
         let mut held: Vec<Option<ID3D12CommandList>> = tail.into_iter().collect();
         #[cfg(feature = "diagnostics")]
         held.extend(to_video);
+        // What it may write while it runs, for the next one prepared early.
+        let writes = (leaving && ours && crate::overlap::on()).then(|| Self::writes(runs, &written_in_place));
         let left = Left {
             runs: runs.iter().map(|&r| r as *const HostList).collect(),
             lists,
@@ -2479,6 +2502,9 @@ impl Host {
             },
         };
         if leaving {
+            if let Some(writes) = writes {
+                crate::overlap::running(Some(std::sync::Arc::new(writes)));
+            }
             self.leave(left);
             return;
         }
@@ -2493,6 +2519,34 @@ impl Host {
             drop(submitted);
             crate::capture::dump_submission(sub, &targets);
         }
+    }
+
+    /// What a submission of `runs` may write while it runs, for the next one
+    /// prepared early (`crate::overlap`).
+    fn writes(runs: &[&HostList], in_place: &[(u64, u64)]) -> crate::overlap::Writes {
+        let (mut declared, mut tables) = (Vec::new(), Vec::new());
+        let mut anywhere = false;
+        for list in runs {
+            let deferred = list.deferred();
+            anywhere |= deferred.undeclared;
+            for step in &deferred.copies {
+                match step {
+                    Step::GpuWrite(shadow, address, len, _) => {
+                        declared.push((std::sync::Arc::as_ptr(shadow) as usize, *address, address + len));
+                    }
+                    &Step::Memory(key) => tables.push(key),
+                    _ => {}
+                }
+            }
+        }
+        crate::overlap::Writes::new(
+            declared.into_iter(),
+            in_place.iter().map(|&(a, n)| (a as usize, (a + n) as usize)),
+            runs.iter().map(|&r| r as *const HostList as usize),
+            tables.into_iter(),
+            anywhere,
+            crate::watch::shown_elsewhere,
+        )
     }
 
     /// Leaves a submitted `left` running: the completer thread completes it
@@ -2548,6 +2602,7 @@ impl Host {
         for (fence, value) in flight.signals.drain(..) {
             crate::fence::signal_held(fence as crate::object::This, value);
         }
+        crate::overlap::running(None);
         flight.busy = false;
         self.landed.notify_all();
     }
@@ -2604,7 +2659,7 @@ impl Host {
     }
 
     /// `settle` without running held-back lists: inside a submission.
-    fn wait_landed(&self) {
+    pub(crate) fn wait_landed(&self) {
         if COMPLETING.get() {
             return;
         }
@@ -2613,6 +2668,9 @@ impl Host {
         while flight.busy {
             flight = self.landed.wait(flight).unwrap_or_else(|e| e.into_inner());
         }
+        drop(flight);
+        // Nothing runs: a submission prepared early needs no more care.
+        crate::overlap::landed();
     }
 
     /// A title queue's fence signal: held back while a submission is left
@@ -3776,6 +3834,12 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// Its shaders write memory through the page table or a view heap's
+    /// views, which no range declares (`crate::overlap`).
+    pub(crate) fn note_undeclared_writes(&self) {
+        self.deferred().undeclared = true;
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
@@ -3899,6 +3963,8 @@ impl HostList {
                         touch(Hit::Copy, dst, dst + len);
                         touch(Hit::Copy, src, src + len);
                     }
+                    crate::overlap::pages(crate::overlap::Reason::Copy, dst, dst + len);
+                    crate::overlap::pages(crate::overlap::Reason::Copy, src, src + len);
                     batch.title_written();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     len
@@ -3911,6 +3977,7 @@ impl HostList {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::overlapprobe::touch(crate::overlapprobe::Hit::Copy, src, src + len);
+                    crate::overlap::pages(crate::overlap::Reason::Copy, src, src + len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     len
                 }
@@ -3925,6 +3992,8 @@ impl HostList {
                 }
                 Step::Run(work) | Step::Host(work) => {
                     if matches!(step, Step::Run(_)) {
+                        // Its memory is unknown.
+                        crate::overlap::land(crate::overlap::Reason::Copy);
                         batch.title_written();
                     }
                     work();
@@ -3943,6 +4012,7 @@ impl HostList {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::overlapprobe::touch(crate::overlapprobe::Hit::Snapshot, *address, address + len);
+                    crate::overlap::snapshot(std::sync::Arc::as_ptr(shadow) as usize, *address, address + len);
                     shadow.writing(*address, *len, *marked);
                     continue;
                 }

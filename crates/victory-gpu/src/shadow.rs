@@ -1236,9 +1236,20 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let _timed = crate::watch::Timed::new(crate::copystat::C::UpdateFreeUs);
         // Pieces (refresh, from, to, under a range shaders write).
-        let mut pieces: Vec<(usize, usize, usize, bool)> = Vec::new();
-        for (i, &(shadow, address, len)) in refreshes.iter().enumerate() {
-            pieces.extend(shadow.pieces(address, len).into_iter().map(|(a, b, busy)| (i, a, b, busy)));
+        let cut = |early: bool| {
+            let mut pieces: Vec<(usize, usize, usize, bool)> = Vec::new();
+            for (i, &(shadow, address, len)) in refreshes.iter().enumerate() {
+                pieces.extend(shadow.pieces(address, len, early).into_iter().map(|(a, b, busy)| (i, a, b, busy)));
+            }
+            pieces
+        };
+        // Prepared early (`crate::overlap`): title bytes going over what the
+        // submission left running writes wait for it to be complete.
+        let early = crate::overlap::early();
+        let mut pieces = cut(early);
+        if early && Shadow::over_running(refreshes, &pieces) {
+            crate::overlap::land(crate::overlap::Reason::Refresh);
+            pieces = cut(false);
         }
         let requests: Vec<(&crate::watch::Tracked, usize, usize)> = pieces
             .iter()
@@ -1308,6 +1319,18 @@ impl Shadow {
         bytes
     }
 
+    /// Whether copying `pieces` (refresh, from, to, under a range shaders
+    /// write) would put title bytes on pages the submission left running
+    /// writes: a page the title changed there, or one copied whole.
+    fn over_running(refreshes: &[(&Arc<Shadow>, usize, usize)], pieces: &[(usize, usize, usize, bool)]) -> bool {
+        pieces.iter().any(|&(i, a, b, busy)| {
+            crate::overlap::parts(a, b).into_iter().any(|(x, y)| match &refreshes[i].0.tracked {
+                Some(t) => t.any_changed(x, y),
+                None => !busy,
+            })
+        })
+    }
+
     /// The pieces of a refresh of `[address, address + len)`: (from, to,
     /// under a range a list submitted earlier declared that shaders
     /// write). Around those ranges, the gaps (in the world most submissions
@@ -1322,7 +1345,10 @@ impl Shadow {
     /// end (in the buffer) where no shader-write range touches that part:
     /// cut to the range, a page partly in it stayed changed and made every
     /// later refresh of the range copy again.
-    fn pieces(&self, address: usize, len: usize) -> Vec<(usize, usize, bool)> {
+    ///
+    /// `early`: prepared while a submission left running writes ranges of
+    /// this copy (`crate::overlap`), which are not this submission's.
+    fn pieces(&self, address: usize, len: usize, early: bool) -> Vec<(usize, usize, bool)> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), address.saturating_add(len).min(end));
         // Used in place, nothing is copied: the pages there that disk loads
@@ -1349,7 +1375,12 @@ impl Shadow {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::PendingScanned, pending.len() as u64);
-        let mut busy: Vec<(usize, usize)> = pending.iter().copied().filter(|&(a, e)| a < wide_to && e > wide_from).collect();
+        let me = std::ptr::from_ref(self) as usize;
+        let mut busy: Vec<(usize, usize)> = pending
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < wide_to && e > wide_from && !(early && crate::overlap::running_range(me, a, e)))
+            .collect();
         drop(pending);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::PendingUs, scanning.elapsed().as_micros() as u64);
@@ -2959,6 +2990,55 @@ pub(crate) mod tests {
             assert_eq!(title(10).read_volatile(), 0xaa, "the shader's write goes back");
             assert_eq!(title(PAGE + 20).read_volatile(), 0x66, "the title's later write stays");
         }
+        unregister(p, p as u64);
+    }
+
+    /// Prepared while a submission that writes the copy's second page runs
+    /// (`crate::overlap`): a refresh of the first page goes on without
+    /// waiting, the running one's declared range does not hold it back, and
+    /// title bytes over its page wait for it first.
+    #[test]
+    fn an_early_refresh_waits_only_over_the_running_submissions_pages() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _tables = crate::memory::tests::tables();
+        let p = crate::watch::tests::pool(3);
+        let len = 3 * PAGE;
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        let title = |at: usize| (p + at) as *mut u8;
+        let host = |at: usize| copy.read_host((p + at) as u64 & !3, 1)[0].to_le_bytes()[at % 4];
+        copy.update(p, len);
+        // The running submission declared a range of the second page.
+        let (from, to) = (p + PAGE + 8, p + PAGE + 24);
+        copy.writing(from, to - from, false);
+        let writes = crate::overlap::Writes::new(
+            [(Arc::as_ptr(&copy) as usize, from, to)].into_iter(),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+            false,
+            |_| Vec::new(),
+        );
+        crate::overlap::running(Some(Arc::new(writes)));
+        crate::overlap::tests::ON.store(true, Relaxed);
+        assert!(crate::overlap::begin(true, &[]));
+        // SAFETY: bytes of our pool.
+        unsafe {
+            title(4).write_volatile(0x11);
+            title(PAGE + 40).write_volatile(0x22);
+        }
+        assert!(copy.update(p, PAGE) > 0, "the first page is copied");
+        assert!(crate::overlap::early(), "without waiting");
+        assert_eq!(host(4), 0x11);
+        assert!(copy.update(p + PAGE, PAGE) > 0, "the second page is copied");
+        assert!(!crate::overlap::early(), "after waiting");
+        assert_eq!(host(PAGE + 40), 0x22);
+        crate::overlap::tests::ON.store(false, Relaxed);
+        crate::overlap::running(None);
+        copy.copy_back(from, to - from);
         unregister(p, p as u64);
     }
 

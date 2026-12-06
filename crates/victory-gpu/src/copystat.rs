@@ -264,6 +264,19 @@ pub(crate) enum C {
     OverlapCopyBytes,
     OverlapSnapshotHits,
     OverlapSnapshotBytes,
+    /// `VICTORY_OVERLAP` (`crate::overlap`): submissions prepared early,
+    /// and not though one ran (it wrote undeclared memory or named their
+    /// lists); preparing before the wait, the wait; waits by reason.
+    OverlapEarly,
+    OverlapNever,
+    OverlapEarlyUs,
+    OverlapLandUs,
+    OverlapByRefresh,
+    OverlapBySnapshot,
+    OverlapByCopy,
+    OverlapByTexture,
+    OverlapByTable,
+    OverlapByEnd,
     GpuBracketed,
 }
 const COUNTERS: usize = C::GpuBracketed as usize + 1;
@@ -711,6 +724,21 @@ pub(crate) fn log(frames: f64) {
             mb(c[C::OverlapCopyBytes as usize]),
             c[C::OverlapSnapshotHits as usize],
             mb(c[C::OverlapSnapshotBytes as usize]),
+        );
+    }
+    if c[C::OverlapEarly as usize] + c[C::OverlapNever as usize] > 0.0 {
+        tracing::info!(
+            "overlap per frame: {:.1} submissions prepared early, {:.1} not though one ran (undeclared writes or a shared list); {:.1} ms prepared before waiting {:.1} ms; waits at a refresh {:.1}, a snapshot {:.1}, a title copy {:.1}, a texture {:.1}, a page table {:.1}, the end {:.1}",
+            c[C::OverlapEarly as usize],
+            c[C::OverlapNever as usize],
+            ms(c[C::OverlapEarlyUs as usize]),
+            ms(c[C::OverlapLandUs as usize]),
+            c[C::OverlapByRefresh as usize],
+            c[C::OverlapBySnapshot as usize],
+            c[C::OverlapByCopy as usize],
+            c[C::OverlapByTexture as usize],
+            c[C::OverlapByTable as usize],
+            c[C::OverlapByEnd as usize],
         );
     }
     if c[C::GpuBracketed as usize] > 0.0 {

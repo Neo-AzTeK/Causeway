@@ -1790,9 +1790,8 @@ pub(crate) fn gpu_wrote(at: usize, len: usize) {
     changed_in(&mut guards(), first, last, false, false);
 }
 
-/// Diagnostics: the other addresses (page starts) the title shows the page
-/// holding `at` at (`alias_of`).
-#[cfg(feature = "diagnostics")]
+/// The other addresses (page starts) the title shows the page holding
+/// `at` at (`alias_of`).
 pub(crate) fn shown_elsewhere(at: usize) -> Vec<usize> {
     guards()
         .alias_of
