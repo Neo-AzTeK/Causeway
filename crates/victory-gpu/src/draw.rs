@@ -26,6 +26,13 @@ use crate::object::This;
 const DEPTH_FORMAT: ash::vk::Format = ash::vk::Format::D32_SFLOAT;
 use crate::pipeline::host::HostPipeline;
 
+/// Vertex buffer bindings: `(slot, buffer, offset)`.
+type VertexBindings = Vec<(u32, ash::vk::Buffer, u64)>;
+/// Cache of non-fresh table entries: `(slot, table_addr, offset_dwords, kind)` -> `(header_words, table_gen)`.
+type TableCache = std::collections::HashMap<(u8, u64, u32, u8), ([u32; 3], u64)>;
+/// One logged SRV binding.
+type BindLogEntry = (u32, u8, u32, Option<usize>, bool, Option<(u32, u32, ash::vk::Format)>, bool);
+
 /// Where the root view's address lies in the copy its raw view shows, else
 /// why a draw or dispatch reading it must be dropped.
 fn root_view_offset(root: Option<&Root>) -> Result<u32, &'static str> {
@@ -151,7 +158,7 @@ pub(crate) struct State {
     /// Per-list cache of non-fresh table entries already mirrored & made
     /// readable at `table_gen`: `(slot, table_addr, offset_dwords, kind)` ->
     /// `(header_words, table_gen)`.
-    table_cache: std::collections::HashMap<(u8, u64, u32, u8), ([u32; 3], u64)>,
+    table_cache: TableCache,
     /// Per-list cache of `read_through_table` calls: `(slot, table_addr, n)` -> `table_gen`.
     read_table_cache: std::collections::HashMap<(u8, u64, u32), u64>,
 }
@@ -1250,6 +1257,7 @@ impl State {
         list.note_op(|| format!("clear uav {values:x?} float {float}: {}", describe(Some(&view))));
         // SAFETY: an open list; both slots view the live resource.
         list.gpu_op();
+        // SAFETY: `list` is open; `resource`, the descriptor handles and `values` outlive the call.
         unsafe {
             if float {
                 let values = values.map(f32::from_bits);
@@ -1502,13 +1510,13 @@ impl State {
             // handle and triggers a TCP GPUVM fault, without scanning the whole
             // 64 KiB table.
             for r in &t.used {
-                if r.root == RootType::Table && r.kind != ResourceType::Sampler {
-                    if let Some(&Root::Table(table)) = self.compute.get(usize::from(r.slot))
-                        && table != 0
-                    {
-                        let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
-                        Self::patch_vvie_descriptors(&sparse, desc_addr, 32);
-                    }
+                if r.root == RootType::Table
+                    && r.kind != ResourceType::Sampler
+                    && let Some(&Root::Table(table)) = self.compute.get(usize::from(r.slot))
+                    && table != 0
+                {
+                    let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+                    Self::patch_vvie_descriptors(sparse, desc_addr, 32);
                 }
             }
         }
@@ -1640,7 +1648,9 @@ impl State {
             return false;
         };
         while p < end {
+            // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data; all-zero is valid.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: `VirtualQuery` only inspects the address and writes `info`, which is live.
             let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
             if n == 0 {
                 break;
@@ -1752,7 +1762,7 @@ impl State {
             // Not shadowed: map it so reads are defined (zeros).
             return sparse.ensure_mapped(addr, len.max(1));
         };
-        let end = (addr + len.max(1) as u64).min(s.start + s.len as u64);
+        let end = (addr + len.max(1) as u64).min(s.start + s.len);
         if end <= addr {
             return sparse.ensure_mapped(addr, 1);
         }
@@ -1995,7 +2005,7 @@ impl State {
         // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6
         // (two triangles) in a sparse scratch buffer, mirroring the D3D12
         // fallback's `rectangles()` expansion.
-        let rect_scratch: Option<(Vec<(u32, ash::vk::Buffer, u64)>, u32)> = if self.topology == RECTANGLES
+        let rect_scratch: Option<(VertexBindings, u32)> = if self.topology == RECTANGLES
             && indexed_params.is_none()
         {
             let p_inputs: Vec<(u32, u32)> = p
@@ -2098,9 +2108,9 @@ impl State {
         }
         // Merge the scratch overrides with any remaining (e.g. instanced) slots
         // from `vbufs` rather than discarding the non-overridden ones.
-        let (vertices, vbufs_override): (u32, Option<Vec<(u32, ash::vk::Buffer, u64)>>) = match &rect_scratch {
+        let (vertices, vbufs_override): (u32, Option<VertexBindings>) = match &rect_scratch {
             Some((scratch, count)) => {
-                let mut merged: Vec<(u32, ash::vk::Buffer, u64)> = scratch.clone();
+                let mut merged: VertexBindings = scratch.clone();
                 if let Some(sparse) = crate::vk::sparse() {
                     let overridden: std::collections::HashSet<u32> =
                         scratch.iter().map(|&(s, _, _)| s).collect();
@@ -2172,8 +2182,7 @@ impl State {
         vk.alloc_current_desc_set();
         let mut sampled_rt_images: Vec<ash::vk::Image> = Vec::new();
         let mut sampled_rt_keys: Vec<usize> = Vec::new();
-        let mut bind_log: Vec<(u32, u8, u32, Option<usize>, bool, Option<(u32, u32, ash::vk::Format)>, bool)> =
-            Vec::new();
+        let mut bind_log: Vec<BindLogEntry> = Vec::new();
         // Bind SRVs in the shader's translated resource order (t.used), which
         // matches spirv.rs's ascending-rsrc binding 0..N-1, not raw table offset.
         let mut used_tex: Vec<&victory_shader::UsedResource> = p
@@ -2205,7 +2214,7 @@ impl State {
             let raw_view = crate::descriptor::view(base.wrapping_add(off));
             let view = raw_view
                 .as_ref()
-                .and_then(|v| crate::descriptor::host::placed_texture(v))
+                .and_then(crate::descriptor::host::placed_texture)
                 .or(raw_view);
             let res_key = match view {
                 Some(crate::descriptor::View::Shader(r, _))
@@ -2261,7 +2270,7 @@ impl State {
                             let path = format!("/tmp/vk_tex/{res_key}_{tw}x{th}_fmt{fmt}.ppm");
                             let mut ppm = Vec::with_capacity(linear.len() / 4 * 3 + 16);
                             ppm.extend_from_slice(format!("P6\n{tw} {th}\n255\n").as_bytes());
-                            for px in linear.chunks_exact(4) {
+                            for px in linear.as_chunks::<4>().0 {
                                 ppm.extend_from_slice(&px[..3]);
                             }
                             if std::fs::create_dir_all("/tmp/vk_tex").is_ok() {
@@ -2435,7 +2444,7 @@ impl State {
             let dump = |name: &str, addr: u64, len: usize| {
                 let mut b = vec![0u8; len];
                 let ok = sparse.read_mapped(addr, &mut b);
-                let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let words: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
                 tracing::info!(name, addr = format_args!("{addr:#x}"), ok, words = ?words, "native Vulkan graphics data");
                 words
             };
@@ -2446,9 +2455,10 @@ impl State {
                 let buf = u64::from(w[0]) | (u64::from(w[1] & 0xffff) << 32);
                 dump("ps cbuffer +32", buf + 32, 32);
                 let sh = crate::shadow::find(buf, 1).map(|s| (s.start, s.len));
-                // SAFETY: diagnostics only; skip null/zero buffers (the title
-                // may not have filled the cbuffer yet).
+                // Diagnostics only: skip null/zero buffers (the title may not have
+                // filled the cbuffer yet).
                 if buf != 0 {
+                    // SAFETY: diagnostics only; `buf` is non-null title memory, read unaligned.
                     let raw: [u32; 24] = unsafe { (buf as *const [u32; 24]).read_unaligned() };
                     tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, raw = ?raw, "native Vulkan graphics cbuffer source");
                 } else {
@@ -2531,11 +2541,15 @@ impl State {
                 let _ = vk.flush_graphics_batch();
                 if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
                     let lit = rgba
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                         .count();
                     let colors = rgba
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|p| (p[0], p[1], p[2]))
                         .collect::<std::collections::HashSet<_>>()
                         .len();
@@ -2557,7 +2571,7 @@ impl State {
         if crate::queue::is_shown_plane(rt_key) && (24..=40).contains(&crate::queue::presented()) {
             let _ = vk.flush_graphics_batch();
             if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
-                let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                let lit = rgba.as_chunks::<4>().0.iter().filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
                 tracing::info!(
                     frame = crate::queue::presented(),
                     kind = "draw",
@@ -2579,7 +2593,7 @@ impl State {
             vk.mark_render_target_dirty(rt_key);
         }
         let n = NATIVE_DRAWS.fetch_add(1, Ordering::Relaxed);
-        if n < 20 || n % 2000 == 0 {
+        if n < 20 || n.is_multiple_of(2000) {
             tracing::info!(
                 n,
                 ok,
@@ -2650,6 +2664,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         list.gpu_op();
+        // SAFETY: `list` is open with the pipeline and roots bound by `prepare_for`.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         {
@@ -2825,6 +2840,7 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     // SAFETY: an open list with everything set.
                     list.gpu_op();
+                    // SAFETY: `l6` is the open host list with the mesh pipeline bound.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -3616,8 +3632,8 @@ impl State {
                         UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
                     },
                 };
-                // SAFETY: an open list.
                 list.gpu_op();
+                // SAFETY: an open list.
                 unsafe { list.list.ResourceBarrier(&[all]) };
                 crate::list::ensure_state(list, r as This, COPY_SOURCE);
                 let read = crate::capture::read_back(&host.device, &list.list, t);
@@ -3793,6 +3809,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             list.gpu_op();
+            // SAFETY: `list` is open with the pipeline and roots bound by `prepare`.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -3917,6 +3934,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             list.gpu_op();
+            // SAFETY: `list` is open with the pipeline, roots and index buffer bound by `prepare`.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -4119,6 +4137,7 @@ impl State {
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
         list.gpu_op();
+        // SAFETY: `list` is open; the signature and argument/counter buffers are live (kept by the list).
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,

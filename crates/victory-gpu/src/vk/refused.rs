@@ -36,7 +36,7 @@ pub(crate) fn dispatch(pipeline: &str, why: &'static str) {
 pub(crate) fn take() -> (u64, u64, String) {
     let reasons = std::mem::take(&mut *DISPATCH_REASONS.lock().unwrap_or_else(|e| e.into_inner()));
     let mut reasons: Vec<_> = reasons.into_iter().collect();
-    reasons.sort_by(|a, b| b.1.cmp(&a.1));
+    reasons.sort_by_key(|a| std::cmp::Reverse(a.1));
     let reasons = reasons
         .iter()
         .map(|(why, n)| format!("{why}={n}"))

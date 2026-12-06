@@ -4321,6 +4321,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if !title_dst && crate::um::title::on_card_any(src as usize, len) {
         if len >= crate::pull::LEAST
             && let Some(host) = host()
+            // SAFETY: the caller guarantees `dst` is writable for `len` bytes.
             && unsafe { crate::pull::read(host, src as usize, dst, len) }
         {
             return;

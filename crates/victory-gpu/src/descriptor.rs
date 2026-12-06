@@ -154,7 +154,10 @@ fn mirror(handle: u64) {
 static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(windows)]
-static PAGE_HASHES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (u64, [u64; 16])>>> =
+type PageHashMap = std::collections::HashMap<usize, (u64, [u64; 16])>;
+
+#[cfg(windows)]
+static PAGE_HASHES: std::sync::LazyLock<std::sync::Mutex<PageHashMap>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(windows)]
@@ -162,11 +165,12 @@ fn hash_4k_chunks(bytes: &[u8]) -> [u64; 16] {
     let mut hashes = [0u64; 16];
     for (i, chunk) in bytes.chunks(4096).take(16).enumerate() {
         let mut h: u64 = 0xcbf29ce484222325;
-        for word in chunk.chunks_exact(8) {
-            let v = u64::from_ne_bytes(word.try_into().unwrap());
+        let (words, rem) = chunk.as_chunks::<8>();
+        for word in words {
+            let v = u64::from_ne_bytes(*word);
             h = (h ^ v).wrapping_mul(0x100000001b3);
         }
-        for &b in chunk.chunks_exact(8).remainder() {
+        for &b in rem {
             h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
         }
         hashes[i] = h;

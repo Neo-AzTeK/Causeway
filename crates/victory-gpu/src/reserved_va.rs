@@ -139,8 +139,11 @@ pub struct ReservedBufferBackend {
 // SAFETY: D3D12 device, queue, and resource interfaces are thread-safe when
 // command queue mutations are serialized by `state`.
 #[cfg(windows)]
+// SAFETY: see the invariants above: the D3D12 objects are free-threaded and
+// mutation is serialized by `state`.
 unsafe impl Send for ReservedBufferBackend {}
 #[cfg(windows)]
+// SAFETY: as for `Send`.
 unsafe impl Sync for ReservedBufferBackend {}
 
 #[cfg(windows)]
@@ -476,6 +479,7 @@ mod tests {
         };
         let make = |kind, state| {
             let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: `desc`, the heap properties and `r` outlive the call.
             unsafe {
                 host.device
                     .CreateCommittedResource(
@@ -492,6 +496,8 @@ mod tests {
         };
         let upload = make(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         let readback = make(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: `upload` is a live upload buffer of `TILE_SIZE` bytes; the mapping is
+        // written and unmapped here.
         unsafe {
             let mut ptr = std::ptr::null_mut();
             upload.Map(0, None, Some(&mut ptr)).unwrap();
@@ -499,6 +505,7 @@ mod tests {
             upload.Unmap(0, None);
         }
         let list = host.new_list().unwrap();
+        // SAFETY: `list` is open and its buffers are live and sized for `TILE_SIZE`.
         unsafe {
             list.gpu_op();
             list.list.CopyBufferRegion(backend.buffer(), b, &upload, 0, TILE_SIZE);
@@ -506,6 +513,7 @@ mod tests {
         }
         list.close();
         host.execute(&[&list]);
+        // SAFETY: `readback` is a live readback buffer of `TILE_SIZE` bytes, idle after `execute`.
         let bytes = unsafe {
             let mut ptr = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut ptr)).unwrap();
@@ -520,12 +528,14 @@ mod tests {
         backend.flush_mappings();
         assert_eq!(backend.mapped_bytes(), 2 * TILE_SIZE);
         let list = host.new_list().unwrap();
+        // SAFETY: `list` is open and its buffers are live and sized for `TILE_SIZE`.
         unsafe {
             list.gpu_op();
             list.list.CopyBufferRegion(&readback, 0, backend.buffer(), b, TILE_SIZE);
         }
         list.close();
         host.execute(&[&list]);
+        // SAFETY: `readback` is a live readback buffer of `TILE_SIZE` bytes, idle after `execute`.
         let zeros = unsafe {
             let mut ptr = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut ptr)).unwrap();

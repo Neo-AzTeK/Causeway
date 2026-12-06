@@ -55,6 +55,7 @@ pub(crate) struct NativeMutex<T> {
 // SAFETY: `data` is only reached while the lock is held (either primitive
 // gives exclusive access), so `T: Send` carries over like on `std::sync::Mutex`.
 unsafe impl<T: Send> Send for NativeMutex<T> {}
+// SAFETY: as for `Send`: `data` is only reached under the lock.
 unsafe impl<T: Send> Sync for NativeMutex<T> {}
 
 impl<T> NativeMutex<T> {

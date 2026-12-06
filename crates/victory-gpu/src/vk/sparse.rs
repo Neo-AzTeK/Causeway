@@ -374,8 +374,8 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
         // semaphore or a wait; the RECTLIST hang may be a draw reading a
         // tile whose bind has not run (`docs/TODO/vk-intro-freeze.md`).
         if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_BIND_WAIT") {
-            // SAFETY: the queue is ours, used under `queue_lock`.
             let t = std::time::Instant::now();
+            // SAFETY: the queue is ours, used under `queue_lock`.
             let ok = check("sparse bind drain", unsafe { self.ctx.device.queue_wait_idle(self.ctx.queue) }).is_ok();
             journal::waited("sparse bind drain", t, ok, None);
         }

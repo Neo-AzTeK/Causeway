@@ -109,8 +109,8 @@ impl VkContext {
         if !submitted {
             return false;
         }
-        // SAFETY: the queue handle is ours; the submit above is in flight.
         let t = std::time::Instant::now();
+        // SAFETY: the queue handle is ours; the submit above is in flight.
         let drained = check("graphics batch drain", unsafe { self.device.queue_wait_idle(self.queue) }).is_ok();
         journal::waited("graphics batch drain", t, drained, None);
         if !drained {

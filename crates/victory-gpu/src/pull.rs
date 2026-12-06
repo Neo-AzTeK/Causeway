@@ -154,6 +154,9 @@ pub(crate) unsafe fn read(host: &crate::host::Host, src: usize, dst: *mut u8, le
                 return false;
             };
             let src_offset = piece_addr - start;
+            // SAFETY: `reader`'s allocator, list, buffer and event are ours and idle
+            // (reset here, waited on below); `dst` is writable for `len` bytes (this
+            // fn's contract) and `done + chunk <= len`.
             let copied = unsafe {
                 if reader.allocator.Reset().is_err() || reader.list.Reset(&reader.allocator, None).is_err() {
                     return false;

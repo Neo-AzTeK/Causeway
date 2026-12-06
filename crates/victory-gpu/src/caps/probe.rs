@@ -134,6 +134,8 @@ fn probe_os_memory() -> OsMemoryCaps {
     use windows_sys::Win32::System::Memory as mem;
 
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    // SAFETY: the allocation is ours, 4096 bytes, written and watched once, then
+    // released; the out-pointers are live locals.
     let write_watch = unsafe {
         let p = mem::VirtualAlloc(
             std::ptr::null(),
@@ -153,6 +155,7 @@ fn probe_os_memory() -> OsMemoryCaps {
             ok
         }
     };
+    // SAFETY: `GetModuleHandleA`/`GetProcAddress` take NUL-terminated literals.
     let discard = unsafe {
         let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
         !k32.is_null() && GetProcAddress(k32, c"DiscardVirtualMemory".as_ptr().cast()).is_some()

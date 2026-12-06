@@ -165,6 +165,7 @@ impl VkContext {
         }
         // SAFETY: `cmd` is recording and ours under `cmd_guard`; the batch
         // fence is used only here, under `pending_batch`.
+        #[allow(clippy::blocks_in_conditions)]
         let ok = unsafe {
             self.device.end_command_buffer(cmd).is_ok()
                 && self.device.reset_fences(&[self.batch_fence]).is_ok()

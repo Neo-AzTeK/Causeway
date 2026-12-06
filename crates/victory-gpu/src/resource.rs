@@ -236,7 +236,7 @@ pub(crate) fn detile_mip0(resource: This) -> Option<(u32, u32, ash::vk::Format, 
     let tex = texture_layout(&desc)?;
     let plane = tex.planes.first()?;
     let tiled_len = usize::try_from(plane.layout.size).ok()?;
-    if tiled_len == 0 || !crate::texture::committed(ptr as *const u8, tiled_len) {
+    if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
         return None;
     }
     let (tw, th) = (desc.width as u32, desc.height);
@@ -249,7 +249,7 @@ pub(crate) fn detile_mip0(resource: This) -> Option<(u32, u32, ash::vk::Format, 
     }
     let mut linear = vec![0u8; lin_len];
     // SAFETY: `committed(ptr, tiled_len)` verified readable memory.
-    let tiled = unsafe { std::slice::from_raw_parts(ptr as *const u8, tiled_len) };
+    let tiled = unsafe { std::slice::from_raw_parts(ptr, tiled_len) };
     plane
         .layout
         .detile(tiled, 0, 0, &mut linear, row_pitch, lin_len)

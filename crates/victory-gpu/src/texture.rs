@@ -297,7 +297,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// (so a native Vulkan sampled image must be re-filled when it changes).
 pub(crate) fn title_written_key(key: usize) -> bool {
     crate::resource::host_resource(key as crate::object::This)
-        .map(|t| title_written(t))
+        .map(title_written)
         .unwrap_or(false)
 }
 

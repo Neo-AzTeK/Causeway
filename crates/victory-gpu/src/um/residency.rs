@@ -129,14 +129,14 @@ fn set_card_bit(at: usize, len: usize, on: bool) {
     }
     let first = at >> 16;
     let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
-    for word in first / 64..=last / 64 {
+    for (word, card) in CARD_PAGES.iter().enumerate().take(last / 64 + 1).skip(first / 64) {
         let low = if word == first / 64 { first % 64 } else { 0 };
         let high = if word == last / 64 { last % 64 } else { 63 };
         let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
         if on {
-            CARD_PAGES[word].fetch_or(mask, Ordering::Release);
+            card.fetch_or(mask, Ordering::Release);
         } else {
-            CARD_PAGES[word].fetch_and(!mask, Ordering::Release);
+            card.fetch_and(!mask, Ordering::Release);
         }
     }
 }
@@ -149,11 +149,11 @@ pub(crate) fn any_on_card(at: usize, len: usize) -> bool {
     }
     let first = at >> 16;
     let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
-    for word in first / 64..=last / 64 {
+    for (word, card) in CARD_PAGES.iter().enumerate().take(last / 64 + 1).skip(first / 64) {
         let low = if word == first / 64 { first % 64 } else { 0 };
         let high = if word == last / 64 { last % 64 } else { 63 };
         let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
-        if CARD_PAGES[word].load(Ordering::Acquire) & mask != 0 {
+        if card.load(Ordering::Acquire) & mask != 0 {
             return true;
         }
     }
@@ -262,12 +262,12 @@ pub(crate) fn heat(at: usize, len: usize) {
     }
     let first = at >> 16;
     let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
-    for word in first / 64..=last / 64 {
+    for (word, heat) in HEAT.iter().enumerate().take(last / 64 + 1).skip(first / 64) {
         let low = if word == first / 64 { first % 64 } else { 0 };
         let high = if word == last / 64 { last % 64 } else { 63 };
         let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
-        if HEAT[word].load(Ordering::Relaxed) & mask != mask {
-            HEAT[word].fetch_or(mask, Ordering::Relaxed);
+        if heat.load(Ordering::Relaxed) & mask != mask {
+            heat.fetch_or(mask, Ordering::Relaxed);
         }
     }
 }
@@ -307,7 +307,7 @@ struct Move {
 }
 
 fn coalesce_runs(mut moves: Vec<Move>, limit: usize) -> Vec<(usize, usize, usize)> {
-    moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
+    moves.sort_unstable_by_key(|m| std::cmp::Reverse(m.weight));
     moves.truncate(limit);
     moves.sort_unstable_by_key(|m| (m.id, m.index));
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();

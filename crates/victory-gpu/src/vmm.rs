@@ -267,13 +267,15 @@ fn discard_os_page(addr: u64, len: u64, mode: DiscardMode) -> bool {
             use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
             type DiscardFn = unsafe extern "system" fn(*mut core::ffi::c_void, usize) -> u32;
             static FN: OnceLock<Option<DiscardFn>> = OnceLock::new();
+            // SAFETY: `GetModuleHandleA`/`GetProcAddress` take NUL-terminated literals,
+            // and the exported `DiscardVirtualMemory` has the `DiscardFn` signature.
             let f = *FN.get_or_init(|| unsafe {
                 let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
                 if k32.is_null() {
                     return None;
                 }
                 let p = GetProcAddress(k32, c"DiscardVirtualMemory".as_ptr().cast())?;
-                Some(std::mem::transmute::<_, DiscardFn>(p))
+                Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, DiscardFn>(p))
             });
             // SAFETY: caller passes a committed host-RAM page range of `len` bytes.
             f.is_some_and(|discard| unsafe { discard(addr as *mut core::ffi::c_void, len as usize) == 0 })

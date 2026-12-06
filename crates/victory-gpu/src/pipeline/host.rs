@@ -298,6 +298,7 @@ impl GraphicsState {
                     offset,
                     format,
                     per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                    // SAFETY: D3D12 requires `SemanticName` to be a NUL-terminated string.
                     semantic: unsafe { CStr::from_ptr(e.SemanticName.0.cast()) }.to_string_lossy().into_owned(),
                     semantic_index: e.SemanticIndex,
                 }
@@ -459,10 +460,11 @@ impl HostPipeline {
         // native-only pipeline in milliseconds and DO NOT queue an eager
         // D3D12/DXIL (vkd3d-proton) compilation that would stall the world
         // transition. A draw the native path cannot run is refused.
-        if crate::vk::active() && g.is_some() {
-            if let Some(native) = Self::build_native(shaders, g) {
-                return Some(native);
-            }
+        if crate::vk::active()
+            && g.is_some()
+            && let Some(native) = Self::build_native(shaders, g)
+        {
+            return Some(native);
         }
         // Native Vulkan compute: a single compute stage that translates to
         // SPIR-V needs no D3D12 PSO (try_dispatch_native_vulkan uses the

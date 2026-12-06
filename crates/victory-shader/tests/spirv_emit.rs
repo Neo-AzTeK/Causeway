@@ -1,3 +1,6 @@
+// Hex groupings follow the instruction-word fields; `x << 0`/`| 0` keep the layout columns aligned.
+#![allow(clippy::unusual_byte_groupings, clippy::identity_op)]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

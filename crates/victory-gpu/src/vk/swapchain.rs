@@ -399,8 +399,8 @@ impl VkContext {
         // image shows late instead of starving the swapchain. The views live
         // with the swapchain, so a late frame leaves nothing to clean up
         // under a running submission.
-        // SAFETY: a plain fence wait; only the timeout varies.
         let t = std::time::Instant::now();
+        // SAFETY: a plain fence wait; only the timeout varies.
         let fenced = bounded_wait(|timeout| unsafe { d.wait_for_fences(&[self.oneshot_fence], true, timeout) }, WAIT_TRY);
         let fenced = check("present fence", fenced);
         journal::waited("present fence", t, fenced.is_ok(), Some(seq));

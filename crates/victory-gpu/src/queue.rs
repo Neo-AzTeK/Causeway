@@ -85,7 +85,9 @@ fn read_title_memory(addr: u64, len: usize) -> Option<Vec<u8>> {
     let mut p = addr as usize;
     let endp = end as usize;
     while p < endp {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data; all-zero is valid.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` only inspects the address and writes `info`, which is live.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
             break;
@@ -461,7 +463,7 @@ extern "system" fn present(
             vk.dump_render_targets_to_ppm(dir);
         }
     }
-    if frame.is_power_of_two() || (crate::vk::active() && frame % 100 == 0) {
+    if frame.is_power_of_two() || (crate::vk::active() && frame.is_multiple_of(100)) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
@@ -587,11 +589,11 @@ extern "system" fn present(
                         None
                     };
                     let readback_ms = rb_start.elapsed().as_secs_f64() * 1000.0;
-                    if readback.is_some() && (frame < 8 || frame % 50 == 0) {
+                    if readback.is_some() && (frame < 8 || frame.is_multiple_of(50)) {
                         tracing::info!(frame, plane = r as usize, readback_ms, "present readback timing");
                     }
                     if let Some((rgba, w, h)) = readback {
-                        let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                        let lit = rgba.as_chunks::<4>().0.iter().filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
                         if (36..=42).contains(&frame) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan plane frame 36..42");
                         }
@@ -600,7 +602,7 @@ extern "system" fn present(
                             if !DUMPED.swap(true, Ordering::Relaxed) {
                                 let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
                                 ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-                                for px in rgba.chunks_exact(4) {
+                                for px in rgba.as_chunks::<4>().0 {
                                     ppm.extend_from_slice(&px[..3]);
                                 }
                                 let _ = std::fs::write("/tmp/frame39.ppm", &ppm);
@@ -612,7 +614,7 @@ extern "system" fn present(
                             if !DIAG_DUMPED.swap(true, Ordering::Relaxed) {
                                 let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
                                 ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-                                for px in rgba.chunks_exact(4) {
+                                for px in rgba.as_chunks::<4>().0 {
                                     ppm.extend_from_slice(&px[..3]);
                                 }
                                 let _ = std::fs::write("/tmp/frame_diag.ppm", &ppm);
@@ -624,7 +626,7 @@ extern "system" fn present(
                             if !INTRO_DUMPED.swap(true, Ordering::Relaxed) {
                                 let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
                                 ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-                                for px in rgba.chunks_exact(4) {
+                                for px in rgba.as_chunks::<4>().0 {
                                     ppm.extend_from_slice(&px[..3]);
                                 }
                                 let _ = std::fs::write("/tmp/frame_intro_ui.ppm", &ppm);
@@ -636,7 +638,7 @@ extern "system" fn present(
                             if !MENU_DUMPED.swap(true, Ordering::Relaxed) {
                                 let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
                                 ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-                                for px in rgba.chunks_exact(4) {
+                                for px in rgba.as_chunks::<4>().0 {
                                     ppm.extend_from_slice(&px[..3]);
                                 }
                                 let _ = std::fs::write("/tmp/frame_menu.ppm", &ppm);
@@ -650,7 +652,7 @@ extern "system" fn present(
                             if !POST_BTN_DUMPED.swap(true, Ordering::Relaxed) {
                                 let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
                                 ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-                                for px in rgba.chunks_exact(4) {
+                                for px in rgba.as_chunks::<4>().0 {
                                     ppm.extend_from_slice(&px[..3]);
                                 }
                                 let _ = std::fs::write("/tmp/frame_post_btn.ppm", &ppm);
@@ -663,7 +665,7 @@ extern "system" fn present(
                             if !LATE_DUMPED.swap(true, Ordering::Relaxed) {
                                 let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
                                 ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-                                for px in rgba.chunks_exact(4) {
+                                for px in rgba.as_chunks::<4>().0 {
                                     ppm.extend_from_slice(&px[..3]);
                                 }
                                 let _ = std::fs::write("/tmp/frame_late.ppm", &ppm);
@@ -678,12 +680,14 @@ extern "system" fn present(
                     {
                         // Written by a native Vulkan compute pass into title memory:
                         // read it back and upload, mirroring the graphics path.
+                        // SAFETY: `texture` is a live D3D12 resource; `GetDesc` only reads its description.
                         let w = unsafe { texture.GetDesc() }.Width as u32;
-                        let h = unsafe { texture.GetDesc() }.Height as u32;
+                        // SAFETY: as above.
+                        let h = unsafe { texture.GetDesc() }.Height;
                         if let Some(rgba) = read_title_memory(addr, len)
                             && rgba.len() >= (w as usize) * (h as usize) * 4
                         {
-                            let lit = rgba.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                            let lit = rgba.as_chunks::<4>().0.iter().filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
                             if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }

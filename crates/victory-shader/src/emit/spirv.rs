@@ -1694,7 +1694,6 @@ fn emit_checked(
         push_inst(body, OP_SELECT, &[t_u64, out, use_base, shifted, bda_base_u64]);
         (out, use_base)
     };
-    let bda_sink_store_u64 = bda_sink_store_u64;
 
     let bda_load_u32 = |b: &mut SpirvBuilder, body: &mut Vec<u32>, addr: u32| -> u32 {
         let (phys, _safe) = resolve_bda(b, body, addr);
@@ -1731,6 +1730,7 @@ fn emit_checked(
         i
     };
 
+    #[allow(clippy::type_complexity)]
     let mut block_bodies: Vec<Option<(u32, Vec<PhiSlot>, Vec<u32>)>> = (0..program.blocks.len()).map(|_| None).collect();
 
     for &bi in &rpo {
@@ -4473,10 +4473,10 @@ fn emit_checked(
                         let c_fzero = b.c_f32(0.0);
                         let mut ch = [c_fzero; 4];
                         let mut slot = 0u8;
-                        for c in 0..4 {
+                        for (c, chan) in ch.iter_mut().enumerate() {
                             if (*dmask >> c) & 1 != 0 {
                                 let u = read_op(&mut b, &vals, inst, *data, slot);
-                                ch[c] = to_f32(&mut b, &mut body, u);
+                                *chan = to_f32(&mut b, &mut body, u);
                                 slot += 1;
                             }
                         }
@@ -4894,7 +4894,7 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> Result<(), String> {
         let wc = (w0 >> 16) as usize;
         let op = (w0 & 0xffff) as u16;
         if wc == 0 || i + wc > fn_words.len() {
-            return Err(format!("malformed instruction"));
+            return Err("malformed instruction".to_string());
         }
         let ops = &fn_words[i + 1..i + wc];
         match op {
@@ -4907,7 +4907,7 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> Result<(), String> {
                 is_cond.push(false);
                 cur = Some(idx);
             }
-            OP_SELECTION_MERGE if ops.len() >= 1 => {
+            OP_SELECTION_MERGE if !ops.is_empty() => {
                 if let Some(c) = cur {
                     sel_merge_lbl[c] = Some(ops[0]);
                 }
@@ -4936,14 +4936,14 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> Result<(), String> {
 
     let n = succ_lbls.len();
     if n == 0 {
-        return Err(format!("no blocks"));
+        return Err("no blocks".to_string());
     }
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, sl) in succ_lbls.iter().enumerate() {
         for &l in sl {
             let Some(&v) = lbl_to_idx.get(&l) else {
-                return Err(format!("branch to an unknown label"));
+                return Err("branch to an unknown label".to_string());
             };
             succs[u].push(v);
             preds[v].push(u);
@@ -5038,10 +5038,10 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> Result<(), String> {
             continue;
         };
         let Some(&m) = lbl_to_idx.get(&ml) else {
-            return Err(format!("unknown selection merge label"));
+            return Err("unknown selection merge label".to_string());
         };
         if rpo_pos[m] != usize::MAX && !dominates(&idom, &rpo_pos, h, m) {
-            return Err(format!("selection header does not dominate its merge"));
+            return Err("selection header does not dominate its merge".to_string());
         }
         // Innermost enclosing loop (if any) gives legal break/continue exits.
         let inner_loop = loops
@@ -5107,7 +5107,7 @@ fn check_ssa_dominance(
         let wc = (w0 >> 16) as usize;
         let op = (w0 & 0xffff) as u16;
         if wc == 0 || i + wc > fn_words.len() {
-            return Err(format!("malformed instruction"));
+            return Err("malformed instruction".to_string());
         }
         let ops = &fn_words[i + 1..i + wc];
         if op == OP_LABEL {
@@ -5143,14 +5143,15 @@ fn check_ssa_dominance(
         let ok = match op {
             OP_PHI => {
                 let mut ok = true;
-                for pair in ops[2..].chunks_exact(2) {
+                for pair in ops[2..].as_chunks::<2>().0 {
                     let Some(&pb) = lbl_to_idx.get(&pair[1]) else {
-                        return Err(format!("OpPhi parent with unknown label"));
+                        return Err("OpPhi parent with unknown label".to_string());
                     };
-                    if let Some(&(db, _)) = def.get(&pair[0]) {
-                        if rpo_pos[pb] != usize::MAX && !dominates(idom, rpo_pos, db, pb) {
-                            ok = false;
-                        }
+                    if let Some(&(db, _)) = def.get(&pair[0])
+                        && rpo_pos[pb] != usize::MAX
+                        && !dominates(idom, rpo_pos, db, pb)
+                    {
+                        ok = false;
                     }
                 }
                 ok

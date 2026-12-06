@@ -164,12 +164,12 @@ fn main() {
         t.unsupported.values().map(|v| v.0).sum::<usize>()
     );
     let mut u: Vec<_> = t.unsupported.into_iter().collect();
-    u.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    u.sort_by_key(|a| std::cmp::Reverse(a.1.0));
     for (k, (n, ex)) in u.iter().take(20) {
         println!("  unsupported {n:5}  {k}  (e.g. {ex})");
     }
     let mut v: Vec<_> = t.invalid.into_iter().collect();
-    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    v.sort_by_key(|a| std::cmp::Reverse(a.1.0));
     for ((kind, rule), (n, ex)) in v.iter().take(30) {
         println!(
             "  invalid {kind:9} {n:5}  {rule}\n      e.g. {}",

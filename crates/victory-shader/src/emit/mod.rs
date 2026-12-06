@@ -779,9 +779,9 @@ pub fn translate_spirv(
         (_, HwStage::Ps) => (spirv::SpirvStage::Pixel, &[][..]),
         (crate::native::StageIo::Ms(ms), HwStage::Ms) => (
             spirv::SpirvStage::Mesh {
-                local_size: [u32::from(ms.threads).max(1), 1, 1],
-                max_vertices: u32::from(ms.max_vertices).max(1),
-                max_primitives: u32::from(ms.max_primitives).max(1),
+                local_size: [ms.threads.max(1), 1, 1],
+                max_vertices: ms.max_vertices.max(1),
+                max_primitives: ms.max_primitives.max(1),
             },
             &[][..],
         ),
