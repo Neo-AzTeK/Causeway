@@ -535,7 +535,11 @@ extern "system" fn present(
                 let frame_drawn = now_drawn.saturating_sub(LAST_DRAWN.swap(now_drawn, Ordering::Relaxed));
                 let active_log = frame_drawn > 100
                     && WORLD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
-                let _ = vk.flush_graphics_batch();
+                // Only the compute flush is needed here: the title memory the
+                // compute-writes path reads must be complete. The graphics
+                // batch is flushed by whatever needs it next (each readback
+                // flushes, and so does `present_render_targets`), and an idle
+                // flush would only drain the queue twice per presented frame.
                 let _ = vk.flush_compute_batch(crate::vk::sparse());
                 let compute_writes = take_compute_plane_writes();
                 // Diagnostic: one-shot dump of every Vulkan render target once
@@ -743,6 +747,31 @@ extern "system" fn present(
                     }
                     let shown_keys: Vec<usize> = shown.iter().map(|&(r, _, _)| r as usize).collect();
                     let last_g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
+                    // Always on and throttled (the dump line above needs
+                    // VICTORY_DUMP_VK_RTS): a composite that shows fewer
+                    // planes than the title presented — or nothing at all —
+                    // is the black-screen state, so a plain run's log names
+                    // which planes were left out.
+                    static SKIPPED_PLANES: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if keys.len() < shown.len()
+                        && (SKIPPED_PLANES.fetch_add(1, Ordering::Relaxed) < 20
+                            || frame.is_multiple_of(100))
+                    {
+                        let missing: Vec<usize> = shown
+                            .iter()
+                            .filter(|&&(r, _, _)| !vk.has_render_target(r as usize))
+                            .map(|&(r, _, _)| r as usize)
+                            .collect();
+                        tracing::warn!(
+                            frame,
+                            ?missing,
+                            composited = keys.len(),
+                            shown = shown.len(),
+                            last_graphics_rt = last_g,
+                            "native Vulkan present: planes without a render target are left out of the composite"
+                        );
+                    }
                     if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
                         let detail: Vec<(usize, u64, bool)> = shown
                             .iter()

@@ -2208,6 +2208,34 @@ impl State {
                     vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
                     crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
                     placed = true;
+                    // VICTORY_DUMP_VK_RTS: the detiled bytes a texture was
+                    // uploaded from, one PPM per resource per run (4-byte
+                    // RGBA-like formats only), so a wrong-channel video frame
+                    // can be told apart from a wrong write into the target it
+                    // lands in (docs/TODO/vk-intro-present.md).
+                    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1")
+                        && matches!(vk_fmt, 37 | 43 | 44 | 50)
+                    {
+                        static DUMPED: std::sync::OnceLock<
+                            std::sync::Mutex<std::collections::HashSet<usize>>,
+                        > = std::sync::OnceLock::new();
+                        const MAX_DUMPS: usize = 64;
+                        let dumped = DUMPED
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                        let mut dumped = dumped.lock().unwrap_or_else(|e| e.into_inner());
+                        if dumped.len() < MAX_DUMPS && dumped.insert(res_key) {
+                            let path = format!("/tmp/vk_tex/{res_key}_{tw}x{th}_fmt{vk_fmt}.ppm");
+                            let mut ppm = Vec::with_capacity(linear.len() / 4 * 3 + 16);
+                            ppm.extend_from_slice(format!("P6\n{tw} {th}\n255\n").as_bytes());
+                            for px in linear.chunks_exact(4) {
+                                ppm.extend_from_slice(&px[..3]);
+                            }
+                            if std::fs::create_dir_all("/tmp/vk_tex").is_ok() {
+                                let _ = std::fs::write(&path, &ppm);
+                                tracing::info!(res_key, tw, th, vk_fmt, path, "dumped a detiled texture");
+                            }
+                        }
+                    }
                 }
             }
             if !placed && fallback_view != 0 {

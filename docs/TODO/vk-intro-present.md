@@ -45,13 +45,45 @@ milestone 2: the 3D world at frame 1082+.
   `0x8121dd403000`, radv "context is lost ... hard recovery"), during heavy
   world pipeline translation right after compute `6d7fe7745ab9c6d8`
   translated; `vk-render-12` had none. Still flaky past the intro: seen in
-  runs 29/30/31/35 (after the frame-275 dumps), absent in 36. Revisit when
-  chasing the world.
+  runs 29/30/31/35 (after the frame-275 dumps), absent in 36. One candidate
+  is gone: `get_or_create_render_target` used to destroy a replaced target
+  while a pending batch or one-shot could still reference it (the same
+  in-flight hazard sampled images were retired against); it now retires the
+  old target until the next drain. Revisit when chasing the world.
+- Frame 250's fmt43 dump (`/tmp/vk_rts/f250`, run vk-sync-6) holds a picture
+  with no red (mean RGB (0.7, 184, 116) against the earlier "blue-rich"
+  reading), and the composing target's distinct-color count swings by orders
+  of magnitude frame to frame (10488 -> 473724 -> 357159 -> 508306): either
+  the video texture's channels are wrong before the write, or the detile read
+  races the title's Bink decode (detile reads title memory with only a
+  `committed` check). `VICTORY_DUMP_VK_RTS=1` now also writes the detiled
+  bytes each sampled texture was uploaded from (`/tmp/vk_tex/`, one PPM per
+  resource, 4-byte RGBA-like formats) so the next dump run can tell a wrong
+  source texture from a wrong write into the target.
+- The compose chain drops the sRGB encode on the way to the window: the
+  video RT is fmt43 (sRGB, hardware encodes on store), the sample and the
+  compose blit decode it to linear, and the plane (fmt37) and the swapchain
+  (B8G8R8A8_UNORM, `swapchain_ready`'s format pick) store linear values that
+  the display reads as encoded — a dark video where the D3D12 host path
+  uploads the plane bytes unchanged. `VICTORY_VK_SRGB_SWAPCHAIN` (off by
+  default) takes the sRGB sibling of the swapchain format (50 for 44, 43 for
+  37) when the surface offers it, so the composite's store re-encodes; a run
+  has not judged the picture yet.
 - The composing draw's own `OpImageSample` of a native render target reads
   black on the native path (PS `f9bf13c6c099ccec` is `encode(sample*tint)`,
   vertex/tint/UV data verified correct; the RECTLIST PS `edc1cad8` has no
   image instructions by design, so that is not the bug). Worked around by
   the post-draw `copy_render_target` blit; the shader-sample root cause is
-  still open.
+  still open. `VICTORY_VK_VALIDATION` (off by default) now asks for
+  Khronos validation on the context's instance (`=1`, or a comma-separated
+  layer list) — the one-shot path's layout barriers and the fresh-RT layout
+  assumptions were never validated; a missing layer falls back to none and
+  logs.
 - Per-frame `copy_render_target` readback sync makes intro frames ~1-2 fps;
   fine for verification, worth revisiting for perf.
+- Every composite of vk-sync-6 presented only one of the two shown planes
+  (the partner never got a native RT), and frames 1-2 composited nothing
+  (`keys=[]`, `LAST_GRAPHICS_RT` still 0): the first screens show black while
+  `present()` reports success. `present()` now warns, always on and throttled,
+  when planes are left out of the composite (which planes, how many), so a
+  plain run's log carries the black-screen state without `VICTORY_DUMP_VK_RTS`.

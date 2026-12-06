@@ -55,6 +55,14 @@ graphics path.
 
 ## Remaining
 
+- Present-path per-frame work trimmed (unjudged by a run): `present()` no
+  longer flushes the graphics batch itself (each readback and
+  `present_render_targets` flush, and an idle flush is a no-op, so the queue
+  was drained twice per frame), and the composite no longer makes and
+  destroys a swapchain image view per present (one view per swapchain image,
+  kept for the swapchain's life, so a wedged frame also has nothing to clean
+  up). `VICTORY_VK_TIMING` still shows the intro line's cost in
+  `bind-srvs-prep` and the first draw's tables.
 - Accepted shortcuts of T3/T4 (marked `// shortcut:` in draw.rs): the compute
   path copies a 64 KiB window per used root descriptor/CBV, so a root CBV
   larger than 64 KiB reads the sparse mirror past the window (stale unless an
