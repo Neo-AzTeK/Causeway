@@ -2,10 +2,10 @@
 
 rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
 re-check, milestone 2's world)
-status: af-5 named the chain — the present held queue_lock across its
-bounded waits (flush wedges on it) and each fence-timeout drop leaked a
-FIFO image (the acquire then starves forever); both fixed, confirming
-run next
+status: af-6 proved the root — the storm's compute hangs the gfx ring
+(amdgpu: ring timeout, completer abort, driver ring reset; guilty pid the
+title); every CPU-side cascade is now fixed, what remains is the GPU hang
+itself (`gpu-long-dispatch`'s lane)
 
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
@@ -138,6 +138,29 @@ wedge to chase is a submission the queue never completes (the
 `gpu-long-dispatch` / `gpu-timing-stamps` lane), with every lock wait
 downstream of the drain a symptom; the rotating waiters and the
 "no holder" were the tool's blind spot, not a lost wake.
+
+## af-6: the GPU itself hangs, and the driver already recovers it
+
+Run af-6 (the chain's two links fixed) stalled at frame 256 with the
+present spinning in acquire timeouts (116 x rc=2, zero fence timeouts —
+no image was leaked) — and the kernel log names why, live:
+
+- 05:07:14 local: `ring gfx_0.0.0 timeout, signaled seq=618152, emitted
+  seq=618154`, guilty `Process main pid 1621222` (the title), a PCIe AER
+  completer abort (uncorrectable, non-fatal), an amdgpu device coredump,
+  `Starting gfx_0.0.0 ring reset` -> `Ring gfx_0.0.0 reset succeeded`
+  -> `[drm] device wedged, but no recovery needed`; 05:11:34 the GPU's
+  full re-initialization.
+
+So the frame loop's stall is a GPU-side hang of the storm's own compute
+(one ring never completes; everything CPU-side waits behind it), and
+the "no holder" waiters of wd-pool-1/2 sat behind threads parked in
+queue drains the whole time — the tool's blind spot, not a lost wake.
+The CPU-side work of this series still stands (no lock held across a
+drain, the present never parks on queue_lock, no leaked FIFO image):
+they turned the stall from a cascade into what af-6 shows — one hung
+ring — and the acquire timeouts after the driver's reset are the
+process's dead VkDevice (no recreate path; `series-s-device-removal`).
 
 ## Next
 
