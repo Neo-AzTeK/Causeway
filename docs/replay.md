@@ -243,6 +243,7 @@ library below does both in one command.
 | `--keep-outside` | our passes' dispatches (detiling, argument clamp, mesh records) that would reach outside their buffers ([`--missing`](#what-the-capture-lacks---missing)) run as recorded, not with no groups |
 | `--all-resources` | also makes the committed textures nothing of the frame names (no command, no view in a descriptor heap, no present): by default a replay leaves them out (`missing::unnamed_textures`; wrec-19: 6977 textures, ~3.2 GB, which brought it from 8.1 GB of the card's memory to 6.6 GB, under the budget) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
+| `--present` | presents to a small window after each loop: frame capture tools (Nsight Graphics, PIX) cut frames at presents |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
 

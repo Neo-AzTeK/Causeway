@@ -81,6 +81,10 @@ pub(crate) struct Replay {
     /// idle between them, as it does while the title prepares the next.
     #[arg(long, default_value_t = 0.0)]
     pace: f64,
+    /// Present to a small window after each loop: frame capture tools
+    /// (Nsight Graphics, PIX) cut frames at presents.
+    #[arg(long)]
+    present: bool,
     /// The system's breadcrumbs after every command (VICTORY_D3D12_DRED=light).
     #[arg(long)]
     breadcrumbs: bool,
@@ -483,6 +487,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         wait_all: r.wait_all,
         wait_lists: r.wait_lists,
         pace: r.pace,
+        present: r.present,
         only,
         until,
         skip_shaders: r.skip_shader,

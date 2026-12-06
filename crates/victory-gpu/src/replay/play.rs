@@ -98,6 +98,8 @@ pub struct Options {
     /// Milliseconds the sender waits after each submission, as a title does
     /// that prepares the next one meanwhile: the card stands idle.
     pub pace: f64,
+    /// A present to a small window after each loop, for frame capture tools.
+    pub present: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
     /// The last command that runs (list, command); after it only barriers.
@@ -161,6 +163,7 @@ impl Default for Options {
             wait_all: false,
             wait_lists: false,
             pace: 0.0,
+            present: false,
             only: None,
             until: None,
             skip_shaders: Vec::new(),
@@ -221,6 +224,39 @@ impl Options {
 /// Upper bounds (microseconds) of [`Report::spread`]'s bands: which part of
 /// the card's time is many short commands, which a few long ones.
 const SPREAD: [f64; 7] = [5.0, 10.0, 20.0, 50.0, 200.0, 1000.0, f64::INFINITY];
+
+/// A small window each loop is presented to (`Options::present`): frame
+/// capture tools (Nsight Graphics, PIX) cut frames at presents, and the
+/// replay has none of its own.
+struct Presenter(IDXGISwapChain1);
+
+impl Presenter {
+    fn new(queue: &ID3D12CommandQueue) -> Result<Presenter> {
+        const SIDE: u32 = 256;
+        let hwnd = crate::host::window(SIDE, SIDE).context("a window to present to")?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: SIDE,
+            Height: SIDE,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        // SAFETY: a factory, and a swap chain on our queue for our window.
+        let chain = unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+        };
+        Ok(Presenter(chain))
+    }
+
+    fn present(&self) {
+        // SAFETY: our swap chain; its buffers are never drawn to.
+        let _ = unsafe { self.0.Present(0, DXGI_PRESENT(0)) };
+    }
+}
 
 /// How a run went.
 #[derive(Clone, Debug, Default)]
@@ -4220,9 +4256,13 @@ impl Player {
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
+        let presenter = o.present.then(|| Presenter::new(&self.worker.queue)).transpose()?;
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
+            if let Some(p) = &presenter {
+                p.present();
+            }
         }
         self.finish(o, made, &stamps)
     }

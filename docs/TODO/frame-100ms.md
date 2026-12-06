@@ -221,4 +221,12 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       writes" ~85 ms; preparing's moves ~97 ms. The title's recording
       threads spend ~1.3 s of CPU a frame in our layer (binding tables
       ~930 ms, indirect calls ~880 ms) beside the GPU, not on that path.
+- [ ] Lazy reads (pages disk loads left without bytes, read when a
+      submission needs them): ~100-630 ms a frame while the world streams
+      in, ~1.6-2.0 s on the first world frame, a few ms once settled;
+      ~45,000-54,000 pages a 240 s run at ~0.16-0.18 ms each. Reading
+      each load ahead into the system's file cache when the title asks
+      for it (tried, one run against three): -15% at most, so not the
+      disk. Next: split a page's time into file read, decode (compressed
+      loads decode whole) and our own steps.
 - [ ] Preparing: `frame-preparing-cost`.
