@@ -112,6 +112,8 @@ fn claimed(range: Range<usize>, claim: Claim) {
 
 /// The title reserved `range` with XMem `flags`.
 pub fn reserved(range: Range<usize>, flags: u64) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::writer::reserved(range.start, range.end);
     RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((range.clone(), flags));
     let claim = *CLAIM.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((f, claim)) = claim

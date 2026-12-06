@@ -195,3 +195,31 @@ copy-back feed their own modules.
     exempt it; only then step 4.
   - Wine tests: victory 22, victory-game 21 pass; victory-gpu announce+watch
     27 pass, the same 2 plain-memory failures as the baseline.
+
+- Naming the "other" pages (2026-12-07), partly done, BLOCKED on the machine.
+  - larp (a02f916), read from its sources: it does not exclude pages the
+    hooks do not name, and nothing else feeds them. The extent is the XMem
+    reservations with flags 0x27 (`regions.rs:909-935`); the whole fed range
+    goes up from title memory once (`heapfeed.rs:366`, `fill`), then pages
+    change only by announcements (`heapfeed.rs:484`, `written`) and the
+    layer's own CPU writes (`layer_wrote`, `heapfeed.rs:566`). No
+    guard, fault or scan watches it (`heapfeed.rs:1-30`); the only check is
+    the diagnostics `LARP_HEAP_CHECK=1`, comparing against title memory.
+    The 17 hooks are all announce-type (no memcpy, decompression or DMA
+    hook). So larp either has the same unannounced writes unseen (a stale
+    picture it does not check) or its hooks name them in structures we read
+    differently: unproven, the check is the next run.
+  - Diagnostics added (not yet run to a result): the coverage check logs
+    every 300 frames the top 8 ranges of missed unnamed pages (reservation,
+    its length, offset range, 1 MiB bucket, pages, KiB; the allocation size
+    is not logged: the check runs under the guard lock and cannot look up
+    buffers); `VICTORY_WRITER_RANGE=<start>,<len>` (hex) watches an address
+    range like a buffer from the moment the title reserves memory holding
+    its start (`docs/debugging.md`).
+  - Runs: three stable-scene runs (hooks on 300 s, hooks on 420 s, hooks
+    off 300 s) never reached the world (title stays in its loading loop
+    after the packs open, ~15 fps, no world line, no heap fault, so no
+    coverage line), hooks off too, so it is the machine and not the hooks:
+    4.3 GB of swap in use with ~9.6 GB free (see the owner's notes on hidden
+    memory after runs). Needs a reboot, then: one run for the unnamed ranges,
+    then one with `VICTORY_WRITER_RANGE` on the top range.

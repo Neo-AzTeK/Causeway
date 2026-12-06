@@ -10,6 +10,8 @@
 //! per block; a later write to another block faults again. The block opened
 //! before the latest stays open, so a write across a block boundary goes
 //! through.
+//! `VICTORY_WRITER_RANGE=<start>,<len>` (hex) watches one address range, once
+//! the title reserves memory holding its start.
 //! `VICTORY_WRITER_STRIDE=<stride>,...` (hex) watches the same way the title
 //! memory that buffer views of structures of those sizes read.
 //!
@@ -94,6 +96,27 @@ fn lengths() -> &'static [usize] {
 fn strides() -> &'static [usize] {
     static STRIDES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
     STRIDES.get_or_init(|| numbers("VICTORY_WRITER_STRIDE"))
+}
+
+/// `VICTORY_WRITER_RANGE=<start>,<len>` (hex): one address range watched like
+/// a buffer, for memory no buffer of a known length covers.
+fn range() -> Option<(usize, usize)> {
+    static RANGE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| match numbers("VICTORY_WRITER_RANGE")[..] {
+        [start, len, ..] if len != 0 => Some((start, len)),
+        _ => None,
+    })
+}
+
+/// The title reserved `[start, end)`: watched if it holds the start of the
+/// range asked for (`VICTORY_WRITER_RANGE`). Its pages are committed later;
+/// the thread that looks again once a second closes them as they come.
+pub(crate) fn reserved(start: usize, end: usize) {
+    if let Some((at, len)) = range()
+        && (start..end).contains(&at)
+    {
+        watch(at, len);
+    }
 }
 
 /// A title buffer exists at `start` (`len` bytes): watched if its length is

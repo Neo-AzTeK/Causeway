@@ -1883,6 +1883,10 @@ struct Cover {
     frame: Tally,
     total: Tally,
     frames: u64,
+    /// The missed pages in no named region, over the run, by reservation
+    /// (its first page) and 1 MiB of offset into it: pages, bytes, and the
+    /// lowest and highest offset (in KiB) of a page missed there.
+    other: BTreeMap<(usize, usize), (u64, u64, usize, usize)>,
 }
 
 /// What the check counted in a frame (or in the run).
@@ -1982,6 +1986,7 @@ impl Cover {
             frame: Tally::EMPTY,
             total: Tally::EMPTY,
             frames: 0,
+            other: BTreeMap::new(),
         }
     }
 
@@ -2064,6 +2069,16 @@ impl Cover {
             self.frame.missed_bytes += bytes as u64;
             let r = self.frame.regions.entry(crate::announce::name_of(page * PAGE)).or_default();
             (r.1, r.2) = (r.1 + 1, r.2 + bytes as u64);
+            if crate::announce::name_of(page * PAGE) == "other"
+                && let Some(&(first, _)) = self.heap.iter().find(|&&(a, b)| (a..b).contains(&page))
+            {
+                let offset = (page - first) * PAGE;
+                let o = self.other.entry((first, offset >> 20)).or_insert((0, 0, usize::MAX, 0));
+                o.0 += 1;
+                o.1 += bytes as u64;
+                o.2 = o.2.min(offset >> 10);
+                o.3 = o.3.max(offset >> 10);
+            }
         }
         self.owed.clear();
         self.frames += 1;
@@ -2074,6 +2089,28 @@ impl Cover {
         self.total.add(&frame);
         if self.frames.is_multiple_of(300) {
             tracing::info!("heap coverage, {} frames in all: {}", self.frames, self.total.line());
+            self.log_other();
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Cover {
+    /// The top ranges of the missed pages in no named region.
+    fn log_other(&self) {
+        let mut top: Vec<_> = self.other.iter().collect();
+        top.sort_by_key(|(_, o)| std::cmp::Reverse(o.0));
+        for (&(first, mib), &(pages, bytes, lo, hi)) in top.into_iter().take(8) {
+            let len = self.heap.iter().find(|r| r.0 == first).map_or(0, |r| (r.1 - r.0) * PAGE);
+            tracing::info!(
+                "heap coverage, unnamed missed pages: reservation {:#x} (len {:#x}) offset {:#x}..{:#x} \
+                 (MiB {mib}): {pages} pages, {} KiB",
+                first * PAGE,
+                len,
+                lo << 10,
+                (hi << 10) + PAGE,
+                bytes / 1024,
+            );
         }
     }
 }
