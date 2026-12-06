@@ -1406,6 +1406,26 @@ impl Tracked {
         saved.bytes.clear();
     }
 
+    /// One submission's shaders no longer write the copy's bytes in
+    /// `ranges`, while another's still may elsewhere: their pages are no
+    /// longer armed or kept.
+    pub(crate) fn disarm_ranges(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
+        for &(from, to) in ranges {
+            let (from, to) = (from.max(self.start), to.min(self.end));
+            if from >= to {
+                continue;
+            }
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                saved.armed.remove(&page);
+                saved.bytes.remove(&page);
+            }
+        }
+    }
+
     /// The bytes page `page` (a page number) held when it was first written
     /// since it was taken, if it was armed then (and so changed).
     pub(crate) fn saved(&self, page: usize) -> Option<Box<[u8]>> {

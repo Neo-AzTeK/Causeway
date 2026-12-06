@@ -15,8 +15,9 @@
 //! Steps of the next one wait first ([`land`]) where they:
 //! - copy title bytes into a copy over those pages (a refresh would cover
 //!   the GPU's bytes, and title memory lacks them until the copy-back);
-//! - snapshot a range of a copy the running one writes (the copy's
-//!   snapshot and declared ranges are one set per copy);
+//! - snapshot a range over those pages (a copy keeps each submission's
+//!   snapshot and declared ranges apart, `Shadow::writing`, but the bytes
+//!   there are not final until the running one is done);
 //! - copy title memory over those pages (`Step::Copy`, `Step::Fill`), or
 //!   run work whose memory is unknown (`Step::Run`);
 //! - read a texture's memory over those pages.
@@ -47,7 +48,7 @@ pub(crate) fn on() -> bool {
 pub(crate) enum Reason {
     /// A refresh over its pages.
     Refresh,
-    /// A snapshot of a copy it writes.
+    /// A snapshot over its pages.
     Snapshot,
     /// A title copy over its pages, or work of unknown memory.
     Copy,
@@ -152,6 +153,20 @@ static RUNNING: Mutex<Option<Arc<Writes>>> = Mutex::new(None);
 /// `ACTIVE` mirrors whether there are any.
 static EARLY: Mutex<Option<Arc<Writes>>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The submission being prepared, counted from 1: a copy keeps what each
+/// one declared apart (`Shadow::writing`).
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch of the submission being prepared.
+pub(crate) fn epoch() -> u64 {
+    EPOCH.load(Relaxed)
+}
+
+/// A submission starts preparing: a new epoch.
+pub(crate) fn next_epoch() {
+    EPOCH.fetch_add(1, Relaxed);
+}
 
 /// Microseconds waited at [`land`] in this preparation.
 static WAITED: AtomicU64 = AtomicU64::new(0);
@@ -278,10 +293,10 @@ pub(crate) fn pages(reason: Reason, from: usize, to: usize) {
     }
 }
 
-/// A step snapshots a range of `copy` (`Arc::as_ptr`) `[from, to)`: waits
-/// first if the running submission writes that copy or those pages.
-pub(crate) fn snapshot(copy: usize, from: usize, to: usize) {
-    if writes().is_some_and(|w| w.declared.contains_key(&copy) || !w.parts(from, to).is_empty()) {
+/// A step snapshots `[from, to)` of a copy: waits first if the running
+/// submission may write those pages.
+pub(crate) fn snapshot(from: usize, to: usize) {
+    if writes().is_some_and(|w| !w.parts(from, to).is_empty()) {
         land(Reason::Snapshot);
     }
 }

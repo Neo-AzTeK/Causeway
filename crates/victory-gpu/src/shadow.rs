@@ -37,13 +37,16 @@ pub(crate) struct Shadow {
     /// The pages changed since the copy took them (none: the memory is not
     /// the runtime's, copied whole each time).
     tracked: Option<crate::watch::Tracked>,
-    /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<std::collections::HashSet<(usize, usize)>>,
-    /// The copy's bytes before the submission ran where its shaders write:
-    /// what the GPU wrote differs. Disjoint segments (offset, bytes) in
+    /// Ranges shaders of submissions not yet copied back may be writing:
+    /// title memory there is older than the copy. One set per submission
+    /// ([`Pending`]): one prepared early (`crate::overlap`) declares ranges
+    /// while the one before it still runs.
+    pending: Mutex<Vec<Pending>>,
+    /// The copy's bytes before a submission ran where its shaders write:
+    /// what the GPU wrote differs. Per submission (its epoch,
+    /// `crate::overlap::epoch`): disjoint segments (offset, bytes) in
     /// order, and the 64 KiB pieces (by title address) already compared.
-    before: Mutex<Snapshot>,
+    before: Mutex<Vec<(u64, Snapshot)>>,
     /// Its first bit in the buffer views' written-pages bitmap, one per
     /// 64 KiB title page it touches (tracked memory only): writes through
     /// views of it are marked there ([`Shadow::mark_entry`]).
@@ -104,6 +107,17 @@ pub(crate) fn for_writes<R>(f: impl FnOnce() -> R) -> R {
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
 type Snapshot = (Vec<(usize, Vec<u8>)>, std::collections::HashSet<usize>);
+
+/// One submission's ranges of a copy its shaders may write, until their
+/// copy-backs: its epoch (`crate::overlap::epoch`), the ranges, and those
+/// whose pages it armed ([`crate::watch::Tracked::arm`]). Two submissions'
+/// ranges never share a page: one prepared early waits for the running one
+/// before a snapshot over its pages (`crate::overlap::snapshot`).
+struct Pending {
+    epoch: u64,
+    ranges: std::collections::HashSet<(usize, usize)>,
+    armed: Vec<(usize, usize)>,
+}
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -719,11 +733,27 @@ impl Shadow {
         if self.in_place.is_some() {
             return;
         }
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((address, address + len));
-        if marked && let Some(t) = &self.tracked {
+        let epoch = crate::overlap::epoch();
+        let armed = marked && self.tracked.is_some();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let i = match pending.iter().position(|p| p.epoch == epoch) {
+                Some(i) => i,
+                None => {
+                    pending.push(Pending {
+                        epoch,
+                        ranges: Default::default(),
+                        armed: Vec::new(),
+                    });
+                    pending.len() - 1
+                }
+            };
+            pending[i].ranges.insert((address, address + len));
+            if armed {
+                pending[i].armed.push((address, address + len));
+            }
+        }
+        if armed && let Some(t) = &self.tracked {
             t.arm(address, address + len);
             return;
         }
@@ -732,7 +762,14 @@ impl Shadow {
             return;
         }
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let segments = &mut before.0;
+        let i = match before.iter().position(|(e, _)| *e == epoch) {
+            Some(i) => i,
+            None => {
+                before.push((epoch, Snapshot::default()));
+                before.len() - 1
+            }
+        };
+        let segments = &mut before[i].1.0;
         // The segments the range overlaps or touches.
         let first = segments.partition_point(|(at, bytes)| at + bytes.len() < from);
         let last = first + segments[first..].iter().take_while(|(at, _)| *at <= to).count();
@@ -826,10 +863,26 @@ impl Shadow {
     /// Whether a copy-back of `[address, address + len)` compares it: a
     /// snapshot taken before the submission holds the range (a marked
     /// range keeps none: its marked pages are compared instead).
-    fn compares(&self, address: usize, len: usize) -> bool {
+    fn compares(&self, epoch: Option<u64>, address: usize, len: usize) -> bool {
         let (from, to) = self.inside(address, len);
-        let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        from < to && snapshot.0.iter().any(|(at, bytes)| *at <= from && to <= at + bytes.len())
+        let before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        from < to
+            && before
+                .iter()
+                .filter(|(e, _)| Some(*e) == epoch)
+                .any(|(_, s)| s.0.iter().any(|(at, bytes)| *at <= from && to <= at + bytes.len()))
+    }
+
+    /// The submission (epoch) whose copy-back `[address, address + len)` is:
+    /// the one that declared it, else the oldest with ranges declared
+    /// (submissions are copied back in order).
+    fn back_epoch(&self, address: usize, len: usize) -> Option<u64> {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending
+            .iter()
+            .find(|p| p.ranges.contains(&(address, address + len)))
+            .or_else(|| pending.iter().min_by_key(|p| p.epoch))
+            .map(|p| p.epoch)
     }
 
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
@@ -855,11 +908,16 @@ impl Shadow {
         }
         // What stays in the copy comes back whole, as into a copy in
         // system memory; what goes back, only where it is compared.
-        if self.home.is_some() && (!back || self.compares(address, len)) {
+        let epoch = self.back_epoch(address, len);
+        if self.home.is_some() && (!back || self.compares(epoch, address, len)) {
             self.bring_back(address, len, Back::Range);
         }
-        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let (segments, compared) = &mut *snapshot;
+        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let mut none = Snapshot::default();
+        let (segments, compared) = match before.iter_mut().find(|(e, _)| Some(*e) == epoch) {
+            Some((_, s)) => s,
+            None => &mut none,
+        };
         let mut written = 0;
         #[cfg(feature = "diagnostics")]
         let mut first_written = None;
@@ -983,23 +1041,40 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackWatchUs, t4.elapsed().as_micros() as u64);
         }
-        // Every submitted step that declared the range is done with it (one
-        // submission runs at a time), and the snapshot with the last range.
+        // Every step of the submission that declared the range is done with
+        // it, and its snapshot with its last range. Once no submission
+        // declares any, nothing is kept or armed.
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.remove(&(address, address + len));
-        if pending.is_empty() {
-            compared.clear();
-            for (_, bytes) in segments.drain(..) {
-                give_back(bytes);
+        let mut ended = None;
+        if let Some(i) = pending.iter().position(|p| Some(p.epoch) == epoch) {
+            pending[i].ranges.remove(&(address, address + len));
+            if pending[i].ranges.is_empty() {
+                ended = Some(pending.swap_remove(i));
             }
+        }
+        let last = pending.is_empty();
+        if last || ended.is_some() {
+            before.retain_mut(|(e, s)| {
+                let ends = last || Some(*e) == epoch;
+                if ends {
+                    for (_, bytes) in s.0.drain(..) {
+                        give_back(bytes);
+                    }
+                }
+                !ends
+            });
             if let Some(t) = &self.tracked {
-                t.disarm();
+                if last {
+                    t.disarm();
+                } else if let Some(ended) = &ended {
+                    t.disarm_ranges(&ended.armed);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         {
             drop(pending);
-            drop(snapshot);
+            drop(before);
             if let Some(at) = first_written {
                 note_write_back(self, at);
             }
@@ -1374,11 +1449,14 @@ impl Shadow {
         let scanning = std::time::Instant::now();
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::PendingScanned, pending.len() as u64);
+        crate::copystat::add(
+            crate::copystat::C::PendingScanned,
+            pending.iter().map(|p| p.ranges.len() as u64).sum(),
+        );
         let me = std::ptr::from_ref(self) as usize;
         let mut busy: Vec<(usize, usize)> = pending
             .iter()
-            .copied()
+            .flat_map(|p| p.ranges.iter().copied())
             .filter(|&(a, e)| a < wide_to && e > wide_from && !(early && crate::overlap::running_range(me, a, e)))
             .collect();
         drop(pending);
@@ -1419,7 +1497,7 @@ impl Shadow {
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let (a, b) = (from - start, to - start);
         let mut parts: Vec<(usize, &mut [u8])> = Vec::new();
-        for (at, bytes) in before.0.iter_mut() {
+        for (at, bytes) in before.iter_mut().flat_map(|(_, s)| s.0.iter_mut()) {
             let (s, e) = ((*at).max(a), (*at + bytes.len()).min(b));
             if s < e {
                 parts.push((s, &mut bytes[s - *at..e - *at]));
@@ -1807,7 +1885,7 @@ pub(crate) fn bring_back_due(marked: &[(Arc<Shadow>, usize)], declared: &[(Arc<S
             due.extend(copy.due_back(*page, PAGE).into_iter().map(|(o, n)| (&**copy, o, n, Back::Marked)));
         }
         for (copy, address, len, back) in declared {
-            if copy.home.is_some() && (!back || copy.compares(*address, *len)) {
+            if copy.home.is_some() && (!back || copy.compares(copy.back_epoch(*address, *len), *address, *len)) {
                 due.extend(copy.due_back(*address, *len).into_iter().map(|(o, n)| (&**copy, o, n, Back::Range)));
             }
         }
@@ -2964,6 +3042,9 @@ pub(crate) mod tests {
     /// goes back, and a title write made after the refresh is not undone.
     #[test]
     fn title_writes_under_a_busy_range_are_copied() {
+        // Other tests' submissions start epochs: these ranges are one
+        // submission's.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(2);
         let len = 2 * PAGE;
         register(p, p as u64, len as u64);
@@ -3042,12 +3123,77 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    /// Prepared while a submission that writes the copy's second page runs
+    /// (`crate::overlap`): a snapshot of the first page of the same copy
+    /// goes on without waiting, and each submission's copy-back compares
+    /// against its own snapshot and ends only its own.
+    #[test]
+    fn an_early_snapshot_of_the_same_copy_waits_only_over_the_running_submissions_pages() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _tables = crate::memory::tests::tables();
+        let p = crate::watch::tests::pool(3);
+        let len = 3 * PAGE;
+        // SAFETY: our pool.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0x5A, len) };
+        register(p, p as u64, len as u64);
+        let Some(copy) = find(p as u64, len as u64) else {
+            unregister(p, p as u64);
+            return; // no host GPU here
+        };
+        copy.update(p, len);
+        let bytes = |s: &Shadow| {
+            let before = s.before.lock().unwrap();
+            before.iter().flat_map(|(_, s)| s.0.iter()).map(|(_, b)| b.len()).sum::<usize>()
+        };
+        // The running submission declared a range of the second page.
+        crate::overlap::next_epoch();
+        let (from, to) = (p + PAGE + 8, p + PAGE + 24);
+        copy.writing(from, to - from, false);
+        let writes = crate::overlap::Writes::new(
+            [(Arc::as_ptr(&copy) as usize, from, to)].into_iter(),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+            None,
+            |_| Vec::new(),
+        );
+        crate::overlap::running(Some(Arc::new(writes)));
+        crate::overlap::tests::ON.store(true, Relaxed);
+        crate::overlap::next_epoch();
+        assert!(crate::overlap::begin(true, &[]));
+        // The next one snapshots a range of the first page.
+        let (a, b) = (p + 8, p + 24);
+        crate::overlap::snapshot(a, b);
+        copy.writing(a, b - a, false);
+        assert!(crate::overlap::early(), "without waiting");
+        assert_eq!(bytes(&copy), 32, "both snapshots");
+        // Each one's shaders write its range.
+        copy.write_host((p + PAGE + 12) as u64, &[1]);
+        // SAFETY: bytes of our pool.
+        let title = |at: usize| unsafe { ((p + at) as *const u8).read_volatile() };
+        assert_eq!(copy.copy_back(from, to - from), 16, "the running one's range");
+        assert_eq!(title(PAGE + 12), 1);
+        assert_eq!(bytes(&copy), 16, "the next one's snapshot stays");
+        crate::overlap::landed();
+        copy.write_host((p + 12) as u64, &[2]);
+        assert_eq!(copy.copy_back(a, b - a), 16, "the next one's range");
+        assert_eq!([title(12), title(13), title(PAGE + 13)], [2, 0x5A, 0x5A]);
+        assert_eq!(bytes(&copy), 0, "nothing kept");
+        crate::overlap::tests::ON.store(false, Relaxed);
+        crate::overlap::running(None);
+        drop(copy);
+        unregister(p, p as u64);
+    }
+
     /// A refresh ending inside a page copies the whole page, which is then
     /// taken (the range is no longer stale), unless a range shaders write
     /// touches the rest of the page: then it is cut there and never copied
     /// over the shaders' bytes.
     #[test]
     fn end_pages_go_whole_unless_shaders_write_beside() {
+        // Other tests' submissions start epochs: these ranges are one
+        // submission's.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(3);
         let len = 3 * PAGE;
         register(p, p as u64, len as u64);
@@ -3121,6 +3267,9 @@ pub(crate) mod tests {
     }
 
     fn snapshots_and_writes_back(upload: bool) {
+        // Other tests' submissions start epochs: these ranges are one
+        // submission's.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(4);
         let len = 4 * PAGE;
         // SAFETY: our pool.
@@ -3143,7 +3292,10 @@ pub(crate) mod tests {
         }
         copy.update(p, len);
         assert_eq!(copy.read_host((p + 4 * PAGE - 4) as u64, 1), [0x5A5A_5A5A], "the refresh reached the copy");
-        let bytes = |s: &Shadow| s.before.lock().unwrap().0.iter().map(|(_, b)| b.len()).sum::<usize>();
+        let bytes = |s: &Shadow| {
+            let before = s.before.lock().unwrap();
+            before.iter().flat_map(|(_, s)| s.0.iter()).map(|(_, b)| b.len()).sum::<usize>()
+        };
         copy.writing(p + 16, 64, false);
         copy.writing(p + 3 * PAGE, 100, false);
         assert_eq!(bytes(&copy), 164, "two segments");
@@ -3179,6 +3331,9 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn copy_back_speed() {
+        // Other tests' submissions start epochs: these ranges are one
+        // submission's.
+        let _tables = crate::memory::tests::tables();
         const PAGES: usize = 256;
         let len = PAGES * PAGE;
         for upload in [false, true] {
@@ -3249,6 +3404,9 @@ pub(crate) mod tests {
     /// stays in title memory, and the copy takes it.
     #[test]
     fn a_copy_back_leaves_an_unseen_title_write() {
+        // Other tests' submissions start epochs: these ranges are one
+        // submission's.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(1);
         register(p, p as u64, PAGE as u64);
         let Some(copy) = find(p as u64, PAGE as u64) else {
@@ -3502,7 +3660,7 @@ pub(crate) mod tests {
         assert_eq!(copy.mark_entry(p as u64 + PAGE as u64 + 8), Some((base as u32 + 1, 8)));
         copy.update(p, len);
         copy.writing(p, len, true);
-        assert!(copy.before.lock().unwrap().0.is_empty(), "no snapshot");
+        assert!(copy.before.lock().unwrap().iter().all(|(_, s)| s.0.is_empty()), "no snapshot");
         // The shaders write a byte in each page; the title writes pages 1
         // and 2 meanwhile.
         copy.write_host((p + 10) as u64, &[0xaa]);

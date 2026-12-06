@@ -1927,10 +1927,11 @@ impl Host {
             Self::finish_without_gpu(runs);
             return;
         }
-        // One submission at a time from preparation to copy-back: snapshots
-        // and the ranges shaders write are per host copy, not per submission.
-        // One left running completes first, so preparing still finds the
-        // GPU idle and every earlier write back in title memory.
+        // One submission at a time from preparation to copy-back, each its
+        // own epoch (`crate::overlap::epoch`, by which copies keep its
+        // snapshots and declared ranges). One left running completes first,
+        // so preparing still finds the GPU idle and every earlier write back
+        // in title memory, unless prepared early (`crate::overlap`).
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Preparing, the wait and copy-back are time the console's title
         // would not spend: kept out of its long sleeps (`pause`), or a
@@ -1947,6 +1948,11 @@ impl Host {
         // With `VICTORY_OVERLAP`, one left running is waited for only at the
         // first step over what it writes (`crate::overlap`).
         let ours = host().is_some_and(|h| std::ptr::eq(h, self)) && !COMPLETING.get();
+        // Work submitted while completing one joins the epoch being
+        // prepared, as it joined its declared ranges before.
+        if ours {
+            crate::overlap::next_epoch();
+        }
         let early = ours && {
             let busy = self.flight.lock().unwrap_or_else(|e| e.into_inner()).busy;
             let lists: Vec<usize> = runs.iter().map(|&r| r as *const HostList as usize).collect();
@@ -4032,7 +4038,7 @@ impl HostList {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::overlapprobe::touch(crate::overlapprobe::Hit::Snapshot, *address, address + len);
-                    crate::overlap::snapshot(std::sync::Arc::as_ptr(shadow) as usize, *address, address + len);
+                    crate::overlap::snapshot(*address, address + len);
                     shadow.writing(*address, *len, *marked);
                     continue;
                 }
