@@ -212,7 +212,10 @@ that stand for what the CPU wrote between submissions (not the title's cost),
 and gaps. With `--timing detailed`, each command: sums by kind, the
 commands by their own time in bands (many short ones or a few long), and the
 costliest pipelines with the names the runtime logs and their DXIL hashes
-(blake3). A command's time is from the end of the one before to its own end:
+(blake3), and `command-times.txt` in the capture: the last loop's commands
+one per line (`<list>:<command>` as in `--listing`, µs, kind, pipeline), to
+find which commands of a pipeline carry its sum. A command's time is from the
+end of the one before to its own end:
 draws overlap, so it is a share of the list, not a cost alone; the extra
 timestamps cost a little too. The picture goes to `replay.png` and is compared
 with the presented one. Against the real game: `cargo xtask refcmp
@@ -228,7 +231,7 @@ library below does both in one command.
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
-| `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, `written` (the recorded card wrote it: a capture with `card.bin`), or `!` and one of them (repeatable) |
+| `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, `written` (the recorded card wrote it: a capture with `card.bin`), or `!` and one of them (repeatable); a heap only buffers are placed in moves with a chosen buffer placed in it (a title memory section the runtime opened in place, with the title's buffers over it) |
 | `--listing 3..7` | only writes the frame's buffers and those lists' commands |
 | `--one-submit` | one `ExecuteCommandLists`, with a full wait between the former ones |
 | `--only 3..7` | runs these lists; of the others only barriers |

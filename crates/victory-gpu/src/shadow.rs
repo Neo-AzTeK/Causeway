@@ -1014,12 +1014,26 @@ impl Shadow {
                     if changed {
                         #[cfg(feature = "diagnostics")]
                         let t3 = std::time::Instant::now();
-                        let _writing = crate::watch::gpu_writing(start + at, n);
+                        let writing = crate::watch::gpu_writing(start + at, n);
+                        #[cfg(feature = "diagnostics")]
+                        let t5 = std::time::Instant::now();
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::BackOpenUs, (t5 - t3).as_micros() as u64);
                         #[cfg(feature = "diagnostics")]
                         crate::trail::wrote(start + at, n, "written back", Some((self.start, self.len)));
+                        #[cfg(feature = "diagnostics")]
+                        let t6 = std::time::Instant::now();
                         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                         #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::BackWriteUs, t3.elapsed().as_micros() as u64);
+                        let t7 = std::time::Instant::now();
+                        drop(writing);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::BackCopyUs, (t7 - t6).as_micros() as u64);
+                            add(C::BackCloseUs, t7.elapsed().as_micros() as u64);
+                            add(C::BackWriteUs, t3.elapsed().as_micros() as u64);
+                        }
                         written += n;
                         #[cfg(feature = "diagnostics")]
                         first_written.get_or_insert((start + at) as u64);
@@ -1110,8 +1124,15 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
             #[cfg(feature = "diagnostics")]
-            crate::writer::copy_of(back.from, back.to - back.from, self.start as usize, self.len as usize);
+            {
+                let _diag = crate::watch::Timed::new(crate::copystat::C::MarkedDiagUs);
+                crate::writer::copy_of(back.from, back.to - back.from, self.start as usize, self.len as usize);
+            }
+            #[cfg(feature = "diagnostics")]
+            let opening = crate::watch::Timed::new(crate::copystat::C::MarkedOpenUs);
             let _writing = crate::watch::gpu_writing(back.from, back.to - back.from);
+            #[cfg(feature = "diagnostics")]
+            drop(opening);
             self.put_back(&back);
         }
         self.end_back(&back)
@@ -1232,6 +1253,8 @@ impl Shadow {
             }
         };
         let title = &back.title;
+        #[cfg(feature = "diagnostics")]
+        let putting = crate::watch::Timed::new(crate::copystat::C::MarkedPutUs);
         if crate::safecopy::on() {
             // Only the dwords that differ from what was read: the
             // title's threads may write the rest meanwhile, and a whole
@@ -1253,9 +1276,12 @@ impl Shadow {
             crate::host::write_mapped(from as *mut u8, now.as_ptr(), n);
         }
         #[cfg(feature = "diagnostics")]
-        crate::trail::wrote(from, n, "written back (marked page)", Some((self.start, self.len)));
-        #[cfg(feature = "diagnostics")]
-        note_write_back(self, from as u64);
+        {
+            drop(putting);
+            let _diag = crate::watch::Timed::new(crate::copystat::C::MarkedDiagUs);
+            crate::trail::wrote(from, n, "written back (marked page)", Some((self.start, self.len)));
+            note_write_back(self, from as u64);
+        }
     }
 
     /// After the write (if any): the copy takes the page, equal to title

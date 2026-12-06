@@ -861,7 +861,9 @@ pub struct Player {
 const COPIES: u32 = 1 << 30;
 
 /// What a command of a list is timed as.
-type Stamp = (usize, &'static str, u32);
+/// A timestamp's query, its command's kind, the pipeline it runs (or
+/// [`NONE`]) and the command's number in its list.
+type Stamp = (usize, &'static str, u32, u32);
 
 /// With a stamp of a copy to a texture: this bit and the texture's number
 /// stand for the pipeline's.
@@ -1156,6 +1158,7 @@ impl Player {
         };
         // `VICTORY_REPLAY_KEEP=<file>` with `VICTORY_REPLAY_LEAN=1`: only the resources the
         // file lists are made at all (a few commands on another vendor's card).
+        let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         let lean: Option<HashSet<u32>> = std::env::var("VICTORY_REPLAY_LEAN")
             .is_ok_and(|v| v.trim() == "1")
             .then(|| std::env::var_os("VICTORY_REPLAY_KEEP"))
@@ -1176,13 +1179,33 @@ impl Player {
                 })
                 .collect()
         });
+        // What the recorded run's card wrote (`card.bin`): `--only-buffers written`.
+        let written: HashSet<u32> = self.card.iter().flat_map(|c| &c.submits).flatten().map(|d| d.res).collect();
+        // With `--only-buffers`, a heap of buffers alone moves with a buffer
+        // placed in it that is chosen (a title memory section opened in
+        // place, the title's buffers over it moving with it).
+        let chosen_heaps: HashSet<u32> = self
+            .frame
+            .resources
+            .iter()
+            .filter(|r| !only.is_empty() && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0)
+            .filter_map(|r| match r.place {
+                Place::Placed { heap, .. } if chosen(r, only, &written) => Some(heap),
+                _ => None,
+            })
+            .collect();
         for h in &self.frame.heaps {
             if lean_heaps.as_ref().is_some_and(|k| !k.contains(&h.id)) {
                 continue;
             }
+            let moved = used_by_buffers_only.contains(&h.id) && (only.is_empty() || chosen_heaps.contains(&h.id));
+            if moved && !only.is_empty() {
+                let m = moves.entry("heap".to_owned()).or_insert((0u32, 0u64));
+                *m = (m.0 + 1, m.1 + h.size);
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: props(&h.props, moved),
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(heap_flags(h.flags & !DROP, used_by_buffers_only.contains(&h.id))),
             };
@@ -1218,10 +1241,7 @@ impl Player {
             }
             ids.into_iter().collect()
         };
-        // What the recorded run's card wrote (`card.bin`): `--only-buffers written`.
-        let written: HashSet<u32> = self.card.iter().flat_map(|c| &c.submits).flatten().map(|d| d.res).collect();
         let mut failed = 0;
-        let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         // The buffers moved, named when few are, so a choice can be narrowed.
         let mut moved_names: Vec<String> = Vec::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
@@ -3493,7 +3513,7 @@ impl Player {
         let mut bound = NONE;
         // What the compute side has bound.
         let mut compute: Vec<Cmd> = Vec::new();
-        for c in cmds {
+        for (number, c) in cmds.iter().enumerate() {
             if let Cmd::Pipeline { pso } = c {
                 bound = *pso;
             }
@@ -3575,7 +3595,7 @@ impl Player {
                     } => COPY_TO | dst,
                     _ => NONE,
                 };
-                stamps.push((**next as usize, category, runs));
+                stamps.push((**next as usize, category, runs, number as u32));
                 **next += 1;
             }
         }
@@ -4347,6 +4367,33 @@ impl Player {
         Ok(report)
     }
 
+    /// `command-times.txt` in the capture: each timed command of the last
+    /// loop, `<list>:<command>` as in `--listing`, its own time in µs (from
+    /// the end of the one before), its kind and pipeline. Which commands of
+    /// a pipeline carry its sum.
+    fn write_command_times(&self, built: &Sends, stamps: &[u64]) {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let lists = built.steps.iter().flat_map(|(_, l)| l);
+        for (number, l) in lists.enumerate() {
+            let mut before = stamps[l.first as usize];
+            for &(at, kind, pso, command) in &l.stamps {
+                let us = stamps[at].saturating_sub(before) as f64 * 1e6 / self.frequency;
+                before = before.max(stamps[at]);
+                let name = if pso == NONE || pso & COPY_TO != 0 {
+                    String::new()
+                } else {
+                    self.pipeline_name(pso)
+                };
+                let _ = writeln!(out, "{number}:{command} {us:.1} {kind} {name}");
+            }
+        }
+        let path = self.folder.join("command-times.txt");
+        if let Err(e) = std::fs::write(&path, out) {
+            tracing::warn!("{} could not be written: {e}", path.display());
+        }
+    }
+
     /// The time by command: the median of the loops, without the first (which
     /// is slower) where there are others.
     fn detail(&self, built: &Sends, stamps: &[Vec<u64>], o: &Options, report: &mut Report) {
@@ -4358,7 +4405,7 @@ impl Player {
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
-                for &(at, kind, pso) in &l.stamps {
+                for &(at, kind, pso, _) in &l.stamps {
                     let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
                     before = before.max(stamps[at]);
                     let k = of_kind.entry(kind).or_default();
@@ -4373,7 +4420,7 @@ impl Player {
             let mut spread = vec![(0.0, 0u32); SPREAD.len()];
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
-                for &(at, kind, _) in &l.stamps {
+                for &(at, kind, _, _) in &l.stamps {
                     let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
                     before = before.max(stamps[at]);
                     if kind == "barriers" {
@@ -4394,6 +4441,9 @@ impl Player {
                 all.0.push(ms);
                 all.1 = n;
             }
+        }
+        if let Some(last) = stamps.last() {
+            self.write_command_times(built, last);
         }
         let kinds = kinds.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
         let shaders = shaders.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));

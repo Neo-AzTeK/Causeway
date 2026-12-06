@@ -120,6 +120,37 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       memory. Every buffer the recorded card wrote (228, 550 MB;
       `--only-buffers written`) on the card: frame ~1,375 -> 908 ms, the
       ceiling of this lever.
+- [ ] Shaders' writes to title buffers the runtime uses in place, inside a
+      section (2026-12-06, wrec-41, whole-frame replays with
+      `command-times.txt`). The costliest title program, 3b90 (28 ms, 110
+      dispatches), is a 22-instruction fill: 16 bytes of zeros a lane, 2.2 MB
+      a frame in all. Six of its dispatches carry ~16 ms (79:371, 280 KB in
+      3.5 ms, ~80 MB/s); the rest ~120-370 µs each. Not its marks: the same
+      program in HLSL (dxc, `--shaders` with only it) runs as recorded,
+      27.6 ms; without its two atomics 27.9; without its store 79:371 takes
+      25 µs; storing into a buffer in video memory 28 µs. The page table
+      names its page in a copy from 0xaf1530000 (decoded from the
+      extract): no host copy of a title buffer (moving #20278, the title
+      buffer at 0xaf1630000, changed nothing), but the section view the
+      runtime uses in place (`shadow::in_place`), cacheable system memory.
+      The three small sections (736 MB) in video memory (`--buffers vram
+      --only-buffers "name=title memory section" --only-buffers
+      max=400000000`, heaps moving with their buffers now): 79:371 3.5 ms
+      -> 32 µs; 3b90, aaf7 (9 ms) and 90a0 (6 ms) leave the top list;
+      dispatches 273 -> 213 ms (indirect ones 176 -> 202, the card over
+      its budget in that run). Each 1 GB section alone: nothing (over
+      budget). World runs log ~0 section pages written in place a frame:
+      these writes go through in-place copies (`Holder::Copy`), which the
+      written list never sees (it moves only host copies). Lever: a title
+      buffer or window inside a section that shaders write gets a host
+      copy in video memory instead of the in-place view (remembered as the
+      written list is), brought back before copy-back. Worth ~45-60 ms of
+      the card's ~600 ms in the replay.
+      Also measured, dropped again: page marks loaded before their atomic
+      (3b90 25.1 -> 25.3 ms), as before. Retranslating with containers
+      copied from wrec-35 makes caa7 303 ms and 2891 86 ms against
+      6.5 ms recorded: those containers retranslate unlike the run; use a
+      `--shaders` folder holding only the programs under test.
 - [ ] Copies made for shaders' writes (root UAVs, unordered views) go to
       video memory whatever their size (2026-12-06, the default;
       `VICTORY_PROBE_VRAM_COPIES=size` for the size rule alone), and
@@ -241,6 +272,17 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       (`VICTORY_PROBE_EXCHANGE_BARRIERS=0`, checked 863 -> 5 barriers) it
       runs 16.3-17.0 ms alone: the barriers cost ~6%. 75 programs of the
       frame have more than 20 such barriers (up to 1,706).
+      be6c is made in the form where both host halves follow the console
+      wave through every branch (`structure::wave_flow`): ~400 branches on
+      the 64-lane mask each need an exchange, and 8,293 of its ~11,600
+      vector instructions are guarded by raw EXEC, each register write a
+      `select(guard, new, old)` (24k selects, 23k ands, 24k bitcasts of its
+      113k DXIL instructions). Without those selects (a timing-only probe,
+      2026-12-06, not kept) be6c alone runs in ~8.8 ms against ~17.5 (three
+      pairs). But no other costly program is made so: without the selects
+      the next ones' DXIL shrinks 0-1.4% (be6c 5.4%), and over the whole
+      frame wrong values change the work (+12 ms, picture 15 dB). So the
+      form costs ~7 ms of the frame: not a lever.
       be6c is register-bound: Nsight 2025.4 (attached, no profiling)
       gives it 255 registers and 34,048 bytes of shared memory a group
       (the DXIL declares 536: the rest is the driver's spill, ~66 dwords a

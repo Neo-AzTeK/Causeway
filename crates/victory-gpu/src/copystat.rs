@@ -46,6 +46,16 @@ pub(crate) enum C {
     BackMergeUs,
     BackWriteUs,
     BackWatchUs,
+    /// Of the title writes: opening the guards (`watch::gpu_writing`), the
+    /// copy itself, closing them.
+    BackOpenUs,
+    BackCopyUs,
+    BackCloseUs,
+    /// Of the title writes of marked pages: opening the guards, the put,
+    /// and diagnostics' own notes (writer, trail, write-back counts).
+    MarkedOpenUs,
+    MarkedPutUs,
+    MarkedDiagUs,
     /// Time in the kernel's write-watch answers, in the view check of the
     /// guard, in protecting; bytes and time of copies of memory neither
     /// watched nor guarded (copied whole).
@@ -680,13 +690,20 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "copy-back per frame: {:.1} MB in pieces the GPU changed; compare {:.1} ms, title reads \
-         {:.1} ms, merges {:.1} ms, title writes {:.1} ms, watch {:.1} ms; owed {:.0} pages, {:.0} filled; \
-         load fills {:.1} beside, {:.1} once open",
+         {:.1} ms, merges {:.1} ms, title writes {:.1} ms (declared: guards opened {:.1}, copied {:.1}, closed {:.1}; \
+         marked pages: guards opened {:.1}, put {:.1}, notes {:.1}), \
+         watch {:.1} ms; owed {:.0} pages, {:.0} filled; load fills {:.1} beside, {:.1} once open",
         mb(c[C::BackDiffBytes as usize]),
         ms(c[C::BackCompareUs as usize]),
         ms(c[C::BackReadUs as usize]),
         ms(c[C::BackMergeUs as usize]),
         ms(c[C::BackWriteUs as usize]),
+        ms(c[C::BackOpenUs as usize]),
+        ms(c[C::BackCopyUs as usize]),
+        ms(c[C::BackCloseUs as usize]),
+        ms(c[C::MarkedOpenUs as usize]),
+        ms(c[C::MarkedPutUs as usize]),
+        ms(c[C::MarkedDiagUs as usize]),
         ms(c[C::BackWatchUs as usize]),
         c[C::OwedPages as usize],
         c[C::OwedFilled as usize],
