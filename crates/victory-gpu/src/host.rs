@@ -1444,6 +1444,29 @@ fn qpc_us(from: i64, to: i64) -> u64 {
     ((to - from).max(0) as f64 * 1e6 / frequency.max(1) as f64) as u64
 }
 
+/// Processor time so far, user and kernel, in 100 ns units: of this
+/// process (every thread, the title's and ours), and of every process
+/// (diagnostics). Their changes over a submission's time on the card say
+/// how busy the CPU was, and so its memory traffic could be, while the
+/// card read system memory.
+#[cfg(feature = "diagnostics")]
+fn cpu_busy() -> (u64, u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+    let v = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut t;
+    // SAFETY: four times of our own process into our own variables.
+    unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    let process = v(kernel) + v(user);
+    let mut s = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 3];
+    let [idle, kernel, user] = &mut s;
+    // SAFETY: three system times into our own variables.
+    unsafe { GetSystemTimes(idle, kernel, user) };
+    // The system's kernel time counts its idle time.
+    (process, (v(kernel) + v(user)).saturating_sub(v(idle)))
+}
+
 /// Where a list of `commands` noted commands puts its end stamp, given
 /// slots for `capacity` stamps (stamp `i` is written before command `i`):
 /// right after the last command's start stamp, or nowhere when that slot
@@ -2242,7 +2265,7 @@ impl Host {
                 .collect();
         }
         #[cfg(feature = "diagnostics")]
-        let (recorded, executed) = (prepared.elapsed(), qpc());
+        let (recorded, executed, cpu) = (prepared.elapsed(), qpc(), cpu_busy());
         let sends = order.len();
         for (i, &(group, of)) in order.iter().enumerate() {
             let started = std::time::Instant::now();
@@ -2350,7 +2373,7 @@ impl Host {
         let _ = &firsts;
         #[cfg(feature = "diagnostics")]
         if let Some((b, _)) = &bracket {
-            let woke = qpc();
+            let (woke, cpu_woke) = (qpc(), cpu_busy());
             let kinds = UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some((at, upload, ends)) = b.read(&self.queue, groups.len() + 3, kinds.len()) {
                 use crate::copystat::{C, add};
@@ -2358,6 +2381,12 @@ impl Host {
                 add(C::GpuLaunchUs, qpc_us(executed, at[0]));
                 add(C::GpuWakeUs, qpc_us(at[groups.len()], woke));
                 add(C::GpuBracketed, 1);
+                // From the launch to the wake: wall time, and processor time
+                // (100 ns units to microseconds) of this process and of others.
+                let process = cpu_woke.0.saturating_sub(cpu.0) / 10;
+                add(C::GpuWindowUs, qpc_us(executed, woke));
+                add(C::GpuProcessCpuUs, process);
+                add(C::GpuOthersCpuUs, (cpu_woke.1.saturating_sub(cpu.1) / 10).saturating_sub(process));
                 for (g, group) in groups.iter().enumerate() {
                     let kind = if g < lead {
                         C::GpuToVideoUs

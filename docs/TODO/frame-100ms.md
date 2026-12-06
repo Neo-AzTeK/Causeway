@@ -172,8 +172,14 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       traffic slows the card. The same replay while four processes copy
       memory: busy 430 -> 521 ms, frame ~480 -> ~600. The card reads the
       copies of title memory in system memory over the bus; live, the
-      title's threads run while it works. Next: how much memory traffic
-      the title and our threads make during the GPU part, and fewer of
-      the card's reads from system memory (copies it only reads, on the
-      card, cost their uploads).
+      title's threads run while it works. One copying process alone:
+      busy 435 -> 493 ms, frame ~488 -> ~556. Live, from the launch to
+      the wake (copystat's `CPU while the card works`, one 240 s run):
+      this process ~0.6-1.3 cores busy (~1 on most lines), other
+      processes ~0.3-0.5. So the CPU's traffic can be up to about one
+      copying process's worth, ~60 ms of the ~250 gap if it were all
+      copying; not the whole gap. Next: which of this process's threads
+      run then (title or ours) and what they do, and fewer of the card's
+      reads from system memory (copies it only reads, on the card, cost
+      their uploads).
 - [ ] Preparing: `frame-preparing-cost`.

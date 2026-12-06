@@ -94,7 +94,10 @@ statistics: GPU stamps around each group of a waited submission split the
 frame line's GPU part into recording our lists, the wait for the card to
 start, the title's runs, the upload list (with the other queues' copies and
 detiling before it), the copies to video memory, the written-pages
-read-back, and the wake.
+read-back, and the wake. Next to it, `CPU while the card works` gives the
+processor time of this process (all its threads) and of other processes
+from the launch to the wake: CPU memory traffic slows the card's reads of
+system memory.
 
 Every diagnostics build also logs `evicted N idle host textures no heap slot holds` when lowered textures (`vram`), idle for 10 s and held by no heap slot, leave video memory.
 

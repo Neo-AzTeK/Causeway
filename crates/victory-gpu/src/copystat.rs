@@ -242,6 +242,11 @@ pub(crate) enum C {
     GpuToVideoUs,
     GpuTailUs,
     GpuWakeUs,
+    /// From the launch to the wake: wall time, and the processor time of
+    /// this process (all its threads) and of the other processes.
+    GpuWindowUs,
+    GpuProcessCpuUs,
+    GpuOthersCpuUs,
     GpuBracketed,
 }
 const COUNTERS: usize = C::GpuBracketed as usize + 1;
@@ -689,6 +694,17 @@ pub(crate) fn log(frames: f64) {
             ms(c[C::GpuTailUs as usize]),
             ms(c[C::GpuWakeUs as usize]),
             c[C::GpuBracketed as usize],
+        );
+    }
+    if c[C::GpuWindowUs as usize] > 0.0 {
+        let cores = |us: f64| us / c[C::GpuWindowUs as usize];
+        tracing::info!(
+            "CPU while the card works per frame: {:.1} ms from launch to wake; this process {:.1} ms of processor time ({:.2} cores on average), other processes {:.1} ms ({:.2} cores)",
+            ms(c[C::GpuWindowUs as usize]),
+            ms(c[C::GpuProcessCpuUs as usize]),
+            cores(c[C::GpuProcessCpuUs as usize]),
+            ms(c[C::GpuOthersCpuUs as usize]),
+            cores(c[C::GpuOthersCpuUs as usize]),
         );
     }
     if c[C::GpuUploadTextures as usize] > 0.0 || c[C::GpuUploadCloseUs as usize] > 0.0 {
