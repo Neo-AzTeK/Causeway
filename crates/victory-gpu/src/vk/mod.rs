@@ -2,9 +2,8 @@
 //!
 //! Talks directly to host Vulkan through Wine's `vulkan-1.dll` (zero
 //! `vkd3d-proton`, zero DXIL):
-//! - Probes real [`VulkanCaps`] (`bufferDeviceAddress`, `sparseBinding`,
-//!   `sparseResidencyBuffer`, `sparseResidencyImage2D`, `subgroupSizeControl`,
-//!   `VK_EXT_descriptor_buffer`, `VK_EXT_memory_budget`).
+//! - Makes its device on the one [`crate::caps::vulkan::pick_device`] picks
+//!   and reads only its [`VulkanCaps`]; it never asks the device itself.
 //! - Implements [`crate::vmm::GpuMemoryBackend`] over a `2^40`-byte Vulkan
 //!   sparse buffer with a single 64-bit BDA base pointer and batched
 //!   `vkQueueBindSparse`.
@@ -14,7 +13,7 @@
 #![cfg(windows)]
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 
 use ash::vk;
 use std::sync::{Mutex, OnceLock};
@@ -59,7 +58,7 @@ pub const GRAPHICS_MAX_SAMPLED_IMAGES: u32 = 16;
 
 /// Wine's Vulkan loader (`vulkan-1.dll`) as an [`ash::Entry`]. The module is
 /// never freed, so the entry's function pointers stay valid for the process.
-fn load_entry() -> Option<ash::Entry> {
+pub(crate) fn load_entry() -> Option<ash::Entry> {
     // SAFETY: loads a system DLL by a NUL-terminated name.
     let lib = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
     if lib.is_null() {
@@ -75,7 +74,7 @@ fn load_entry() -> Option<ash::Entry> {
     Some(unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }) })
 }
 
-fn app_info() -> vk::ApplicationInfo<'static> {
+pub(crate) fn app_info() -> vk::ApplicationInfo<'static> {
     vk::ApplicationInfo::default()
         .application_name(c"victory")
         .application_version(1)
@@ -104,68 +103,6 @@ fn validation_layers() -> Vec<std::ffi::CString> {
         .filter(|s| !s.is_empty())
         .map(|s| std::ffi::CString::new(s).unwrap_or_default())
         .collect()
-}
-
-/// Probes native Vulkan 1.3+ capabilities on the host GPU for [`Caps::vulkan_native`].
-pub fn probe_vulkan_caps() -> Option<VulkanCaps> {
-    let entry = load_entry()?;
-    let app = app_info();
-    let ici = vk::InstanceCreateInfo::default().application_info(&app);
-    // SAFETY: a valid create info with no layers or extensions.
-    let instance = unsafe { entry.create_instance(&ici, None) }.ok()?;
-    let out = probe_on_instance(&instance);
-    // SAFETY: nothing made from `instance` outlives this call.
-    unsafe { instance.destroy_instance(None) };
-    out.map(|(_, c)| c)
-}
-
-/// The physical device the backend uses (a discrete GPU first) and its caps.
-fn probe_on_instance(instance: &ash::Instance) -> Option<(vk::PhysicalDevice, VulkanCaps)> {
-    // SAFETY: `instance` is live.
-    let devs = unsafe { instance.enumerate_physical_devices() }.ok()?;
-    let mut best: Option<(vk::PhysicalDevice, VulkanCaps, bool)> = None;
-    for pd in devs {
-        let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        let props = {
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
-            // SAFETY: `pd` came from `instance`; the chain holds live structs.
-            unsafe { instance.get_physical_device_properties2(pd, &mut props2) };
-            props2.properties
-        };
-        if props.api_version < vk::API_VERSION_1_3 {
-            continue;
-        }
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
-        let core = {
-            let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12).push_next(&mut f13);
-            // SAFETY: as above.
-            unsafe { instance.get_physical_device_features2(pd, &mut feats2) };
-            feats2.features
-        };
-        // SAFETY: as above.
-        let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
-        let has_ext = |name: &CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-        let lim = &props.limits;
-        let caps = VulkanCaps {
-            buffer_device_address: f12.buffer_device_address != 0,
-            sparse_residency_buffer: core.sparse_binding != 0 && core.sparse_residency_buffer != 0,
-            sparse_residency_image_2d: core.sparse_binding != 0 && core.sparse_residency_image2_d != 0,
-            descriptor_buffer: has_ext(ash::ext::descriptor_buffer::NAME),
-            subgroup64: f13.subgroup_size_control != 0 && sg.min_subgroup_size <= 64 && sg.max_subgroup_size >= 64,
-            memory_budget: has_ext(ash::ext::memory_budget::NAME),
-            native_swizzle: false,
-            external_memory_host: has_ext(ash::ext::external_memory_host::NAME),
-            max_per_stage_descriptor_sampled_images: lim.max_per_stage_descriptor_sampled_images,
-            max_descriptor_set_sampled_images: lim.max_descriptor_set_sampled_images,
-            max_per_stage_descriptor_storage_images: lim.max_per_stage_descriptor_storage_images,
-        };
-        let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
-        if best.as_ref().is_none_or(|b| discrete && !b.2) {
-            best = Some((pd, caps, discrete));
-        }
-    }
-    best.map(|(pd, caps, _)| (pd, caps))
 }
 
 /// Process-wide native Vulkan context when [`backend_plan`] selects

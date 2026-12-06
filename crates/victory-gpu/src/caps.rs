@@ -30,6 +30,8 @@ pub(crate) mod per_resource;
 mod planner;
 #[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+pub(crate) mod vulkan;
 pub mod reference;
 #[cfg(test)]
 mod tests;
@@ -155,6 +157,10 @@ pub struct VulkanCaps {
     pub memory_budget: bool,
     pub native_swizzle: bool,
     pub external_memory_host: bool,
+    /// `shaderInt64`: the emitted SPIR-V declares `Int64`.
+    pub shader_int64: bool,
+    /// Vulkan 1.3 `dynamicRendering`: graphics passes need it.
+    pub dynamic_rendering: bool,
     /// `VkPhysicalDeviceLimits::maxPerStageDescriptorSampledImages`: sampled
     /// images one shader stage may read. `0` when the probe could not read it.
     pub max_per_stage_descriptor_sampled_images: u32,

@@ -107,7 +107,7 @@ impl Caps {
         // After the workarounds: the driver is picked by the adapter's ids.
         caps.unified_memory = crate::um::driver::caps(&caps.adapter);
         if !caps.adapter.software {
-            caps.vulkan_native = crate::vk::probe_vulkan_caps();
+            caps.vulkan_native = super::vulkan::probe();
         }
         tracing::info!("host caps (generation {}): {}", caps.generation, caps.summary());
         caps

@@ -91,7 +91,7 @@ impl VkContext {
         // SAFETY: nothing made from `instance` is alive when `new` gives up.
         let fail = |instance: &ash::Instance| unsafe { instance.destroy_instance(None) };
 
-        let Some((pd, caps)) = probe_on_instance(&instance) else {
+        let Some((pd, caps)) = crate::caps::vulkan::pick_device(&instance) else {
             tracing::warn!("VkContext::new: no Vulkan 1.3 device");
             fail(&instance);
             return None;
@@ -111,24 +111,15 @@ impl VkContext {
         // SAFETY: as above.
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pd) };
 
-        // Ask again for what the device has, then turn on what the backend
-        // uses among it.
-        let mut has12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut has13 = vk::PhysicalDeviceVulkan13Features::default();
-        let has_core = {
-            let mut has = vk::PhysicalDeviceFeatures2::default().push_next(&mut has12).push_next(&mut has13);
-            // SAFETY: as above; the chain holds live structs.
-            unsafe { instance.get_physical_device_features2(pd, &mut has) };
-            has.features
-        };
+        // Turn on what the backend uses among what the caps say it has.
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
-            .subgroup_size_control(caps.subgroup64 && has13.subgroup_size_control != 0)
-            .dynamic_rendering(has13.dynamic_rendering != 0);
+            .subgroup_size_control(caps.subgroup64)
+            .dynamic_rendering(caps.dynamic_rendering);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         // The emitted SPIR-V declares `Int64`. `caps` was read from these
         // same feature bits, so each sparse flag implies its features.
         let core = vk::PhysicalDeviceFeatures::default()
-            .shader_int64(has_core.shader_int64 != 0)
+            .shader_int64(caps.shader_int64)
             .sparse_binding(caps.sparse_residency_buffer || caps.sparse_residency_image_2d)
             .sparse_residency_buffer(caps.sparse_residency_buffer)
             .sparse_residency_image2_d(caps.sparse_residency_image_2d);
