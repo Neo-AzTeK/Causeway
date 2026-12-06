@@ -83,9 +83,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       117 -> 150, 3df6 61 -> 82; f6e4 36 -> 25), one mark atomic per wave
       and word 1,310 against 1,314 ms. The per-view gain is the walk being
       the same on every loop pass, so the compiler lifts it out of the
-      loop; a correct form needs to know, from the view's base alone, how
-      far the page table keeps naming the same copy (a run end per entry,
-      written by the host; copies overlap), for up to ~45 ms. Marks cost
-      their code, not their atomics: they cannot go. `sim` cannot time
+      loop, or so it seemed. Built correctly (branch `claude/page-runs`,
+      not merged): page-table entries count their runs (bits 20-30), a
+      root view looks its base up once in the entry block, lanes past the
+      run look up their own; GPU and host tests pass. On a capture recorded
+      with it (wrec-40, yard shot at 180 s), runs used against ignored:
+      1,430 against 1,425 ms, c42a 130 against 126 ms: nothing. So hack
+      C's gain was lanes past the base's copy reading zeros (out of the
+      view) and the copy program doing less, not a faster walk. The first
+      recording run of that branch crashed at 150 s (a title memcpy from
+      a pointer of -FLT_MAX floats, the `title-read-minus-one` shape, run
+      `wrec-40-crash`); the second ran clean; not known whether the
+      branch played a part. Marks cost their code, not their atomics:
+      they cannot go. `sim` cannot time
       such programs (`docs/replay.md`, extract).
 - [ ] Preparing: `frame-preparing-cost`.
