@@ -181,14 +181,18 @@ impl Shader {
 #[cfg(all(windows, feature = "diagnostics"))]
 impl Shader {
     /// With `VICTORY_DUMP_SHADERS=<dir>`: the program's root layout, used
-    /// resources and decoded instructions as `<hash>.txt` there, for the
-    /// hashes in `VICTORY_DUMP_HASHES` (comma list; all when unset). Derived
-    /// from the title: keep the folder outside the repository.
+    /// resources and decoded instructions as `<hash>.txt` there, and the
+    /// console container as `<hash>.cdxil` (a replay's `--retranslate` and
+    /// `sim` take it from a capture's `containers/`: programs the title
+    /// makes at run time are in none of its files), for the hashes in
+    /// `VICTORY_DUMP_HASHES` (comma list; all when unset). Derived from the
+    /// title: keep the folder outside the repository.
     fn dump(&self) {
         use std::fmt::Write as _;
         let Some(dir) = self.dump_dir() else {
             return;
         };
+        let _ = std::fs::write(dir.join(format!("{}.cdxil", self.hash)), &self.container);
         let Some(program) = victory_shader::Container::parse(&self.container)
             .ok()
             .and_then(|c| {

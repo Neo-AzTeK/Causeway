@@ -617,6 +617,15 @@ root constants lead to. `notes.txt` lists each input and each access, with
 | `--also <id>` | a resource kept whole with all its views (repeatable) |
 | `--no-locals` | leaves out what the commands before it in its list wrote (copies, clears) |
 
+A program that reaches title memory through the page table (its root views
+in such a program, scalar and global loads at computed addresses) is not
+extracted whole: the extract has the page table and the bitmaps, not the host
+copies its entries name, so in `sim` those reads give 0 and writes are
+dropped. Its outputs and its time there say nothing (checked 2026-12-06 on
+wrec-35 `93:2539`, a BVH pass: 1.4 ms in `sim` whatever the translation, its
+loops ending at once); judge such a program in the whole frame (`replay
+--compare --shaders A --shaders-b B`).
+
 `victory sim <folder>` makes only those resources, runs the command once
 (`--warp`: on the software adapter) and compares each output with the
 recorded one: per output the number of differing texels or bytes, the

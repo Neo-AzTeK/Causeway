@@ -60,4 +60,26 @@ GPU part cut by about fifteen and the parts overlapped or cut.
 - [ ] The next programs by GPU time, after the three in `gpu-long-lists`:
       a BVH pass dispatched 50-160 times a frame, a small program
       dispatched ~220 times, then a few at 10-60 ms a frame each.
+      Judged on wrec-35 (2026-12-06), whole frame, `replay --compare
+      --shaders A --shaders-b B`. Their containers come from no title file
+      (`XboxBvhBuilder.dll`'s programs are made at run time), so they were
+      dumped in a run (`VICTORY_DUMP_SHADERS` now writes `<hash>.cdxil`) and
+      copied into the capture's `containers/`; all seven now retranslate.
+      The BVH pass 5552 (58 dispatches, ~110 ms) is a bottom-up refit: each
+      lane climbs the tree with an atomic counter and coherent loads per
+      node, so it waits on memory. What our translation adds is small, by
+      timing-only hacks against the same frame (loop spread ~20 ms):
+      page marks loaded before their atomic: no change (dropped);
+      one page walk per root view instead of per lane: frame -45 ms, the
+      BVH copy program c42a 142 -> 113 ms, the rest unchanged; no UAV
+      fences on top: nothing more; no page marks at all on top: frame
+      -72 ms, 5552, 3df6 and f6e4 -8 to -13%. Placement (every buffer of
+      16 MB and more on the card): 5552 124 -> 106 ms. So neither the
+      walk, the marks, the fences nor placement makes these programs tens
+      of times slower than the console's whole frame; what does is not
+      measured yet (no D3D12 profiler with stall reasons on this machine).
+      Correct forms worth doing, small: a walk per wave (the first lane's
+      page, lanes on another page walk their own; up to ~45 ms) and marks
+      one lane per wave and word (up to ~25 ms). `sim` cannot time such
+      programs (`docs/replay.md`, extract).
 - [ ] Preparing: `frame-preparing-cost`.
