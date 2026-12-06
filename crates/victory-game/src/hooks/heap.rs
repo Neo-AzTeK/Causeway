@@ -15,5 +15,6 @@ pub const SERIES_1_0_2_1: &[Site] = &[
         name: "heap flush range",
         rva: 0x4E4_B670,
         prologue: &[0x48, 0x8D, 0x44, 0x0A, 0xFF],
+        rip_relative: &[],
     },
 ];

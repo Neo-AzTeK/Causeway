@@ -18,6 +18,9 @@ pub struct Site {
     /// Its first whole instructions, five bytes or more, position
     /// independent: what the jump displaces, compared before any write.
     pub prologue: &'static [u8],
+    /// Offsets in the prologue of the 32-bit displacements of its
+    /// RIP-relative operands.
+    pub rip_relative: &'static [usize],
 }
 
 /// Why a site is not hooked.
@@ -55,7 +58,7 @@ mod tests {
     const CODE: [u8; 8] = [0x90, 0x48, 0x8D, 0x44, 0x0A, 0xFF, 0xC3, 0xCC];
 
     fn site(rva: usize, prologue: &'static [u8]) -> Site {
-        Site { name: "t", rva, prologue }
+        Site { name: "t", rva, prologue, rip_relative: &[] }
     }
 
     fn image(rva: usize, len: usize) -> Option<Vec<u8>> {

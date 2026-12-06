@@ -206,6 +206,70 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Replaces the function at `entry` by `ours` (same signature), whose first
+/// bytes must be `prologue`: whole instructions, position independent
+/// except for the RIP-relative operands whose 32-bit displacements sit at
+/// the offsets `rip_relative` of the prologue, five bytes or more, no
+/// branch in it and none into it. Returns the address of the function as it
+/// was (a copy of the prologue with those displacements adjusted, then a
+/// jump to the rest), to call from `ours`. Refuses (changing nothing) if
+/// the bytes differ or a displacement cannot reach its target from the copy.
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet, and `ours` lives
+/// as long as the process.
+pub unsafe fn hook_replace(
+    entry: usize,
+    prologue: &[u8],
+    rip_relative: &[usize],
+    ours: usize,
+) -> Result<usize> {
+    let len = prologue.len();
+    if len < 5 {
+        bail!("a prologue of {len} bytes has no room for a jump");
+    }
+    if let Some(at) = rip_relative.iter().find(|&&at| at + 4 > len) {
+        bail!("a displacement at offset {at} is outside the {len} byte prologue");
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, len) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    // The page holds a relay to `ours` (a jump the entry's rel32 reaches)
+    // and then the copy of the prologue.
+    const RELAY: usize = 14;
+    let mut code = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip + 0]
+    code.extend((ours as u64).to_le_bytes());
+    debug_assert_eq!(code.len(), RELAY);
+    code.extend(prologue);
+    let page = crate::tls::near(entry, 0)? as usize;
+    let copy = page + RELAY;
+    for &at in rip_relative {
+        let field = RELAY + at;
+        let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
+        let aimed = (entry + at + 4).wrapping_add_signed(old as isize);
+        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64)
+            .map_err(|_| anyhow::anyhow!("operand at {aimed:#x} out of reach of the copy"))?;
+        code[field..field + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    code.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip + 0]
+    code.extend(((entry + len) as u64).to_le_bytes());
+    // SAFETY: a fresh writable page of ours.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+    let mut old = 0;
+    // SAFETY: our page.
+    if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        bail!("VirtualProtect(hook page): {}", std::io::Error::last_os_error());
+    }
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, page)?);
+    jump.resize(len, 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }?;
+    Ok(copy)
+}
+
 /// The stub that calls `after` on a taken return (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {
@@ -332,5 +396,40 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn replacement(x: u64) -> u64 {
+        let original: extern "C" fn(u64) -> u64 =
+            // SAFETY: the trampoline `hook_replace` returned.
+            unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
+        original(x) + 1000
+    }
+
+    #[test]
+    fn a_replaced_function_reaches_its_rip_relative_operand_through_the_copy() {
+        // movzx eax, byte [rip + 25]; ret; padding; the byte at 32.
+        let prologue = [0x0F, 0xB6, 0x05, 25, 0, 0, 0];
+        let mut code = prologue.to_vec();
+        code.push(0xC3);
+        code.resize(32, 0xCC);
+        code.push(7);
+        let entry = code_page(replacement as *const () as usize, &code);
+        // SAFETY: our page holding a Win64 routine.
+        let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(0), 7);
+        // Wrong displacement offsets and wrong bytes are refused.
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_replace(entry, &prologue, &[4], replacement as *const () as usize) }.is_err());
+        let wrong = [0x0F, 0xB6, 0x05, 26, 0, 0, 0];
+        // SAFETY: as above.
+        assert!(unsafe { hook_replace(entry, &wrong, &[3], replacement as *const () as usize) }.is_err());
+        assert_eq!(f(0), 7, "refused: unchanged");
+        // SAFETY: as above.
+        let original = unsafe { hook_replace(entry, &prologue, &[3], replacement as *const () as usize) }.unwrap();
+        ORIGINAL.store(original, Ordering::Relaxed);
+        assert_eq!(f(0), 1007, "ours ran, and the original read its byte");
+        assert_eq!(f(5), 1007);
     }
 }
