@@ -2007,6 +2007,22 @@ impl State {
                 let src_len = (u64::from(rects) * 3 * stride) as usize;
                 let dst_len = (u64::from(rects) * 6 * stride) as usize;
                 let alloc = (dst_len as u64).div_ceil(64) * 64;
+                if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_RECT_BUFFER") {
+                    // A plain host-visible vertex buffer instead of the sparse one.
+                    let mut src = vec![0u8; src_len];
+                    if !Self::upload_title_range(sp, from, src_len, true) || !sp.read_mapped(from, &mut src) {
+                        ok = false;
+                        break;
+                    }
+                    let mut dst = vec![0u8; dst_len];
+                    crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elems);
+                    let Some((buf, off)) = vk.rect_ring_write(&dst) else {
+                        ok = false;
+                        break;
+                    };
+                    out.push((slot as u32, buf, off));
+                    continue;
+                }
                 let mut next = RECT_SCRATCH_NEXT.load(Ordering::Relaxed);
                 if next + alloc > 0xF000 {
                     let _ = vk.flush_graphics_batch();

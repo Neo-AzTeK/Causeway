@@ -178,3 +178,47 @@ impl VkContext {
         }
     }
 }
+
+/// Size of the RECTLIST vertex ring.
+const RECT_RING: u64 = 4 << 20;
+
+/// The ring's buffer, its persistent mapping (as an address) and the next free offset.
+static RECT_RING_STATE: std::sync::Mutex<Option<(vk::Buffer, usize, u64)>> = std::sync::Mutex::new(None);
+
+impl VkContext {
+    /// Copies `data` into an ordinary host-visible vertex buffer (not the
+    /// sparse BDA buffer) and returns the buffer and offset to bind. When
+    /// the ring is full the graphics batch is flushed (it drains the queue)
+    /// and the ring starts over, so a draw still queued never has its
+    /// vertices overwritten.
+    pub fn rect_ring_write(&self, data: &[u8]) -> Option<(vk::Buffer, u64)> {
+        let need = (data.len() as u64).div_ceil(256) * 256;
+        if need > RECT_RING || lost() {
+            return None;
+        }
+        let mut st = RECT_RING_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.is_none() {
+            let bci = vk::BufferCreateInfo::default()
+                .size(RECT_RING)
+                .usage(vk::BufferUsageFlags::VERTEX_BUFFER);
+            let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let (buffer, memory, _) =
+                self.make_buffer(&bci, &[host], |mai, n| self.allocate(&mai.allocation_size(n)))?;
+            // SAFETY: host-visible memory just bound, not mapped yet; it stays mapped.
+            let ptr = unsafe { self.device.map_memory(memory, 0, RECT_RING, vk::MemoryMapFlags::empty()) }.ok()?;
+            *st = Some((buffer, ptr as usize, 0));
+        }
+        let (buffer, ptr, next) = st.as_mut()?;
+        if *next + need > RECT_RING {
+            if !self.flush_graphics_batch() {
+                return None;
+            }
+            *next = 0;
+        }
+        let at = *next;
+        *next += need;
+        // SAFETY: `at + need` fits the mapped ring; nothing queued reads this range (see above).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (*ptr as *mut u8).add(at as usize), data.len()) };
+        Some((*buffer, at))
+    }
+}
