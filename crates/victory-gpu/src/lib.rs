@@ -114,6 +114,17 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub use inplace::{release as title_memory_release, title_memory_section, title_memory_section_holds};
 
+/// Keeps, in `file` (beside the pipeline cache), the title memory ranges of
+/// copies shaders were seen writing in system memory, so that a later run
+/// makes those copies in video memory (diagnostics builds: `vramcopy`).
+#[cfg(windows)]
+pub fn use_written_copies(file: std::path::PathBuf) {
+    #[cfg(feature = "diagnostics")]
+    vramcopy::use_written_list(file);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = file;
+}
+
 /// Reads title memory at `src` into `dst` without faulting: false if a page
 /// of it is not readable (pages disk loads left without bytes are read from
 /// their loads).

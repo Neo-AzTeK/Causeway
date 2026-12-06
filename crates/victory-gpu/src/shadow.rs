@@ -522,7 +522,9 @@ impl Shadow {
     /// maps: system memory, or video memory with `upload` (`crate::upload`).
     /// Where `twin` allows, the diagnostics probe moves a copy in system
     /// memory that shaders use to video memory (`crate::vramcopy`), whatever
-    /// its size when it is made for shaders' writes ([`for_writes`]).
+    /// its size when it is made for shaders' writes ([`for_writes`]) or an
+    /// earlier run saw shaders write a copy of the same range
+    /// (`crate::vramcopy::remembered`).
     /// `missed_pages`: [`Shadow::missed_pages`].
     fn new(
         buffer: ID3D12Resource,
@@ -534,7 +536,7 @@ impl Shadow {
     ) -> Arc<Shadow> {
         let twin = twin && !upload;
         #[cfg(feature = "diagnostics")]
-        let written = WRITE_USE.get();
+        let written = WRITE_USE.get() || crate::vramcopy::remembered(start, len);
         #[cfg(feature = "diagnostics")]
         // SAFETY: a live buffer.
         let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width, written)).flatten() {
@@ -698,7 +700,7 @@ impl Shadow {
     #[cfg(feature = "diagnostics")]
     fn written_where(&self) {
         if !self.upload && !self.seen_written.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            crate::vramcopy::written(self.home.is_some(), self.len);
+            crate::vramcopy::written(self.home.is_some(), self.start, self.len);
         }
     }
 
@@ -1024,6 +1026,8 @@ impl Shadow {
     /// read back beforehand for a copy in video memory
     /// ([`copy_back_marked_pages`]), else read here.
     pub(crate) fn copy_back_marked(self: &Arc<Self>, page: usize, alone: bool, pre: Option<Vec<u8>>) -> usize {
+        #[cfg(feature = "diagnostics")]
+        self.written_where();
         let Some(back) = self.marked_back(page, alone, pre) else {
             return 0;
         };

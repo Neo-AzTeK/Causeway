@@ -135,6 +135,67 @@ pub(crate) fn twin(size: u64, written: bool) -> Option<ID3D12Resource> {
     }
 }
 
+/// Title memory ranges: (start, length).
+type Ranges = std::collections::HashSet<(u64, u64)>;
+
+/// The written list: its file and the ranges in it.
+static LIST: OnceLock<(std::path::PathBuf, Mutex<Ranges>)> = OnceLock::new();
+
+/// Keeps the written list in `file`: the title memory ranges of copies
+/// shaders were seen writing in system memory, one `<start> <length>` line
+/// each (hexadecimal), appended as they are seen (a run killed at any time
+/// keeps what it saw; a line cut short is skipped). A copy made later of a
+/// range in it, in this run or the next, goes to video memory as one made
+/// for shaders' writes ([`remembered`]). The title's addresses repeat from
+/// run to run (the BVH copies of three recordings were at the same ones).
+pub(crate) fn use_written_list(file: std::path::PathBuf) {
+    let ranges = std::fs::read_to_string(&file).map(|t| parse(&t)).unwrap_or_default();
+    if !ranges.is_empty() {
+        let bytes: u64 = ranges.iter().map(|r| r.1).sum();
+        tracing::info!("video-memory copies (probe): {} written copies remembered, {} MB", ranges.len(), bytes >> 20);
+    }
+    let _ = LIST.set((file, Mutex::new(ranges)));
+}
+
+/// The ranges of a written list's text.
+fn parse(text: &str) -> Ranges {
+    text.lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once(' ')?;
+            Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b.trim(), 16).ok()?))
+        })
+        .collect()
+}
+
+/// Whether an earlier look saw shaders write a copy of `[start, start +
+/// len)` in system memory (the written list).
+pub(crate) fn remembered(start: u64, len: u64) -> bool {
+    mode().written
+        && LIST.get().is_some_and(|(_, l)| l.lock().unwrap_or_else(|e| e.into_inner()).contains(&(start, len)))
+}
+
+/// Puts `[start, start + len)` into the written list, once.
+fn remember(start: u64, len: u64) {
+    let Some((file, list)) = LIST.get() else {
+        return;
+    };
+    if !list.lock().unwrap_or_else(|e| e.into_inner()).insert((start, len)) {
+        return;
+    }
+    use std::io::Write;
+    let line = format!("{start:x} {len:x}
+");
+    let wrote = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = wrote {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(error = %e, file = %file.display(), "written copies not kept for later runs"));
+    }
+}
+
 /// Video-memory copies made so far, and their bytes.
 static TWINS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
@@ -145,9 +206,14 @@ static KEPT: Mutex<(u64, u64)> = Mutex::new((0, 0));
 /// system memory.
 static WRITTEN: Mutex<[(u64, u64); 2]> = Mutex::new([(0, 0); 2]);
 
-/// Shaders write a copy of `len` bytes (once per copy): in video memory
-/// (`video`) or system memory, where its place was fixed when it was made.
-pub(crate) fn written(video: bool, len: u64) {
+/// Shaders write a copy of `[start, start + len)` (once per copy): in video
+/// memory (`video`) or system memory, where its place was fixed when it was
+/// made. One in system memory goes into the written list
+/// ([`use_written_list`]) for later runs.
+pub(crate) fn written(video: bool, start: u64, len: u64) {
+    if !video {
+        remember(start, len);
+    }
     let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     let n = &mut w[usize::from(!video)];
     n.0 += 1;
@@ -401,6 +467,17 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::Mode;
+
+    #[test]
+    fn a_written_list_reads_its_whole_lines() {
+        let ranges = super::parse("9680000000 400000
+12 10000
+zz 1
+968c0");
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.contains(&(0x96_8000_0000, 0x40_0000)));
+        assert!(ranges.contains(&(0x12, 0x1_0000)));
+    }
 
     #[test]
     fn written_copies_are_placed_whatever_their_size() {
