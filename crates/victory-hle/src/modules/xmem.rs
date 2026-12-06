@@ -97,9 +97,10 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let at = virtual_alloc(base, size, kind, flags, protect);
-    // A reservation made where we chose: what the title's code may name by
-    // its XMem flags (`victory_gpu::announce::reservations`).
-    if base.is_null() && !at.is_null() {
+    // A reservation, made where we chose or where the title asked (a part of
+    // a placeholder it split too): what the title's code may name by its
+    // XMem flags (`victory_gpu::announce::reservations`).
+    if !at.is_null() {
         victory_gpu::announce::reserved(at as usize..at as usize + size, flags);
     }
     at
