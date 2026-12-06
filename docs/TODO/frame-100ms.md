@@ -78,8 +78,14 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       walk, the marks, the fences nor placement makes these programs tens
       of times slower than the console's whole frame; what does is not
       measured yet (no D3D12 profiler with stall reasons on this machine).
-      Correct forms worth doing, small: a walk per wave (the first lane's
-      page, lanes on another page walk their own; up to ~45 ms) and marks
-      one lane per wave and word (up to ~25 ms). `sim` cannot time such
-      programs (`docs/replay.md`, extract).
+      Per-wave forms, measured the same way, gain nothing: the walk at the
+      first lane's address (no fallback, timing only) +47 ms (5552
+      117 -> 150, 3df6 61 -> 82; f6e4 36 -> 25), one mark atomic per wave
+      and word 1,310 against 1,314 ms. The per-view gain is the walk being
+      the same on every loop pass, so the compiler lifts it out of the
+      loop; a correct form needs to know, from the view's base alone, how
+      far the page table keeps naming the same copy (a run end per entry,
+      written by the host; copies overlap), for up to ~45 ms. Marks cost
+      their code, not their atomics: they cannot go. `sim` cannot time
+      such programs (`docs/replay.md`, extract).
 - [ ] Preparing: `frame-preparing-cost`.
