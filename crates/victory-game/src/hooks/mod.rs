@@ -51,6 +51,11 @@ pub fn sites(build: &crate::KnownBuild) -> Vec<Site> {
     }
 }
 
+/// The graphics heap's structure layouts for `build`, if we have them.
+pub fn heap_layout(build: &crate::KnownBuild) -> Option<&'static heap::Layout> {
+    (build.label == crate::KNOWN_BUILDS[0].label).then_some(&heap::LAYOUT_SERIES_1_0_2_1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

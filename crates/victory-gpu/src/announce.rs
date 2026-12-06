@@ -67,6 +67,53 @@ pub fn detection(range: Range<usize>) {
     }
 }
 
+/// The ranges only the GPU writes, and the named ranges.
+type Layout = (Vec<Range<usize>>, Vec<(Range<usize>, &'static str)>);
+
+/// The reservations the title made where we chose, with the XMem flags it
+/// passed: what a title's own code is known to name its memory by.
+static RESERVATIONS: Mutex<Vec<(Range<usize>, u64)>> = Mutex::new(Vec::new());
+
+/// The title reserved `range` with XMem `flags`.
+pub fn reserved(range: Range<usize>, flags: u64) {
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((range, flags));
+}
+
+/// The reservations made with these XMem flags, in the order made.
+pub fn reservations(flags: u64) -> Vec<Range<usize>> {
+    let all = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().filter(|(_, f)| *f == flags).map(|(r, _)| r.clone()).collect()
+}
+
+/// What the title says about the layout of its memory, for the reports
+/// (coverage of announcements, `docs/TODO/title-hooks.md`): the ranges only
+/// the GPU writes, and names of ranges. Replaced whole at each call; the
+/// title's heap moves between frames.
+static LAYOUT: Mutex<Layout> = Mutex::new((Vec::new(), Vec::new()));
+
+/// These ranges are written by the GPU alone: the CPU writes nothing there,
+/// so no announcement is owed for them.
+pub fn card_only(ranges: Vec<Range<usize>>) {
+    LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).0 = ranges;
+}
+
+/// Names for ranges of memory, for the reports (the first match wins).
+pub fn name_ranges(named: Vec<(Range<usize>, &'static str)>) {
+    LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).1 = named;
+}
+
+/// Whether `address` lies in a range only the GPU writes ([`card_only`]).
+pub fn is_card_only(address: usize) -> bool {
+    let layout = LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    layout.0.iter().any(|r| r.contains(&address))
+}
+
+/// The name of the range holding `address` ([`name_ranges`]), or "other".
+pub fn name_of(address: usize) -> &'static str {
+    let layout = LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    layout.1.iter().find(|(r, _)| r.contains(&address)).map_or("other", |&(_, name)| name)
+}
+
 /// A texture's bytes in `memory` are complete, `levels` mip levels of them:
 /// the textures staged over it are read now, as after a disk load.
 pub fn texture_ready(memory: Range<usize>, levels: u32) {
@@ -111,6 +158,15 @@ pub fn take_will_read() -> Vec<Range<usize>> {
 mod tests {
     use super::*;
     use crate::watch::{PAGE, tests::{free, pool}, track};
+
+    #[test]
+    fn reservations_are_found_by_their_flags() {
+        reserved(0x1000..0x3000, 0x5A5A);
+        reserved(0x8000..0x9000, 0x5A5B);
+        reserved(0x4000..0x5000, 0x5A5A);
+        assert_eq!(reservations(0x5A5A), [0x1000..0x3000, 0x4000..0x5000]);
+        assert!(reservations(0x5A5C).is_empty());
+    }
 
     fn bytes(p: usize, r: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         r.into_iter().map(|(a, b)| (a - p, b - p)).collect()
