@@ -187,7 +187,19 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       our own threads a few ms (`dstorage` ~20-45). That is lookups and
       formatting, not streams of copies, so its traffic is likely well
       under one copying process's: the CPU explains a part of the gap,
-      likely small. Next: fewer of the card's reads from system memory
-      (copies it only reads, on the card, cost their uploads); what else
-      slows the live card against the replay is not found.
+      likely small. Copies the card only reads, on the card (replay,
+      `--buffers vram --only-buffers '!written'` by size band): 64 KiB to
+      1 MiB (~185 MB the CPU sees) busy 428 -> 411 ms, over 4 MiB -> 421,
+      under 64 KiB no change; 1-4 MiB and all at once do not fit. Small.
+      Found (2026-12-06): most of the gap is device-removed data, on by
+      default in smoke runs (`VICTORY_D3D12_DRED`, diagnostics builds):
+      its breadcrumbs keep the card from overlapping commands, as
+      per-command stamps do. Title runs, median of the last six world
+      lines: four runs with it on 682-801 ms, two with it off 516 and
+      566 (world medians 737-868 against 611 and 670); preparing 377
+      and 440 off against 427-1,059 on (its notes are formatted on the
+      recording threads). Release builds have none of it. So frame
+      figures here, taken with it on, overstate the GPU part by ~150-
+      250 ms: timing runs for this goal pass `--env VICTORY_D3D12_DRED=0`.
+      Left against the replay's ~430 busy: ~50-100 ms.
 - [ ] Preparing: `frame-preparing-cost`.
