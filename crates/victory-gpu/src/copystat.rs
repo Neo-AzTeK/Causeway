@@ -212,8 +212,16 @@ pub(crate) enum C {
     MarkedMerged,
     MarkedPool,
     OwedAgain,
+    /// The GPU part of waited submissions (`host.rs`'s bracket): recording
+    /// our lists after preparing, from the first execute to the card's
+    /// start, the card's run, from its end to the wake; submissions timed.
+    GpuRecordUs,
+    GpuLaunchUs,
+    GpuCardUs,
+    GpuWakeUs,
+    GpuBracketed,
 }
-const COUNTERS: usize = C::OwedAgain as usize + 1;
+const COUNTERS: usize = C::GpuBracketed as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -643,6 +651,16 @@ pub(crate) fn log(frames: f64) {
         c[C::HeapRanges as usize],
         mb(c[C::HeapRangeBytes as usize]),
     );
+    if c[C::GpuBracketed as usize] > 0.0 {
+        tracing::info!(
+            "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms, on the card {:.1} ms, to the wake {:.1} ms ({:.1} submissions)",
+            ms(c[C::GpuRecordUs as usize]),
+            ms(c[C::GpuLaunchUs as usize]),
+            ms(c[C::GpuCardUs as usize]),
+            ms(c[C::GpuWakeUs as usize]),
+            c[C::GpuBracketed as usize],
+        );
+    }
     if c[C::MergedLists as usize] > 0.0 {
         tracing::info!("merging per frame: {:.0} title lists held back to run with the next", c[C::MergedLists as usize]);
     }
