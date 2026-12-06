@@ -15,7 +15,8 @@ the default D3D12 run vkr-d3d-1 reaches the menu and world.
   timeout` and a ring reset (10 s after frame 400); frame 500 came 73 s
   later. Around it: `vkAcquireNextImageKHR failed rc=TIMEOUT`, "a present
   wait kept timing out; the frame is dropped".
-- **No compute ran when it hung**: the 2 dispatches that ran (of 431; the rest
+- **No compute ran when it hung** (vkr-8 confirms it: the hung job is a
+  graphics batch; see below): the 2 dispatches that ran (of 431; the rest
   refused, `native-vulkan-renderer.md`) were before frame 200. The hung work
   is draws, copies, the offscreen-RT blit or the present composite, while
   the pipeline translation storm runs on the `victory-pipelines-N` workers.
@@ -29,13 +30,46 @@ the default D3D12 run vkr-d3d-1 reaches the menu and world.
   decodes into it (`vk-intro-present.md`, open observations); the sRGB
   encode dropped on the way to the window (same file).
 
+## The hung work, named (runs vkr-6..8, 2026-12-06)
+
+Diagnostics builds keep a journal of the last 32 queue operations
+(`vk/journal.rs`: graphics and compute batches by their draws/dispatches
+and targets, one-shots by name, sparse binds, the present composite, queue
+present) and log it, each marked done or PENDING, when a wait fails or
+takes over 2 s. Same settings as vkr-4 (vkr-6 100 s, vkr-7 and vkr-8 150 s):
+
+- vkr-6 and vkr-7: no ring timeout, no wait over 2 s; vkr-7 reached frame
+  512 (frame 400 at 73 s; vkr-4 reached it at 38 s and hung). Frames
+  128 -> 200 took 49 s (vkr-6) and 15 s (vkr-7) with no slow GPU wait: that
+  time is CPU-side.
+- vkr-8: `ring gfx_0.0.0 timeout, signaled seq=686344, emitted
+  seq=686345` (one job out), ring reset failed, MODE1 reset, "VRAM is lost",
+  right after frame 128 (25 s in; vkr-4 hung after frame 400). The journal's
+  one PENDING submission is **#806, a graphics batch of 3 intro draws into
+  rt `0x68e7b4d5b0`**: 1 x `[vertex 58d926085fca4999, pixel edc1cad8ffb79bc9]`
+  (the RECTLIST pass) and 2 x `[vertex d166c341988178de, pixel
+  e370f602fa0db9b2]`. Every earlier submission had completed, including
+  the present composites (#779..#800) and a `readback rt 0x68e7b4d650`
+  (#805) just before. The same two pipelines ran 10-11 times a frame in
+  each earlier batch, without trouble.
+- **The offscreen-RT blit never ran in vkr-8** (0 "offscreen RT blitted"
+  lines; vkr-4 and vkr-7 reached the 20-line cap), so the hang does not
+  need it. The composite ran and completed before the hang.
+- The hang is not every run: 2 of 4 runs with these settings (vkr-4, vkr-8).
+  A switch run without a hang says little alone.
+
+Switches (diagnostics builds): `VICTORY_VK_NO_COMPOSE_BLIT` turns off the
+post-draw blit of an offscreen RT into the shown plane (`draw.rs`);
+`VICTORY_VK_NO_COMPOSITE` makes the present only clear the swapchain image,
+no plane drawn (the window stays black).
+
 ## Next
 
-1. Make the hang name its work: log each Vulkan submission's contents
-   (draw/copy/blit/composite counts, targets) for the last N before a
-   fence or acquire timeout, or bisect with `VICTORY_VK_VALIDATION` once it
-   exists (`vk-checks.md`). Check whether turning off the offscreen-RT blit
-   or the composite (one switch each) moves or removes the timeout.
+1. ~~Make the hang name its work~~ done (above): a plain graphics batch of
+   the intro's draws. Next: what those draws read when they hang (vertex
+   buffers and textures through BDA/sparse, the sampled RTs, the two sparse
+   binds before each batch), e.g. journal each draw's vertex-buffer ranges
+   and sampled targets, or run `VICTORY_VK_VALIDATION`.
 2. Capture the flash: `VICTORY_CAPTURE_FRAMES` over the intro (every frame
    for ~60 frames around a flash; check `df` first: the laptop's disk is
    nearly full), then `cargo xtask dumps` to find the odd frame and
