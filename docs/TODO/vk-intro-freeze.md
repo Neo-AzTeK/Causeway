@@ -130,3 +130,25 @@ no plane drawn (the window stays black).
    whether its composite took the other RT, a stale RT, or a torn texture.
 3. ~~Log why each dispatch is refused~~ done: vkr-5, every refusal is "no
    SPIR-V" (the CFG check; `native-vulkan-renderer.md`).
+
+## Hang-rate runs hr-* (130 s, diag build, `--exe-victory`, same recipe as vkr)
+
+A run counts only if it reached frame ~1000 (hr-R-1, R-2, S-1, S-3, S-4 stopped at
+161..512 frames in the cap, so their zero timeouts say nothing).
+
+| switch | runs that reached the intro | ring timeouts |
+|---|---|---|
+| none (hr-C) | 3 | 3 |
+| `VICTORY_VK_BIND_WAIT=1` (hr-W2; drain after each sparse bind) | 2 of 3 (one ended at 700) | 2 (W2-2: 0) |
+| `VICTORY_VK_RECT_BUFFER=1` (hr-R; RECTLIST vertices in a plain host-visible ring) | 1 | 1, same draw `58d92608/edc1cad8` |
+| `VICTORY_VK_SKIP_DRAW=edc1cad8ffb79bc9` (hr-S) | 1 (S-2, frame 1810) | 1, **other draws pending** (`f7f331c8/3bfe730f`, `80cb958c/f9bf13c6`) |
+
+- Neither the bind order nor the sparse vertex storage causes the hang.
+- The shaders (`58d92608` vertex, `edc1cad8` pixel) have no loops; the pixel one chases a
+  pointer through PSB loads from push-constant addresses, guarded by selects only.
+- With the RECTLIST draw skipped, the ring still hangs on other draws: the draw named
+  in the journal is whichever job is running when the ring stalls, not a proven cause.
+  The cause may be general (queue, memory pressure) or a bad address read by several draws.
+- Kernel log: no `gfxhub` page faults near the recent timeouts, only the ring timeout.
+- Next: check whether the stalls follow VRAM/GTT pressure (the runs' pace varies 161..1810
+  frames in 130 s), and run the Khronos validation layers (`vk-checks.md`) on the intro.
