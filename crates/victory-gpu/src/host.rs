@@ -577,6 +577,22 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
     }
 }
 
+/// The groups a submission runs, and the run each belongs to. Each run's
+/// lists start at `firsts[run]` and end at the next run's start (the last
+/// ends at `lists_len`); a run whose lists all stayed unsubmitted
+/// (`VICTORY_SKIP_EMPTY_SUBMITS`) leaves an empty range, which drops out
+/// of both.
+fn submission_groups(firsts: &[usize], lists_len: usize) -> (Vec<(usize, usize)>, Vec<usize>) {
+    firsts
+        .iter()
+        .copied()
+        .zip(firsts.iter().skip(1).copied().chain([lists_len]))
+        .enumerate()
+        .filter(|&(_, (a, b))| a < b)
+        .map(|(run, (a, b))| ((a, b), run))
+        .unzip()
+}
+
 #[cfg(test)]
 mod tests {
     /// Set when a submission starts preparing with no hold in force.
@@ -598,6 +614,22 @@ mod tests {
         list.close();
         host.execute(&[&list]);
         assert!(!PREPARED_UNHELD.load(Ordering::Relaxed), "a submission prepared with no hold");
+    }
+
+    /// A run whose lists all stayed unsubmitted leaves no group; the groups
+    /// that remain keep their own runs (`VICTORY_SKIP_EMPTY_SUBMITS`).
+    #[test]
+    fn skipped_runs_drop_out_of_the_submission_groups() {
+        // Three runs, the middle one recorded nothing; two lists each for
+        // the others.
+        let firsts = [0, 2, 2, 4];
+        let (groups, runs) = super::submission_groups(&firsts, 4);
+        assert_eq!(groups, [(0, 2), (2, 4)]);
+        assert_eq!(runs, [0, 2]);
+        // Every run skipped: nothing of the D3D12 queue to run at all.
+        let (groups, runs) = super::submission_groups(&[0, 0], 0);
+        assert!(groups.is_empty());
+        assert!(runs.is_empty());
     }
 
     /// A list noting more commands than one chunk has slots: each command
@@ -2054,18 +2086,9 @@ impl Host {
         // unless diagnostics time each list (`VICTORY_GPU_TIMING`).
         // Runs left empty (nothing submitted for them, above) drop out; the
         // run each group belongs to is kept beside it.
-        let mut groups: Vec<&[Option<ID3D12CommandList>]> = Vec::with_capacity(runs.len());
-        let mut group_runs: Vec<usize> = Vec::with_capacity(runs.len());
-        for (run, (&a, &b)) in firsts
-            .iter()
-            .zip(firsts.iter().skip(1).chain([&lists.len()]))
-            .enumerate()
-        {
-            if a < b {
-                groups.push(&lists[a..b]);
-                group_runs.push(run);
-            }
-        }
+        let (ranges, group_runs) = submission_groups(&firsts, lists.len());
+        let mut groups: Vec<&[Option<ID3D12CommandList>]> =
+            ranges.iter().map(|&(a, b)| &lists[a..b]).collect();
         // First, with the probe on: what the refreshes wrote, to the copies
         // in video memory (`crate::vramcopy`).
         #[cfg(feature = "diagnostics")]
