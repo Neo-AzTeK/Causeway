@@ -39,4 +39,16 @@ pipeline of native-only pipelines is gone.
       D3D12 pipeline build when `build_native` returns `None`.
 - [ ] The present still reads back each changed plane (33 MB at 4K) only
       to log lit pixels and dump PPMs: move it behind `diagnostics`.
-- [ ] First run: count refusals on the stable scene and fix the largest.
+- [ ] Fix the largest refusal. Run vkr-2 (with the descriptor-pool fix, `VICTORY_VULKAN=1
+      VICTORY_UM=1`, 150 s; af-6's settings): no crash, menu not reached
+      (af-6 neither); every draw ran, every dispatch from frame 120 on was
+      refused (44 to 72 per 100 frames): the first compute program the title
+      binds (frame 120) has no SPIR-V, "unstructured SPIR-V CFG is not supported" (spirv-cfg-tail.md).
+      In af-6 the same dispatches ran through D3D12. Run vkr-1, before
+      that fix: access violation in `vkResetDescriptorPool`.
+- Default runs no longer touch Vulkan. Run vkr-d3d-1 (same build, no
+  switches, 150 s): menu and world reached, no crash or device loss,
+  0.5 fps (2057 ms: 992 preparing, 219 GPU, 176 copy-back, median of 8
+  world lines); memory plan `ReservedBuffer` (it was `UnifiedNative`
+  whenever the Vulkan caps alone allowed it). No earlier default run on
+  this machine to compare with.
