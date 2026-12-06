@@ -24,6 +24,7 @@ mod graphics;
 mod image;
 mod memory;
 pub mod pso;
+pub(crate) mod refused;
 mod sparse;
 mod submit;
 mod swapchain;

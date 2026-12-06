@@ -4629,91 +4629,18 @@ impl Meter {
 }
 
 impl Host {
-    /// Shows `planes` (host textures, bottom first, each in its host state,
-    /// which it stays in) as frame `frame` (saved if captures are on). One
-    /// plane is copied as it is; several are blended (`crate::planes`) at
-    /// the size of the largest. `None` if nothing was shown; else, in
-    /// Copies RGBA8 pixels read back from a native Vulkan render target into
-    /// a D3D12 presentation plane texture.
-    pub(crate) fn upload_rgba_to_texture(
-        &self,
-        texture: &ID3D12Resource,
-        state: u32,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> bool {
-        let src_row = (width as usize).saturating_mul(4);
-        if src_row == 0 || height == 0 || rgba.len() < src_row.saturating_mul(height as usize) {
-            return false;
-        }
-        let row_pitch = (width.saturating_mul(4)).next_multiple_of(256);
-        let total = u64::from(row_pitch).saturating_mul(u64::from(height));
-        let Some((staging, mapped)) = self.upload_buffer(total) else {
-            return false;
-        };
-        for y in 0..height as usize {
-            let src = &rgba[y * src_row..(y + 1) * src_row];
-            // SAFETY: `mapped` has `row_pitch * height` writable bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), mapped.add(y * row_pitch as usize), src_row);
-            }
-        }
-        let Ok(copy) = self.new_list() else {
-            return false;
-        };
-        // SAFETY: valid D3D12 resources and open command list.
-        unsafe {
-            let desc = texture.GetDesc();
-            let cur_state = D3D12_RESOURCE_STATES(state as i32);
-            if cur_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                copy.list
-                    .ResourceBarrier(&[transition(texture, cur_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(staging.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: desc.Format,
-                            Width: width.min(desc.Width as u32),
-                            Height: height.min(desc.Height),
-                            Depth: 1,
-                            RowPitch: row_pitch,
-                        },
-                    },
-                },
-            };
-            copy.gpu_op();
-            copy.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
-            let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
-            let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
-            if cur_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                copy.list
-                    .ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, cur_state)]);
-            }
-        }
-        copy.close();
-        self.execute(&[&copy]);
-        self.settle();
-        true
-    }
-
-    /// Presents `planes` (back to front, each with its current D3D12 state).
-    /// diagnostics builds, whether the frame was black.
     /// Tick the native-present FPS/draws meter (logs `{fps} fps ... {draws}
     /// draws/frame` and `dropped by cause:`) without creating a swapchain.
     pub(crate) fn tick_native_meter(&self, hwnd: HWND) {
         let mut m = self.native_meter.lock().unwrap_or_else(|e| e.into_inner());
         m.frame(hwnd);
     }
+
+    /// Shows `planes` (host textures, bottom first, each in its host state,
+    /// which it stays in) as frame `frame` (saved if captures are on). One
+    /// plane is copied as it is; several are blended (`crate::planes`) at
+    /// the size of the largest. `None` if nothing was shown; else, in
+    /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(&self, planes: &[(&ID3D12Resource, u32)], frame: u64) -> Option<bool> {
         let &(top, _) = planes.last()?;
         // SAFETY: live resources.

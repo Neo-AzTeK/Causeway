@@ -657,22 +657,14 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
-        // A native-Vulkan-only pipeline has no D3D12 PSO; substitute the lazily
-        // built D3D12 pipeline so the draw runs instead of being dropped.
-        let p = if p.native_only {
-            let Some(fallback) = p.ensure_d3d12() else {
-                not_run("native Vulkan-only pipeline");
-                return false;
-            };
-            fallback
-        } else {
-            p
-        };
-        let _ = self.try_prepare_native_vulkan_graphics(
-            p,
-            ash::vk::Format::R8G8B8A8_UNORM,
-            if self.depth != 0 { DEPTH_FORMAT } else { ash::vk::Format::UNDEFINED },
-        );
+        // The Vulkan backend's draws do not get here: those it cannot run
+        // are refused (`vk::refused`), and a native-only pipeline has no D3D12
+        // state to fall back on.
+        if crate::vk::active() || p.native_only {
+            crate::vk::refused::draw();
+            not_run("refused by the Vulkan backend");
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
@@ -1936,15 +1928,11 @@ impl State {
         first_vertex: u32,
     ) -> bool {
         let mut vt = Some(std::time::Instant::now());
-        // Log the first 10 reasons a native-only pipeline falls back.
+        // The first 10 reasons a draw is refused (`vk::refused` counts them).
         let native_reason = |why: &str| {
-            if p.native_only {
-                static NATIVE_REASON: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let n = NATIVE_REASON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n < 10 {
-                    tracing::warn!(pipeline = p.name, reason = why, "native_only pipeline returned false");
-                }
+            static NATIVE_REASON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if NATIVE_REASON.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                tracing::warn!(pipeline = p.name, reason = why, "native Vulkan draw refused");
             }
         };
         let Some(vk) = crate::vk::global() else {
@@ -2556,10 +2544,8 @@ impl State {
         if self.try_dispatch_native_vulkan(p, [x, y, z]) {
             return;
         }
-        // A native-only compute pipeline has no D3D12 PSO; do not fall back to
-        // the D3D12 bind path (it would deref a null pso).
-        if p.native_only {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+        if crate::vk::active() {
+            crate::vk::refused::dispatch();
             return;
         }
         // Diagnostic: identified the swapchain plane writer as compute pipeline
@@ -3672,6 +3658,10 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if crate::vk::active() {
+            crate::vk::refused::draw();
+            return;
+        }
         if let Some(&rt) = self.targets.first()
             && crate::queue::is_shown_plane(rt)
         {
@@ -3801,6 +3791,10 @@ impl State {
             && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)), 0)
         {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if crate::vk::active() {
+            crate::vk::refused::draw();
             return;
         }
         if let Some(&rt) = self.targets.first()

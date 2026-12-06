@@ -24,3 +24,19 @@ buffer copies.
 3. **Linux-side zero-copy & write tracking (`tools/linux-bridge`)** — `in progress`
    - `victory_unix_probe`, `victory_unix_discard`, `victory_unix_uffd_create`, `victory_unix_uffd_register`, `victory_unix_uffd_wp`, and `victory_unix_vk_available` are exported.
    - Still needed: wire `victory_unix_uffd_register` / `victory_unix_uffd_wp` into `victory-gpu` / `memory.rs` to replace software shadow-buffer tracking.
+
+## One backend per run (2026-12-06, branch vk-rework)
+
+`VICTORY_VULKAN=1` with a device `caps::backend_plan` accepts makes the
+Vulkan backend serve the run. A draw or dispatch it cannot run is refused
+and counted (`vk::refused`; frame line `refused_draws`, `refused_dispatches`;
+the first 10 draw reasons logged "native Vulkan draw refused"); the lazy D3D12
+pipeline of native-only pipelines is gone.
+
+- [ ] Still through D3D12 under the Vulkan backend: clears and copies whose
+      target has no native image (`list.rs` runs both), indirect execution,
+      mesh dispatches (refused at `prepare_for`, not counted apart), and the
+      D3D12 pipeline build when `build_native` returns `None`.
+- [ ] The present still reads back each changed plane (33 MB at 4K) only
+      to log lit pixels and dump PPMs: move it behind `diagnostics`.
+- [ ] First run: count refusals on the stable scene and fix the largest.

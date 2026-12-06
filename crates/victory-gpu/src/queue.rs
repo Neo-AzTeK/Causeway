@@ -475,13 +475,16 @@ extern "system" fn present(
         };
         #[cfg(not(windows))]
         let (drawn, dispatched) = (0, 0);
+        let (refused_draws, refused_dispatches) = crate::vk::refused::take();
         tracing::info!(
             frame,
             draws,
             drawn,
             dispatches,
             dispatched,
-            "frame presented (since the last line: draws and dispatches, and those run on the host)"
+            refused_draws,
+            refused_dispatches,
+            "frame presented (since the last line: draws and dispatches, those run on the host, and those the Vulkan backend refused)"
         );
         #[cfg(windows)]
         if frame >= 256 {
@@ -535,7 +538,7 @@ extern "system" fn present(
                 // offscreen shader output is lit (presentation/format bug) or
                 // every RT is zero (shader/graphics-state bug).
 
-                for &(r, texture, state) in &shown {
+                for &(r, texture, _) in &shown {
                     use windows::core::Interface;
                     record_shown_plane(r as usize, texture.as_raw() as usize);
                     // Skip the 33 MB 4K readback + 8.3M-pixel scan on planes the
@@ -545,12 +548,6 @@ extern "system" fn present(
                     let rkey = r as usize;
                     static LAST_GEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
                         std::sync::OnceLock::new();
-                    let native = crate::vk::active();
-                    let dump_pending = !native && ((36..=42).contains(&frame)
-                        || (frame >= 39 && frame < 60)
-                        || (frame >= 45 && frame < 60)
-                        || (frame >= 75 && frame < 80)
-                        || (frame >= 200 && frame < 205));
                     let changed = {
                         let map = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                         let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,7 +571,7 @@ extern "system" fn present(
                             let g = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                             g.lock().unwrap_or_else(|e| e.into_inner()).get(&rkey).copied().unwrap_or(0) > 0
                         };
-                        if frame_drawn <= 15 && have_prior && !dump_pending && c < 15 {
+                        if frame_drawn <= 15 && have_prior && c < 15 {
                             s.insert(rkey, c + 1);
                             true
                         } else {
@@ -583,7 +580,7 @@ extern "system" fn present(
                         }
                     };
                     let rb_start = std::time::Instant::now();
-                    let readback = if !skip && vk.has_render_target(r as usize) && (changed || dump_pending) {
+                    let readback = if !skip && vk.has_render_target(r as usize) && changed {
                         vk.readback_render_target(r as usize)
                     } else {
                         None
@@ -675,12 +672,6 @@ extern "system" fn present(
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
-                        if lit > 0 && !crate::vk::active() {
-                            let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
-                            if active_log || LIT_LOGS.load(Ordering::Relaxed) < 6 {
-                                tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan plane upload");
-                            }
-                        }
                     } else if let Some(&(_, addr, len)) =
                         compute_writes.iter().find(|&&(res, _, _)| res == r as usize)
                     {
@@ -695,12 +686,6 @@ extern "system" fn present(
                             if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }
-                            if lit > 0 && !crate::vk::active() {
-                                let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
-                                if active_log {
-                                    tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan compute plane upload");
-                                }
-                            }
                         } else if active_log {
                             tracing::info!(frame, plane = r as usize, len, w, h, "native Vulkan compute plane: short title memory");
                         }
@@ -713,7 +698,7 @@ extern "system" fn present(
             // native graphics is active, bypassing the D3D12 upload/present and
             // the frame_drawn<=15 skip (which caused black frames).
             let native_presented = match crate::vk::global() {
-                Some(vk) if crate::vk::active() => {
+                Some(vk) => {
                     crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
                     // Composite every shown plane, bottom first, into the

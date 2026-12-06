@@ -384,32 +384,11 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline on a host without mesh shaders: this is its draw
     /// pass, and here is its compute pass.
     pub(crate) emulated: Option<Box<EmulatedMesh>>,
-    /// A native-Vulkan-only pipeline (D3D12 build refused, SPIR-V ok): its
-    /// `pso`/`root` are null and the D3D12 draw path must not run it.
+    /// A native-Vulkan-only pipeline: its `pso`/`root` are null; the Vulkan
+    /// backend runs it or refuses the draw.
     pub(crate) native_only: bool,
     /// The D3D12-derived state of the native Vulkan pipeline.
     pub(crate) vk_state: crate::vk::PsoState,
-    /// The lazily-built D3D12 pipeline for `native_only` pipelines.
-    #[allow(dead_code)]
-    lazy: std::sync::OnceLock<Option<Box<HostPipeline>>>,
-    /// The graphics state a native-only pipeline was built from, so the D3D12
-    /// pipeline can be built lazily if the native path cannot run the draw.
-    lazy_state: Option<GraphicsState>,
-}
-
-impl HostPipeline {
-    /// The D3D12 pipeline for a native-only pipeline, built on first use: a
-    /// draw the native path cannot run runs here instead of being dropped.
-    pub(crate) fn ensure_d3d12(&self) -> Option<&HostPipeline> {
-        self.lazy
-            .get_or_init(|| {
-                let g = self.lazy_state.as_ref()?;
-                let shaders: Vec<Arc<Shader>> =
-                    self.stages.iter().map(|s| s.shader.clone()).collect();
-                Self::build(&shaders, Some(g), false, Pass::Title).map(Box::new)
-            })
-            .as_deref()
-    }
 }
 
 /// The compute pass of an emulated mesh pipeline and its scratch layout.
@@ -476,7 +455,7 @@ impl HostPipeline {
         // graphics pipeline whose shaders translate to SPIR-V, build a
         // native-only pipeline in milliseconds and DO NOT queue an eager
         // D3D12/DXIL (vkd3d-proton) compilation that would stall the world
-        // transition. D3D12 build runs lazily only if a draw falls back.
+        // transition. A draw the native path cannot run is refused.
         if crate::vk::active() && g.is_some() {
             if let Some(native) = Self::build_native(shaders, g) {
                 return Some(native);
@@ -514,8 +493,6 @@ impl HostPipeline {
                     scratch: Vec::new(),
                     emulated: None,
                     native_only: true,
-                    lazy: std::sync::OnceLock::new(),
-                lazy_state: None,
                     vk_state: crate::vk::PsoState::default(),
                 });
             }
@@ -600,8 +577,6 @@ impl HostPipeline {
             scratch: Vec::new(),
             emulated: None,
             native_only: true,
-                    lazy: std::sync::OnceLock::new(),
-                lazy_state: Some(g.clone()),
             vk_state: crate::vk::PsoState::from_d3d12(&g.blend.RenderTarget[0], &g.rasterizer, &g.depth),
         })
     }
@@ -1019,8 +994,6 @@ impl HostPipeline {
                 scratch,
                 emulated: None,
                 native_only: false,
-                lazy: std::sync::OnceLock::new(),
-                lazy_state: None,
                 vk_state: crate::vk::PsoState::default(),
             });
         }
@@ -1060,8 +1033,6 @@ impl HostPipeline {
                 scratch,
                 emulated: None,
                 native_only: false,
-                lazy: std::sync::OnceLock::new(),
-                lazy_state: None,
                 vk_state: crate::vk::PsoState::default(),
             });
         }
@@ -1161,8 +1132,6 @@ impl HostPipeline {
             scratch,
             emulated: None,
             native_only: false,
-                lazy: std::sync::OnceLock::new(),
-                lazy_state: Some(g.clone()),
             vk_state: crate::vk::PsoState::from_d3d12(&g.blend.RenderTarget[0], &g.rasterizer, &g.depth),
         })
     }
