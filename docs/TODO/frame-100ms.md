@@ -50,8 +50,13 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       the GPU (one list first in each submission), ~77 MB a frame, a few
       ms over the bus: fewer upload bytes would save little. What it saves
       is ~80-120 ms of GPU a frame, under the frame's run-to-run spread
-      (~150 ms), so no frame gain is shown yet. Stays a probe until the
-      owner decides on making it the default.
+      (~150 ms), so no frame gain is shown yet. Made the default
+      (2026-12-06, `=0` turns it off): merge gate against main, GPU 1,216
+      against 1,443 ms, frame 1,634 against 1,832 (within noise). Its
+      `detail_pct` flag (4.8 against 7.0) is which saved frames fall in the
+      white flashes of the cut after the world starts: every run, either
+      placement, has them; the steady frames after match, and against four
+      main-like runs (`compare --all`) it is within noise.
 - [ ] The next programs by GPU time, after the three in `gpu-long-lists`:
       a BVH pass dispatched 50-160 times a frame, a small program
       dispatched ~220 times, then a few at 10-60 ms a frame each.
