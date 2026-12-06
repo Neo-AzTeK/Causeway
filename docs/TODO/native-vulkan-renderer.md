@@ -31,7 +31,9 @@ buffer copies.
 Vulkan backend serve the run. A draw or dispatch it cannot run is refused
 and counted (`vk::refused`; frame line `refused_draws`, `refused_dispatches`;
 the first 10 draw reasons logged "native Vulkan draw refused"); the lazy D3D12
-pipeline of native-only pipelines is gone.
+pipeline of native-only pipelines is gone. Dispatch reasons are counted in the
+frame line (`refused_dispatch_reasons`), the first 10 logged "native Vulkan
+dispatch refused".
 
 - [ ] Still through D3D12 under the Vulkan backend: clears and copies whose
       target has no native image (`list.rs` runs both), indirect execution,
@@ -54,6 +56,17 @@ pipeline of native-only pipelines is gone.
       reason, as for draws. vkr-3 reached frame 200 (vkr-2 512); 128 -> 200
       took 40 s (7 s in vkr-2), cause not measured; no GPU fault in the
       kernel log (vkr-2 had 8).
+      Dispatch refusals now carry a reason (`vk::refused::dispatch`, frame
+      line `refused_dispatch_reasons`, first 10 logged "native Vulkan
+      dispatch refused"). Run vkr-5 (same settings, 60 s, frame 256): 194 of
+      196 dispatches refused, **all "no SPIR-V"**; the vkr-3 reading of a
+      silent `return false` was wrong (the `once!` line did not show it).
+      The intro's compute `052a2316a03b9ba1` (first bound frame 63) is
+      refused by the CFG check ("unstructured SPIR-V CFG"); in the run 164
+      compute programs have no SPIR-V: 146 CFG, 18 "image sample with no
+      sampler binding traced". So the largest refusal is the structurizer's
+      (`spirv-cfg-tail.md`). Emitted modules: 12, all pass spirv-val; the
+      139 invalid ones are all in `rejected/`.
 - Default runs no longer touch Vulkan. Run vkr-d3d-1 (same build, no
   switches, 150 s): menu and world reached, no crash or device loss;
   memory plan `ReservedBuffer` (it was `UnifiedNative` whenever the Vulkan

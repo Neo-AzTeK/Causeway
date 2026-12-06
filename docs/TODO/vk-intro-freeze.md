@@ -40,6 +40,5 @@ the default D3D12 run vkr-d3d-1 reaches the menu and world.
    for ~60 frames around a flash; check `df` first: the laptop's disk is
    nearly full), then `cargo xtask dumps` to find the odd frame and
    whether its composite took the other RT, a stale RT, or a torn texture.
-3. Log why each dispatch is refused (`draw.rs` `try_dispatch_native_vulkan`
-   returns `false` silently in a dozen places): count by reason in the
-   frame line, as for draws.
+3. ~~Log why each dispatch is refused~~ done: vkr-5, every refusal is "no
+   SPIR-V" (the CFG check; `native-vulkan-renderer.md`).
