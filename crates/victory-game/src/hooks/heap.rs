@@ -1,7 +1,8 @@
 //! The graphics heap: the functions where the title says that a range of it
 //! is written, and the layouts of the structures they are passed. Everything
 //! here is for one build (`SERIES_1_0_2_1`); `apps/victory`'s
-//! `title_hooks.rs` turns each call into `victory_gpu::announce` calls.
+//! `title_hooks.rs` turns each call into `victory_gpu::announce` calls; what
+//! each function means is [`super::heap_events`].
 //!
 //! Each function is reached by direct calls, a pointer or a jump to its
 //! entry and has no inlined copy, so a detour at the entry sees every call.

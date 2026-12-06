@@ -7,6 +7,7 @@
 //! detection does its work. Nothing is ever patched on a mismatch.
 
 pub mod heap;
+pub mod heap_events;
 
 /// One function to hook, in one exact executable.
 #[derive(Debug, Clone, Copy)]
