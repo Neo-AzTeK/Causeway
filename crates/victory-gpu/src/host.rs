@@ -1755,10 +1755,12 @@ struct Deferred {
     read_back: Vec<Box<dyn Fn() + Send>>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
-    /// Its shaders write memory no step declares (through the page table
-    /// or a view heap's views): a submission of it lets nothing be prepared
-    /// early beside it (`crate::overlap`).
-    undeclared: bool,
+    /// Its shaders write memory no step declares, through a view heap's
+    /// views (the heap's unordered ranges stand for it) or through the page
+    /// table (then nothing is prepared early beside a submission of it,
+    /// `crate::overlap`).
+    view_writes: bool,
+    table_writes: bool,
     /// Work done once the list has run, before the bottom-of-pipe writes
     /// (title memory shaders wrote at addresses they computed goes back).
     after: Vec<Box<dyn Fn() + Send>>,
@@ -2524,24 +2526,36 @@ impl Host {
     /// What a submission of `runs` may write while it runs, for the next one
     /// prepared early (`crate::overlap`).
     fn writes(runs: &[&HostList], in_place: &[(u64, u64)]) -> crate::overlap::Writes {
-        let (mut declared, mut tables) = (Vec::new(), Vec::new());
-        let mut anywhere = false;
+        let (mut declared, mut tables, mut viewed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut anywhere = None;
         for list in runs {
             let deferred = list.deferred();
-            anywhere |= deferred.undeclared;
+            if deferred.table_writes {
+                anywhere = Some(crate::overlap::Undeclared::Table);
+            }
+            let mut heaps = 0;
             for step in &deferred.copies {
                 match step {
                     Step::GpuWrite(shadow, address, len, _) => {
                         declared.push((std::sync::Arc::as_ptr(shadow) as usize, *address, address + len));
                     }
                     &Step::Memory(key) => tables.push(key),
+                    // What its shaders may write through views: the heap's
+                    // unordered ranges.
+                    Step::Heap(v) if deferred.view_writes => {
+                        heaps += 1;
+                        viewed.extend(v.unordered());
+                    }
                     _ => {}
                 }
+            }
+            if deferred.view_writes && heaps == 0 {
+                anywhere.get_or_insert(crate::overlap::Undeclared::Views);
             }
         }
         crate::overlap::Writes::new(
             declared.into_iter(),
-            in_place.iter().map(|&(a, n)| (a as usize, (a + n) as usize)),
+            in_place.iter().map(|&(a, n)| (a as usize, (a + n) as usize)).chain(viewed),
             runs.iter().map(|&r| r as *const HostList as usize),
             tables.into_iter(),
             anywhere,
@@ -3834,10 +3848,16 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
-    /// Its shaders write memory through the page table or a view heap's
-    /// views, which no range declares (`crate::overlap`).
-    pub(crate) fn note_undeclared_writes(&self) {
-        self.deferred().undeclared = true;
+    /// Its shaders write memory through a view heap's views, which no
+    /// range declares (`crate::overlap`).
+    pub(crate) fn note_view_writes(&self) {
+        self.deferred().view_writes = true;
+    }
+
+    /// Its shaders write memory through the page table, which no range
+    /// declares (`crate::overlap`).
+    pub(crate) fn note_table_writes(&self) {
+        self.deferred().table_writes = true;
     }
 
     pub(crate) fn budget(&self) -> Option<u64> {

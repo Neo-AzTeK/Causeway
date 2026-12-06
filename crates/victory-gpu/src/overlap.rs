@@ -6,10 +6,11 @@
 //! What the running submission may write is known when it is submitted
 //! ([`Writes`]): the ranges its lists declare, by copy and by 64 KiB page
 //! (and the pages showing the same memory at other addresses), and the
-//! pages its in-place work writes. A list whose shaders write through the
-//! page table or a view heap's views declares no range: then nothing is
-//! prepared early. Neither is a submission naming a list the running one
-//! names.
+//! pages its in-place work writes, and for a list whose shaders write
+//! through a view heap's views, the heap's unordered ranges. A list whose
+//! shaders write through the page table declares nothing it may write:
+//! then nothing is prepared early. Neither is a submission naming a list
+//! the running one names.
 //!
 //! Steps of the next one wait first ([`land`]) where they:
 //! - copy title bytes into a copy over those pages (a refresh would cover
@@ -58,6 +59,15 @@ pub(crate) enum Reason {
     End,
 }
 
+/// Why a submission's writes are not known.
+#[derive(Clone, Copy)]
+pub(crate) enum Undeclared {
+    /// Its shaders write through the page table.
+    Table,
+    /// Its shaders write through views of a heap the list does not name.
+    Views,
+}
+
 /// What a submission left running may write, known when it was submitted.
 #[derive(Default)]
 pub(crate) struct Writes {
@@ -71,7 +81,7 @@ pub(crate) struct Writes {
     /// The view heaps whose page tables its shaders read (`crate::memory`).
     tables: HashSet<usize>,
     /// Shaders write memory no range declares.
-    anywhere: bool,
+    anywhere: Option<Undeclared>,
 }
 
 impl Writes {
@@ -83,7 +93,7 @@ impl Writes {
         in_place: impl Iterator<Item = (usize, usize)>,
         lists: impl Iterator<Item = usize>,
         tables: impl Iterator<Item = usize>,
-        anywhere: bool,
+        anywhere: Option<Undeclared>,
         aliases: impl Fn(usize) -> Vec<usize>,
     ) -> Writes {
         let mut by_copy: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
@@ -166,9 +176,17 @@ pub(crate) fn begin(busy: bool, lists: &[usize]) -> bool {
     let Some(writes) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return false;
     };
-    if writes.anywhere || lists.iter().any(|l| writes.lists.contains(l)) {
+    let shared = lists.iter().any(|l| writes.lists.contains(l));
+    if writes.anywhere.is_some() || shared {
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::OverlapNever, 1);
+        crate::copystat::add(
+            match writes.anywhere {
+                Some(Undeclared::Table) => crate::copystat::C::OverlapNeverTable,
+                Some(Undeclared::Views) => crate::copystat::C::OverlapNeverViews,
+                None => crate::copystat::C::OverlapNeverList,
+            },
+            1,
+        );
         return false;
     }
     *EARLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(writes);
@@ -289,7 +307,7 @@ pub(crate) mod tests {
     /// every test that submits holds.
     pub(crate) static ON: AtomicBool = AtomicBool::new(false);
 
-    fn writes(anywhere: bool) -> Writes {
+    fn writes(anywhere: Option<Undeclared>) -> Writes {
         let p = PAGE;
         Writes::new(
             [(1, 3 * p + 8, 3 * p + 16), (2, 10 * p, 12 * p)].into_iter(),
@@ -303,7 +321,7 @@ pub(crate) mod tests {
 
     #[test]
     fn writes_cover_whole_pages_their_aliases_and_in_place_ranges() {
-        let w = writes(false);
+        let w = writes(None);
         let p = PAGE;
         assert_eq!(w.pages, vec![(3 * p, 4 * p), (10 * p, 12 * p), (20 * p, 21 * p), (40 * p, 41 * p)]);
         // Another range on the declared range's page is over it.
@@ -317,10 +335,10 @@ pub(crate) mod tests {
     #[test]
     fn nothing_is_early_over_undeclared_writes_or_a_list_it_names() {
         let _tables = crate::memory::tests::tables();
-        running(Some(Arc::new(writes(true))));
+        running(Some(Arc::new(writes(Some(Undeclared::Table)))));
         ON.store(true, Relaxed);
         assert!(!begin(true, &[1]), "writes undeclared");
-        running(Some(Arc::new(writes(false))));
+        running(Some(Arc::new(writes(None))));
         assert!(!begin(true, &[7]), "a list it names");
         assert!(!begin(false, &[1]), "nothing running");
         assert!(begin(true, &[1]));

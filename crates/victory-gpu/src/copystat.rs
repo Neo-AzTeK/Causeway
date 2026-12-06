@@ -265,10 +265,13 @@ pub(crate) enum C {
     OverlapSnapshotHits,
     OverlapSnapshotBytes,
     /// `VICTORY_OVERLAP` (`crate::overlap`): submissions prepared early,
-    /// and not though one ran (it wrote undeclared memory or named their
+    /// and not though one ran, by why (its shaders wrote through the page
+    /// table, or views of a heap its list did not name; it named their
     /// lists); preparing before the wait, the wait; waits by reason.
     OverlapEarly,
-    OverlapNever,
+    OverlapNeverTable,
+    OverlapNeverViews,
+    OverlapNeverList,
     OverlapEarlyUs,
     OverlapLandUs,
     OverlapByRefresh,
@@ -726,11 +729,13 @@ pub(crate) fn log(frames: f64) {
             mb(c[C::OverlapSnapshotBytes as usize]),
         );
     }
-    if c[C::OverlapEarly as usize] + c[C::OverlapNever as usize] > 0.0 {
+    if c[C::OverlapEarly as usize] + c[C::OverlapNeverTable as usize] + c[C::OverlapNeverViews as usize] + c[C::OverlapNeverList as usize] > 0.0 {
         tracing::info!(
-            "overlap per frame: {:.1} submissions prepared early, {:.1} not though one ran (undeclared writes or a shared list); {:.1} ms prepared before waiting {:.1} ms; waits at a refresh {:.1}, a snapshot {:.1}, a title copy {:.1}, a texture {:.1}, a page table {:.1}, the end {:.1}",
+            "overlap per frame: {:.1} submissions prepared early, not though one ran: {:.1} (it wrote through the page table), {:.1} (through views of a heap not named), {:.1} (it named their lists); {:.1} ms prepared before waiting {:.1} ms; waits at a refresh {:.1}, a snapshot {:.1}, a title copy {:.1}, a texture {:.1}, a page table {:.1}, the end {:.1}",
             c[C::OverlapEarly as usize],
-            c[C::OverlapNever as usize],
+            c[C::OverlapNeverTable as usize],
+            c[C::OverlapNeverViews as usize],
+            c[C::OverlapNeverList as usize],
             ms(c[C::OverlapEarlyUs as usize]),
             ms(c[C::OverlapLandUs as usize]),
             c[C::OverlapByRefresh as usize],

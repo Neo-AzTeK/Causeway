@@ -3019,7 +3019,7 @@ pub(crate) mod tests {
             std::iter::empty(),
             std::iter::empty(),
             std::iter::empty(),
-            false,
+            None,
             |_| Vec::new(),
         );
         crate::overlap::running(Some(Arc::new(writes)));

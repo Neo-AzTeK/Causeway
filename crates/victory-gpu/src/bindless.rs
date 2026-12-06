@@ -183,6 +183,16 @@ impl Viewed {
             .collect()
     }
 
+    /// The title ranges its unordered views reach, merged per copy: where
+    /// shaders writing through the heap's views may write.
+    pub(crate) fn unordered(&self) -> Vec<(usize, usize)> {
+        self.ranges()
+            .into_iter()
+            .filter(|h| h.3)
+            .map(|(_, from, len, _)| (from as usize, (from + len) as usize))
+            .collect()
+    }
+
     /// The buffer ranges views reach, merged per host copy and kind
     /// (shader resource, unordered access): copy, start, bytes.
     fn ranges(&self) -> Vec<Hull> {
