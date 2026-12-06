@@ -3555,25 +3555,43 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let cmd_guard = self.graphics_cmd.lock();
         let cmd = *cmd_guard;
         *pending = false;
-        unsafe {
+        // End and submit under the guards (nothing may re-record the command
+        // buffer before it is submitted), then drop them: the wait below has
+        // no timeout, and a drain that never returns must not sit on
+        // `graphics_cmd`, `pending_graphics` or `queue_lock` (af-4's wedge
+        // spread through exactly that hold).
+        let submitted = unsafe {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
-                return false;
+                false
+            } else {
+                let _ql = self.queue_lock.lock();
+                let si = VkSubmitInfo {
+                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    p_next: std::ptr::null(),
+                    wait_sem_count: 0,
+                    wait_sems: std::ptr::null(),
+                    wait_dst_stage_mask: std::ptr::null(),
+                    command_buffer_count: 1,
+                    command_buffers: &cmd,
+                    signal_sem_count: 0,
+                    signal_sems: std::ptr::null(),
+                };
+                (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
             }
-            let _ql = self.queue_lock.lock();
-            let si = VkSubmitInfo {
-                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                p_next: std::ptr::null(),
-                wait_sem_count: 0,
-                wait_sems: std::ptr::null(),
-                wait_dst_stage_mask: std::ptr::null(),
-                command_buffer_count: 1,
-                command_buffers: &cmd,
-                signal_sem_count: 0,
-                signal_sems: std::ptr::null(),
-            };
-            let _ = (self.vk.queue_submit)(self.queue, 1, &si, 0) == VK_SUCCESS
-                && (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS;
         };
+        drop(cmd_guard);
+        drop(pending);
+        if !submitted {
+            return false;
+        }
+        // SAFETY: the queue handle is ours; the submit above is in flight.
+        let drained = unsafe { (self.vk.queue_wait_idle)(self.queue) == VK_SUCCESS };
+        if !drained {
+            // Nothing may be purged or reset under a submission that may still
+            // run: the retired images and the descriptor sets stay as they
+            // are (purge's doc asks for a drained queue).
+            return false;
+        }
         // The wait above drained the queue: replaced sampled images may go now.
         self.purge_retired_images();
         // Reset the descriptor pool for the next batch and reuse set 0.
@@ -4589,6 +4607,15 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     fn acquire_upload_staging(&self, size: u64) -> Option<(u64, *mut c_void)> {
         const SLOT_COUNT: usize = 4;
         const INITIAL: u64 = 1 << 20;
+        // Waited for before the lock, not under it: the wait falls back to an
+        // unbounded queue drain, and a drain that never returns must not sit
+        // on `upload_staging` (af-4's wedge spread through exactly that
+        // hold). The wait covers this slot's previous copy the same way it
+        // did under the lock: the round-robin hands a slot out again only
+        // after SLOT_COUNT later acquires, each of which waited too.
+        if !self.wait_oneshot_signaled() {
+            return None;
+        }
         let mut st = self.upload_staging.lock();
         while st.slots.len() < SLOT_COUNT {
             let buf = self.alloc_host_bda_buffer(INITIAL)?;
@@ -4606,13 +4633,10 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         st.next = (st.next + 1) % st.slots.len();
         let slot = &mut st.slots[i];
         if slot.buf.size < size {
-            // Grow only after this slot's last use completed, and only once
-            // the replacement is made and mapped: a failure must leave the
-            // old slot usable, not half-destroyed (that would unmap memory 0
-            // on the next grow).
-            if !self.wait_oneshot_signaled() {
-                return None;
-            }
+            // Grow: the wait above already covered this slot's last use, and
+            // the replacement is made and mapped before the old slot goes —
+            // a failure must leave the old slot usable, not half-destroyed
+            // (that would unmap memory 0 on the next grow).
             let buf = self.alloc_host_bda_buffer(size.next_multiple_of(INITIAL))?;
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: `ptr` is a valid out pointer; the buffer is host-visible.
@@ -4627,11 +4651,6 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             unsafe { (self.vk.unmap_mem)(self.device, slot.buf.memory) };
             self.free_buffer(std::mem::replace(&mut slot.buf, buf));
             slot.ptr = ptr;
-        }
-        // The slot's previous copy was an earlier submit; `oneshot_fence`
-        // signaled means it (and everything before it) completed.
-        if !self.wait_oneshot_signaled() {
-            return None;
         }
         Some((slot.buf.buffer, slot.ptr))
     }
