@@ -79,19 +79,52 @@ frame; with those pieces put off, at most the whole preparing (~240 ms),
 not measured yet. Neither reaches `frame-100ms`'s goal: the card's own time
 (~480 ms) stays.
 
-## Plan
+## Built (branch `claude/overlap`, not merged)
 
-1. A submission's declared shader writes (`Step::GpuWrite` ranges, marked
-   ones included) are known at its submission: keep them for the next one's
-   preparing, per 64 KiB page (`watch` tracks pages; byte ranges miss
-   shared pages). A submission whose shaders write through a page table
-   (undeclared pages) is waited for before the next one prepares.
-2. Each object in "Objects reused between submissions" made per submission
-   (a pool or two of each), so preparing never touches what the running one
-   holds.
-3. Preparing runs until its first step over the running one's pages, then
-   waits (`wait_landed`) and goes on as today. The completion of the last
-   one (copy-back, on the completer thread) runs beside it: audit the locks
-   both take (`Shadow` state, the guard lock, `Tracked::taken`).
-4. Then put off instead of waiting: refresh pieces and snapshots over the
-   running one's pages queued until it lands, the rest prepared early.
+`VICTORY_OVERLAP=1` (`overlap.rs`, needs `VICTORY_ASYNC=1`, off by default):
+plan steps 1-3. A submission prepares while the one left running runs, and
+waits for it at its first step over what that one may write (refresh over
+its pages, snapshot of a copy it writes, title copy over its pages or work
+of unknown memory, texture memory over its pages, a page table it reads to
+be rewritten), and always before lending, residency, marks and the run.
+What a running submission may write: its declared ranges (by copy and by
+64 KiB page, with aliases), its in-place ranges, and for lists whose
+shaders write through views taken from the heap, the heap's unordered
+ranges (`Viewed::unordered`). Lists writing through the page table declare
+nothing: nothing is prepared early beside them. Upload and copy-queue
+lists are pooled. Tests: the write set, when nothing is early, a refresh
+that waits only over the running one's pages. `copystat`'s "overlap per
+frame" line says how many were early, why the rest were not, and where
+each waited.
+
+Three 300 s world runs (2026-12-06, ASYNC on, DRED off,
+`E:\Causeway-toolsuns\overlap-run1..3`), no crash, hang or removal:
+
+| run | early / frame | not early (page table, heap views) | prepared before waiting |
+|---|---|---|---|
+| any writes through views undeclared | ~6 of ~27 | ~20 | ~5 ms |
+| heap's unordered ranges stand for view writes | ~10 | ~3, ~8 | ~15-40 ms |
+| only heap-indexed writes undeclared | ~18 of ~21 | ~3, 0 | ~36-44 ms (then ~150-200 ms waited) |
+
+**What it says.** About 40 ms a frame is prepared ahead of the GPU now,
+within the frame's spread (world frames ~880-1,330 ms in each run; last-12
+median 1,072 ms against 1,011 ms for the probe run with ASYNC alone): no
+gain shows. Most early preparations stop at a snapshot: a copy the running
+submission writes is waited for as a whole, because its snapshot
+segments, pending ranges, compared pieces (64 KiB from the copy's start,
+not title pages) and armed pages are one set per copy, cleared by the
+copy-back that empties `pending`. The probe's ~100 ms needs those per
+submission. Pictures: contact sheets like the ASYNC-only run (not judged
+closer). Not gated.
+
+## Next
+
+1. Per-submission snapshot state in `Shadow` (segments, pending,
+   compared, armed, keyed by submission), so a snapshot waits only over
+   the running one's pages. Then measure again; gate only if the frame
+   falls past its spread.
+2. Page-table writers (~3 a frame): their dirty bitmaps name the pages
+   only after they run; a page table's copies as their write set would
+   stop most refreshes anyway.
+3. Whatever overlap gives, `frame-100ms`'s goal stays out of reach: the
+   card's own ~480 ms.
