@@ -154,7 +154,44 @@ pub(crate) fn use_written_list(file: std::path::PathBuf) {
         let bytes: u64 = ranges.iter().map(|r| r.1).sum();
         tracing::info!("video-memory copies (probe): {} written copies remembered, {} MB", ranges.len(), bytes >> 20);
     }
+    let in_place = file.with_file_name("written-in-place.txt");
     let _ = LIST.set((file, Mutex::new(ranges)));
+    let ranges = std::fs::read_to_string(&in_place).map(|t| parse(&t)).unwrap_or_default();
+    if !ranges.is_empty() {
+        let bytes: u64 = ranges.iter().map(|r| r.1).sum();
+        tracing::info!("video-memory copies (probe): {} ranges written in place remembered, {} MB", ranges.len(), bytes >> 20);
+    }
+    let _ = IN_PLACE.set((in_place, Mutex::new(ranges)));
+}
+
+/// The in-place list: `written-in-place.txt` beside the written list, the
+/// ranges shaders' views were seen writing in title memory the GPU used in
+/// place (a section, cacheable system memory, where the card's stores cost
+/// ~100 times more than in video memory; `docs/TODO/frame-100ms.md`), one
+/// `<start> <length>` line each as the written list. A buffer or window
+/// over one of them is copied instead, in video memory, in this run or
+/// the next ([`written_in_place_over`]).
+static IN_PLACE: OnceLock<(std::path::PathBuf, Mutex<Ranges>)> = OnceLock::new();
+
+/// Shaders' views write `[start, start + len)` of title memory used in
+/// place: into the in-place list, once.
+pub(crate) fn wrote_in_place(start: u64, len: u64) {
+    if len > 0 && let Some(list) = IN_PLACE.get() {
+        append(list, start, len);
+    }
+}
+
+/// Whether the in-place list holds a range overlapping `[start, start +
+/// len)`: a copy of it is made instead of using it in place, and in video
+/// memory.
+pub(crate) fn written_in_place_over(start: u64, len: u64) -> bool {
+    mode().written && IN_PLACE.get().is_some_and(|(_, l)| overlaps(&l.lock().unwrap_or_else(|e| e.into_inner()), start, len))
+}
+
+/// Whether a range of `ranges` overlaps `[start, start + len)`.
+fn overlaps(ranges: &Ranges, start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    ranges.iter().any(|&(a, n)| a < end && start < a.saturating_add(n))
 }
 
 /// The ranges of a written list's text.
@@ -176,9 +213,13 @@ pub(crate) fn remembered(start: u64, len: u64) -> bool {
 
 /// Puts `[start, start + len)` into the written list, once.
 fn remember(start: u64, len: u64) {
-    let Some((file, list)) = LIST.get() else {
-        return;
-    };
+    if let Some(list) = LIST.get() {
+        append(list, start, len);
+    }
+}
+
+/// Puts `[start, start + len)` into a list and its file, once.
+fn append((file, list): &(std::path::PathBuf, Mutex<Ranges>), start: u64, len: u64) {
     if !list.lock().unwrap_or_else(|e| e.into_inner()).insert((start, len)) {
         return;
     }
@@ -466,7 +507,17 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::Mode;
+    use super::{Mode, Ranges, overlaps};
+
+    #[test]
+    fn ranges_written_in_place_cover_what_overlaps_them() {
+        let ranges: Ranges = [(0x5_0010_0000, 0x1000)].into();
+        assert!(overlaps(&ranges, 0x5_0000_0000, 0x10_0001));
+        assert!(overlaps(&ranges, 0x5_0010_0fff, 1));
+        assert!(!overlaps(&ranges, 0x5_0000_0000, 0x10_0000));
+        assert!(!overlaps(&ranges, 0x5_0010_1000, 0x1000));
+        assert!(!overlaps(&Ranges::default(), 0, u64::MAX));
+    }
 
     #[test]
     fn a_written_list_reads_its_whole_lines() {

@@ -550,7 +550,8 @@ impl Shadow {
     ) -> Arc<Shadow> {
         let twin = twin && !upload;
         #[cfg(feature = "diagnostics")]
-        let written = WRITE_USE.get() || crate::vramcopy::remembered(start, len);
+        let written =
+            WRITE_USE.get() || crate::vramcopy::remembered(start, len) || crate::vramcopy::written_in_place_over(start, len);
         #[cfg(feature = "diagnostics")]
         // SAFETY: a live buffer.
         let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width, written)).flatten() {
@@ -700,6 +701,9 @@ impl Shadow {
             crate::watch::fill_lazy(address as usize, n);
             // Nor are they the load's bytes after (`crate::store`).
             crate::watch::gpu_writes(address as usize, n);
+            // A buffer or window over it is copied in video memory next time.
+            #[cfg(feature = "diagnostics")]
+            crate::vramcopy::wrote_in_place(address, n as u64);
             list.keep_in_place_write(self, address, len);
             return;
         }
@@ -2108,6 +2112,17 @@ fn in_place(at: u64, n: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// [`in_place`], unless shaders' views were seen writing part of
+/// `[at, at + n)` in place (`crate::vramcopy::written_in_place_over`): then
+/// none, so that the range gets a copy in video memory.
+fn in_place_unless_written(at: u64, n: u64) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    if crate::vramcopy::written_in_place_over(at, n) {
+        return None;
+    }
+    in_place(at, n)
+}
+
 /// Counts calls of [`let_go`] that let a copy go: holders of copies check
 /// theirs again when it changed.
 static LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2199,7 +2214,7 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        if let Some(shadow) = in_place(key.0, len) {
+        if let Some(shadow) = in_place_unless_written(key.0, len) {
             entry.shadow = Some(shadow.clone());
             changed();
             return Some(shadow);
@@ -2417,7 +2432,7 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());
     }
-    if let Some(shadow) = in_place(address, end - address) {
+    if let Some(shadow) = in_place_unless_written(address, end - address) {
         return Some(shadow);
     }
     let (buffer, data, upload) = host_copy(len)?;
