@@ -270,6 +270,8 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         None => Holder(Box::new(crate::host::host()?.new_list().ok()?)),
     };
     let list = &*holder.0;
+    #[cfg(feature = "diagnostics")]
+    crate::host::stamp_upload_start(&list.list);
     let mut recorded = false;
     let mut done = std::collections::HashSet::new();
     let spread = spread_uploads();

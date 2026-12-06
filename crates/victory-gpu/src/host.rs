@@ -1297,7 +1297,7 @@ impl Bracket {
     /// `n` stamp lists, recorded afresh; list `last`, the last sent,
     /// resolves them all.
     fn record(&self, device: &ID3D12Device, n: usize, last: usize) -> Option<Vec<ID3D12CommandList>> {
-        if n > STAMPS as usize {
+        if n >= UPLOAD_SLOT as usize {
             return None;
         }
         let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
@@ -1325,6 +1325,8 @@ impl Bracket {
                 list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, k as u32);
                 if k == last {
                     list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, &self.back, 0);
+                    let at = u64::from(UPLOAD_SLOT) * 8;
+                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_SLOT, 1, &self.back, at);
                 }
                 list.Close().ok()?;
             }
@@ -1333,24 +1335,43 @@ impl Bracket {
         Some(out)
     }
 
-    /// The `n` stamps as QPC counts, after the last stamp list ran.
-    fn read(&self, queue: &ID3D12CommandQueue, n: usize) -> Option<Vec<i64>> {
+    /// The `n` stamps and the upload list's as QPC counts, after the last
+    /// stamp list ran.
+    fn read(&self, queue: &ID3D12CommandQueue, n: usize) -> Option<(Vec<i64>, i64)> {
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: STAMPS as usize * 8,
+        };
         let (mut gpu, mut cpu) = (0u64, 0u64);
         let mut qpc_frequency = 0i64;
         // SAFETY: the last stamp list resolved `n` stamps here and ran;
         // plain queries.
         let (stamps, frequency) = unsafe {
             self.back.Map(0, Some(&range), Some(&mut data)).ok()?;
-            let s = std::slice::from_raw_parts(data.cast::<u64>(), n).to_vec();
+            let all = std::slice::from_raw_parts(data.cast::<u64>(), STAMPS as usize);
+            let s = (all[..n].to_vec(), all[UPLOAD_SLOT as usize]);
             self.back.Unmap(0, None);
             queue.GetClockCalibration(&mut gpu, &mut cpu).ok()?;
             windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_frequency);
             (s, queue.GetTimestampFrequency().ok()? as f64)
         };
         let at = |t: u64| cpu as i64 - ((gpu as f64 - t as f64) / frequency * qpc_frequency as f64) as i64;
-        Some(stamps.into_iter().map(at).collect())
+        Some((stamps.0.into_iter().map(at).collect(), at(stamps.1)))
+    }
+}
+
+/// The bracket's slot the upload list's first command stamps.
+#[cfg(feature = "diagnostics")]
+const UPLOAD_SLOT: u32 = STAMPS - 1;
+
+/// Diagnostics: stamps the start of the upload list (`bindless::uploads`),
+/// so the bracket tells the card waiting before it from its commands.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_upload_start(list: &ID3D12GraphicsCommandList) {
+    if let Some(b) = host().and_then(|h| Bracket::get(&h.device)) {
+        // SAFETY: an open list; our heap, the slot in it.
+        unsafe { list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_SLOT) };
     }
 }
 
@@ -2266,7 +2287,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some((b, _)) = &bracket {
             let woke = qpc();
-            if let Some(at) = b.read(&self.queue, groups.len() + 3) {
+            if let Some((at, upload)) = b.read(&self.queue, groups.len() + 3) {
                 use crate::copystat::{C, add};
                 add(C::GpuRecordUs, recorded.as_micros() as u64);
                 add(C::GpuLaunchUs, qpc_us(executed, at[0]));
@@ -2289,7 +2310,8 @@ impl Host {
                         let (a, b) = (at[groups.len() + 1], at[groups.len() + 2]);
                         add(C::GpuPreludeUs, qpc_us(first, a));
                         add(C::GpuSideQueuesUs, qpc_us(a, b));
-                        add(kind, qpc_us(b, next));
+                        add(C::GpuUploadWaitUs, qpc_us(b, upload));
+                        add(kind, qpc_us(upload, next));
                     } else {
                         add(kind, qpc_us(first, next));
                     }
