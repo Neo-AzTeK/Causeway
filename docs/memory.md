@@ -191,7 +191,10 @@ before copy-back.
    (`shadow::bring_back_due`). Built.
 2. **Within the budget** (`vram::has_room_for_copy`): host textures are lowered
    or evicted before buffers fall to system memory. Built; a copy's place is
-   fixed when it is made.
+   fixed when it is made: copies made for shaders' writes, or whose range an
+   earlier run saw shaders write (`written-copies.txt` in the cache), go
+   there whatever their size (frame ~1,400 -> ~1,100 ms,
+   `docs/TODO/frame-100ms.md`).
 3. **Smaller windows**, dropped: loose copies are 4 MiB windows, about twice
    what views ask for, but nine tenths of them sit in video memory already.
    1 MiB windows nearly halved their bytes, all in video memory, but nearly

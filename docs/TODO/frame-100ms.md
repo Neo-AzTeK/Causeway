@@ -121,11 +121,19 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       against 1,566 (within noise). It catches a part: by the run's end
       shaders had written 119 copies in video memory (569 MB) and 512 in
       system memory (1,056 MB), made first for a read, whose place is
-      then fixed (`copies shaders write (probe)` lines). Next: those, by
-      moving a copy once it is seen written (its address is in views,
-      recorded lists and the page table, so a move keeps the address:
-      reserved buffers whose tiles are remapped, or rewrite every holder),
-      or by knowing at creation (a list of written windows kept with the
-      cache from earlier runs, if the title's addresses repeat). Then
-      judge 3b90, 3df6 and f6e4 again.
+      then fixed (`copies shaders write (probe)` lines).
+- [x] The written list (2026-12-06): the title's addresses repeat from
+      run to run (c42a's 44 alike in wrec-35, 38 and 39), so a run
+      appends each copy shaders write in system memory to
+      `written-copies.txt` in the cache, and later runs make copies of
+      those ranges in video memory. A learning run wrote 613 ranges
+      (1,409 MB). Merge gate (seed with that list): frame 1,102 against
+      1,400 ms, GPU 727 against 1,011 (both improvements), copy-back and
+      the picture within noise. Uploads ~125 MB and bring-backs ~133 MB a
+      frame (in ~18 waits). The run saw 594 MB more written in system
+      memory and grew the list to 1,024 ranges (the gate seed holds it):
+      a cache gains over its first runs, within the budget.
+- [ ] Next: the frame's parts again with these copies in place (replay
+      a new recording: 3b90, 3df6, f6e4, the copy program), and whether
+      uploads and bring-backs now cost preparing or copy-back time.
 - [ ] Preparing: `frame-preparing-cost`.
