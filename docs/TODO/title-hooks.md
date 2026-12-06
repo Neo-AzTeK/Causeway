@@ -1,0 +1,80 @@
+# title-hooks
+
+Not a ranked problem: a task the owner asked for (2026-12-06). Bring in what
+makes `iceboerg00/larp-amd` (GPL-3.0, a VIctory-derived layer for the same
+title build) fast, without making the project title-specific: our detection
+(`watch`, `shadow`, `inplace`, `um`, `vmm`) stays the path every title takes;
+announcements from the title's own code only let it skip work.
+
+## Why
+
+larp prepares a frame in milliseconds where we take seconds, because the
+title tells it what changed: ~80 hook sites at ~240 per-build addresses feed
+its graphics heap, write-combined heap, stream pager, texture and copy-back
+paths. Its generic fallback (write watch + 64 KiB guards + host copies) is
+the same design as ours. See `larp-eval.md`.
+
+## Shape
+
+- **Title-specific code lives in one place:** `crates/victory-game/src/hooks/`
+  (one file per hooked area), keyed by `KnownBuild`. It holds per-build
+  offsets under names we choose (allowed by `docs/assets.md`), the argument
+  layouts we need, and the detours. Nothing title-specific anywhere else.
+- **Generic interface in `victory-gpu`:** a small `announce` module that any
+  title (or none) may call, by meaning, not by title function:
+  - `written(range)`: these bytes changed (mark changed, no fault needed);
+  - `final_until_freed(range)`: copy once, stop watching until freed/remapped;
+  - `released(range)`: memory gone (as `title_memory_freed`);
+  - `texture_ready(memory, levels)`: a texture's bytes are complete;
+  - `will_read(range)`: the CPU is about to read GPU results (copy back now).
+  Each is a hint: with no hooks (another title, unknown build, switch off)
+  the detection path does the same work, slower. A wrong or missed hint must
+  degrade to detection, never to stale data where avoidable.
+- **Switch:** `VICTORY_TITLE_HOOKS` (`switch::kept` style, `VICTORY_OFF=title_hooks`
+  to compare on one build); hooks install only on a matching `KnownBuild`.
+
+## Rules for the port
+
+- No shared history with larp: rewrite as our own code, one step per
+  commit; the commit message names the larp file and commit it follows
+  (`larp-amd a02f916, crates/larp-gpu/src/heapfeed.rs`). Rename larp's
+  title-function names to our own. No title shader names or hashes (rule #1).
+- No new dependency (e.g. a detour crate) without the owner's yes: write the
+  proposal (name, what it replaces, cost under `cargo xwin`, licence) here
+  and stop that step.
+- Each step: tests that need no game files; `CONTRIBUTING.md` checks on the
+  Windows target (`cargo xwin clippy/test --target x86_64-pc-windows-msvc`);
+  an A/B smoke run of the stable scene with the step on and off, numbers
+  (preparing ms, copies, world reached) noted below. A step that does not
+  help is kept off or dropped, and says so here.
+
+## Steps
+
+0. **Map.** From larp's `apps/larp/src/{hooks.rs,heap_events.rs}`,
+   `larp-game/src/hooks.rs` and `larp-gpu/src/{heapfeed,wcheap,wcdemand,
+   finals,streamed,pager,texevents,copyback}.rs`: a table here of each hook
+   group → our `announce` call → which of our costs it removes (by our
+   copystat names). Addresses stay out of this file.
+1. **Generic finals, no hooks.** `final_until_freed` driven by what we already
+   see (free/remap events, pages copied once and not written since): a range
+   copied whole once is not guarded again until freed. Measured alone.
+2. **`announce` module** in `victory-gpu` with tests (synthetic memory: an
+   announced write is copied without a fault; a final range is not
+   re-guarded; `released` drops it).
+3. **Detour mechanism** in `victory-game` (or `victory-loader`): install a
+   detour at a per-build offset, call ours, then the original. Port larp's,
+   or propose a crate (above). Test on our own test binary
+   (`victory-loader`'s `patches_own_test_binary` shows the pattern).
+4. **Graphics heap writes** (larp `heapfeed`): hooks → `written`.
+5. **Write-combined heap** (larp `wcheap`, `finals`): lock/unlock →
+   `final_until_freed`; on-demand commit (`wcdemand`) only if measured.
+6. **Textures** (larp `texevents`): `texture_ready`.
+7. **Stream pager** (larp `pager`, `streamed`): only after 4-6 are measured;
+   it replaces title code paths, the largest step.
+8. **Copy-back** (larp `copyback`): `will_read`.
+9. **Descriptor staging** (larp `descriptor/stage.rs`, generic): one host view
+   per distinct record; its own step, may come earlier.
+
+## Found
+
+(numbers per step go here)
