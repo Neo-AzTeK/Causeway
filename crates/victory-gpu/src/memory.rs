@@ -922,7 +922,7 @@ fn table_and_places(
 ) -> (Vec<u32>, Vec<usize>, Vec<Option<Holder>>, HashMap<usize, (usize, u64)>) {
     let mut scratch = Scratch::default();
     let (mut owner, mut places) = (Vec::new(), HashMap::new());
-    let blocks = table_into(copies, missed, pairs, null, shown, regions, &mut scratch, &mut owner, Some(&mut places));
+    let blocks = table_into(copies, missed, &[], pairs, null, shown, regions, &mut scratch, &mut owner, Some(&mut places));
     (scratch.dwords, blocks, owner, places)
 }
 
@@ -941,10 +941,12 @@ struct Scratch {
 /// [`table_and_places`] into memory kept from the last build: the dwords
 /// into `scratch.dwords`, what each entry names into `owner` (both cleared
 /// first), and with `places` the section pages' places; returns the blocks.
+/// `in_place`: which copies are title memory used in place (missing: none).
 #[allow(clippy::too_many_arguments)]
 fn table_into(
     copies: &[(u64, u64)],
     missed: &[bool],
+    in_place: &[bool],
     pairs: &[Vec<u32>],
     null: u32,
     shown: &[Seen],
@@ -956,8 +958,14 @@ fn table_into(
     if let Some(p) = places.as_deref_mut() {
         p.clear();
     }
+    // In-place copies first: a host copy holding a page whole takes it
+    // from them, so shaders reaching a page by its address use the copy
+    // views of the same buffer use (a title buffer copied before the
+    // section view around it was opened), and their writes reach title
+    // memory by copy-back, not in place under that copy.
+    let placed = |k: usize| in_place.get(k).copied().unwrap_or(false);
     let mut order: Vec<usize> = (0..copies.len()).collect();
-    order.sort_by_key(|&k| std::cmp::Reverse(copies[k].1));
+    order.sort_by_key(|&k| (std::cmp::Reverse(placed(k)), std::cmp::Reverse(copies[k].1)));
     let Scratch { level1, owner, seen, dwords } = scratch;
     level1.clear();
     level1.resize(LEVEL1, 0);
@@ -1141,6 +1149,7 @@ impl Shared {
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
         let missed: Vec<bool> = named.iter().map(|c| c.holds_missed_pages()).collect();
+        let in_place: Vec<bool> = named.iter().map(|c| c.is_in_place()).collect();
         let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
         for (id, buffer, size) in &shown.sections {
             if self.sections.contains_key(id) {
@@ -1190,6 +1199,7 @@ impl Shared {
         let blocks = table_into(
             &ranges,
             &missed,
+            &in_place,
             &slots,
             self.null,
             &seen,
@@ -1849,6 +1859,31 @@ pub(crate) mod tests {
         assert_eq!(blocks.len(), 3, "null, low 256 MiB, the high buffer's");
     }
 
+    /// A page that a host copy and a smaller copy used in place both hold
+    /// whole is the host copy's (views of its buffer use it); what only the
+    /// in-place one holds stays its own.
+    #[test]
+    fn host_copies_take_whole_pages_from_in_place_ones() {
+        // A section view used in place from 0x170_0000, and a title buffer
+        // copied before it was opened, larger, from 0x140_0000 to 0x180_0000.
+        let copies = [(0x170_0000, 0x20_0000), (0x140_0000, 0x40_0000)];
+        let pairs = [vec![102], vec![104]];
+        let missed = [false, false];
+        let (mut scratch, mut owner) = (Scratch::default(), Vec::new());
+        let blocks = table_into(&copies, &missed, &[true, false], &pairs, 100, &[], &[], &mut scratch, &mut owner, None);
+        let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK
+            + (a >> 16 & 0xFFF) as usize;
+        assert_eq!(owner[entry(0x175_0000)], Some(Holder::Copy(1)));
+        assert_eq!(look_up(&scratch.dwords, 0x175_0100), (104, 0x35_0100));
+        // Past the buffer, the view's.
+        assert_eq!(owner[entry(0x185_0000)], Some(Holder::Copy(0)));
+        // Without the in-place mark, the smaller copy took it.
+        let blocks = table_into(&copies, &missed, &[], &pairs, 100, &[], &[], &mut scratch, &mut owner, None);
+        let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK
+            + (a >> 16 & 0xFFF) as usize;
+        assert_eq!(owner[entry(0x175_0000)], Some(Holder::Copy(0)));
+    }
+
     /// A page that a missed pages' copy and another both hold whole is the
     /// other's, whichever is larger or comes first; what only the first
     /// holds whole stays its own, and between two of them the smaller's.
@@ -1950,7 +1985,7 @@ pub(crate) mod tests {
         let (dwords, blocks, owner, places) = match kept {
             None => table_and_places(&copies, &missed, &pairs, 4, &shown, &[0x3f]),
             Some((scratch, owner)) => {
-                let blocks = table_into(&copies, &missed, &pairs, 4, &shown, &[0x3f], scratch, owner, None);
+                let blocks = table_into(&copies, &missed, &[], &pairs, 4, &shown, &[0x3f], scratch, owner, None);
                 (scratch.dwords.clone(), blocks, owner.clone(), HashMap::new())
             }
         };
