@@ -97,8 +97,7 @@ that waits only over the running one's pages. `copystat`'s "overlap per
 frame" line says how many were early, why the rest were not, and where
 each waited.
 
-Three 300 s world runs (2026-12-06, ASYNC on, DRED off,
-`E:\Causeway-toolsuns\overlap-run1..3`), no crash, hang or removal:
+Three 300 s world runs (2026-12-06, ASYNC on, DRED off), no crash, hang or removal:
 
 | run | early / frame | not early (page table, heap views) | prepared before waiting |
 |---|---|---|---|
