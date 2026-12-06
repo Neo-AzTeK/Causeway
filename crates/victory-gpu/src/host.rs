@@ -1294,8 +1294,9 @@ impl Bracket {
         .as_ref()
     }
 
-    /// `n` stamp lists, recorded afresh; the last resolves them all.
-    fn record(&self, device: &ID3D12Device, n: usize) -> Option<Vec<ID3D12CommandList>> {
+    /// `n` stamp lists, recorded afresh; list `last`, the last sent,
+    /// resolves them all.
+    fn record(&self, device: &ID3D12Device, n: usize, last: usize) -> Option<Vec<ID3D12CommandList>> {
         if n > STAMPS as usize {
             return None;
         }
@@ -1322,7 +1323,7 @@ impl Bracket {
                 allocator.Reset().ok()?;
                 list.Reset(allocator, None).ok()?;
                 list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, k as u32);
-                if k + 1 == n {
+                if k == last {
                     list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, &self.back, 0);
                 }
                 list.Close().ok()?;
@@ -2137,7 +2138,7 @@ impl Host {
         let bracket = (!leave && !each)
             .then(|| Bracket::get(&self.device))
             .flatten()
-            .and_then(|b| Some((b, b.record(&self.device, groups.len() + 1)?)));
+            .and_then(|b| Some((b, b.record(&self.device, groups.len() + 3, groups.len())?)));
         #[cfg(feature = "diagnostics")]
         let stamps: Vec<[Option<ID3D12CommandList>; 1]> = bracket
             .iter()
@@ -2171,8 +2172,19 @@ impl Host {
                         if !before.is_empty() {
                             crate::ledger::probe(|| self.queue.ExecuteCommandLists(before));
                         }
+                        // The bracket's stamps around the other queues' work.
+                        #[cfg(feature = "diagnostics")]
+                        let inner = stamps.get(groups.len() + 1..);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(s) = inner {
+                            self.queue.ExecuteCommandLists(&s[0]);
+                        }
                         for run in [copies, detiles].into_iter().flatten() {
                             run.run(&self.queue);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(s) = inner {
+                            self.queue.ExecuteCommandLists(&s[1]);
                         }
                         crate::ledger::probe(|| self.queue.ExecuteCommandLists(upload));
                     }
@@ -2254,7 +2266,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some((b, _)) = &bracket {
             let woke = qpc();
-            if let Some(at) = b.read(&self.queue, groups.len() + 1) {
+            if let Some(at) = b.read(&self.queue, groups.len() + 3) {
                 use crate::copystat::{C, add};
                 add(C::GpuRecordUs, recorded.as_micros() as u64);
                 add(C::GpuLaunchUs, qpc_us(executed, at[0]));
@@ -2270,7 +2282,17 @@ impl Host {
                     } else {
                         C::GpuTailUs
                     };
-                    add(kind, qpc_us(at[g], at[g + 1]));
+                    let (first, next) = (at[g], at[g + 1]);
+                    if queued && matches!(kind, C::GpuUploadRunUs) {
+                        // Prelude, the other queues' copies and detiling,
+                        // the upload list.
+                        let (a, b) = (at[groups.len() + 1], at[groups.len() + 2]);
+                        add(C::GpuPreludeUs, qpc_us(first, a));
+                        add(C::GpuSideQueuesUs, qpc_us(a, b));
+                        add(kind, qpc_us(b, next));
+                    } else {
+                        add(kind, qpc_us(first, next));
+                    }
                 }
             }
         }
