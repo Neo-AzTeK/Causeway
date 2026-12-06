@@ -1419,6 +1419,14 @@ pub(crate) fn stamp_upload_start(list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// `VICTORY_ONE_EXECUTE=1` (diagnostics): a submission's title runs in one
+/// `ExecuteCommandLists`.
+#[cfg(feature = "diagnostics")]
+fn one_execute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ONE_EXECUTE").is_ok_and(|v| v == "1"))
+}
+
 /// QPC now, and microseconds between two QPC counts (diagnostics).
 #[cfg(feature = "diagnostics")]
 fn qpc() -> i64 {
@@ -2136,6 +2144,18 @@ impl Host {
             .zip(firsts.iter().skip(1).chain([&lists.len()]))
             .map(|(&a, &b)| &lists[a..b])
             .collect();
+        // Diagnostics, `VICTORY_ONE_EXECUTE=1`: the title's runs (after the
+        // upload run) in one call, as a replay sends a submission's lists:
+        // what the calls between them cost the card. Timing only: a run's
+        // prelude may expect the buffers the last left to have decayed.
+        #[cfg(feature = "diagnostics")]
+        if one_execute() && !timing() {
+            let start = usize::from(uploads.is_some());
+            if groups.len() > start + 1 {
+                groups.truncate(start);
+                groups.push(&lists[firsts[start]..]);
+            }
+        }
         // First, with the probe on: what the refreshes wrote, to the copies
         // in video memory (`crate::vramcopy`).
         #[cfg(feature = "diagnostics")]
@@ -2341,7 +2361,7 @@ impl Host {
                 for (g, group) in groups.iter().enumerate() {
                     let kind = if g < lead {
                         C::GpuToVideoUs
-                    } else if std::ptr::eq(group.as_ptr(), lists.as_ptr()) {
+                    } else if uploads.is_some() && std::ptr::eq(group.as_ptr(), lists.as_ptr()) {
                         C::GpuUploadRunUs
                     } else if run_of_group(g, lead, runs.len()).is_some() {
                         C::GpuCardUs
@@ -2349,6 +2369,9 @@ impl Host {
                         C::GpuTailUs
                     };
                     let (first, next) = (at[g], at[g + 1]);
+                    if matches!(kind, C::GpuCardUs) {
+                        add(C::GpuTitleExecutes, 1);
+                    }
                     if queued && matches!(kind, C::GpuUploadRunUs) {
                         // Prelude, the other queues' copies and detiling,
                         // the upload list.

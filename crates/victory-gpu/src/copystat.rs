@@ -237,6 +237,8 @@ pub(crate) enum C {
     GpuUploadTextures,
     GpuUploadOtherUs,
     GpuUploadCloseUs,
+    /// Calls that sent title runs (groups after the upload run).
+    GpuTitleExecutes,
     GpuToVideoUs,
     GpuTailUs,
     GpuWakeUs,
@@ -674,10 +676,11 @@ pub(crate) fn log(frames: f64) {
     );
     if c[C::GpuBracketed as usize] > 0.0 {
         tracing::info!(
-            "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms; on the card: title runs {:.1} ms, upload run {:.1} ms (before it {:.1} ms, other queues {:.1} ms, to its start {:.1} ms), to video memory {:.1} ms, read-back {:.1} ms; to the wake {:.1} ms ({:.1} submissions)",
+            "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms; on the card: title runs {:.1} ms in {:.0} calls, upload run {:.1} ms (before it {:.1} ms, other queues {:.1} ms, to its start {:.1} ms), to video memory {:.1} ms, read-back {:.1} ms; to the wake {:.1} ms ({:.1} submissions)",
             ms(c[C::GpuRecordUs as usize]),
             ms(c[C::GpuLaunchUs as usize]),
             ms(c[C::GpuCardUs as usize]),
+            c[C::GpuTitleExecutes as usize],
             ms(c[C::GpuUploadRunUs as usize]),
             ms(c[C::GpuPreludeUs as usize]),
             ms(c[C::GpuSideQueuesUs as usize]),
