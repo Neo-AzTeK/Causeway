@@ -475,7 +475,7 @@ extern "system" fn present(
         };
         #[cfg(not(windows))]
         let (drawn, dispatched) = (0, 0);
-        let (refused_draws, refused_dispatches) = crate::vk::refused::take();
+        let (refused_draws, refused_dispatches, refused_dispatch_reasons) = crate::vk::refused::take();
         tracing::info!(
             frame,
             draws,
@@ -484,6 +484,7 @@ extern "system" fn present(
             dispatched,
             refused_draws,
             refused_dispatches,
+            refused_dispatch_reasons,
             "frame presented (since the last line: draws and dispatches, those run on the host, and those the Vulkan backend refused)"
         );
         #[cfg(windows)]

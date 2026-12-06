@@ -48,6 +48,7 @@ impl VkContext {
             uav_readbacks,
             &[],
         )
+        .is_ok()
     }
 
     /// Like [`queue_compute_dispatch`](Self::queue_compute_dispatch), but also
@@ -65,11 +66,11 @@ impl VkContext {
         required_subgroup_size: Option<u32>,
         uav_readbacks: &[(u64, usize)],
         images: &[DispatchImage],
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let push_dwords = push_constants.len() as u32;
         let Some(compiled) = self.cached_compute_pipeline(key, spirv_words, push_dwords, required_subgroup_size)
         else {
-            return false;
+            return Err("compute pipeline not built");
         };
         for &(binding, view, _, is_uav) in images {
             if is_uav {
@@ -113,7 +114,7 @@ impl VkContext {
             if !batch.recording {
                 let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                 if d.begin_command_buffer(cmd, &bi).is_err() {
-                    return false;
+                    return Err("compute command buffer not begun");
                 }
                 batch.recording = true;
             }
@@ -141,7 +142,7 @@ impl VkContext {
         }
         batch.dispatches += 1;
         batch.uavs.extend_from_slice(uav_readbacks);
-        true
+        Ok(())
     }
 
     /// Submits any pending batched compute dispatches in a single `vkQueueSubmit`

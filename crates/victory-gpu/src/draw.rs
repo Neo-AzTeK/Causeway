@@ -1310,19 +1310,22 @@ impl State {
 
     /// Attempts to run a `Caps`-eligible compute dispatch directly on native
     /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
-    fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> bool {
+    fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> Result<(), &'static str> {
         let Some(vk) = crate::vk::global() else {
-            return false;
+            return Err("no VkContext");
         };
         if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
-            return false;
+            return Err("no sparse BDA backend");
         }
-        if self.thread_totals.is_some() || p.stages.len() != 1 {
-            return false;
+        if self.thread_totals.is_some() {
+            return Err("thread totals");
+        }
+        if p.stages.len() != 1 {
+            return Err("not one stage");
         }
         let shader = &p.stages[0].shader;
         let Some(t) = shader.translated() else {
-            return false;
+            return Err("not translated");
         };
         if !t
             .host
@@ -1331,11 +1334,11 @@ impl State {
             .all(|u| matches!(u.root, RootType::Constants | RootType::Descriptor | RootType::Table))
         {
             once!(pipeline = p.name, "native Vulkan compute skipped: unsupported root type");
-            return false;
+            return Err("unsupported root type");
         }
         let Some(spv) = shader.spirv() else {
             once!(pipeline = p.name, "native Vulkan compute skipped: SPIR-V unsupported");
-            return false;
+            return Err("no SPIR-V");
         };
         let mut push = [0u32; 20];
         // (map start, map len, copy start, copy len, uav): the whole shadow
@@ -1351,14 +1354,14 @@ impl State {
                 }
             } else if u.root == RootType::Descriptor && u.dword < 2 {
                 let Some(Root::View(addr)) = self.roots_ref(true).get(usize::from(u.slot)) else {
-                    return false;
+                    return Err("root descriptor not bound");
                 };
                 if (u.index as usize) < 16 {
                     push[u.index as usize] = (*addr >> (32 * u.dword)) as u32;
                 }
                 if u.dword == 0 {
                     let Some(shadow) = crate::shadow::find(*addr, 1) else {
-                        return false;
+                        return Err("root descriptor without shadow");
                     };
                     let uav = t.used.iter().any(|r| {
                         r.slot == u.slot
@@ -1382,7 +1385,7 @@ impl State {
                 continue;
             }
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(r.slot)) else {
-                return false;
+                return Err("table not bound");
             };
             let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
             if let Some(desc_shadow) = crate::shadow::find(desc_addr, 32) {
@@ -1395,7 +1398,7 @@ impl State {
                 root_ranges.push((desc_shadow.start, desc_shadow.len as usize, win, (win_end - win) as usize, false));
             }
             let Some(raw_view) = crate::descriptor::view(desc_addr) else {
-                return false;
+                return Err("table descriptor unreadable");
             };
             let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
             let range = match view {
@@ -1410,10 +1413,10 @@ impl State {
                 continue;
             }
             let Some((addr, len)) = range else {
-                return false;
+                return Err("table view without buffer range");
             };
             let Some(shadow) = crate::shadow::find(addr, 1) else {
-                return false;
+                return Err("table view without shadow");
             };
             // Copy exactly the view's range (addr, len), not the whole shadow.
             root_ranges.push((shadow.start, shadow.len as usize, addr, len as usize, r.kind == ResourceType::Uav));
@@ -1426,7 +1429,7 @@ impl State {
         }
         if !root_ranges.is_empty() {
             let Some(sparse) = crate::vk::sparse() else {
-                return false;
+                return Err("no sparse backend");
             };
             push[16] = sparse.bda_base as u32;
             push[17] = (sparse.bda_base >> 32) as u32;
@@ -1452,13 +1455,13 @@ impl State {
                 // Map the whole region (no faults on tiles the shader touches),
                 // copy only the needed window.
                 if !sparse.ensure_mapped(mstart, mlen) {
-                    return false;
+                    return Err("sparse map failed");
                 }
                 if clen == 0 {
                     continue;
                 }
                 if !Self::copy_committed_to_sparse(sparse, cstart, clen, true) {
-                    return false;
+                    return Err("copy to sparse failed");
                 }
                 copied += clen;
             }
@@ -1559,7 +1562,7 @@ impl State {
             }
         }
         vk.alloc_current_desc_set();
-        if vk.queue_compute_dispatch_images(
+        vk.queue_compute_dispatch_images(
             shader.container_hash,
             &spv.words,
             &push[..spv.push_constant_dwords as usize],
@@ -1567,13 +1570,10 @@ impl State {
             spv.required_subgroup_size,
             &uav_readbacks,
             &images,
-        ) {
-            once!(pipeline = p.name, "dispatched compute shader natively via Vulkan SPIR-V");
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
+        )?;
+        once!(pipeline = p.name, "dispatched compute shader natively via Vulkan SPIR-V");
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn user_value_vk(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
@@ -2541,11 +2541,12 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if self.try_dispatch_native_vulkan(p, [x, y, z]) {
+        let native = self.try_dispatch_native_vulkan(p, [x, y, z]);
+        let Err(why) = native else {
             return;
-        }
+        };
         if crate::vk::active() {
-            crate::vk::refused::dispatch();
+            crate::vk::refused::dispatch(&p.name, why);
             return;
         }
         // Diagnostic: identified the swapchain plane writer as compute pipeline
