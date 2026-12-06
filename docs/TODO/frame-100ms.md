@@ -97,4 +97,21 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       branch played a part. Marks cost their code, not their atomics:
       they cannot go. `sim` cannot time
       such programs (`docs/replay.md`, extract).
+- [ ] The gap (2026-12-06, wrec-35, whole-frame replays): the card's
+      stores into copies in system memory. The BVH copy program c42a copies
+      at most ~2.3 MB a dispatch (its header's node count × 64 bytes, in
+      place; ~25 MB a frame over 44 dispatches) in ~3.5 ms, ~0.7 GB/s.
+      Left out, the frame is 148 ms shorter, so the time is its own. Its
+      stores sent to the null view (loads, walk and marks kept): c42a
+      153 -> under 14 ms. Its loads alone are cheap; marks alone were
+      ~nothing (above). The 54 title memory copies at 0x96... (4 MiB each,
+      221 MB; `--buffers vram --only-buffers "name=title memory 0x96"`)
+      in video memory: c42a 153 -> 37 ms, 5552 ~120 -> 89 ms, frame
+      ~1,375 -> 1,183 ms. These copies are made before shaders write
+      them and are 4 MiB, so `large` (16 MiB and more, decided when a
+      copy is made, never moved: `vramcopy.rs`) leaves them in system
+      memory. Next lever: copies the card writes in video memory, which
+      needs a copy to move there once shaders are seen writing it (page
+      marks), or the written ones known when they are made. Then judge
+      3b90, 3df6 and f6e4 again with those copies in place.
 - [ ] Preparing: `frame-preparing-cost`.
