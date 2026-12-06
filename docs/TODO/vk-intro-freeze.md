@@ -102,7 +102,14 @@ D3D12 (the owner's direction: the Vulkan path is to drop D3D12).
   1700** (vkr-10 stopped at 128), all draws and dispatches refused "device
   lost". The hung job, named a third time: **the RECTLIST draw
   `[58d926085fca4999, edc1cad8ffb79bc9]` alone** (#1539), an upload behind it.
-- The RECTLIST draw is now in all 3 named hangs (vkr-8, 10, 12).
+- vkr-13 (this form, context kept): ring timeout, caught at "present
+  submit", run went on to frame 1400, all work refused "device lost". Hung
+  job #953: the same RECTLIST draw alone, an upload behind it.
+- The RECTLIST draw is in all 4 named hangs (vkr-8, 10, 12, 13). Hang rate
+  with these settings: 5 of 8 runs over 100 s.
+- Left: after a loss nothing is drawn again, so a hang still ends the run's
+  picture. Recreating the device (re-made targets, pipelines, the sparse BDA
+  buffer under `VICTORY_UM`) would keep frames coming; not attempted.
 
 Switches (diagnostics builds): `VICTORY_VK_NO_COMPOSE_BLIT` turns off the
 post-draw blit of an offscreen RT into the shown plane (`draw.rs`);
