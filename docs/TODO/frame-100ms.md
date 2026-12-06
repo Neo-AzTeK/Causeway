@@ -156,7 +156,23 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       them learned, 512 in video memory again: GPU 537 [529..616] against
       611 [601..692], frame 980 against 966 ms, copy-back 87 against 71,
       all within noise; no crash, hang or removal. Pages copied back by
-      page tables ~45 a frame either way. Not gated.
+      page tables ~45 a frame either way. Not gated. A capture made with
+      it and that learned list (wrec-42, 30 frames into the world, still
+      streaming: detiling 70 ms, so frames do not compare with wrec-41):
+      3b90's 113 fills take 0.65 ms in all (longest 31 µs) against 28 ms.
+      Recording onto E: does not finish within a 300 s run (the recorder
+      held the title 180 s and more); C: does (~150 s).
+      Next in wrec-42: aaf7 (14 ms, 37 dispatches of ~380 µs), a wave-64
+      program of 16-bit typed loads and stores through views, into title
+      buffers used in place. Tried and reverted (aa5a2af3, fd06cccd):
+      ranges views wrote in place kept in `written-in-place.txt`, and a
+      buffer or window over one copied in video memory instead. Learning
+      run GPU 803 ms, measuring run 910 against 537 (both regressions):
+      video memory 8,108 MB used of a 7,422 MB budget (6,926 of 7,063
+      before), and the list grew from 517 to 1,032 ranges, the title's
+      addresses moving from run to run. Such a move needs the budget kept
+      and a key that survives runs (the buffer's place in its section, not
+      its address).
       Also measured, dropped again: page marks loaded before their atomic
       (3b90 25.1 -> 25.3 ms), as before. Retranslating with containers
       copied from wrec-35 makes caa7 303 ms and 2891 86 ms against
