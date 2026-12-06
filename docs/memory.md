@@ -182,9 +182,10 @@ may not cover them.
 | 5 | textures made when read, evicted when not; system memory over budget | no slot reads empty for more than a frame; video memory under budget |
 | 6 | prepare the next submission while the GPU runs (H7.1) | frame time below preparing + GPU |
 
-**Step 4, first part** (probe only, `VICTORY_PROBE_VRAM_COPIES`): copies shaders
-use go to video memory, and what shaders wrote there is brought back before
-copy-back.
+**Step 4, first part** (`VICTORY_PROBE_VRAM_COPIES`; on by default since
+2026-12-06 for copies of 16 MiB and more, `docs/TODO/frame-100ms.md`): copies
+shaders use go to video memory, and what shaders wrote there is brought back
+before copy-back.
 
 1. **Written back:** in one list and one wait per submission, each byte once
    (`shadow::bring_back_due`). Built.

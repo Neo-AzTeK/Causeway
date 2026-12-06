@@ -1,7 +1,7 @@
-//! Probe (diagnostics, `VICTORY_PROBE_VRAM_COPIES=1`): host copies of title
-//! buffers in video memory, to test whether shaders reading them from system
-//! memory over the bus is what the GPU's time goes to (`docs/memory.md`,
-//! H6.1; `docs/memory.md`, step 2).
+//! Host copies of title buffers in video memory (`VICTORY_PROBE_VRAM_COPIES`,
+//! default `large`: copies of 16 MiB and more), so shaders do not read them
+//! from system memory over the bus (`docs/memory.md`, H6.1 and step 2;
+//! `docs/TODO/frame-100ms.md`).
 //!
 //! A copy made while the budget has room for it ([`crate::vram::room_for_copy`]:
 //! idle textures are lowered first, textures shaders read keep room) gets a
@@ -23,42 +23,54 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Whether the probe is on, and whether past the budget (`force`), read once.
-fn mode() -> (bool, bool) {
-    static ON: OnceLock<(bool, bool)> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
-        Ok("1" | "large") => (true, false),
-        Ok("force") => (true, true),
-        _ => (false, false),
+/// Where copies go, read once from `VICTORY_PROBE_VRAM_COPIES`.
+#[derive(Clone, Copy)]
+struct Mode {
+    /// Copies get a buffer in video memory at all.
+    on: bool,
+    /// Past the budget too (`force`).
+    force: bool,
+    /// The least size of a copy placed there.
+    least: u64,
+}
+
+/// The default, `large`: copies of 16 MiB and more alone, within the
+/// budget. A replay of a world frame put the GPU gain of copies in video
+/// memory there, and a run saved ~80-120 ms of GPU a frame with them
+/// (`docs/TODO/frame-100ms.md`); smaller copies make no uploads or
+/// bring-backs. `0` turns it off, `1` places every copy, `force` every copy
+/// past the budget too. Tests take off unless the variable is set, so a
+/// test's copies stay where it put them.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let large = Mode { on: true, force: false, least: 16 << 20 };
+        let off = Mode { on: false, force: false, least: 0 };
+        match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
+            Ok("0") => off,
+            Ok("1") => Mode { least: 0, ..large },
+            Ok("force") => Mode { on: true, force: true, least: 0 },
+            Err(_) if cfg!(test) => off,
+            _ => large,
+        }
     })
 }
 
-/// The least size of a copy the probe places: with `large`, copies of
-/// 16 MiB and more alone (a replay of a world frame put its GPU gain there,
-/// `docs/TODO/frame-100ms.md`), so smaller copies make no uploads or
-/// bring-backs.
-fn least() -> u64 {
-    static LEAST: OnceLock<u64> = OnceLock::new();
-    *LEAST.get_or_init(|| {
-        if std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() == Ok("large") { 16 << 20 } else { 0 }
-    })
-}
-
-/// Whether the probe is on.
+/// Whether copies go in video memory.
 pub(crate) fn wanted() -> bool {
-    mode().0
+    mode().on
 }
 
 /// A buffer of `size` bytes in video memory that shaders read and write,
-/// for a copy whose system buffer is as large; none when the probe is off,
+/// for a copy whose system buffer is as large; none when placement is off, the copy is under its least size,
 /// the budget has no room for it (unless `force`: past the budget, the
 /// system pages host textures out instead) or the host refuses.
 pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
     #[cfg(test)]
-    let (on, force) = if tests::TWIN_HERE.get() { (true, true) } else { mode() };
+    let Mode { on, force, least } = if tests::TWIN_HERE.get() { Mode { on: true, force: true, least: 0 } } else { mode() };
     #[cfg(not(test))]
-    let (on, force) = mode();
-    if !on || size < least() {
+    let Mode { on, force, least } = mode();
+    if !on || size < least {
         return None;
     }
     if !(force || crate::vram::room_for_copy(size)) {
