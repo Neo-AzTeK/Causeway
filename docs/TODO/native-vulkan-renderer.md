@@ -47,8 +47,7 @@ pipeline of native-only pipelines is gone.
       In af-6 the same dispatches ran through D3D12. Run vkr-1, before
       that fix: access violation in `vkResetDescriptorPool`.
 - Default runs no longer touch Vulkan. Run vkr-d3d-1 (same build, no
-  switches, 150 s): menu and world reached, no crash or device loss,
-  0.5 fps (2057 ms: 992 preparing, 219 GPU, 176 copy-back, median of 8
-  world lines); memory plan `ReservedBuffer` (it was `UnifiedNative`
-  whenever the Vulkan caps alone allowed it). No earlier default run on
-  this machine to compare with.
+  switches, 150 s): menu and world reached, no crash or device loss;
+  memory plan `ReservedBuffer` (it was `UnifiedNative` whenever the Vulkan
+  caps alone allowed it). Its frame cost is not compared with an earlier
+  default run yet.
