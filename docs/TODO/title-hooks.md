@@ -75,6 +75,25 @@ the same design as ours. See `larp-eval.md`.
 9. **Descriptor staging** (larp `descriptor/stage.rs`, generic): one host view
    per distinct record; its own step, may come earlier.
 
+## Map (step 0)
+
+Hook group (larp file) -> our `announce` call -> our cost it removes
+(`copystat` names). Counts are approximate sites; no addresses here.
+
+| Group (larp-amd a02f916) | Sites | `announce` call | Our cost removed |
+|---|---|---|---|
+| Graphics heap writes: cache writeback, frame-heap flip, transient pool retire/kick/release, materials, record pool, draw records, instance lists (`apps/larp/src/heap_events.rs`, `larp-gpu/heapfeed.rs`) | ~12 | `written` | `GuardFaults`, `ProtectCalls`/`ProtectUs`, `Watches`/`WatchUs`, `WholeBytes`: the changed bytes are known, nothing is guarded or walked |
+| Write-combined heap lock/unlock (`apps/larp/src/hooks.rs` wcheap, `larp-gpu/wcheap.rs`, `finals.rs`) | ~6-8 | `written` on unlock, `final_until_freed`, `released` | `Refreshes`/`RefreshBytes` of buffers copied again each frame, guards on the heap |
+| Write-combined heap on-demand commit (`wcdemand.rs`) | 3 | none (memory policy, not a hint); only if measured | worst-case commit up front, faults on freed pages |
+| Texture complete / placed views (`larp-gpu/texevents.rs`) | ~5 | `texture_ready`, `written` | `TexWatched`, `TexHashed`, `TexChanged`: detile after a watched write or a hash |
+| Stream pager and streamed chunks (`pager.rs`, `streamed.rs`, `finals.rs`) | ~8 | `final_until_freed` on placement, `released` on free | repeated copies of streamed chunks, window guards; replaces title paths (step 7) |
+| Copy-back (`copyback.rs`) | ~7 | `will_read` | `BackDiffBytes`, `BackCompareUs`, `BackReadUs`, `BackWatchUs`: comparing every piece instead of reading what the GPU wrote |
+| Descriptor staging (`descriptor/stage.rs`, generic, no hook) | - | none | heap sync (`HeapWalkUs`, `HeapRanges`) |
+
+`finals.rs` is the shared mechanism for "final range" groups (streamed,
+write-combined heap); heap events feed `heapfeed::written`; textures and
+copy-back feed their own modules.
+
 ## Found
 
 (numbers per step go here)
