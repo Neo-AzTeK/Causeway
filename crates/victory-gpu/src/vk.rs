@@ -236,10 +236,25 @@ struct VkPhysicalDeviceSubgroupSizeControlProperties {
     required_subgroup_size_stages: u32,
 }
 
+/// Positions of the `VkBool32` members this file reads or sets in the
+/// feature structs below, counted from the first member in the order of
+/// `vulkan_core.h` (`feat_tests` checks them against that order).
+mod feat {
+    // `VkPhysicalDeviceFeatures`
+    pub(super) const SHADER_INT64: usize = 40;
+    pub(super) const SPARSE_BINDING: usize = 44;
+    pub(super) const SPARSE_RESIDENCY_BUFFER: usize = 45;
+    pub(super) const SPARSE_RESIDENCY_IMAGE_2D: usize = 46;
+    // `VkPhysicalDeviceVulkan12Features`
+    pub(super) const BUFFER_DEVICE_ADDRESS: usize = 38;
+    // `VkPhysicalDeviceVulkan13Features`
+    pub(super) const SUBGROUP_SIZE_CONTROL: usize = 7;
+    pub(super) const DYNAMIC_RENDERING: usize = 12;
+}
+
 #[repr(C)]
 struct VkPhysicalDeviceFeatures {
-    // 55 VkBool32 fields; indices 40..42 are sparseBinding, sparseResidencyBuffer,
-    // sparseResidencyImage2D, index 49 is shaderInt64.
+    /// The 55 `VkBool32` members; index with [`feat`].
     f: [u32; 55],
 }
 
@@ -260,7 +275,7 @@ struct VkPhysicalDeviceFeatures2 {
 struct VkPhysicalDeviceVulkan12Features {
     s_type: u32,
     p_next: *mut c_void,
-    // 47 VkBool32 fields; index 39 = bufferDeviceAddress.
+    /// The 47 `VkBool32` members; index with [`feat`].
     f: [u32; 47],
 }
 
@@ -275,7 +290,7 @@ impl Default for VkPhysicalDeviceVulkan12Features {
 struct VkPhysicalDeviceVulkan13Features {
     s_type: u32,
     p_next: *mut c_void,
-    // 15 VkBool32 fields; index 4 = subgroupSizeControl.
+    /// The 15 `VkBool32` members; index with [`feat`].
     f: [u32; 15],
 }
 
@@ -1280,11 +1295,13 @@ fn probe_on_instance(vk: &VkLoader, inst: *mut c_void) -> Option<(*mut c_void, V
         };
 
         let caps = VulkanCaps {
-            buffer_device_address: f12.f[39] != 0,
-            sparse_residency_buffer: feats2.features.f[40] != 0 && feats2.features.f[41] != 0,
-            sparse_residency_image_2d: feats2.features.f[42] != 0,
+            buffer_device_address: f12.f[feat::BUFFER_DEVICE_ADDRESS] != 0,
+            sparse_residency_buffer: feats2.features.f[feat::SPARSE_BINDING] != 0
+                && feats2.features.f[feat::SPARSE_RESIDENCY_BUFFER] != 0,
+            sparse_residency_image_2d: feats2.features.f[feat::SPARSE_BINDING] != 0
+                && feats2.features.f[feat::SPARSE_RESIDENCY_IMAGE_2D] != 0,
             descriptor_buffer: has_ext("VK_EXT_descriptor_buffer"),
-            subgroup64: f13.f[4] != 0 && sg.min_subgroup_size <= 64 && sg.max_subgroup_size >= 64,
+            subgroup64: f13.f[feat::SUBGROUP_SIZE_CONTROL] != 0 && sg.min_subgroup_size <= 64 && sg.max_subgroup_size >= 64,
             memory_budget: has_ext("VK_EXT_memory_budget"),
             native_swizzle: false,
             external_memory_host: has_ext("VK_EXT_external_memory_host"),
@@ -1630,27 +1647,34 @@ impl VkContext {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             ..Default::default()
         };
-        if caps.subgroup64 && qf13.f[7] != 0 {
-            f13.f[7] = 1; // subgroupSizeControl
+        if caps.subgroup64 && qf13.f[feat::SUBGROUP_SIZE_CONTROL] != 0 {
+            f13.f[feat::SUBGROUP_SIZE_CONTROL] = 1;
         }
-        if qf13.f[12] != 0 {
-            f13.f[12] = 1; // dynamicRendering
+        if qf13.f[feat::DYNAMIC_RENDERING] != 0 {
+            f13.f[feat::DYNAMIC_RENDERING] = 1;
         }
         let mut f12 = VkPhysicalDeviceVulkan12Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             p_next: (&raw mut f13).cast(),
             ..Default::default()
         };
-        if qf12.f[39] != 0 {
-            f12.f[39] = 1; // bufferDeviceAddress
+        if qf12.f[feat::BUFFER_DEVICE_ADDRESS] != 0 {
+            f12.f[feat::BUFFER_DEVICE_ADDRESS] = 1;
         }
         let mut core_feats = VkPhysicalDeviceFeatures::default();
-        if qfeats2.features.f[49] != 0 {
-            core_feats.f[49] = 1; // shaderInt64
+        // The emitted SPIR-V declares `Int64`.
+        if qfeats2.features.f[feat::SHADER_INT64] != 0 {
+            core_feats.f[feat::SHADER_INT64] = 1;
         }
-        if caps.sparse_residency_buffer && qfeats2.features.f[40] != 0 && qfeats2.features.f[41] != 0 {
-            core_feats.f[40] = 1; // sparseBinding
-            core_feats.f[41] = 1; // sparseResidencyBuffer
+        // `caps` was read from these same bits, so each flag implies its
+        // features are there.
+        if caps.sparse_residency_buffer {
+            core_feats.f[feat::SPARSE_BINDING] = 1;
+            core_feats.f[feat::SPARSE_RESIDENCY_BUFFER] = 1;
+        }
+        if caps.sparse_residency_image_2d {
+            core_feats.f[feat::SPARSE_BINDING] = 1;
+            core_feats.f[feat::SPARSE_RESIDENCY_IMAGE_2D] = 1;
         }
         let mut exts: Vec<*const i8> = Vec::new();
         if caps.external_memory_host {
@@ -5591,6 +5615,85 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
                 // the host (host-visible memory), not read back by the CPU.
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod feat_tests {
+    use super::*;
+
+    /// `VkBool32` members of `VkPhysicalDeviceFeatures`, in header order.
+    const CORE: [&str; 55] = [
+        "robustBufferAccess", "fullDrawIndexUint32", "imageCubeArray", "independentBlend", "geometryShader",
+        "tessellationShader", "sampleRateShading", "dualSrcBlend", "logicOp", "multiDrawIndirect",
+        "drawIndirectFirstInstance", "depthClamp", "depthBiasClamp", "fillModeNonSolid", "depthBounds", "wideLines",
+        "largePoints", "alphaToOne", "multiViewport", "samplerAnisotropy", "textureCompressionETC2",
+        "textureCompressionASTC_LDR", "textureCompressionBC", "occlusionQueryPrecise", "pipelineStatisticsQuery",
+        "vertexPipelineStoresAndAtomics", "fragmentStoresAndAtomics", "shaderTessellationAndGeometryPointSize",
+        "shaderImageGatherExtended", "shaderStorageImageExtendedFormats", "shaderStorageImageMultisample",
+        "shaderStorageImageReadWithoutFormat", "shaderStorageImageWriteWithoutFormat",
+        "shaderUniformBufferArrayDynamicIndexing", "shaderSampledImageArrayDynamicIndexing",
+        "shaderStorageBufferArrayDynamicIndexing", "shaderStorageImageArrayDynamicIndexing", "shaderClipDistance",
+        "shaderCullDistance", "shaderFloat64", "shaderInt64", "shaderInt16", "shaderResourceResidency",
+        "shaderResourceMinLod", "sparseBinding", "sparseResidencyBuffer", "sparseResidencyImage2D",
+        "sparseResidencyImage3D", "sparseResidency2Samples", "sparseResidency4Samples", "sparseResidency8Samples",
+        "sparseResidency16Samples", "sparseResidencyAliased", "variableMultisampleRate", "inheritedQueries",
+    ];
+
+    /// `VkBool32` members of `VkPhysicalDeviceVulkan12Features`, in header order.
+    const V12: [&str; 47] = [
+        "samplerMirrorClampToEdge", "drawIndirectCount", "storageBuffer8BitAccess",
+        "uniformAndStorageBuffer8BitAccess", "storagePushConstant8", "shaderBufferInt64Atomics",
+        "shaderSharedInt64Atomics", "shaderFloat16", "shaderInt8", "descriptorIndexing",
+        "shaderInputAttachmentArrayDynamicIndexing", "shaderUniformTexelBufferArrayDynamicIndexing",
+        "shaderStorageTexelBufferArrayDynamicIndexing", "shaderUniformBufferArrayNonUniformIndexing",
+        "shaderSampledImageArrayNonUniformIndexing", "shaderStorageBufferArrayNonUniformIndexing",
+        "shaderStorageImageArrayNonUniformIndexing", "shaderInputAttachmentArrayNonUniformIndexing",
+        "shaderUniformTexelBufferArrayNonUniformIndexing", "shaderStorageTexelBufferArrayNonUniformIndexing",
+        "descriptorBindingUniformBufferUpdateAfterBind", "descriptorBindingSampledImageUpdateAfterBind",
+        "descriptorBindingStorageImageUpdateAfterBind", "descriptorBindingStorageBufferUpdateAfterBind",
+        "descriptorBindingUniformTexelBufferUpdateAfterBind", "descriptorBindingStorageTexelBufferUpdateAfterBind",
+        "descriptorBindingUpdateUnusedWhilePending", "descriptorBindingPartiallyBound",
+        "descriptorBindingVariableDescriptorCount", "runtimeDescriptorArray", "samplerFilterMinmax",
+        "scalarBlockLayout", "imagelessFramebuffer", "uniformBufferStandardLayout", "shaderSubgroupExtendedTypes",
+        "separateDepthStencilLayouts", "hostQueryReset", "timelineSemaphore", "bufferDeviceAddress",
+        "bufferDeviceAddressCaptureReplay", "bufferDeviceAddressMultiDevice", "vulkanMemoryModel",
+        "vulkanMemoryModelDeviceScope", "vulkanMemoryModelAvailabilityVisibilityChains",
+        "shaderOutputViewportIndex", "shaderOutputLayer", "subgroupBroadcastDynamicId",
+    ];
+
+    /// `VkBool32` members of `VkPhysicalDeviceVulkan13Features`, in header order.
+    const V13: [&str; 15] = [
+        "robustImageAccess", "inlineUniformBlock", "descriptorBindingInlineUniformBlockUpdateAfterBind",
+        "pipelineCreationCacheControl", "privateData", "shaderDemoteToHelperInvocation",
+        "shaderTerminateInvocation", "subgroupSizeControl", "computeFullSubgroups", "synchronization2",
+        "textureCompressionASTC_HDR", "shaderZeroInitializeWorkgroupMemory", "dynamicRendering",
+        "shaderIntegerDotProduct", "maintenance4",
+    ];
+
+    fn at(list: &[&str], name: &str) -> usize {
+        list.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} not in list"))
+    }
+
+    #[test]
+    fn feature_indices_follow_the_header_order() {
+        assert_eq!(feat::SHADER_INT64, at(&CORE, "shaderInt64"));
+        assert_eq!(feat::SPARSE_BINDING, at(&CORE, "sparseBinding"));
+        assert_eq!(feat::SPARSE_RESIDENCY_BUFFER, at(&CORE, "sparseResidencyBuffer"));
+        assert_eq!(feat::SPARSE_RESIDENCY_IMAGE_2D, at(&CORE, "sparseResidencyImage2D"));
+        assert_eq!(feat::BUFFER_DEVICE_ADDRESS, at(&V12, "bufferDeviceAddress"));
+        assert_eq!(feat::SUBGROUP_SIZE_CONTROL, at(&V13, "subgroupSizeControl"));
+        assert_eq!(feat::DYNAMIC_RENDERING, at(&V13, "dynamicRendering"));
+    }
+
+    #[test]
+    fn feature_structs_hold_every_member() {
+        assert_eq!(VkPhysicalDeviceFeatures::default().f.len(), CORE.len());
+        assert_eq!(VkPhysicalDeviceVulkan12Features::default().f.len(), V12.len());
+        assert_eq!(VkPhysicalDeviceVulkan13Features::default().f.len(), V13.len());
+        assert_eq!(std::mem::offset_of!(VkPhysicalDeviceVulkan12Features, f), 2 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::offset_of!(VkPhysicalDeviceVulkan13Features, f), 2 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::offset_of!(VkPhysicalDeviceFeatures2, features), 2 * std::mem::size_of::<usize>());
     }
 }
 
