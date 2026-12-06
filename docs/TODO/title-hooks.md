@@ -196,35 +196,48 @@ copy-back feed their own modules.
   - Wine tests: victory 22, victory-game 21 pass; victory-gpu announce+watch
     27 pass, the same 2 plain-memory failures as the baseline.
 
-- Naming the "other" pages (2026-12-07), partly done, BLOCKED on the machine.
-  - larp (a02f916), read from its sources: it does not exclude pages the
-    hooks do not name, and nothing else feeds them. The extent is the XMem
-    reservations with flags 0x27 (`regions.rs:909-935`); the whole fed range
-    goes up from title memory once (`heapfeed.rs:366`, `fill`), then pages
-    change only by announcements (`heapfeed.rs:484`, `written`) and the
-    layer's own CPU writes (`layer_wrote`, `heapfeed.rs:566`). No
-    guard, fault or scan watches it (`heapfeed.rs:1-30`); the only check is
-    the diagnostics `LARP_HEAP_CHECK=1`, comparing against title memory.
-    The 17 hooks are all announce-type (no memcpy, decompression or DMA
-    hook). So larp either has the same unannounced writes unseen (a stale
-    picture it does not check) or its hooks name them in structures we read
-    differently: unproven, the check is the next run.
-  - Diagnostics added (not yet run to a result): the coverage check logs
-    every 300 frames the top 8 ranges of missed unnamed pages (reservation,
-    its length, offset range, 1 MiB bucket, pages, KiB; the allocation size
-    is not logged: the check runs under the guard lock and cannot look up
-    buffers); `VICTORY_WRITER_RANGE=<start>,<len>` (hex) watches an address
-    range like a buffer from the moment the title reserves memory holding
-    its start (`docs/debugging.md`).
-  - Runs: three stable-scene runs (hooks on 300 s, hooks on 420 s, hooks
-    off 300 s) never reached the world (title stays in its loading loop
-    after the packs open, ~15 fps, no world line, no heap fault, so no
-    coverage line), hooks off too, so it is the machine and not the hooks:
-    4.3 GB of swap in use with ~9.6 GB free (see the owner's notes on hidden
-    memory after runs). Needs a reboot, then: one run for the unnamed ranges,
-    then one with `VICTORY_WRITER_RANGE` on the top range.
-  - After the owner's reboot (2026-12-07): one run, hooks on, ended after 1460
-    frames with "no host D3D12 device; command lists will not run
-    (0x80070057)" and the title suspended by itself (window closed): no world,
-    no coverage line. Stopped as briefed; the GPU/driver state needs a look
-    before the two runs can be made.
+- Naming the "other" pages (2026-12-07), done.
+  - larp's fed range is not the XMem reservations: it is one title buffer,
+    `shadow.rs` `heap_buffer` (the lowest-starting, largest registered title
+    buffer in the graphics heap; `Plan::Fed` -> `fed_for`, `heapfeed.rs:428`
+    `holds`); title buffers outside it fall back to ordinary write-watched
+    host copies (`mirrored`, with `heapfeed::beside` logging them). Its
+    announcements are never expected to cover the rest of the reservations.
+  - Diagnostics added: the coverage check logs every 300 frames the top 8
+    ranges of missed unnamed pages (reservation, length, offsets, pages),
+    the heap's own title buffer (same rule as larp's) and the missed pages
+    inside and outside it; `VICTORY_WRITER_RANGE=<start>,<len>` (hex,
+    `docs/debugging.md`) watches an address range like a buffer, and the
+    writer's stack now also lists executable return addresses in other
+    allocations when the writing code is a library routine (`allocation+off`).
+  - Evidence (stable scene, hooks on, detection on, world reached, smoke with
+    `WINEPREFIX=$PWD/wineprefix`; the earlier "never reached the world" runs
+    lacked that prefix, so the builtin d3d12 refused the device: not swap, not
+    the hooks). The heap buffer is `0xb10000+0xae00000` (the last three of
+    the five reservations, `0xb10000..0xb910000`). Of the pages missed at the
+    frame's end, 1260 lie outside it and 51 inside (cumulative at the last
+    300-frame line); of those in no named region 1260 outside and 9
+    inside. So the 1339 "other" pages are almost all in the two reservations
+    below the buffer (`0x10000..0xa10000`, `0xa10000..0xb10000`), which a
+    feed of the heap buffer never covers. Top ranges: reservation `0xa10000`
+    (1 MiB), offsets `0x10000..0x70000`: 817 of 1496 pages over 900 frames
+    (about 6 pages, one page per frame); reservation `0x10000` (10 MiB),
+    spread over the first 4 MiB: ~640.
+  - Writer of the top range (`VICTORY_WRITER_RANGE=a20000,60000`, one
+    instruction in 2700 faults, offsets `+0xde00..+0x56000`): a fill routine
+    of a library allocation (code `+0x17209`, zero value, destination in rcx,
+    a size that counts down by 0x20 per 0x200 step), called from our
+    executable's image at `+0x6f13bf`, itself from the title image
+    (preferred base 0x140000000) at RVAs `0x4fd2bdd`, `0x123bcb`,
+    `0x4fd2a3f`, `0x4e315bb`, `0x4d5a1c`, `0x12224f`, `0x4fd1c3e`. These
+    RVAs are for this build only.
+  - Proposal: do not hook that writer. The range is outside the heap's own
+    title buffer, so announce-only (which in larp covers only that buffer)
+    must claim the buffer, not the reservations: change `announce::claim`
+    to take the registered heap title buffer (lowest-starting, largest in the
+    heap, as `heap_buffer` in larp) and leave the rest of the reservations on
+    detection. Then the coverage check's own number is the 51 pages inside
+    (frame heap 1/2/3/5 buffers ~42, 9 unnamed): the next thing to name.
+    Not implemented: `claim` applies at reservation time, before the buffer
+    is registered, so it needs the registration hook (`shadow::register`) to
+    decide; the owner's call with the A/B.

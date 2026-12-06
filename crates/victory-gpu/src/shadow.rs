@@ -1905,6 +1905,8 @@ pub(crate) fn changed() {
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     #[cfg(feature = "diagnostics")]
     crate::writer::buffer(start as usize, len as usize);
+    #[cfg(feature = "diagnostics")]
+    crate::watch::heap_buffer(start as usize, (start + len) as usize);
     buffers().insert(
         (start, resource),
         Entry {
