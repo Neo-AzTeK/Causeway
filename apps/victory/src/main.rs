@@ -11,6 +11,8 @@ mod replay;
 mod run;
 mod shader;
 mod textures;
+#[cfg(windows)]
+mod title_hooks;
 mod translate;
 
 use std::path::PathBuf;
