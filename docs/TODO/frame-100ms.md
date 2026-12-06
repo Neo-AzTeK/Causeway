@@ -143,9 +143,10 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       (placement is used up). No unordered-access barriers: -31 ms;
       merged barriers: nothing. Uploads and bring-backs: ~26 ms of the
       card's time, preparing and copy-back within noise in the gate.
-- [ ] Next, by size: (1) preparing (~266 ms live): the copy stats count
-      ~19,000 refreshes copying ~12.5 GB a frame, which `frame-preparing-
-      cost` should explain first; (2) the live GPU part (~727 ms) is
+- [ ] Next, by size: (1) preparing (~266 ms live): its parts in
+      `frame-preparing-cost` (the ~12.5 GB a frame of refreshes is ranges
+      asked for, not copied; page-table rewrites cut from ~36 to ~16 ms);
+      (2) the live GPU part (~727 ms) is
       ~240 ms over the replay's ~490: not submission round trips (~27 a
       frame); measure where it goes (`VICTORY_GPU_TIMING=1` against the
       replay of the same frame); (3) the GPU's long tail: per-program
