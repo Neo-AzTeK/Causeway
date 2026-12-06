@@ -2423,13 +2423,18 @@ impl State {
             sampled_rt_images: &sampled_rt_images,
         });
         Self::vk_mark("execute_graphics_pass", &mut vt);
+        if ok {
+            crate::vk::journal::draw(&p.name, rt_key);
+        }
         // A draw that samples another pass's offscreen render target and
         // renders into a shown plane composes that target into the plane
         // (the Bink intro video into the swapchain plane). Make the transfer
         // explicit with a native blit as well, so the plane really receives
         // the content even where reading a native render target as a sampled
         // image does not produce it.
+        // `VICTORY_VK_NO_COMPOSE_BLIT` (diagnostics) turns this blit off.
         if ok
+            && !(cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_NO_COMPOSE_BLIT"))
             && crate::queue::is_shown_plane(rt_key)
             && let Some(&src) = sampled_rt_keys
                 .iter()

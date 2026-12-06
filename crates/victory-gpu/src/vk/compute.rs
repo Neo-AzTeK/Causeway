@@ -142,6 +142,7 @@ impl VkContext {
         }
         batch.dispatches += 1;
         batch.uavs.extend_from_slice(uav_readbacks);
+        journal::dispatch(&key, groups, images.len());
         Ok(())
     }
 
@@ -167,7 +168,13 @@ impl VkContext {
                     let _ql = self.queue_lock.lock();
                     self.device.queue_submit(self.queue, &[si], self.batch_fence).is_ok()
                 }
-                && match self.device.wait_for_fences(&[self.batch_fence], true, 5_000_000_000) {
+                && match {
+                    let seq = journal::submitted(Some(journal::Lane::Compute), String::new);
+                    let t = std::time::Instant::now();
+                    let waited = self.device.wait_for_fences(&[self.batch_fence], true, 5_000_000_000);
+                    journal::waited("compute batch fence", t, waited.is_ok(), Some(seq));
+                    waited
+                } {
                     Ok(()) => true,
                     Err(rc) => {
                         tracing::warn!(?rc, "native Vulkan compute wait failed or timed out after 5s");
@@ -271,7 +278,7 @@ impl VkContext {
         let Some(p) = self.cached_compute_pipeline(key, spirv_words, push_dwords, required_subgroup_size) else {
             return false;
         };
-        self.oneshot(Wait::Fence, |_, cmd| {
+        self.oneshot(|| "compute one-shot (cached)".into(), Wait::Fence, |_, cmd| {
             // SAFETY: `cmd` is recording.
             unsafe { self.cmd_dispatch_pipeline(cmd, p, push_constants, groups) }
         })
@@ -331,7 +338,7 @@ impl VkContext {
             return false;
         };
         let ran = self
-            .oneshot(Wait::Fence, |_, cmd| {
+            .oneshot(|| "compute one-shot".into(), Wait::Fence, |_, cmd| {
                 // SAFETY: `cmd` is recording.
                 unsafe { self.cmd_dispatch_pipeline(cmd, p, push_constants, groups) }
             })
@@ -392,7 +399,16 @@ impl VkBatch<'_> {
             let si = vk::SubmitInfo::default().command_buffers(&cmds);
             let _ql = ctx.queue_lock.lock();
             ctx.device.queue_submit(ctx.queue, &[si], ctx.oneshot_fence).is_ok()
-                && (!drain || ctx.device.queue_wait_idle(ctx.queue).is_ok())
+                && {
+                    journal::set_last_oneshot(journal::submitted(None, || "compute batch (VkBatch)".into()));
+                    true
+                }
+                && (!drain || {
+                    let t = std::time::Instant::now();
+                    let drained = ctx.device.queue_wait_idle(ctx.queue).is_ok();
+                    journal::waited("VkBatch drain", t, drained, None);
+                    drained
+                })
         }
     }
 

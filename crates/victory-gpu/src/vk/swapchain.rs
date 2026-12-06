@@ -281,6 +281,7 @@ impl VkContext {
             tracing::warn!("native Vulkan present: blit pipeline failed");
             return false;
         };
+        let t = std::time::Instant::now();
         let acquired = bounded_wait(
             // SAFETY: a plain acquire: the swapchain and semaphore are live;
             // only the timeout varies.
@@ -289,6 +290,7 @@ impl VkContext {
             },
             WAIT_TRY,
         );
+        journal::waited("present acquire", t, acquired.is_ok(), Some(0));
         let image_idx = match acquired {
             Ok((i, _suboptimal)) => i,
             Err(rc) => {
@@ -349,7 +351,10 @@ impl VkContext {
                 d.cmd_begin_rendering(cmd, &ri);
                 d.cmd_set_viewport(cmd, 0, &[vp]);
                 d.cmd_set_scissor(cmd, 0, &[area]);
-                for (i, &(_, view)) in planes.iter().enumerate() {
+                // `VICTORY_VK_NO_COMPOSITE` (diagnostics): the swapchain
+                // image is only cleared, no plane is drawn into it.
+                let composite = !(cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_NO_COMPOSITE"));
+                for (i, &(_, view)) in planes.iter().enumerate().filter(|_| composite) {
                     let (layout, pso) = if i == 0 { opaque } else { blend };
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pso);
                     let set = self.alloc_current_desc_set();
@@ -381,6 +386,8 @@ impl VkContext {
                 return false;
             }
         }
+        let seq = journal::submitted(None, || format!("present composite: planes {keys:?} -> swapchain image {image_idx}"));
+        journal::set_last_oneshot(seq);
         drop(cmd_guard);
         // A fence that never signals must not hang the frame loop either —
         // but dropping the frame here would leak the acquired FIFO image, and
@@ -392,7 +399,10 @@ impl VkContext {
         // with the swapchain, so a late frame leaves nothing to clean up
         // under a running submission.
         // SAFETY: a plain fence wait; only the timeout varies.
-        if bounded_wait(|timeout| unsafe { d.wait_for_fences(&[self.oneshot_fence], true, timeout) }, WAIT_TRY).is_err() {
+        let t = std::time::Instant::now();
+        let fenced = bounded_wait(|timeout| unsafe { d.wait_for_fences(&[self.oneshot_fence], true, timeout) }, WAIT_TRY);
+        journal::waited("present fence", t, fenced.is_ok(), Some(seq));
+        if fenced.is_err() {
             tracing::warn!("the present's fence timed out; presenting anyway so the acquired image returns");
         }
         let (swapchains, indices) = ([s.swapchain], [image_idx]);
@@ -406,6 +416,7 @@ impl VkContext {
             // acquired above and its semaphore is signaled by the submit.
             unsafe { self.swapchain_fn.queue_present(self.queue, &pi) }
         };
+        journal::submitted(None, || format!("queue present: swapchain image {image_idx}"));
         match presented {
             Ok(_suboptimal) => true,
             Err(rc) => {

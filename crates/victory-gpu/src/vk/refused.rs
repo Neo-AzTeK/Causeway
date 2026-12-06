@@ -21,7 +21,11 @@ pub(crate) fn draw() {
 /// Counts a dispatch the backend refused for `why`, logging the first 10.
 pub(crate) fn dispatch(pipeline: &str, why: &'static str) {
     DISPATCHES.fetch_add(1, Relaxed);
-    *DISPATCH_REASONS.lock().unwrap_or_else(|e| e.into_inner()).entry(why).or_default() += 1;
+    *DISPATCH_REASONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(why)
+        .or_default() += 1;
     if LOGGED_DISPATCHES.fetch_add(1, Relaxed) < 10 {
         tracing::warn!(pipeline, reason = why, "native Vulkan dispatch refused");
     }
@@ -33,7 +37,11 @@ pub(crate) fn take() -> (u64, u64, String) {
     let reasons = std::mem::take(&mut *DISPATCH_REASONS.lock().unwrap_or_else(|e| e.into_inner()));
     let mut reasons: Vec<_> = reasons.into_iter().collect();
     reasons.sort_by(|a, b| b.1.cmp(&a.1));
-    let reasons = reasons.iter().map(|(why, n)| format!("{why}={n}")).collect::<Vec<_>>().join(", ");
+    let reasons = reasons
+        .iter()
+        .map(|(why, n)| format!("{why}={n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed), reasons)
 }
 

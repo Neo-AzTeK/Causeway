@@ -22,6 +22,7 @@ mod compute;
 mod context;
 mod graphics;
 mod image;
+pub(crate) mod journal;
 mod memory;
 pub mod pso;
 pub(crate) mod refused;

@@ -94,7 +94,11 @@ impl VkContext {
                 let cmds = [cmd];
                 let si = vk::SubmitInfo::default().command_buffers(&cmds);
                 let _ql = self.queue_lock.lock();
-                self.device.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok()
+                let ok = self.device.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok();
+                if ok {
+                    journal::submitted(Some(journal::Lane::Graphics), String::new);
+                }
+                ok
             }
         };
         drop(cmd_guard);
@@ -103,7 +107,10 @@ impl VkContext {
             return false;
         }
         // SAFETY: the queue handle is ours; the submit above is in flight.
-        if unsafe { self.device.queue_wait_idle(self.queue) }.is_err() {
+        let t = std::time::Instant::now();
+        let drained = unsafe { self.device.queue_wait_idle(self.queue) }.is_ok();
+        journal::waited("graphics batch drain", t, drained, None);
+        if !drained {
             // Nothing may be purged or reset under a submission that may still
             // run: the retired images and the descriptor sets stay as they
             // are (purge's doc asks for a drained queue).

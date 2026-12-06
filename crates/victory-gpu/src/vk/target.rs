@@ -114,7 +114,7 @@ impl VkContext {
         // Queue-ordered with the draws/copies recorded after it; a CPU
         // readback goes through `readback_render_target`, which flushes (and
         // waits) first. No queue drain here.
-        self.oneshot(Wait::Queued, |d, cmd| {
+        self.oneshot(|| format!("clear rt {key:#x}"), Wait::Queued, |d, cmd| {
             // SAFETY: `cmd` is recording; `view` is a live color attachment
             // in `ATTACHMENT` layout.
             unsafe {
@@ -156,7 +156,7 @@ impl VkContext {
             (vk::AccessFlags::TRANSFER_WRITE, ds_rw),
         );
         // Queue-ordered with later submits; no drain (see clear_render_target).
-        self.oneshot(Wait::Queued, |d, cmd| {
+        self.oneshot(|| format!("clear depth {key:#x}"), Wait::Queued, |d, cmd| {
             // SAFETY: `cmd` is recording; `image` is a live depth target in
             // attachment layout.
             unsafe {
@@ -253,7 +253,7 @@ impl VkContext {
             .dst_offsets(corner(dst_w, dst_h));
         // Queue-ordered with later submits; no drain (see clear_render_target).
         let ok = self
-            .oneshot(Wait::Queued, |d, cmd| {
+            .oneshot(|| format!("blit rt {src_key:#x} -> rt {dst_key:#x}"), Wait::Queued, |d, cmd| {
                 // SAFETY: `cmd` is recording; both targets are live, in
                 // attachment layout between passes.
                 unsafe {
@@ -312,7 +312,7 @@ impl VkContext {
             .image_subresource(layers0(COLOR))
             .image_extent(vk::Extent3D { width, height, depth: 1 });
         // Drained: the CPU reads the staging buffer right after.
-        let done = self.oneshot(Wait::Drain, |d, cmd| {
+        let done = self.oneshot(|| format!("readback rt {key:#x}"), Wait::Drain, |d, cmd| {
             // SAFETY: `cmd` is recording; `image` is a live color target in
             // attachment layout; the staging buffer holds `byte_len` bytes.
             unsafe {

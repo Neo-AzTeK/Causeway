@@ -169,7 +169,13 @@ impl VkContext {
             // under `queue_lock`.
             unsafe {
                 match self.device.queue_bind_sparse(self.queue, &[bsi], vk::Fence::null()) {
-                    Ok(()) => self.device.queue_wait_idle(self.queue).is_ok(),
+                    Ok(()) => {
+                        journal::submitted(None, || format!("bind sparse image {} bytes", reqs.size));
+                        let t = std::time::Instant::now();
+                        let drained = self.device.queue_wait_idle(self.queue).is_ok();
+                        journal::waited("sparse image bind drain", t, drained, None);
+                        drained
+                    }
                     Err(rc) => {
                         tracing::warn!(?rc, size = reqs.size, "native Vulkan: queue_bind_sparse (image) failed");
                         false
@@ -342,7 +348,7 @@ impl VkContext {
         // which the next one-shot begin and the next staging-slot rewrite
         // wait on, and a CPU readback goes through `readback_render_target`,
         // which flushes and waits.
-        let uploaded = self.oneshot(Wait::Queued, |d, cmd| {
+        let uploaded = self.oneshot(|| format!("upload sampled image {key:#x} {width}x{height}"), Wait::Queued, |d, cmd| {
             let to_dst = image_barrier(
                 img,
                 COLOR,
@@ -395,7 +401,7 @@ impl VkContext {
             ),
         );
         // Queue-ordered with later submits; no drain (see clear_render_target).
-        self.oneshot(Wait::Queued, |d, cmd| {
+        self.oneshot(|| "layout transition".into(), Wait::Queued, |d, cmd| {
             // SAFETY: `cmd` is recording; `image` is live.
             unsafe { cmd_image_barriers(d, cmd, ALL_STAGES, &[barrier]) }
         })
