@@ -277,13 +277,14 @@ pub enum Pass {
 impl Pass {
     /// The root views (parameters) that are words of the host's own, not
     /// title memory: set by the host before the list runs (the clamp's
-    /// budget, zeroed) or only counted into (the converter's lost groups).
+    /// and the converter's budget, zeroed) or only counted into (the
+    /// converter's lost groups).
     /// A capture holds no contents for them, and needs none.
     pub fn host_words(self) -> &'static [u32] {
         match self {
             Pass::Detiling => &[],
             Pass::Clamp => &[2],
-            Pass::MeshRecords => &[4],
+            Pass::MeshRecords => &[4, 5],
         }
     }
 
@@ -432,7 +433,7 @@ pub fn outside(folder: &Path, frame: &Frame) -> Result<(Vec<Outside>, BTreeMap<P
             },
             // With no count, the count view is the records'.
             (Pass::MeshRecords, _) => match first(4) {
-                Some(v) => (crate::mesh::outside(&b.constants, v[0], v[1], v[2], v[3]), Vec::new()),
+                Some(v) => (crate::mesh::outside(&b.constants, v[0], v[1], v[2], v[3], reach.get(4).copied().flatten()), Vec::new()),
                 None => (Vec::new(), unbound()),
             },
             _ => (Vec::new(), unbound()),

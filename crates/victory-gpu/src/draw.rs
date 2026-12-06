@@ -1551,8 +1551,9 @@ impl State {
     }
 
     /// Indirect mesh dispatches through an emulated mesh pipeline
-    /// ([`crate::mesh::run_indirect`]): `max` clamped records `stride`
-    /// bytes apart at host address `args`, their count at `count` if given.
+    /// ([`crate::mesh::run_indirect`], which bounds them): `max` records
+    /// `stride` bytes apart at host address `args`, their count at `count`
+    /// if given.
     fn execute_mesh_emulated(
         &mut self,
         list: &HostList,
@@ -2605,8 +2606,13 @@ impl State {
                 s.refresh(list, *at, 4);
             }
         }
-        // Bounded first: the clamp binds a compute pipeline of its own.
-        let bounded = {
+        // Bounded first: the clamp binds a compute pipeline of its own. An
+        // emulated mesh dispatch's records are bounded by the pass that
+        // converts them (`crate::indirect`, module notes), which reads them
+        // as words.
+        let bounded = if emulated.is_some() {
+            args.gpu(arguments).is_multiple_of(4) && stride.is_multiple_of(4)
+        } else {
             #[cfg(feature = "diagnostics")]
             let _part = crate::copystat::rec(crate::copystat::Rec::IndirectClamp);
             crate::indirect::bound(list, &args.buffer, args.gpu(arguments), (kind, stride, max))
@@ -2618,8 +2624,6 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         if let Some(e) = emulated {
-            // The clamped records are read as unordered access.
-            crate::indirect::done(list, &args.buffer);
             #[cfg(feature = "diagnostics")]
             self.probe_count(list, [0; 3], Some((arguments, len)), counter.as_ref().map(|c| c.1), false);
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));

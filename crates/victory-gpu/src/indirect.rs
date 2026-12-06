@@ -11,6 +11,11 @@
 //! so a list of thousands of garbage records cannot run for seconds
 //! either.
 //!
+//! Emulated mesh pipelines' records are bounded by the pass that converts
+//! them (`crate::mesh::convert`, by the same rules and budget), which reads
+//! them in order anyway: a clamp of its own before it would cost a
+//! dispatch, a pipeline change and two drains a call.
+//!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
 //! groups per dimension and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
@@ -223,7 +228,8 @@ pub(crate) fn done(list: &HostList, buffer: &ID3D12Resource) {
     };
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+/// A barrier between all unordered-access work before it and after it.
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
