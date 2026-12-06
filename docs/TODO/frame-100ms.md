@@ -150,23 +150,30 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       translation cost, judged program by program against `sim`.
 - [ ] The live GPU part (~700 ms) against the replay's ~490 (2026-12-06):
       the frame line's "GPU" is now split by GPU stamps around each group
-      of a submission (copystat's "on the GPU per frame" line). Recording
-      our lists, the wait for the card to start and the wake are ~7 ms a
-      frame together: the time is the card's. The title's runs take
-      ~520-600 ms, the copies to video memory ~13 ms, the upload list
-      (each submission's first) ~90-120 ms, its other queues' copies and
-      detiling ~1-3 ms. Per command (`VICTORY_GPU_TIMING=1`) the live
-      frame sums ~600-660 ms against the replay's ~645 with the same
-      stamps: the title's commands are not slower live. Ruled out: the
-      card's clock dropping while idle between submissions (`replay
-      --pace` 25 and 60 ms: busy time unchanged), video memory pressure
-      (~3.9 of 7.6 GB). Tried, no gain in a merge gate, not merged:
-      detiling from a copy in video memory (branch `claude/detile-near`)
-      and the CPU way's copies on the copy queue by default (branch
-      `claude/copy-queue-default`; one hang in 27 parallel runs of the
-      unit tests, not seen again). Next: what in the upload list costs
-      ~4 ms a submission. It starts at once (stamped first command) and
-      holds few copies in the world; most of it is the state changes of
-      the ~265 textures a frame detiled on the compute queue. Time its
-      commands and barriers apart (the upload list's own stamps).
+      of a submission (copystat's "on the GPU per frame" and "upload list
+      on the GPU per frame" lines). Recording our lists, the wait for the
+      card to start and the wake are ~7 ms a frame together; the upload
+      list (each submission's first, ~300-700 texture state changes a
+      frame) under 1 ms, the other queues' copies and detiling ~2-25 ms,
+      the copies to video memory ~13 ms. The rest is the title's runs:
+      ~520-850 ms by run (runs of one commit differ that much). Per
+      command (`VICTORY_GPU_TIMING=1`) the live frame sums ~600-660 ms
+      against the replay's ~645 with the same stamps: the title's
+      commands are not slower one by one; untimed, the replay gains
+      ~150 ms and the live run nothing. Ruled out: the card's clock
+      dropping while idle between submissions (`replay --pace` 25 and
+      60 ms: busy time unchanged), video memory pressure (~3.9 of
+      7.6 GB), the calls between runs (`VICTORY_ONE_EXECUTE=1`, ~210 calls
+      a frame down to ~45: unchanged). Tried, no gain in a merge gate, not
+      merged: detiling from a copy in video memory (branch
+      `claude/detile-near`), the CPU way's copies on the copy queue by
+      default (branch `claude/copy-queue-default`; one hang in 27
+      parallel runs of the unit tests, not seen again). Found: CPU memory
+      traffic slows the card. The same replay while four processes copy
+      memory: busy 430 -> 521 ms, frame ~480 -> ~600. The card reads the
+      copies of title memory in system memory over the bus; live, the
+      title's threads run while it works. Next: how much memory traffic
+      the title and our threads make during the GPU part, and fewer of
+      the card's reads from system memory (copies it only reads, on the
+      card, cost their uploads).
 - [ ] Preparing: `frame-preparing-cost`.
