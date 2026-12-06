@@ -213,9 +213,17 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       (`VICTORY_READ_MARKS=0`) change no program of this frame. Perfect
       overlap of preparing with the card would give about max(preparing,
       GPU) + copy-back, ~750-850 ms: the card's own time decides the goal.
-      Why each program is slow needs a profiler with per-dispatch
-      throughputs on Pascal (Nsight Graphics' frame profiler); Nsight
-      Compute (CUDA only) and Systems do not give it here.
+      No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
+      Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
+      Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
+      Debugger attaches to the replay but answers "Profiling functionality
+      is not supported on the detected GPU" (no Range Profiler); its frame
+      capture of this frame pages (~30 GB private) and had not finished
+      after 6 minutes. What it does show, per program: SASS registers
+      22-58 in the programs seen (full occupancy on Pascal needs 32 or
+      fewer), groups of 8x8, 32 and 1 threads. Why a program is slow is
+      left to our own measures: one command alone (`replay --extract`,
+      `victory sim`) against variants of it.
 - [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
       each prepared, run and copied back in turn. Copy-back's "title
       writes" ~85 ms; preparing's moves ~97 ms. The title's recording
