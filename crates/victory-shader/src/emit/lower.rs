@@ -3769,8 +3769,11 @@ impl<'a> Lower<'a> {
         let p = self.s.m.element(at, lds, mine);
         self.s.m.store(at, p, x);
         let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
-        self.s
-            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let keep = super::exchange_barriers();
+        if keep > 0 {
+            self.s
+                .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(at, Bin::Add, slot0, one);
         let (pa, pb) = (
@@ -3782,8 +3785,10 @@ impl<'a> Lower<'a> {
         let upper = self.has_upper.expect("set with halves");
         let b = self.s.m.select(at, upper, b, absent);
         // Reads done before the next exchange writes.
-        self.s
-            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        if keep > 1 {
+            self.s
+                .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
         self.return_slot(at, mine, kept);
         Ok((a, b))
     }

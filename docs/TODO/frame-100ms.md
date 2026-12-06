@@ -224,6 +224,16 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       fewer), groups of 8x8, 32 and 1 threads. Why a program is slow is
       left to our own measures: one command alone (`replay --extract`,
       `victory sim`) against variants of it.
+      Our own passes in the detailed run: argument clamps 28.7 ms (4,675
+      commands), mesh records 13.3 (3,535), detiling 12.4 (594). The two
+      longest single commands are indirect dispatches: be6c (214:349,
+      2,223 groups of 8x16, 13.1 ms in the frame, 17.9 ms alone in `sim`)
+      and f22a (211:399, 10.1 ms; it reaches title memory through the page
+      table, so `sim` cannot time it). be6c has 431 exchanges between host
+      waves, 862 group barriers; without them
+      (`VICTORY_PROBE_EXCHANGE_BARRIERS=0`, checked 863 -> 5 barriers) it
+      runs 16.3-17.0 ms alone: the barriers cost ~6%. 75 programs of the
+      frame have more than 20 such barriers (up to 1,706).
 - [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
       each prepared, run and copied back in turn. Copy-back's "title
       writes" ~85 ms; preparing's moves ~97 ms. The title's recording

@@ -387,6 +387,25 @@ pub fn no_lockstep() -> bool {
     })
 }
 
+/// `VICTORY_PROBE_EXCHANGE_BARRIERS` (diagnostics builds): how many of the
+/// two barriers an exchange between host waves keeps (`lower::exchange`),
+/// 2 when unset. 1 drops the one after the reads, 0 both: the exchanges then
+/// race, so a run with it measures what the barriers cost, never a
+/// picture. Part of the translation, so the shader cache keys on it.
+pub fn exchange_barriers() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return 2;
+        }
+        match std::env::var("VICTORY_PROBE_EXCHANGE_BARRIERS").as_deref().map(str::trim) {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            _ => 2,
+        }
+    })
+}
+
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
