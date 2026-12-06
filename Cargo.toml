@@ -41,6 +41,10 @@ memchr = "2.8.3"
 miniz_oxide = "0.9.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
+# Vulkan bindings generated from the registry, for the native Vulkan backend
+# (MIT OR Apache-2.0): spec-exact struct layouts replace hand-written ones,
+# whose wrong feature offsets once enabled the wrong features.
+ash = { version = "0.38.0", default-features = false, features = ["std", "debug"] }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 

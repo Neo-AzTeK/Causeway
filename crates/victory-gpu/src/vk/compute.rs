@@ -1,8 +1,33 @@
 //! Compute pipelines, dispatches and their batching.
 
+use super::graphics::bytemuck_words;
+use super::submit::{Wait, cmd_image_barriers, image_barrier};
 use super::*;
 
+/// One image bound to a batched dispatch: `(binding, view, image, is_uav)`.
+/// A null `image` is bound without a layout transition.
+pub type DispatchImage = (u32, vk::ImageView, vk::Image, bool);
+
 impl VkContext {
+    /// The compute pipeline of `key` for this subgroup size and push size,
+    /// compiled (under the cache lock, so once) on first use.
+    fn cached_compute_pipeline(
+        &self,
+        key: [u8; 32],
+        spirv_words: &[u32],
+        push_dwords: u32,
+        required_subgroup_size: Option<u32>,
+    ) -> Option<CachedComputePipeline> {
+        let mut cache = self.pipeline_cache.lock();
+        let cache_key = (key, required_subgroup_size, push_dwords);
+        if let Some(&entry) = cache.get(&cache_key) {
+            return Some(entry);
+        }
+        let entry = self.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size)?;
+        cache.insert(cache_key, entry);
+        Some(entry)
+    }
+
     /// Records a cached SPIR-V BDA compute dispatch into the pending batch
     /// (submitted together at [`Self::flush_compute_batch`]).
     pub fn queue_compute_dispatch(
@@ -30,7 +55,6 @@ impl VkContext {
     /// descriptor set (`bindings 0..15` SRVs, `16..31` samplers, `32` UAV),
     /// transitioning each image's layout for the dispatch and back afterward so
     /// `readback_render_target` and later graphics passes see valid layouts.
-    /// `images` entries are `(binding, image_view, image, is_uav)`.
     #[allow(clippy::too_many_arguments)]
     pub fn queue_compute_dispatch_images(
         &self,
@@ -40,143 +64,79 @@ impl VkContext {
         groups: [u32; 3],
         required_subgroup_size: Option<u32>,
         uav_readbacks: &[(u64, usize)],
-        images: &[(u32, u64, u64, bool)],
+        images: &[DispatchImage],
     ) -> bool {
         let push_dwords = push_constants.len() as u32;
-        let cache_key = (key, required_subgroup_size, push_dwords);
-        let compiled = {
-            let mut cache = self.pipeline_cache.lock();
-            if let Some(&entry) = cache.get(&cache_key) {
-                entry
-            } else {
-                let Some(entry) = self.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size) else {
-                    return false;
-                };
-                cache.insert(cache_key, entry);
-                entry
-            }
+        let Some(compiled) = self.cached_compute_pipeline(key, spirv_words, push_dwords, required_subgroup_size)
+        else {
+            return false;
         };
-        // Bind SRVs (0..15) + samplers (16..31) + UAV (32) into the shared set.
-        let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
-        for &(binding, view, _img, is_uav) in images {
+        for &(binding, view, _, is_uav) in images {
             if is_uav {
-                self.update_descriptor_set_image(binding, 3, view, 0, 1); // STORAGE_IMAGE, GENERAL
+                self.bind_storage_image(binding, view);
             } else {
-                self.update_descriptor_set_image(binding, 2, view, self.default_sampler(), 5); // SAMPLED_IMAGE, SHADER_READ_ONLY
-                self.update_descriptor_set_image(n_samp + binding, 0, 0, self.default_sampler(), 0); // SAMPLER
+                self.bind_sampled_image(binding, view);
             }
         }
+        let color = vk::ImageAspectFlags::COLOR;
+        let att = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let cw = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        // Bound images into the layouts the dispatch reads/writes, and UAVs
+        // back to attachment layout for readback and graphics after it.
+        let before: Vec<_> = images
+            .iter()
+            .filter(|e| e.2 != vk::Image::null())
+            .map(|&(_, _, image, is_uav)| {
+                let (layout, access) = if is_uav {
+                    (vk::ImageLayout::GENERAL, vk::AccessFlags::SHADER_WRITE)
+                } else {
+                    (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::SHADER_READ)
+                };
+                image_barrier(image, color, (att, layout), (cw, access))
+            })
+            .collect();
+        let after: Vec<_> = images
+            .iter()
+            .filter(|e| e.3)
+            .map(|&(_, _, image, _)| {
+                image_barrier(image, color, (vk::ImageLayout::GENERAL, att), (vk::AccessFlags::SHADER_WRITE, cw))
+            })
+            .collect();
+        let (out, cs) = (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::COMPUTE_SHADER);
         let mut batch = self.pending_batch.lock();
         let cmd_guard = self.compute_cmd.lock();
         let cmd = *cmd_guard;
+        let d = &self.device;
+        // SAFETY: `cmd` is ours under `cmd_guard`, begun here unless the
+        // batch is already recording; every handle is live on this device.
         unsafe {
             if !batch.recording {
-                let bi = VkCommandBufferBeginInfo {
-                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    p_next: std::ptr::null(),
-                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    inheritance_info: std::ptr::null(),
-                };
-                if (self.vk.begin_cmd_buf)(cmd, &bi) != VK_SUCCESS {
+                let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                if d.begin_command_buffer(cmd, &bi).is_err() {
                     return false;
                 }
                 batch.recording = true;
             }
-            // Transition bound images into the layouts the dispatch reads/writes.
-            for &(_binding, _view, image, is_uav) in images.iter().filter(|e| e.2 != 0) {
-                let (old, new) = if is_uav {
-                    (VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL)
-                } else {
-                    (VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                };
-                let barrier = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: std::ptr::null(),
-                    src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                    dst_access_mask: if is_uav { VK_ACCESS_SHADER_WRITE_BIT } else { VK_ACCESS_SHADER_READ_BIT },
-                    old_layout: old,
-                    new_layout: new,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                };
-                (self.vk.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    1,
-                    &barrier,
-                );
+            if !before.is_empty() {
+                cmd_image_barriers(d, cmd, (out, cs), &before);
             }
-            (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, compiled.pipeline);
             if !images.is_empty() {
                 let cur_set = *self.current_desc_set.lock();
-                (self.vk.cmd_bind_descriptor_sets)(
-                    cmd,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    compiled.layout,
-                    0,
-                    1,
-                    &cur_set,
-                    0,
-                    std::ptr::null(),
-                );
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, compiled.layout, 0, &[cur_set], &[]);
             }
             if !push_constants.is_empty() {
-                (self.vk.cmd_push_constants)(
+                d.cmd_push_constants(
                     cmd,
                     compiled.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    vk::ShaderStageFlags::COMPUTE,
                     0,
-                    push_dwords * 4,
-                    push_constants.as_ptr().cast(),
+                    bytemuck_words(push_constants),
                 );
             }
-            (self.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-            // Transition UAVs back to COLOR_ATTACHMENT_OPTIMAL for readback/graphics.
-            for &(_binding, _view, image, _is_uav) in images.iter().filter(|e| e.3) {
-                let barrier = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    p_next: std::ptr::null(),
-                    src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                    dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                    old_layout: VK_IMAGE_LAYOUT_GENERAL,
-                    new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    src_queue_family_index: u32::MAX,
-                    dst_queue_family_index: u32::MAX,
-                    image,
-                    subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                };
-                (self.vk.cmd_pipeline_barrier)(
-                    cmd,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    0,
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    1,
-                    &barrier,
-                );
+            d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+            if !after.is_empty() {
+                cmd_image_barriers(d, cmd, (cs, out), &after);
             }
         }
         batch.dispatches += 1;
@@ -190,43 +150,29 @@ impl VkContext {
         let mut batch = self.pending_batch.lock();
         let cmd_guard = self.compute_cmd.lock();
         let cmd = *cmd_guard;
-        if !batch.recording || batch.dispatches == 0 {
-            batch.recording = false;
+        if !batch.recording {
             batch.dispatches = 0;
             batch.uavs.clear();
             return true;
         }
+        // SAFETY: `cmd` is recording and ours under `cmd_guard`; the batch
+        // fence is used only here, under `pending_batch`.
         let ok = unsafe {
-            let mut good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
-            if good {
-                let _ql = self.queue_lock.lock();
-                let si = VkSubmitInfo {
-                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                    p_next: std::ptr::null(),
-                    wait_sem_count: 0,
-                    wait_sems: std::ptr::null(),
-                    wait_dst_stage_mask: std::ptr::null(),
-                    command_buffer_count: 1,
-                    command_buffers: &cmd,
-                    signal_sem_count: 0,
-                    signal_sems: std::ptr::null(),
-                };
-                let reset_ok = (self.vk.reset_fences)(self.device, 1, &self.batch_fence) == VK_SUCCESS;
-                let sub_ok = reset_ok && (self.vk.queue_submit)(self.queue, 1, &si, self.batch_fence) == VK_SUCCESS;
-                let wait_rc = if sub_ok {
-                    (self.vk.wait_for_fences)(self.device, 1, &self.batch_fence, 1, 5_000_000_000)
-                } else {
-                    -1
-                };
-                if sub_ok && wait_rc != VK_SUCCESS {
-                    tracing::warn!(
-                        rc = wait_rc,
-                        "native Vulkan compute wait failed or timed out after 5s"
-                    );
+            self.device.end_command_buffer(cmd).is_ok()
+                && self.device.reset_fences(&[self.batch_fence]).is_ok()
+                && {
+                    let cmds = [cmd];
+                    let si = vk::SubmitInfo::default().command_buffers(&cmds);
+                    let _ql = self.queue_lock.lock();
+                    self.device.queue_submit(self.queue, &[si], self.batch_fence).is_ok()
                 }
-                good = sub_ok && wait_rc == VK_SUCCESS;
-            }
-            good
+                && match self.device.wait_for_fences(&[self.batch_fence], true, 5_000_000_000) {
+                    Ok(()) => true,
+                    Err(rc) => {
+                        tracing::warn!(?rc, "native Vulkan compute wait failed or timed out after 5s");
+                        false
+                    }
+                }
         };
         if ok && let Some(sparse) = sparse {
             for &(start, len) in &batch.uavs {
@@ -240,7 +186,11 @@ impl VkContext {
         batch.recording = false;
         batch.dispatches = 0;
         batch.uavs.clear();
-        unsafe { (self.vk.reset_descriptor_pool)(self.device, self.default_desc_pool, 0) };
+        // SAFETY: the batch completed (or never ran), so no set from the
+        // pool is in use by it.
+        let _ = unsafe {
+            self.device.reset_descriptor_pool(self.default_desc_pool, vk::DescriptorPoolResetFlags::empty())
+        };
         *self.current_desc_set.lock() = self.default_desc_set;
         ok
     }
@@ -251,49 +201,12 @@ impl VkContext {
         push_dwords: u32,
         required_subgroup_size: Option<u32>,
     ) -> Option<CachedComputePipeline> {
-        let smci = VkShaderModuleCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            code_size: spirv_words.len() * 4,
-            code: spirv_words.as_ptr(),
-        };
-        let mut module = 0u64;
-        if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut module) } != VK_SUCCESS {
-            return None;
-        }
-        let Some(layout) = self.create_pipeline_layout(VK_SHADER_STAGE_COMPUTE_BIT, push_dwords) else {
-            unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
+        let module = self.shader_module(spirv_words)?;
+        let Some(layout) = self.create_pipeline_layout(vk::ShaderStageFlags::COMPUTE, push_dwords) else {
+            // SAFETY: unused.
+            unsafe { self.device.destroy_shader_module(module, None) };
             return None;
         };
-        let sg_info = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            required_subgroup_size: required_subgroup_size.unwrap_or(32),
-        };
-        let stage_p_next = if required_subgroup_size.is_some() && self.caps.subgroup64 {
-            (&raw const sg_info).cast()
-        } else {
-            std::ptr::null()
-        };
-        let cpci = VkComputePipelineCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            stage: VkPipelineShaderStageCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                p_next: stage_p_next,
-                flags: 0,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module,
-                name: c"main".as_ptr().cast(),
-                specialization_info: std::ptr::null(),
-            },
-            layout,
-            base_pipeline_handle: 0,
-            base_pipeline_index: -1,
-        };
-        let mut pipeline = 0u64;
         tracing::info!(
             push_dwords,
             words = spirv_words.len(),
@@ -301,18 +214,56 @@ impl VkContext {
             subgroup64 = self.caps.subgroup64,
             "compiling native Vulkan compute pipeline"
         );
-        let ok = unsafe {
-            (self.vk.create_compute_pipelines)(self.device, 0, 1, &cpci, std::ptr::null(), &mut pipeline) == VK_SUCCESS
-        };
-        unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
-        if !ok {
-            unsafe { (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null()) };
-            return None;
+        let mut sg_info =
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(
+                required_subgroup_size.unwrap_or(32),
+            );
+        let mut stage =
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        if required_subgroup_size.is_some() && self.caps.subgroup64 {
+            stage = stage.push_next(&mut sg_info);
         }
-        Some(CachedComputePipeline { layout, pipeline })
+        let cpci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).base_pipeline_index(-1);
+        // SAFETY: the module and layout belong to this device; the chain
+        // outlives the call.
+        let made = unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &[cpci], None) };
+        // SAFETY: the pipeline keeps what it needs of its module.
+        unsafe { self.device.destroy_shader_module(module, None) };
+        match made {
+            Ok(p) => Some(CachedComputePipeline { layout, pipeline: p[0] }),
+            Err((_, rc)) => {
+                tracing::warn!(?rc, "native Vulkan compute: create_compute_pipelines failed");
+                // SAFETY: unused.
+                unsafe { self.device.destroy_pipeline_layout(layout, None) };
+                None
+            }
+        }
     }
 
-    /// Dispatches a cached SPIR-V BDA compute pipeline using a reusable command buffer.
+    /// Records a bind, push and dispatch of `p` into `cmd`.
+    ///
+    /// # Safety
+    /// `cmd` is recording on this device.
+    unsafe fn cmd_dispatch_pipeline(
+        &self,
+        cmd: vk::CommandBuffer,
+        p: CachedComputePipeline,
+        push_constants: &[u32],
+        groups: [u32; 3],
+    ) {
+        let d = &self.device;
+        // SAFETY: as the caller promised; `p` belongs to this device.
+        unsafe {
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+            if !push_constants.is_empty() {
+                d.cmd_push_constants(cmd, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck_words(push_constants));
+            }
+            d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+        }
+    }
+
+    /// Dispatches a cached SPIR-V BDA compute pipeline using a reusable
+    /// command buffer, waiting for it.
     pub fn dispatch_cached_spirv_bda(
         &self,
         key: [u8; 32],
@@ -322,75 +273,14 @@ impl VkContext {
         required_subgroup_size: Option<u32>,
     ) -> bool {
         let push_dwords = push_constants.len() as u32;
-        let cache_key = (key, required_subgroup_size, push_dwords);
-        let compiled = {
-            let mut cache = self.pipeline_cache.lock();
-            if let Some(&entry) = cache.get(&cache_key) {
-                entry
-            } else {
-                let Some(entry) = self.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size) else {
-                    return false;
-                };
-                cache.insert(cache_key, entry);
-                entry
-            }
+        let Some(p) = self.cached_compute_pipeline(key, spirv_words, push_dwords, required_subgroup_size) else {
+            return false;
         };
-        let cmd_guard = self.reusable_cmd.lock();
-        let cmd = *cmd_guard;
-        let rearmed = self.rearm_oneshot();
-        unsafe {
-            let bi = VkCommandBufferBeginInfo {
-                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: std::ptr::null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                inheritance_info: std::ptr::null(),
-            };
-            let mut good = rearmed && (self.vk.begin_cmd_buf)(cmd, &bi) == VK_SUCCESS;
-            if good {
-                (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
-                if !push_constants.is_empty() {
-                    (self.vk.cmd_push_constants)(
-                        cmd,
-                        compiled.layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        push_dwords * 4,
-                        push_constants.as_ptr().cast(),
-                    );
-                }
-                (self.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-                good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
-            }
-            if good {
-                let _ql = self.queue_lock.lock();
-                let si = VkSubmitInfo {
-                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                    p_next: std::ptr::null(),
-                    wait_sem_count: 0,
-                    wait_sems: std::ptr::null(),
-                    wait_dst_stage_mask: std::ptr::null(),
-                    command_buffer_count: 1,
-                    command_buffers: &cmd,
-                    signal_sem_count: 0,
-                    signal_sems: std::ptr::null(),
-                };
-                let reset_ok = (self.vk.reset_fences)(self.device, 1, &self.oneshot_fence) == VK_SUCCESS;
-                let sub_ok = reset_ok && (self.vk.queue_submit)(self.queue, 1, &si, self.oneshot_fence) == VK_SUCCESS;
-                let wait_rc = if sub_ok {
-                    (self.vk.wait_for_fences)(self.device, 1, &self.oneshot_fence, 1, 5_000_000_000)
-                } else {
-                    -1
-                };
-                if sub_ok && wait_rc != VK_SUCCESS {
-                    tracing::warn!(
-                        rc = wait_rc,
-                        "native Vulkan compute wait failed or timed out after 5s"
-                    );
-                }
-                good = sub_ok && wait_rc == VK_SUCCESS;
-            }
-            good
-        }
+        self.oneshot(Wait::Fence, |_, cmd| {
+            // SAFETY: `cmd` is recording.
+            unsafe { self.cmd_dispatch_pipeline(cmd, p, push_constants, groups) }
+        })
+        .is_ok()
     }
 
     /// Allocates a host-visible `VK_EXT_descriptor_buffer` resource descriptor
@@ -399,57 +289,17 @@ impl VkContext {
         if !self.caps.descriptor_buffer || size == 0 {
             return None;
         }
-        let bci = VkBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            size,
-            usage: VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
-                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            queue_family_indices: std::ptr::null(),
-        };
-        let mut buffer = 0u64;
-        if unsafe { (self.vk.create_buffer)(self.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
-            return None;
-        }
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (self.vk.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
-        let mem_type = self.find_memory_type(
-            reqs.memory_type_bits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        )?;
-        let flags_info = VkMemoryAllocateFlagsInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-            p_next: std::ptr::null(),
-            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-            device_mask: 0,
-        };
-        let mai = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: (&raw const flags_info).cast(),
-            allocation_size: reqs.size,
-            memory_type_index: mem_type,
-        };
-        let mut memory = 0u64;
-        if unsafe { (self.vk.alloc_mem)(self.device, &mai, std::ptr::null(), &mut memory) } != VK_SUCCESS {
-            unsafe { (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null()) };
-            return None;
-        }
-        if unsafe { (self.vk.bind_buf_mem)(self.device, buffer, memory, 0) } != VK_SUCCESS {
-            unsafe {
-                (self.vk.free_mem)(self.device, memory, std::ptr::null());
-                (self.vk.destroy_buffer)(self.device, buffer, std::ptr::null());
-            }
-            return None;
-        }
-        let bdai = VkBufferDeviceAddressInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-            p_next: std::ptr::null(),
-            buffer,
-        };
-        let bda = unsafe { (self.vk.get_bda)(self.device, &bdai) };
+        let bci = vk::BufferCreateInfo::default().size(size).usage(
+            vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        );
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let (buffer, memory, _) = self.make_buffer(&bci, &[host], |mai, n| {
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            self.allocate(&mai.allocation_size(n).push_next(&mut flags))
+        })?;
+        // SAFETY: made with `SHADER_DEVICE_ADDRESS` on this device.
+        let bda =
+            unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         Some(VkBdaBuffer { buffer, memory, size, bda })
     }
 
@@ -457,22 +307,13 @@ impl VkContext {
     /// compute dispatches in a single `vkQueueSubmit`.
     pub fn begin_batch(&self) -> Option<VkBatch<'_>> {
         let cmd_guard = self.reusable_cmd.lock();
-        let cmd = *cmd_guard;
-        let rearmed = self.rearm_oneshot();
-        let bi = VkCommandBufferBeginInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            inheritance_info: std::ptr::null(),
-        };
-        if !rearmed {
+        if !self.rearm_oneshot() {
             return None;
         }
+        let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `reusable_cmd`, re-armed above so nothing pending uses it.
-        if unsafe { (self.vk.begin_cmd_buf)(cmd, &bi) } != VK_SUCCESS {
-            return None;
-        }
-        Some(VkBatch { ctx: self, cmd_guard, dispatches: 0 })
+        unsafe { self.device.begin_command_buffer(*cmd_guard, &bi) }.ok()?;
+        Some(VkBatch { ctx: self, cmd_guard, dispatches: 0, ended: false })
     }
 
     /// Compiles and dispatches a direct SPIR-V compute shader with push constants
@@ -490,129 +331,34 @@ impl VkContext {
         groups: [u32; 3],
         required_subgroup_size: Option<u32>,
     ) -> bool {
-        let smci = VkShaderModuleCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            code_size: spirv_words.len() * 4,
-            code: spirv_words.as_ptr(),
-        };
-        let mut module = 0u64;
-        if unsafe { (self.vk.create_shader_module)(self.device, &smci, std::ptr::null(), &mut module) } != VK_SUCCESS {
+        let Some(p) = self.compile_compute_pipeline(spirv_words, push_constants.len() as u32, required_subgroup_size)
+        else {
             return false;
+        };
+        let ran = self
+            .oneshot(Wait::Fence, |_, cmd| {
+                // SAFETY: `cmd` is recording.
+                unsafe { self.cmd_dispatch_pipeline(cmd, p, push_constants, groups) }
+            })
+            .is_ok();
+        // A failed wait leaves the dispatch possibly running: keep the
+        // pipeline (leaked) rather than destroy it under the GPU.
+        if ran {
+            self.destroy_graphics_pipeline(p.layout, p.pipeline);
         }
-        let Some(layout) = self.create_pipeline_layout(VK_SHADER_STAGE_COMPUTE_BIT, push_constants.len() as u32) else {
-            unsafe { (self.vk.destroy_shader_module)(self.device, module, std::ptr::null()) };
-            return false;
-        };
-        let sg_info = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            required_subgroup_size: required_subgroup_size.unwrap_or(32),
-        };
-        let stage_p_next = if required_subgroup_size.is_some() && self.caps.subgroup64 {
-            (&raw const sg_info).cast()
-        } else {
-            std::ptr::null()
-        };
-        let cpci = VkComputePipelineCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            stage: VkPipelineShaderStageCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                p_next: stage_p_next,
-                flags: 0,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module,
-                name: c"main".as_ptr().cast(),
-                specialization_info: std::ptr::null(),
-            },
-            layout,
-            base_pipeline_handle: 0,
-            base_pipeline_index: -1,
-        };
-        let mut pipeline = 0u64;
-        let ok = unsafe {
-            (self.vk.create_compute_pipelines)(self.device, 0, 1, &cpci, std::ptr::null(), &mut pipeline) == VK_SUCCESS
-        };
-        if !ok {
-            unsafe {
-                (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
-                (self.vk.destroy_shader_module)(self.device, module, std::ptr::null());
-            }
-            return false;
-        }
-        let cmd_guard = self.reusable_cmd.lock();
-        let cmd = *cmd_guard;
-        let rearmed = self.rearm_oneshot();
-        let ran = unsafe {
-            let bi = VkCommandBufferBeginInfo {
-                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                p_next: std::ptr::null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                inheritance_info: std::ptr::null(),
-            };
-            let mut good = rearmed && (self.vk.begin_cmd_buf)(cmd, &bi) == VK_SUCCESS;
-            if good {
-                (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-                if !push_constants.is_empty() {
-                    (self.vk.cmd_push_constants)(
-                        cmd,
-                        layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
-                        0,
-                        (push_constants.len() * 4) as u32,
-                        push_constants.as_ptr().cast(),
-                    );
-                }
-                (self.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-                good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
-            }
-            if good {
-                let _ql = self.queue_lock.lock();
-                let si = VkSubmitInfo {
-                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                    p_next: std::ptr::null(),
-                    wait_sem_count: 0,
-                    wait_sems: std::ptr::null(),
-                    wait_dst_stage_mask: std::ptr::null(),
-                    command_buffer_count: 1,
-                    command_buffers: &cmd,
-                    signal_sem_count: 0,
-                    signal_sems: std::ptr::null(),
-                };
-                let reset_ok = (self.vk.reset_fences)(self.device, 1, &self.oneshot_fence) == VK_SUCCESS;
-                let sub_ok = reset_ok && (self.vk.queue_submit)(self.queue, 1, &si, self.oneshot_fence) == VK_SUCCESS;
-                let wait_rc = if sub_ok {
-                    (self.vk.wait_for_fences)(self.device, 1, &self.oneshot_fence, 1, 5_000_000_000)
-                } else {
-                    -1
-                };
-                if sub_ok && wait_rc != VK_SUCCESS {
-                    tracing::warn!(
-                        rc = wait_rc,
-                        "native Vulkan compute wait failed or timed out after 5s"
-                    );
-                }
-                good = sub_ok && wait_rc == VK_SUCCESS;
-            }
-            (self.vk.destroy_pipeline)(self.device, pipeline, std::ptr::null());
-            (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
-            (self.vk.destroy_shader_module)(self.device, module, std::ptr::null());
-            good
-        };
-        drop(cmd_guard);
         ran
     }
 }
 
 /// Batched native Vulkan command buffer recording multiple compute dispatches
-/// into a single `vkQueueSubmit`.
+/// into a single `vkQueueSubmit`. Dropped unsubmitted, it still submits what
+/// it recorded (without waiting), so `oneshot_fence` is signaled and the
+/// command buffer leaves the recording state.
 pub struct VkBatch<'a> {
     ctx: &'a VkContext,
-    cmd_guard: crate::vklock::NativeGuard<'a, *mut c_void>,
+    cmd_guard: crate::vklock::NativeGuard<'a, vk::CommandBuffer>,
     dispatches: usize,
+    ended: bool,
 }
 
 impl VkBatch<'_> {
@@ -625,61 +371,46 @@ impl VkBatch<'_> {
         required_subgroup_size: Option<u32>,
     ) -> bool {
         let push_dwords = push_constants.len() as u32;
-        let cache_key = (key, required_subgroup_size, push_dwords);
-        let compiled = {
-            let mut cache = self.ctx.pipeline_cache.lock();
-            if let Some(&entry) = cache.get(&cache_key) {
-                entry
-            } else {
-                let Some(entry) = self.ctx.compile_compute_pipeline(spirv_words, push_dwords, required_subgroup_size) else {
-                    return false;
-                };
-                cache.insert(cache_key, entry);
-                entry
-            }
+        let Some(p) = self.ctx.cached_compute_pipeline(key, spirv_words, push_dwords, required_subgroup_size) else {
+            return false;
         };
-        let cmd = *self.cmd_guard;
-        unsafe {
-            (self.ctx.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
-            if !push_constants.is_empty() {
-                (self.ctx.vk.cmd_push_constants)(
-                    cmd,
-                    compiled.layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    push_dwords * 4,
-                    push_constants.as_ptr().cast(),
-                );
-            }
-            (self.ctx.vk.cmd_dispatch)(cmd, groups[0], groups[1], groups[2]);
-        }
+        // SAFETY: the batch's command buffer is recording (begun in
+        // `begin_batch`, ended only by `submit`).
+        unsafe { self.ctx.cmd_dispatch_pipeline(*self.cmd_guard, p, push_constants, groups) };
         self.dispatches += 1;
         true
     }
 
-    pub fn submit_and_wait(self) -> bool {
+    /// Ends and submits the batch signaling `oneshot_fence`, even when
+    /// empty: the fence was reset by `begin_batch` and must signal again,
+    /// or the next one-shot waits out its bound.
+    fn submit(&mut self, drain: bool) -> bool {
+        self.ended = true;
+        let ctx = self.ctx;
         let cmd = *self.cmd_guard;
+        // SAFETY: `cmd` is recording and ours under `cmd_guard`.
         unsafe {
-            if (self.ctx.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
+            if ctx.device.end_command_buffer(cmd).is_err() {
                 return false;
             }
-            if self.dispatches == 0 {
-                return true;
-            }
-            let _ql = self.ctx.queue_lock.lock();
-            let si = VkSubmitInfo {
-                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                p_next: std::ptr::null(),
-                wait_sem_count: 0,
-                wait_sems: std::ptr::null(),
-                wait_dst_stage_mask: std::ptr::null(),
-                command_buffer_count: 1,
-                command_buffers: &cmd,
-                signal_sem_count: 0,
-                signal_sems: std::ptr::null(),
-            };
-            (self.ctx.vk.queue_submit)(self.ctx.queue, 1, &si, self.ctx.oneshot_fence) == VK_SUCCESS
-                && (self.ctx.vk.queue_wait_idle)(self.ctx.queue) == VK_SUCCESS
+            let cmds = [cmd];
+            let si = vk::SubmitInfo::default().command_buffers(&cmds);
+            let _ql = ctx.queue_lock.lock();
+            ctx.device.queue_submit(ctx.queue, &[si], ctx.oneshot_fence).is_ok()
+                && (!drain || ctx.device.queue_wait_idle(ctx.queue).is_ok())
+        }
+    }
+
+    pub fn submit_and_wait(mut self) -> bool {
+        let drain = self.dispatches > 0;
+        self.submit(drain)
+    }
+}
+
+impl Drop for VkBatch<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.submit(false);
         }
     }
 }

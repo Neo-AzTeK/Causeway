@@ -6,7 +6,7 @@ use super::*;
 /// with a single 64-bit BDA base pointer and batched `vkQueueBindSparse`.
 pub struct VkSparseBackend<'a> {
     ctx: &'a VkContext,
-    pub buffer: u64,
+    pub buffer: vk::Buffer,
     pub bda_base: u64,
     mem_type: u32,
     host_visible: bool,
@@ -16,16 +16,17 @@ pub struct VkSparseBackend<'a> {
 struct SparseState {
     mapped: HashMap<u32, (usize, u32)>,
     host_imported: std::collections::HashSet<u32>,
-    host_heaps: Vec<u64>,
+    host_heaps: Vec<vk::DeviceMemory>,
     free: Vec<Vec<u32>>,
-    heaps: Vec<u64>,
+    heaps: Vec<vk::DeviceMemory>,
     heap_ptrs: Vec<*mut u8>,
     max_heaps: usize,
-    pending: Vec<VkSparseMemoryBind>,
+    pending: Vec<vk::SparseMemoryBind>,
 }
 
 // SAFETY: `heap_ptrs` are persistent coherent host-visible mappings guarded by `state`.
 unsafe impl Send for SparseState {}
+// SAFETY: as for `Send`.
 unsafe impl Sync for SparseState {}
 
 impl<'a> VkSparseBackend<'a> {
@@ -33,53 +34,50 @@ impl<'a> VkSparseBackend<'a> {
         if !ctx.caps.sparse_residency_buffer || !ctx.caps.buffer_device_address {
             return None;
         }
-        let ext_buf = VkExternalMemoryBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-            p_next: std::ptr::null(),
-            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-        };
-        let mut bci = VkBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            p_next: if ctx.caps.external_memory_host {
-                (&raw const ext_buf).cast()
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let bci = vk::BufferCreateInfo::default()
+            .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
+            .size(ADDRESS_SPAN)
+            .usage(usage);
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        // SAFETY: valid create infos on a live device. Host-memory import
+        // first when the extension is there, then without it.
+        let buffer = unsafe {
+            let with_ext = if ctx.caps.external_memory_host {
+                ctx.device.create_buffer(&bci.push_next(&mut ext_buf), None).ok()
             } else {
-                std::ptr::null()
-            },
-            flags: VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
-            size: ADDRESS_SPAN,
-            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-                | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
-                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
-                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            queue_family_indices: std::ptr::null(),
-        };
-        let mut buffer = 0u64;
-        if unsafe { (ctx.vk.create_buffer)(ctx.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
-            bci.p_next = std::ptr::null();
-            if unsafe { (ctx.vk.create_buffer)(ctx.device, &bci, std::ptr::null(), &mut buffer) } != VK_SUCCESS {
-                return None;
+                None
+            };
+            match with_ext {
+                Some(b) => b,
+                None => ctx.device.create_buffer(&bci, None).ok()?,
             }
-        }
-        let mut reqs = VkMemoryRequirements::default();
-        unsafe { (ctx.vk.get_buf_mem_reqs)(ctx.device, buffer, &mut reqs) };
-        let hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let (mem_type, host_visible) = if let Some(t) = ctx.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv) {
-            (t, true)
+        };
+        // SAFETY: `buffer` was just made on this device.
+        let reqs = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let picked = if let Some(t) = ctx.find_memory_type(reqs.memory_type_bits, local | hv) {
+            Some((t, true))
         } else if let Some(t) = ctx.find_memory_type(reqs.memory_type_bits, hv) {
-            (t, true)
+            Some((t, true))
         } else {
-            (ctx.find_memory_type(reqs.memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?, false)
+            ctx.find_memory_type(reqs.memory_type_bits, local).map(|t| (t, false))
         };
-        let bdai = VkBufferDeviceAddressInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-            p_next: std::ptr::null(),
-            buffer,
+        let Some((mem_type, host_visible)) = picked else {
+            // SAFETY: unused.
+            unsafe { ctx.device.destroy_buffer(buffer, None) };
+            return None;
         };
-        let bda_base = unsafe { (ctx.vk.get_bda)(ctx.device, &bdai) };
+        // SAFETY: made with `SHADER_DEVICE_ADDRESS` on this device.
+        let bda_base =
+            unsafe { ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         tracing::info!(bda_base = format_args!("{bda_base:#x}"), bda_end = format_args!("{:#x}", bda_base + ADDRESS_SPAN), size = ADDRESS_SPAN, "native Vulkan sparse BDA buffer created");
         let budget = memory_plan(caps).budget;
         let max_heaps = ((budget / 2) / (u64::from(CHUNK_TILES) * TILE_SIZE)).max(1) as usize;
@@ -111,30 +109,22 @@ impl<'a> VkSparseBackend<'a> {
         Some(backend)
     }
 
-    fn alloc_chunk(&self) -> Option<(u64, *mut u8)> {
-        let flags_info = VkMemoryAllocateFlagsInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-            p_next: std::ptr::null(),
-            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-            device_mask: 0,
-        };
+    fn alloc_chunk(&self) -> Option<(vk::DeviceMemory, *mut u8)> {
         let chunk_size = u64::from(CHUNK_TILES) * TILE_SIZE;
-        let mai = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: (&raw const flags_info).cast(),
-            allocation_size: chunk_size,
-            memory_type_index: self.mem_type,
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mai = vk::MemoryAllocateInfo::default()
+            .allocation_size(chunk_size)
+            .memory_type_index(self.mem_type)
+            .push_next(&mut flags);
+        let mem = self.ctx.allocate(&mai)?;
+        let ptr = if self.host_visible {
+            // SAFETY: host-visible memory just made, not mapped yet; mapped
+            // for the life of the backend.
+            unsafe { self.ctx.device.map_memory(mem, 0, chunk_size, vk::MemoryMapFlags::empty()) }
+                .unwrap_or(std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
         };
-        let mut mem = 0u64;
-        if unsafe { (self.ctx.vk.alloc_mem)(self.ctx.device, &mai, std::ptr::null(), &mut mem) } != VK_SUCCESS {
-            return None;
-        }
-        let mut ptr = std::ptr::null_mut();
-        if self.host_visible
-            && unsafe { (self.ctx.vk.map_mem)(self.ctx.device, mem, 0, chunk_size, 0, &mut ptr) } != VK_SUCCESS
-        {
-            ptr = std::ptr::null_mut();
-        }
         Some((mem, ptr.cast::<u8>()))
     }
 
@@ -202,6 +192,8 @@ impl<'a> VkSparseBackend<'a> {
             if base.is_null() {
                 return false;
             }
+            // SAFETY: `base` maps a whole chunk; `heap_tile` is inside it and
+            // `in_tile + chunk <= TILE_SIZE`.
             unsafe {
                 let dst = base.add(heap_tile as usize * TILE_SIZE as usize + in_tile);
                 std::ptr::copy_nonoverlapping(src.as_ptr().add(off), dst, chunk);
@@ -245,6 +237,7 @@ impl<'a> VkSparseBackend<'a> {
             if base.is_null() {
                 return false;
             }
+            // SAFETY: as in `write_mapped`.
             unsafe {
                 let src = base.add(heap_tile as usize * TILE_SIZE as usize + in_tile);
                 std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr().add(off), chunk);
@@ -258,13 +251,12 @@ impl<'a> VkSparseBackend<'a> {
 impl Drop for VkSparseBackend<'_> {
     fn drop(&mut self) {
         let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the backend owns the buffer and its tile memory; the
+        // context outlives it and nothing submitted after the drop uses them.
         unsafe {
-            (self.ctx.vk.destroy_buffer)(self.ctx.device, self.buffer, std::ptr::null());
-            for &mem in &s.heaps {
-                (self.ctx.vk.free_mem)(self.ctx.device, mem, std::ptr::null());
-            }
-            for &mem in &s.host_heaps {
-                (self.ctx.vk.free_mem)(self.ctx.device, mem, std::ptr::null());
+            self.ctx.device.destroy_buffer(self.buffer, None);
+            for &mem in s.heaps.iter().chain(&s.host_heaps) {
+                self.ctx.device.free_memory(mem, None);
             }
         }
     }
@@ -303,12 +295,12 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             };
             let mem = s.heaps[heap_idx];
             s.mapped.insert(tile, (heap_idx, heap_tile));
-            s.pending.push(VkSparseMemoryBind {
+            s.pending.push(vk::SparseMemoryBind {
                 resource_offset: u64::from(tile) * TILE_SIZE,
                 size: TILE_SIZE,
                 memory: mem,
                 memory_offset: u64::from(heap_tile) * TILE_SIZE,
-                flags: 0,
+                flags: vk::SparseMemoryBindFlags::empty(),
             });
         }
         true
@@ -330,12 +322,12 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             let tile = first + i;
             if let Some((heap_idx, heap_tile)) = s.mapped.remove(&tile) {
                 s.free[heap_idx].push(heap_tile);
-                s.pending.push(VkSparseMemoryBind {
+                s.pending.push(vk::SparseMemoryBind {
                     resource_offset: u64::from(tile) * TILE_SIZE,
                     size: TILE_SIZE,
-                    memory: 0,
+                    memory: vk::DeviceMemory::null(),
                     memory_offset: 0,
-                    flags: 0,
+                    flags: vk::SparseMemoryBindFlags::empty(),
                 });
             }
         }
@@ -353,40 +345,22 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
         // unmapped and the title writing to a null pointer. Chunk to 256.
         let _ql = self.ctx.queue_lock.lock();
         for chunk in binds.chunks(256) {
-            let buf_bind = VkSparseBufferMemoryBindInfo {
-                buffer: self.buffer,
-                bind_count: chunk.len() as u32,
-                binds: chunk.as_ptr(),
-            };
-            let bsi = VkBindSparseInfo {
-                s_type: VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
-                p_next: std::ptr::null(),
-                wait_sem_count: 0,
-                wait_sems: std::ptr::null(),
-                buffer_bind_count: 1,
-                buffer_binds: &buf_bind,
-                image_opaque_bind_count: 0,
-                image_opaque_binds: std::ptr::null(),
-                image_bind_count: 0,
-                image_binds: std::ptr::null(),
-                signal_sem_count: 0,
-                signal_sems: std::ptr::null(),
-            };
-            unsafe {
-                let rc = (self.ctx.vk.queue_bind_sparse)(self.ctx.queue, 1, &bsi, 0);
-                if rc != VK_SUCCESS {
-                    let first_bad = chunk.first().map(|b| (b.resource_offset, b.size, b.memory, b.memory_offset));
-                    tracing::warn!(
-                        rc,
-                        bind_count = chunk.len(),
-                        first = ?first_bad,
-                        "native Vulkan: queue_bind_sparse (BDA buffer) failed"
-                    );
-                }
-                // No queue_wait_idle per chunk: binds and later submits are
-                // ordered on the same queue, and the bound tiles are written by
-                // the host (host-visible memory), not read back by the CPU.
+            let buf_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(chunk)];
+            let bsi = vk::BindSparseInfo::default().buffer_binds(&buf_binds);
+            // SAFETY: the buffer and every bound memory belong to this
+            // device; the queue is used under `queue_lock`.
+            if let Err(rc) = unsafe { self.ctx.device.queue_bind_sparse(self.ctx.queue, &[bsi], vk::Fence::null()) } {
+                let first_bad = chunk.first().map(|b| (b.resource_offset, b.size, b.memory, b.memory_offset));
+                tracing::warn!(
+                    ?rc,
+                    bind_count = chunk.len(),
+                    first = ?first_bad,
+                    "native Vulkan: queue_bind_sparse (BDA buffer) failed"
+                );
             }
+            // No queue_wait_idle per chunk: binds and later submits are
+            // ordered on the same queue, and the bound tiles are written by
+            // the host (host-visible memory), not read back by the CPU.
         }
     }
 }

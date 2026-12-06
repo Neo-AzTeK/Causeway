@@ -133,16 +133,6 @@ pub(crate) fn set_last_graphics_rt(key: usize) {
     LAST_GRAPHICS_RT.store(key, Ordering::Relaxed);
 }
 
-static LAST_SRV: std::sync::Mutex<Option<(usize, u64, u32)>> = std::sync::Mutex::new(None);
-
-pub(crate) fn set_last_srv(res: usize, view: u64, fmt: u32) {
-    *LAST_SRV.lock().unwrap_or_else(|e| e.into_inner()) = Some((res, view, fmt));
-}
-
-pub(crate) fn last_srv_bind() -> Option<(usize, u64, u32)> {
-    *LAST_SRV.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 

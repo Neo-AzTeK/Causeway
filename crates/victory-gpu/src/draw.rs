@@ -21,6 +21,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+
+/// The native depth target's format (`VK_FORMAT_D32_SFLOAT`).
+const DEPTH_FORMAT: ash::vk::Format = ash::vk::Format::D32_SFLOAT;
 use crate::pipeline::host::HostPipeline;
 
 /// Where the root view's address lies in the copy its raw view shows, else
@@ -665,7 +668,11 @@ impl State {
         } else {
             p
         };
-        let _ = self.try_prepare_native_vulkan_graphics(p, 37, if self.depth != 0 { 126 } else { 0 });
+        let _ = self.try_prepare_native_vulkan_graphics(
+            p,
+            ash::vk::Format::R8G8B8A8_UNORM,
+            if self.depth != 0 { DEPTH_FORMAT } else { ash::vk::Format::UNDEFINED },
+        );
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
@@ -1503,7 +1510,7 @@ impl State {
         // Bind 2D SRVs (0..15) and a storage-image UAV (32) from the compute
         // root tables/descriptors, resolving render targets (incl. the shown
         // swapchain plane) and detiled sampled images. `(binding, view, image, is_uav)`.
-        let mut images: Vec<(u32, u64, u64, bool)> = Vec::new();
+        let mut images: Vec<crate::vk::DispatchImage> = Vec::new();
         let max_per_stage = vk.caps.max_per_stage_descriptor_sampled_images;
         let max_storage = vk.caps.max_per_stage_descriptor_storage_images;
         let mut srv_count = 0u32;
@@ -1557,7 +1564,7 @@ impl State {
                 {
                     // Sampled images are not render targets; no image handle to
                     // transition (they are created in SHADER_READ_ONLY layout).
-                    images.push((srv_count, v, 0, false));
+                    images.push((srv_count, v, ash::vk::Image::null(), false));
                     srv_count += 1;
                 }
             }
@@ -1765,7 +1772,12 @@ impl State {
     }
 
     /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
-    fn try_prepare_native_vulkan_graphics(&self, p: &HostPipeline, color_format: u32, depth_format: u32) -> Option<(u64, u64)> {
+    fn try_prepare_native_vulkan_graphics(
+        &self,
+        p: &HostPipeline,
+        color_format: ash::vk::Format,
+        depth_format: ash::vk::Format,
+    ) -> Option<(ash::vk::PipelineLayout, ash::vk::Pipeline)> {
         let vk = crate::vk::global()?;
         if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
             return None;
@@ -1807,9 +1819,8 @@ impl State {
             }
         }
         let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
-        let mut attrs: Vec<crate::vk::VkVertexInputAttributeDescription> =
-            Vec::with_capacity(p.inputs.len());
-        let mut bindings: Vec<crate::vk::VkVertexInputBindingDescription> = Vec::new();
+        let mut attrs: Vec<crate::vk::VertexAttr> = Vec::with_capacity(p.inputs.len());
+        let mut bindings: Vec<crate::vk::VertexBinding> = Vec::new();
         // The vertex shader's SPIR-V assigns each input a `Location` equal
         // to its signature row (spirv.rs:1392), and the container's `ISG1`
         // signature names the semantic of each row. Bind each input
@@ -1847,9 +1858,9 @@ impl State {
             if attrs.iter().any(|a| a.location == location) {
                 continue;
             }
-            let vk_fmt = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
-                .map_or(109, |(f, _, _)| f);
-            attrs.push(crate::vk::VkVertexInputAttributeDescription {
+            let vk_fmt = crate::vk::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
+                .map_or(ash::vk::Format::R32G32B32A32_SFLOAT, |(f, _, _)| f);
+            attrs.push(crate::vk::VertexAttr {
                 location,
                 binding: inp.slot,
                 format: vk_fmt,
@@ -1857,22 +1868,26 @@ impl State {
             });
             ins.push(format!(
                 "loc{location} slot{} off{} fmt{}->vk{} inst{}",
-                inp.slot, inp.offset, inp.format, vk_fmt, inp.per_instance
+                inp.slot, inp.offset, inp.format, vk_fmt.as_raw(), inp.per_instance
             ));
             if !bindings.iter().any(|b| b.binding == inp.slot) {
                 let stride = self
                     .vertex
                     .get(inp.slot as usize)
                     .map_or(0, |v| v.stride);
-                bindings.push(crate::vk::VkVertexInputBindingDescription {
+                bindings.push(crate::vk::VertexBinding {
                     binding: inp.slot,
                     stride,
-                    input_rate: u32::from(inp.per_instance),
+                    per_instance: inp.per_instance,
                 });
             }
         }
-        // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5 -> VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4.
-        let vk_topology = if self.topology == 5 { 4 } else { 3 };
+        // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5; everything else draws as a list.
+        let vk_topology = if self.topology == 5 {
+            ash::vk::PrimitiveTopology::TRIANGLE_STRIP
+        } else {
+            ash::vk::PrimitiveTopology::TRIANGLE_LIST
+        };
         static PREP_LOGGED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
         let mut pl = PREP_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
         if !pl.contains(&vs.container_hash) {
@@ -1883,30 +1898,16 @@ impl State {
                 .collect();
             tracing::info!(pipeline = %p.name, inputs = ?ins, bindings = ?binds, "native Vulkan pipeline inputs");
         }
-        vk.get_or_compile_graphics_pipeline_full(
-            vs.container_hash,
-            ps.container_hash,
-            &vs_spv.words,
-            &ps_spv.words,
-            34,
+        let desc = crate::vk::GraphicsPipelineDesc {
             color_format,
             depth_format,
-            p.vk_depth_enable,
-            p.vk_depth_compare,
-            vk_topology,
-            &bindings,
-            &attrs,
-            p.vk_blend_enable,
-            p.vk_cull_mode,
-            p.vk_depth_write,
-            p.vk_src_blend,
-            p.vk_dst_blend,
-            p.vk_blend_op,
-            p.vk_src_blend_alpha,
-            p.vk_dst_blend_alpha,
-            p.vk_blend_op_alpha,
-            p.vk_write_mask,
-        )
+            topology: vk_topology,
+            state: p.vk_state,
+            bindings,
+            attrs,
+            push_dwords: 34,
+        };
+        vk.get_or_compile_graphics_pipeline(vs.container_hash, ps.container_hash, &vs_spv.words, &ps_spv.words, &desc)
     }
 
     /// Whether `VICTORY_VK_TIMING` is on (env-gated stopwatch for the native
@@ -1980,7 +1981,7 @@ impl State {
         // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6
         // (two triangles) in a sparse scratch buffer, mirroring the D3D12
         // fallback's `rectangles()` expansion.
-        let rect_scratch: Option<(Vec<(u32, u64, u64)>, u32)> = if self.topology == RECTANGLES
+        let rect_scratch: Option<(Vec<(u32, ash::vk::Buffer, u64)>, u32)> = if self.topology == RECTANGLES
             && indexed_params.is_none()
         {
             let p_inputs: Vec<(u32, u32)> = p
@@ -1990,7 +1991,7 @@ impl State {
                 .map(|e| (e.offset, e.format))
                 .collect();
             let rects = vertices / 3;
-            let mut out: Vec<(u32, u64, u64)> = Vec::new();
+            let mut out: Vec<(u32, ash::vk::Buffer, u64)> = Vec::new();
             let mut ok = rects > 0;
             // Ring allocator for the expanded scratch: round each allocation up
             // to 64 bytes inside 0x2000..0xF000, flushing the graphics batch and
@@ -2067,9 +2068,9 @@ impl State {
         }
         // Merge the scratch overrides with any remaining (e.g. instanced) slots
         // from `vbufs` rather than discarding the non-overridden ones.
-        let (vertices, vbufs_override): (u32, Option<Vec<(u32, u64, u64)>>) = match &rect_scratch {
+        let (vertices, vbufs_override): (u32, Option<Vec<(u32, ash::vk::Buffer, u64)>>) = match &rect_scratch {
             Some((scratch, count)) => {
-                let mut merged: Vec<(u32, u64, u64)> = scratch.clone();
+                let mut merged: Vec<(u32, ash::vk::Buffer, u64)> = scratch.clone();
                 if let Some(sparse) = crate::vk::sparse() {
                     let overridden: std::collections::HashSet<u32> =
                         scratch.iter().map(|&(s, _, _)| s).collect();
@@ -2094,22 +2095,23 @@ impl State {
             .map(|r| {
                 // SAFETY: valid D3D12 resource handle.
                 let d = unsafe { r.GetDesc() };
-                let vk_fmt = crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32))
-                    .map_or(37, |(f, _, _)| f);
+                let vk_fmt = crate::vk::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32))
+                    .map_or(ash::vk::Format::R8G8B8A8_UNORM, |(f, _, _)| f);
                 (d.Width.max(1) as u32, d.Height.max(1), vk_fmt)
             })
-            .unwrap_or((1280, 720, 37));
+            .unwrap_or((1280, 720, ash::vk::Format::R8G8B8A8_UNORM));
         let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, color_fmt) else {
-            once!("native Vulkan graphics: no render target ({w}x{h} fmt {color_fmt})");
-            native_reason(&format!("no Vk render target {w}x{h} fmt {color_fmt}"));
+            let fmt = color_fmt.as_raw();
+            once!("native Vulkan graphics: no render target ({w}x{h} fmt {fmt})");
+            native_reason(&format!("no Vk render target {w}x{h} fmt {fmt}"));
             return false;
         };
         let depth_view = if self.depth != 0 {
-            vk.get_or_create_depth_target(self.depth, vw, vh, 126).map(|(v, _, _)| v)
+            vk.get_or_create_depth_target(self.depth, vw, vh, DEPTH_FORMAT).map(|(v, _, _)| v)
         } else {
             None
         };
-        let depth_format = if depth_view.is_some() { 126 } else { 0 };
+        let depth_format = if depth_view.is_some() { DEPTH_FORMAT } else { ash::vk::Format::UNDEFINED };
         let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, color_fmt, depth_format) else {
             once!(pipeline = p.name, "native Vulkan graphics: pipeline not prepared");
             native_reason("pipeline not prepared (try_prepare returned None)");
@@ -2133,15 +2135,14 @@ impl State {
             }
             c
         };
-        let n_samp = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
         let mut bound: u32 = 0;
         let fallback_view = vk.fallback_image_view();
         // Fresh descriptor set for this draw so its image writes do not clobber
         // other draws recorded earlier in the same batch.
         vk.alloc_current_desc_set();
-        let mut sampled_rt_images: Vec<u64> = Vec::new();
+        let mut sampled_rt_images: Vec<ash::vk::Image> = Vec::new();
         let mut sampled_rt_keys: Vec<usize> = Vec::new();
-        let mut bind_log: Vec<(u32, u8, u32, Option<usize>, bool, Option<(u32, u32, u32)>, bool)> =
+        let mut bind_log: Vec<(u32, u8, u32, Option<usize>, bool, Option<(u32, u32, ash::vk::Format)>, bool)> =
             Vec::new();
         // Bind SRVs in the shader's translated resource order (t.used), which
         // matches spirv.rs's ascending-rsrc binding 0..N-1, not raw table offset.
@@ -2188,9 +2189,7 @@ impl State {
             let mut placed = false;
             if let Some(res_key) = res_key {
                 if let Some(rt_view) = vk.render_target_view(res_key) {
-                    vk.update_descriptor_set_image(slot, 2, rt_view, 0, 5);
-                    vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
-                    crate::queue::set_last_srv(res_key, rt_view, 0);
+                    vk.bind_sampled_image(slot, rt_view);
                     sampled_rt_keys.push(res_key);
                     if res_key != rt_key
                         && let Some(img) = vk.render_target_image(res_key)
@@ -2204,9 +2203,7 @@ impl State {
                         crate::texture::title_written_key(res_key),
                     )
                 {
-                    vk.update_descriptor_set_image(slot, 2, srv_view, 0, 5);
-                    vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
-                    crate::queue::set_last_srv(res_key, srv_view, vk_fmt);
+                    vk.bind_sampled_image(slot, srv_view);
                     placed = true;
                     // VICTORY_DUMP_VK_RTS: the detiled bytes a texture was
                     // uploaded from, one PPM per resource per run (4-byte
@@ -2214,7 +2211,13 @@ impl State {
                     // can be told apart from a wrong write into the target it
                     // lands in (docs/TODO/vk-intro-present.md).
                     if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1")
-                        && matches!(vk_fmt, 37 | 43 | 44 | 50)
+                        && matches!(
+                            vk_fmt,
+                            ash::vk::Format::R8G8B8A8_UNORM
+                                | ash::vk::Format::R8G8B8A8_SRGB
+                                | ash::vk::Format::B8G8R8A8_UNORM
+                                | ash::vk::Format::B8G8R8A8_SRGB
+                        )
                     {
                         static DUMPED: std::sync::OnceLock<
                             std::sync::Mutex<std::collections::HashSet<usize>>,
@@ -2224,7 +2227,8 @@ impl State {
                             .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
                         let mut dumped = dumped.lock().unwrap_or_else(|e| e.into_inner());
                         if dumped.len() < MAX_DUMPS && dumped.insert(res_key) {
-                            let path = format!("/tmp/vk_tex/{res_key}_{tw}x{th}_fmt{vk_fmt}.ppm");
+                            let fmt = vk_fmt.as_raw();
+                            let path = format!("/tmp/vk_tex/{res_key}_{tw}x{th}_fmt{fmt}.ppm");
                             let mut ppm = Vec::with_capacity(linear.len() / 4 * 3 + 16);
                             ppm.extend_from_slice(format!("P6\n{tw} {th}\n255\n").as_bytes());
                             for px in linear.chunks_exact(4) {
@@ -2232,15 +2236,14 @@ impl State {
                             }
                             if std::fs::create_dir_all("/tmp/vk_tex").is_ok() {
                                 let _ = std::fs::write(&path, &ppm);
-                                tracing::info!(res_key, tw, th, vk_fmt, path, "dumped a detiled texture");
+                                tracing::info!(res_key, tw, th, vk_fmt = fmt, path, "dumped a detiled texture");
                             }
                         }
                     }
                 }
             }
-            if !placed && fallback_view != 0 {
-                vk.update_descriptor_set_image(slot, 2, fallback_view, 0, 5);
-                vk.update_descriptor_set_image(n_samp + slot, 0, 0, vk.default_sampler(), 5);
+            if !placed && fallback_view != ash::vk::ImageView::null() {
+                vk.bind_sampled_image(slot, fallback_view);
             }
             bind_log.push((
                 slot,
@@ -2300,7 +2303,9 @@ impl State {
             if self.index.address == 0 || !Self::upload_title_range(sparse, self.index.address, self.index.size as usize, true) {
                 return false;
             }
-            let index_type = if self.index.format == 42 { 1 } else { 0 }; // R32_UINT=1, R16_UINT=0
+            // DXGI_FORMAT_R32_UINT (42), else 16-bit.
+            let index_type =
+                if self.index.format == 42 { ash::vk::IndexType::UINT32 } else { ash::vk::IndexType::UINT16 };
             Some(crate::vk::VkIndexedDraw {
                 buffer: sparse.buffer,
                 offset: self.index.address,
@@ -2312,7 +2317,7 @@ impl State {
         } else {
             None
         };
-        let mut vbufs: Vec<(u32, u64, u64)> = Vec::new();
+        let mut vbufs: Vec<(u32, ash::vk::Buffer, u64)> = Vec::new();
         if let Some(sparse) = crate::vk::sparse() {
             push[30] = sparse.bda_base as u32;
             push[31] = (sparse.bda_base >> 32) as u32;
@@ -2429,20 +2434,20 @@ impl State {
             }
         }
         Self::vk_mark("pre-execute", &mut vt);
-        let ok = vk.execute_graphics_pass_full(
+        let ok = vk.execute_graphics_pass(&crate::vk::GraphicsPass {
             layout,
-            pso,
-            view,
+            pipeline: pso,
+            color_view: view,
             depth_view,
-            vw,
-            vh,
-            &push,
-            vertices,
-            instances,
+            width: vw,
+            height: vh,
+            push_constants: &push,
+            vertex_count: vertices,
+            instance_count: instances,
             indexed,
-            vbufs_override.as_ref().unwrap_or(&vbufs),
-            &sampled_rt_images,
-        );
+            vertex_buffers: vbufs_override.as_ref().unwrap_or(&vbufs),
+            sampled_rt_images: &sampled_rt_images,
+        });
         Self::vk_mark("execute_graphics_pass", &mut vt);
         // A draw that samples another pass's offscreen render target and
         // renders into a shown plane composes that target into the plane

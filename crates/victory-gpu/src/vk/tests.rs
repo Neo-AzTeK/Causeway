@@ -1,4 +1,10 @@
+// Shader words are written field by field (`0 << 17`, `0b0111111 << 25`)
+// so each matches its encoding table.
+#![allow(clippy::identity_op, clippy::unusual_byte_groupings)]
+
 use super::*;
+
+const RGBA8: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 #[test]
 fn native_vulkan_dispatches_direct_spirv_bda_shader() {
@@ -136,6 +142,7 @@ fn native_vulkan_imports_host_pointer_zero_copy_bda() {
         return;
     }
     let size = 65536u64;
+    // SAFETY: a fresh 64 KiB private allocation, released below.
     let host_ptr = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     assert!(!host_ptr.is_null());
     let imported = ctx.import_host_bda_buffer(host_ptr, size);
@@ -143,6 +150,7 @@ fn native_vulkan_imports_host_pointer_zero_copy_bda() {
         assert_ne!(buf.bda, 0);
         ctx.free_buffer(buf);
     }
+    // SAFETY: `host_ptr` came from `VirtualAlloc` above and nothing uses it any more.
     unsafe { VirtualFree(host_ptr, 0, MEM_RELEASE) };
 }
 
@@ -197,8 +205,8 @@ fn native_vulkan_creates_sparse_image_2d_and_graphics_pipeline() {
         return;
     };
     if ctx.caps.sparse_residency_image_2d {
-        let (img, reqs) = ctx.create_sparse_image_2d(1024, 1024, 1, 37).expect("sparse 2D image");
-        assert_ne!(img, 0);
+        let (img, reqs) = ctx.create_sparse_image_2d(1024, 1024, 1, RGBA8).expect("sparse 2D image");
+        assert_ne!(img, vk::Image::null());
         assert!(reqs.size > 0);
         ctx.destroy_image(img);
     }
@@ -226,10 +234,10 @@ fn native_vulkan_creates_sparse_image_2d_and_graphics_pipeline() {
     let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
     let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
     let (layout, pso) = ctx
-        .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 32, 37)
+        .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, &GraphicsPipelineDesc::new(RGBA8, 32))
         .expect("dynamic rendering graphics pipeline");
-    assert_ne!(layout, 0);
-    assert_ne!(pso, 0);
+    assert_ne!(layout, vk::PipelineLayout::null());
+    assert_ne!(pso, vk::Pipeline::null());
     ctx.destroy_graphics_pipeline(layout, pso);
 }
 
@@ -241,9 +249,9 @@ fn native_vulkan_executes_dynamic_rendering_draw_on_sparse_image() {
     if !ctx.caps.sparse_residency_image_2d {
         return;
     }
-    let (img, reqs) = ctx.create_sparse_image_2d(64, 64, 1, 37).expect("sparse 2D image");
+    let (img, reqs) = ctx.create_sparse_image_2d(64, 64, 1, RGBA8).expect("sparse 2D image");
     let mem = ctx.bind_sparse_image_2d(img, &reqs).expect("bind sparse 2D image");
-    let view = ctx.create_image_view_2d(img, 37).expect("image view");
+    let view = ctx.create_image_view_2d(img, RGBA8).expect("image view");
 
     let vs_words: &[u32] = &[
         (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,
@@ -269,11 +277,11 @@ fn native_vulkan_executes_dynamic_rendering_draw_on_sparse_image() {
     let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
     let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
     let (layout, pso) = ctx
-        .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 32, 37)
+        .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, &GraphicsPipelineDesc::new(RGBA8, 32))
         .expect("dynamic rendering graphics pipeline");
 
     let push = [0u32; 18];
-    assert!(ctx.execute_graphics_pass(layout, pso, view, 64, 64, &push, 3, 1));
+    assert!(ctx.execute_graphics_pass(&GraphicsPass::new(layout, pso, view, (64, 64), &push, (3, 1))));
 
     ctx.destroy_graphics_pipeline(layout, pso);
     ctx.destroy_image_view(view);
@@ -291,6 +299,7 @@ fn native_vulkan_sparse_zero_copy_host_import() {
     let Some(sparse) = VkSparseBackend::new(&ctx, &caps) else {
         return;
     };
+    // SAFETY: a fresh 64 KiB private allocation, released below.
     let host_ptr = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     assert!(!host_ptr.is_null());
     let addr = host_ptr as u64;
@@ -299,6 +308,7 @@ fn native_vulkan_sparse_zero_copy_host_import() {
         assert!(n <= 1);
         assert!(sparse.ensure_mapped(addr, 65536));
     }
+    // SAFETY: `host_ptr` came from `VirtualAlloc` above and nothing uses it any more.
     unsafe { VirtualFree(host_ptr, 0, MEM_RELEASE) };
 }
 
@@ -333,7 +343,7 @@ fn native_vulkan_compiles_graphics_pipeline_with_descriptor_set_0() {
     let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
     let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
     let (layout, pso) = ctx
-        .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, 32, 37)
+        .compile_graphics_pipeline(&vs_spv.words, &ps_spv.words, &GraphicsPipelineDesc::new(RGBA8, 32))
         .expect("graphics pipeline with DescriptorSet 0");
     ctx.destroy_graphics_pipeline(layout, pso);
 }
@@ -347,16 +357,22 @@ fn native_vulkan_executes_graphics_pass_with_depth_and_descriptor_image() {
         return;
     }
     let (color_view, cw, ch) = ctx
-        .get_or_create_render_target(1, 64, 64, 37)
+        .get_or_create_render_target(1, 64, 64, RGBA8)
         .expect("sparse color target");
     let (depth_view, dw, dh) = ctx
-        .get_or_create_depth_target(2, 64, 64, 126)
+        .get_or_create_depth_target(2, 64, 64, vk::Format::D32_SFLOAT)
         .expect("sparse depth target");
     assert_eq!((cw, ch), (64, 64));
     assert_eq!((dw, dh), (64, 64));
 
-    // Also exercise update_descriptor_set_image for binding 0 (sampled image).
-    ctx.update_descriptor_set_image(0, 2, color_view, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    // Also exercise the descriptor write for binding 0 (sampled image).
+    ctx.update_descriptor_set_image(
+        0,
+        vk::DescriptorType::SAMPLED_IMAGE,
+        color_view,
+        vk::Sampler::null(),
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    );
 
     let vs_words: &[u32] = &[
         (0b0111111 << 25) | (1 << 17) | (0x06 << 9) | 256,
@@ -382,11 +398,16 @@ fn native_vulkan_executes_graphics_pass_with_depth_and_descriptor_image() {
     let vs_spv = victory_shader::emit::spirv::emit_vertex_bda(&vs_prog).expect("VS SPIR-V");
     let ps_spv = victory_shader::emit::spirv::emit_pixel_bda(&ps_prog).expect("PS SPIR-V");
     let (layout, pso) = ctx
-        .compile_graphics_pipeline_with_depth(&vs_spv.words, &ps_spv.words, 32, 37, 126)
+        .compile_graphics_pipeline(
+            &vs_spv.words,
+            &ps_spv.words,
+            &GraphicsPipelineDesc { depth_format: vk::Format::D32_SFLOAT, ..GraphicsPipelineDesc::new(RGBA8, 32) },
+        )
         .expect("graphics pipeline with D32_SFLOAT depth");
 
     let push = [0u32; 32];
-    assert!(ctx.execute_graphics_pass_with_depth(layout, pso, color_view, Some(depth_view), 64, 64, &push, 3, 1));
+    let pass = GraphicsPass { depth_view: Some(depth_view), ..GraphicsPass::new(layout, pso, color_view, (64, 64), &push, (3, 1)) };
+    assert!(ctx.execute_graphics_pass(&pass));
     assert!(ctx.has_render_target(1));
     let (rgba, rw, rh) = ctx.readback_render_target(1).expect("readback RGBA8 render target");
     assert_eq!((rw, rh), (64, 64));

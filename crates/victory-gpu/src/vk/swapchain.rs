@@ -1,391 +1,256 @@
-//! Native Vulkan swapchain (Stage 2 D3D12 eviction): the C-ABI structs/constants
-//! and `present_render_target` that blits a render target to a Win32 swapchain.
-#![allow(non_camel_case_types, dead_code)]
+//! Native Vulkan swapchain: composes the shown planes (native render
+//! targets) into a Win32 swapchain image and presents it.
 
 use std::os::raw::c_void;
 
-pub(crate) const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: i32 = 1000009000;
-pub(crate) const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: i32 = 1000001000;
-pub(crate) const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: i32 = 1000001001;
-pub(crate) const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1000001002;
-pub(crate) const VK_SUBOPTIMAL_KHR: i32 = 1000001003;
-pub(crate) const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
+use super::pso::{Blend, GraphicsPipelineDesc};
+use super::submit::{ALL_STAGES, cmd_image_barriers, image_barrier};
+use super::*;
 
-#[repr(C)]
-pub(crate) struct VkWin32SurfaceCreateInfoKHR {
-    pub s_type: i32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub hinstance: *mut c_void,
-    pub hwnd: *mut c_void,
+/// Native swapchain state, made for one window.
+pub(super) struct SwapchainState {
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    images: Vec<vk::Image>,
+    /// One image view per `images` entry, made at creation and kept for the
+    /// swapchain's life: the composite allocates no view per present, and a
+    /// wedged submission still finds its view alive (none is ever destroyed
+    /// under it).
+    views: Vec<vk::ImageView>,
+    acquire_sem: vk::Semaphore,
+    present_sem: vk::Semaphore,
+    hwnd: *mut c_void,
 }
-#[repr(C)]
-pub(crate) struct VkSurfaceCapabilitiesKHR {
-    pub min_image_count: u32,
-    pub max_image_count: u32,
-    pub current_extent: [u32; 2],
-    pub min_image_extent: [u32; 2],
-    pub max_image_extent: [u32; 2],
-    pub max_image_array_layers: u32,
-    pub supported_transforms: u32,
-    pub current_transform: u32,
-    pub supported_composite_alpha: u32,
-    pub supported_usage_flags: u32,
-}
-#[derive(Clone)]
-#[repr(C)]
-pub(crate) struct VkSurfaceFormatKHR {
-    pub format: u32,
-    pub color_space: u32,
-}
-#[repr(C)]
-pub(crate) struct VkSwapchainCreateInfoKHR {
-    pub s_type: i32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub surface: u64,
-    pub min_image_count: u32,
-    pub image_format: u32,
-    pub image_color_space: u32,
-    pub image_extent: [u32; 2],
-    pub image_array_layers: u32,
-    pub image_usage: u32,
-    pub image_sharing_mode: u32,
-    pub queue_family_index_count: u32,
-    pub p_queue_family_indices: *const u32,
-    pub pre_transform: u32,
-    pub composite_alpha: u32,
-    pub present_mode: u32,
-    pub clipped: u32,
-    pub old_swapchain: u64,
-}
-#[repr(C)]
-pub(crate) struct VkPresentInfoKHR {
-    pub s_type: i32,
-    pub p_next: *const c_void,
-    pub wait_semaphore_count: u32,
-    pub p_wait_semaphores: *const u64,
-    pub swapchain_count: u32,
-    pub p_swapchains: *const u64,
-    pub p_image_indices: *const u32,
-    pub p_results: *mut i32,
-}
-
-#[repr(C)]
-pub(crate) struct VkSemaphoreCreateInfo {
-    pub s_type: i32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-}
-#[repr(C)]
-pub(crate) struct VkImageSubresourceLayers {
-    pub aspect_mask: u32,
-    pub mip_level: u32,
-    pub base_array_layer: u32,
-    pub layer_count: u32,
-}
-#[repr(C)]
-pub(crate) struct VkImageBlit {
-    pub src_subresource: VkImageSubresourceLayers,
-    pub src_offsets: [[i32; 3]; 2],
-    pub dst_subresource: VkImageSubresourceLayers,
-    pub dst_offsets: [[i32; 3]; 2],
-}
-
-type FnCreateWin32 = unsafe extern "system" fn(*mut c_void, *const VkWin32SurfaceCreateInfoKHR, *const c_void, *mut u64) -> i32;
-type FnDestroySurface = unsafe extern "system" fn(*mut c_void, u64, *const c_void) -> i32;
-type FnGetCaps = unsafe extern "system" fn(*mut c_void, u64, *mut VkSurfaceCapabilitiesKHR) -> i32;
-type FnGetFormats = unsafe extern "system" fn(*mut c_void, u64, *mut u32, *mut VkSurfaceFormatKHR) -> i32;
-type FnCreateSwap = unsafe extern "system" fn(*mut c_void, *const VkSwapchainCreateInfoKHR, *const c_void, *mut u64) -> i32;
-type FnDestroySwap = unsafe extern "system" fn(*mut c_void, u64, *const c_void);
-type FnGetSwapImgs = unsafe extern "system" fn(*mut c_void, u64, *mut u32, *mut u64) -> i32;
-type FnAcquire = unsafe extern "system" fn(*mut c_void, u64, u64, u64, *mut c_void, *mut u32) -> i32;
-type FnQueuePresent = unsafe extern "system" fn(*mut c_void, *const VkPresentInfoKHR) -> i32;
-type FnCreateSem = unsafe extern "system" fn(*mut c_void, *const VkSemaphoreCreateInfo, *const c_void, *mut u64) -> i32;
-type FnCmdBlit = unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32, u32, *const VkImageBlit, u32);
 
 /// A present's acquire or fence wait, which the driver would hold forever
 /// (`frame-loop-stall`: the frame loop hangs behind it). Without
 /// `VICTORY_BOUND_PRESENT_WAITS` the wait is exactly as asked (a `timeout`
 /// of `u64::MAX`, the old behaviour); with it, a wait that keeps timing out
 /// is retried `10` times `per_try` apart, logging the first, and its
-/// [`VK_TIMEOUT`] result is returned so the caller can fail the frame
-/// instead of hanging it.
+/// `TIMEOUT` result is returned so the caller can fail the frame instead of
+/// hanging it.
 ///
-/// A caller that drops its frame on `VK_TIMEOUT` after its submit leaves
-/// two wedged-state hazards behind, accepted while the queue is wedged
-/// anyway (the frame loop is meant to go on; the switch is off by default
-/// and no run has fired it yet): `present_sem` stays signaled with no
-/// present to consume it — the next submit signals it again, which Vulkan
-/// calls invalid — and the next present resets `s.fence` and re-begins the
-/// command buffer of a submission that may still be pending. Both are
-/// listed in `docs/TODO/frame-loop-stall.md`.
-fn bounded_wait(mut call: impl FnMut(u64) -> i32, per_try: u64) -> i32 {
+/// A caller that goes on after a timed-out fence leaves one wedged-state
+/// hazard behind, accepted while the queue is wedged anyway (the switch is
+/// off by default and no run has fired it yet): `present_sem` stays
+/// signaled with no present to consume it, and the next submit signals it
+/// again, which Vulkan calls invalid. Listed in
+/// `docs/TODO/frame-loop-stall.md`. (The other one it listed, re-recording a
+/// command buffer that may still be pending, is gone: the present submits on
+/// `oneshot_fence`, which the next one-shot waits for.)
+fn bounded_wait<T>(mut call: impl FnMut(u64) -> Result<T, vk::Result>, per_try: u64) -> Result<T, vk::Result> {
     if !crate::switch::on("VICTORY_BOUND_PRESENT_WAITS") {
         return call(u64::MAX);
     }
-    let mut rc = 0;
     for try_ in 0..10 {
-        rc = call(per_try);
-        if rc != super::VK_TIMEOUT {
-            return rc;
+        match call(per_try) {
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {}
+            done => return done,
         }
         if try_ == 0 {
             tracing::warn!(per_try_ms = per_try / 1_000_000, "a present wait timed out; retrying");
         }
     }
     tracing::warn!("a present wait kept timing out; the frame is dropped instead of hanging");
-    rc
+    Err(vk::Result::TIMEOUT)
 }
 
 /// One bounded wait step: 200 ms.
 const WAIT_TRY: u64 = 200 * 1_000_000;
 
-impl super::VkContext {
-    /// Locks the queue and the swapchain, creating or recreating the
-    /// swapchain for `hwnd` when needed, and returns the guards with the
-    /// swapchain state. `src_w`/`src_h` size the swapchain when the surface
-    /// does not report an extent.
+/// The pipeline-cache keys of the composite's two shaders.
+const BLIT_VS_KEY: [u8; 32] = *b"victory/present/blit.vert\0\0\0\0\0\0\0";
+const BLIT_PS_KEY: [u8; 32] = *b"victory/present/blit.frag\0\0\0\0\0\0\0";
+
+impl VkContext {
+    fn destroy_swapchain_state(&self, s: SwapchainState) {
+        // SAFETY: every handle is this context's; callers drain the queue
+        // first, so no submission or present uses them.
+        unsafe {
+            for view in s.views {
+                self.device.destroy_image_view(view, None);
+            }
+            self.swapchain_fn.destroy_swapchain(s.swapchain, None);
+            self.surface_fn.destroy_surface(s.surface, None);
+            self.device.destroy_semaphore(s.acquire_sem, None);
+            self.device.destroy_semaphore(s.present_sem, None);
+        }
+    }
+
+    /// Destroys the swapchain, if any, after draining the queue.
+    pub(super) fn destroy_swapchain(&self) {
+        let mut sc = self.swapchain.lock();
+        if let Some(old) = sc.take() {
+            let _ql = self.queue_lock.lock();
+            // SAFETY: the queue is used under `queue_lock`.
+            let _ = unsafe { self.device.queue_wait_idle(self.queue) };
+            self.destroy_swapchain_state(old);
+        }
+    }
+
+    /// A swapchain for `hwnd`, its extent the surface's or `src_w`x`src_h`
+    /// when the surface reports none.
+    fn create_swapchain(&self, hwnd: *mut c_void, src_w: u32, src_h: u32) -> Option<SwapchainState> {
+        // SAFETY: plain module lookup of the running executable.
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let ci = vk::Win32SurfaceCreateInfoKHR::default()
+            .hinstance(hinstance as vk::HINSTANCE)
+            .hwnd(hwnd as vk::HWND);
+        // SAFETY: `hwnd` is the title's live window.
+        let surface = match unsafe { self.win32_surface_fn.create_win32_surface(&ci, None) } {
+            Ok(s) => s,
+            Err(rc) => {
+                tracing::warn!(?rc, "vkCreateWin32SurfaceKHR failed");
+                return None;
+            }
+        };
+        let made = self.swapchain_on(surface, hwnd, src_w, src_h);
+        if made.is_none() {
+            // SAFETY: nothing else uses the surface.
+            unsafe { self.surface_fn.destroy_surface(surface, None) };
+        }
+        made
+    }
+
+    fn swapchain_on(&self, surface: vk::SurfaceKHR, hwnd: *mut c_void, src_w: u32, src_h: u32) -> Option<SwapchainState> {
+        let (pd, sf) = (self.phys_dev, &self.surface_fn);
+        // SAFETY: `surface` was made on this instance; `pd` is its device.
+        let (caps, fmts, modes) = unsafe {
+            (
+                sf.get_physical_device_surface_capabilities(pd, surface).ok()?,
+                sf.get_physical_device_surface_formats(pd, surface).ok()?,
+                sf.get_physical_device_surface_present_modes(pd, surface).unwrap_or_default(),
+            )
+        };
+        // Guard against 0x0 extents; clamp to [min, max].
+        let cur = caps.current_extent;
+        let (w, h) = if cur.width != u32::MAX && cur.width != 0 && cur.height != 0 {
+            (cur.width, cur.height)
+        } else {
+            (src_w, src_h)
+        };
+        let w = w.clamp(caps.min_image_extent.width.max(1), caps.max_image_extent.width.max(1));
+        let h = h.clamp(caps.min_image_extent.height.max(1), caps.max_image_extent.height.max(1));
+        // The 8-bit format the surface offers, preferring B8G8R8A8 over
+        // R8G8B8A8. VICTORY_VK_SRGB_SWAPCHAIN takes its sRGB sibling when the
+        // surface offers it: the composite's store then re-encodes the linear
+        // values the planes hold (the fmt43 video is decoded to linear by the
+        // sample and by the compose blit), which is what the console's
+        // scanout does with an 8-bit plane. Off by default until a run shows
+        // the picture right (docs/TODO/vk-intro-present.md).
+        use vk::Format as F;
+        let offered = |f: F| fmts.iter().any(|s| s.format == f);
+        let unorm = [F::B8G8R8A8_UNORM, F::R8G8B8A8_UNORM].into_iter().find(|&f| offered(f)).unwrap_or(F::B8G8R8A8_UNORM);
+        let format = if crate::switch::on("VICTORY_VK_SRGB_SWAPCHAIN") {
+            let sibling = if unorm == F::B8G8R8A8_UNORM { F::B8G8R8A8_SRGB } else { F::R8G8B8A8_SRGB };
+            if offered(sibling) {
+                sibling
+            } else {
+                tracing::warn!(unorm = unorm.as_raw(), sibling = sibling.as_raw(), "no sRGB sibling offered for the swapchain format; using the UNORM one");
+                unorm
+            }
+        } else {
+            unorm
+        };
+        let present_mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
+            .into_iter()
+            .find(|m| modes.contains(m))
+            .unwrap_or(vk::PresentModeKHR::FIFO);
+        let sci = vk::SwapchainCreateInfoKHR::default()
+            .surface(surface)
+            .min_image_count(caps.min_image_count.max(1))
+            .image_format(format)
+            .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .image_extent(vk::Extent2D { width: w, height: h })
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(present_mode)
+            .clipped(true);
+        // SAFETY: `surface` is live and supported by the queue family.
+        let swapchain = match unsafe { self.swapchain_fn.create_swapchain(&sci, None) } {
+            Ok(s) => s,
+            Err(rc) => {
+                tracing::warn!(?rc, "vkCreateSwapchainKHR failed");
+                return None;
+            }
+        };
+        // SAFETY: `swapchain` was just made on this device.
+        let images = unsafe { self.swapchain_fn.get_swapchain_images(swapchain) }.unwrap_or_default();
+        // One view per swapchain image, kept for the swapchain's life
+        // (destroyed only with it): no view is made or destroyed per
+        // present, and a wedged submission still finds its view alive.
+        let views: Vec<vk::ImageView> =
+            images.iter().map(|&img| self.create_image_view_2d(img, format).unwrap_or_default()).collect();
+        let failed = views.iter().filter(|v| **v == vk::ImageView::null()).count();
+        if failed != 0 {
+            tracing::warn!(count = failed, "native Vulkan swapchain: some image views failed");
+        }
+        let sem = || {
+            // SAFETY: a plain semaphore on a live device.
+            unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.unwrap_or_default()
+        };
+        let (acquire_sem, present_sem) = (sem(), sem());
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(format = format.as_raw(), w, h, image_count = images.len(), "native Vulkan swapchain created");
+        }
+        Some(SwapchainState {
+            surface,
+            swapchain,
+            width: w,
+            height: h,
+            format,
+            images,
+            views,
+            acquire_sem,
+            present_sem,
+            hwnd,
+        })
+    }
+
+    /// Locks the swapchain, creating or recreating it for `hwnd` when
+    /// needed. The queue is drained (under `queue_lock`) before an old
+    /// swapchain goes; the lock is not held past this call: a present
+    /// parking on it across its waits wedges every draw (af-2..af-5).
     fn swapchain_ready(
         &self,
         hwnd: *mut c_void,
         src_w: u32,
         src_h: u32,
-    ) -> Option<(
-        crate::vklock::NativeGuard<'_, ()>,
-        crate::vklock::NativeGuard<'_, Option<super::SwapchainState>>,
-    )> {
-        let vk = &self.vk;
-        let gi = vk.get_instance_proc_addr;
-        let gd = vk.get_device_proc_addr;
-        let create_win32: FnCreateWin32 = unsafe { std::mem::transmute(gi(self.instance, c"vkCreateWin32SurfaceKHR".as_ptr())) };
-        let destroy_surface: FnDestroySurface = unsafe { std::mem::transmute(gi(self.instance, c"vkDestroySurfaceKHR".as_ptr())) };
-        let get_caps: FnGetCaps = unsafe { std::mem::transmute(gi(self.instance, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR".as_ptr())) };
-        let get_formats: FnGetFormats = unsafe { std::mem::transmute(gi(self.instance, c"vkGetPhysicalDeviceSurfaceFormatsKHR".as_ptr())) };
-        let create_swap: FnCreateSwap = unsafe { std::mem::transmute(gd(self.device, c"vkCreateSwapchainKHR".as_ptr())) };
-        let destroy_swap: FnDestroySwap = unsafe { std::mem::transmute(gd(self.device, c"vkDestroySwapchainKHR".as_ptr())) };
-        let get_swap_imgs: FnGetSwapImgs = unsafe { std::mem::transmute(gd(self.device, c"vkGetSwapchainImagesKHR".as_ptr())) };
-        let create_sem: FnCreateSem = unsafe { std::mem::transmute(gd(self.device, c"vkCreateSemaphore".as_ptr())) };
-        let lock = self.queue_lock.lock();
-
+    ) -> Option<crate::vklock::NativeGuard<'_, Option<SwapchainState>>> {
         let mut sc = self.swapchain.lock();
-        let need_recreate = match sc.as_ref() {
-            None => true,
-            Some(s) => s.hwnd != hwnd,
-        };
-        if need_recreate {
+        if sc.as_ref().is_none_or(|s| s.hwnd != hwnd) {
             if let Some(old) = sc.take() {
-                unsafe { destroy_swap(self.device, old.swapchain, std::ptr::null()) };
-                unsafe { destroy_surface(self.instance, old.surface, std::ptr::null()) };
-                unsafe { (vk.destroy_fence)(self.device, old.fence, std::ptr::null()) };
-                let destroy_sem: FnDestroySurface = unsafe { std::mem::transmute(gd(self.device, c"vkDestroySemaphore".as_ptr())) };
-                unsafe { destroy_sem(self.device, old.acquire_sem, std::ptr::null()) };
-                unsafe { destroy_sem(self.device, old.present_sem, std::ptr::null()) };
-                for view in old.views {
-                    self.destroy_image_view(view);
-                }
+                let _ql = self.queue_lock.lock();
+                // SAFETY: the queue is used under `queue_lock`.
+                let _ = unsafe { self.device.queue_wait_idle(self.queue) };
+                self.destroy_swapchain_state(old);
             }
-            let mut ci = VkWin32SurfaceCreateInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
-                p_next: std::ptr::null(), flags: 0,
-                hinstance: unsafe { GetModuleHandleW(std::ptr::null()) },
-                hwnd,
-            };
-            let mut surface = 0u64;
-            let rc = unsafe { create_win32(self.instance, &mut ci, std::ptr::null(), &mut surface) };
-            if rc != 0 { tracing::warn!(rc, "vkCreateWin32SurfaceKHR failed"); return None; }
-            let mut caps: VkSurfaceCapabilitiesKHR = unsafe { std::mem::zeroed() };
-            unsafe { get_caps(self.phys_dev, surface, &mut caps) };
-            // Guard against 0x0 extents; clamp to [min, max].
-            let (mut w, mut h) = if caps.current_extent[0] != 0xffffffff && caps.current_extent[0] != 0 && caps.current_extent[1] != 0 {
-                (caps.current_extent[0], caps.current_extent[1])
-            } else { (src_w, src_h) };
-            w = w.clamp(caps.min_image_extent[0].max(1), caps.max_image_extent[0]);
-            h = h.clamp(caps.min_image_extent[1].max(1), caps.max_image_extent[1]);
-            let mut nfmt = 0u32;
-            unsafe { get_formats(self.phys_dev, surface, &mut nfmt, std::ptr::null_mut()) };
-            let mut fmts = vec![VkSurfaceFormatKHR { format: 0, color_space: 0 }; nfmt as usize];
-            unsafe { get_formats(self.phys_dev, surface, &mut nfmt, fmts.as_mut_ptr()) };
-            // The 8-bit format the surface offers, preferring B8G8R8A8 (44)
-            // over R8G8B8A8 (37). VICTORY_VK_SRGB_SWAPCHAIN takes its sRGB
-            // sibling (50 for 44, 43 for 37) when the surface offers it: the
-            // composite's store then re-encodes the linear values the planes
-            // hold (the fmt43 video is decoded to linear by the sample and by
-            // the compose blit), which is what the console's scanout does with
-            // an 8-bit plane. Off by default until a run shows the picture
-            // right (docs/TODO/vk-intro-present.md).
-            let unorm = fmts.iter().find(|f| f.format == 44 || f.format == 37).map(|f| f.format).unwrap_or(44);
-            let fmt = if crate::switch::on("VICTORY_VK_SRGB_SWAPCHAIN") {
-                let sibling = match unorm { 44 => 50, 37 => 43, _ => 0 };
-                if sibling != 0 && fmts.iter().any(|f| f.format == sibling) {
-                    sibling
-                } else {
-                    tracing::warn!(unorm, sibling, "no sRGB sibling offered for the swapchain format; using the UNORM one");
-                    unorm
-                }
-            } else {
-                unorm
-            };
-            type FnGetModes = unsafe extern "system" fn(*mut c_void, u64, *mut u32, *mut u32) -> i32;
-            let get_modes: FnGetModes = unsafe { std::mem::transmute(gi(self.instance, c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr())) };
-            let mut nmodes = 0u32;
-            unsafe { get_modes(self.phys_dev, surface, &mut nmodes, std::ptr::null_mut()) };
-            let mut modes = vec![0u32; nmodes as usize];
-            unsafe { get_modes(self.phys_dev, surface, &mut nmodes, modes.as_mut_ptr()) };
-            let present_mode = if modes.contains(&1) { 1 } else if modes.contains(&0) { 0 } else { 2 };
-            let mut sci = VkSwapchainCreateInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-                p_next: std::ptr::null(), flags: 0, surface,
-                min_image_count: caps.min_image_count.max(1), image_format: fmt,
-                image_color_space: 0, image_extent: [w, h], image_array_layers: 1,
-                image_usage: 0x12, image_sharing_mode: 0, queue_family_index_count: 0,
-                p_queue_family_indices: std::ptr::null(), pre_transform: caps.current_transform,
-                composite_alpha: 0x1, present_mode, clipped: 1, old_swapchain: 0,
-            };
-            let mut swapchain = 0u64;
-            let rc = unsafe { create_swap(self.device, &mut sci, std::ptr::null(), &mut swapchain) };
-            if rc != 0 { tracing::warn!(rc, "vkCreateSwapchainKHR failed"); unsafe { destroy_surface(self.instance, surface, std::ptr::null()) }; return None; }
-            let mut nimg = 0u32;
-            unsafe { get_swap_imgs(self.device, swapchain, &mut nimg, std::ptr::null_mut()) };
-            let mut images = vec![0u64; nimg as usize];
-            unsafe { get_swap_imgs(self.device, swapchain, &mut nimg, images.as_mut_ptr()) };
-            // One view per swapchain image, kept for the swapchain's life
-            // (destroyed only with it): no view is made or destroyed per
-            // present, and a wedged submission still finds its view alive.
-            let views: Vec<u64> = images
-                .iter()
-                .map(|&img| self.create_image_view_2d(img, fmt).unwrap_or(0))
-                .collect();
-            if views.iter().any(|&v| v == 0) {
-                tracing::warn!(count = views.iter().filter(|&&v| v == 0).count(), "native Vulkan swapchain: some image views failed");
-            }
-            let sci2 = VkSemaphoreCreateInfo { s_type: 9, p_next: std::ptr::null(), flags: 0 };
-            let mut a = 0u64; let mut p = 0u64;
-            unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut a) };
-            unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut p) };
-            let fci = super::VkFenceCreateInfo { s_type: 8, p_next: std::ptr::null(), flags: 1 };
-            let mut fence = 0u64;
-            unsafe { (vk.create_fence)(self.device, &fci, std::ptr::null(), &mut fence) };
-            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!(format = fmt, w, h, image_count = nimg, "native Vulkan swapchain created");
-            }
-            *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, views, acquire_sem: a, present_sem: p, fence, hwnd });
+            *sc = Some(self.create_swapchain(hwnd, src_w, src_h)?);
         }
-        if sc.as_ref().is_none() { return None; }
-        Some((lock, sc))
+        Some(sc)
     }
 
-    pub fn present_render_target(&self, hwnd: *mut c_void, rt_key: usize) -> bool {
-        if hwnd.is_null() { return false; }
-        let (src_image, _, _, _, src_w, src_h) = {
-            let rts = self.render_targets.lock();
-            match rts.get(&rt_key) { Some(&t) => t, None => return false }
+    /// The composite's opaque and alpha-blending fullscreen pipelines for
+    /// `format`, from the pipeline cache.
+    fn blit_pipelines(&self, format: vk::Format) -> Option<[(vk::PipelineLayout, vk::Pipeline); 2]> {
+        static BLIT_VERT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        static BLIT_FRAG: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        let (vs, ps) = (BLIT_VERT.get_or_init(build_blit_vert), BLIT_FRAG.get_or_init(build_blit_frag));
+        let pipeline = |blend: Blend| {
+            let mut desc = GraphicsPipelineDesc::new(format, 0);
+            desc.state.blend = blend;
+            desc.state.depth_test = false;
+            desc.state.depth_write = false;
+            self.get_or_compile_graphics_pipeline(BLIT_VS_KEY, BLIT_PS_KEY, vs, ps, &desc)
         };
-        let vk = &self.vk;
-        // Flush any pending graphics/compute batch so the present command does
-        // not race the reusable command buffer (fixes the GPUVM fault trigger).
-        let _ = self.flush_graphics_batch();
-        let _ = self.flush_compute_batch(None);
-        let hwnd = if hwnd.is_null() {
-            let h = crate::host::TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed);
-            if h == 0 { return false; }
-            h as *mut c_void
-        } else { hwnd };
-        // The queue lock comes from `swapchain_ready` and would be held across
-        // the acquire and fence waits below — waits that can spin for seconds
-        // behind a slow submission. `flush_graphics_batch` and the one-shot
-        // submits need that lock to submit, so a present parking on it wedges
-        // every draw (af-2..af-5's stall): it is dropped here and taken only
-        // around this present's own submit.
-        let (_, mut sc) = match self.swapchain_ready(hwnd, src_w, src_h) {
-            Some(x) => x,
-            None => return false,
-        };
-        let s = sc.as_ref().unwrap();
-        let gd = vk.get_device_proc_addr;
-        let acquire: FnAcquire = unsafe { std::mem::transmute(gd(self.device, c"vkAcquireNextImageKHR".as_ptr())) };
-        let queue_present: FnQueuePresent = unsafe { std::mem::transmute(gd(self.device, c"vkQueuePresentKHR".as_ptr())) };
-        let cmd_blit: FnCmdBlit = unsafe { std::mem::transmute(gd(self.device, c"vkCmdBlitImage".as_ptr())) };
-        let cmd_barrier = vk.cmd_pipeline_barrier;
-        let submit = vk.queue_submit;
-        let mut image_idx = 0u32;
-        let ar = bounded_wait(
-            // SAFETY: a plain acquire: the swapchain, semaphore and out
-            // pointer are live; only the timeout varies.
-            |timeout| unsafe { acquire(self.device, s.swapchain, timeout, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) },
-            WAIT_TRY,
-        );
-        if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
-        let swap_image = s.images[image_idx as usize];
-        let (sw, sh) = (s.width, s.height);
-        let genl = super::VK_IMAGE_LAYOUT_GENERAL;
-        let color = super::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        let src_opt = super::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        let dst_opt = super::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        let present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        let range = super::VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        let b = |old: u32, new: u32, img: u64, src_a: u32, dst_a: u32| super::VkImageMemoryBarrier {
-            s_type: 45, p_next: std::ptr::null(), src_access_mask: src_a, dst_access_mask: dst_a,
-            old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
-            image: img, subresource_range: range,
-        };
-        let cmd_guard = self.reusable_cmd.lock();
-        let cmd = *cmd_guard;
-        let begin = vk.begin_cmd_buf;
-        let end = vk.end_cmd_buf;
-        let reset = vk.reset_fences;
-        let wait = vk.wait_for_fences;
-        let bi = super::VkCommandBufferBeginInfo {
-            s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
-        };
-        unsafe {
-            let _ = reset(self.device, 1, &s.fence);
-            let _ = begin(cmd, &bi);
-            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(color, src_opt, src_image, 0x100, 0x800), b(0, dst_opt, swap_image, 0, 0x400)].as_ptr());
-            let blit = VkImageBlit {
-                src_subresource: VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-                src_offsets: [[0, 0, 0], [src_w as i32, src_h as i32, 1]],
-                dst_subresource: VkImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-                dst_offsets: [[0, 0, 0], [sw as i32, sh as i32, 1]],
-            };
-            cmd_blit(cmd, src_image, src_opt, swap_image, dst_opt, 1, &blit, 1);
-            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(src_opt, color, src_image, 0x800, 0x100), b(dst_opt, present, swap_image, 0x400, 0)].as_ptr());
-            let _ = end(cmd);
-        }
-        let si = super::VkSubmitInfo {
-            s_type: 4, p_next: std::ptr::null(), wait_sem_count: 1, wait_sems: &s.acquire_sem,
-            wait_dst_stage_mask: &super::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
-        };
-        // SAFETY: a closed command buffer; the swapchain's semaphore and
-        // fence are ours. The queue lock is held only across the submit.
-        {
-            let _ql = self.queue_lock.lock();
-            if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 {
-                tracing::warn!("the present's submit failed; its acquired image is lost");
-                return false;
-            }
-        }
-        // A fence that never signals must not hang the frame loop either —
-        // but dropping the frame here would leak the acquired FIFO image, and
-        // after image_count leaks no image is ever free again (af-2..af-5's
-        // stall: the acquire then times out forever while the present holds
-        // its locks). So the image goes back: the present waits the composite
-        // submission's semaphore, and whatever the wedged frame left in the
-        // image shows late instead of starving the swapchain.
-        // SAFETY: a plain fence wait; only the timeout varies.
-        if bounded_wait(|timeout| unsafe { wait(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
-            tracing::warn!("the present's fence timed out; presenting anyway so the acquired image returns");
-        }
-        let pi = VkPresentInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
-            wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
-            swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
-        };
-        let pr = unsafe { queue_present(self.queue, &pi) };
-        if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
-        true
+        Some([pipeline(Blend::OPAQUE)?, pipeline(Blend::ALPHA)?])
     }
 
     /// Presents several render targets as one image, bottom plane first:
@@ -395,189 +260,173 @@ impl super::VkContext {
     /// resources, bottom first; those without a native render target are
     /// skipped.
     pub fn present_render_targets(&self, hwnd: *mut c_void, keys: &[usize]) -> bool {
-        if hwnd.is_null() || keys.is_empty() { return false; }
+        if hwnd.is_null() || keys.is_empty() {
+            return false;
+        }
         // The planes' images and views, bottom first.
-        let planes: Vec<(u64, u64)> = {
+        let planes: Vec<(vk::Image, vk::ImageView)> = {
             let rts = self.render_targets.lock();
-            keys.iter()
-                .filter_map(|&k| rts.get(&k).map(|&(img, _, view, _, _, _)| (img, view)))
-                .collect()
+            keys.iter().filter_map(|k| rts.get(k).map(|t| (t.0, t.2))).collect()
         };
-        if planes.is_empty() { return false; }
-        let vk = &self.vk;
+        if planes.is_empty() {
+            return false;
+        }
         let _ = self.flush_graphics_batch();
         let _ = self.flush_compute_batch(None);
-        let hwnd = if hwnd.is_null() {
-            let h = crate::host::TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed);
-            if h == 0 { return false; }
-            h as *mut c_void
-        } else { hwnd };
-        // As the single-plane present: the queue lock is not held across the
-        // acquire and fence waits (a present parking on it wedges every
-        // draw's flush), only around this present's own submit.
-        let (_, mut sc) = match self.swapchain_ready(hwnd, 3840, 2160) {
-            Some(x) => x,
-            None => return false,
+        let Some(mut sc) = self.swapchain_ready(hwnd, 3840, 2160) else {
+            return false;
         };
-        let s = sc.as_ref().unwrap();
-        // Fullscreen-blit pipelines for the swapchain's format, compiled once:
-        // one opaque for the bottom plane, one alpha-blending for the rest.
-        struct BlitPso { fmt: u32, layout: u64, opaque: u64, blend: u64 }
-        // A critical-section lock like the context's (`VICTORY_LOCKS=cs`):
-        // the present thread parks here when a wakeup is lost, and a static
-        // cannot take `NativeMutex::new`, so it goes through a `OnceLock`.
-        static BLIT_PSO: std::sync::OnceLock<crate::vklock::NativeMutex<Option<BlitPso>>> =
-            std::sync::OnceLock::new();
-        static BLIT_VERT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-        static BLIT_FRAG: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-        let (vs, ps) = (
-            BLIT_VERT.get_or_init(build_blit_vert),
-            BLIT_FRAG.get_or_init(build_blit_frag),
-        );
-        let (layout, pso_opaque, pso_blend) = {
-            let mut g = BLIT_PSO.get_or_init(|| crate::vklock::NativeMutex::new(None)).lock();
-            if g.as_ref().is_none_or(|b| b.fmt != s.format) {
-                let opaque = self.compile_graphics_pipeline_full_ex(
-                    vs, ps, 0, s.format, 0, 0, 0, 3, &[], &[],
-                    0, 0, 0, 6, 7, 0, 1, 7, 0, 0xf,
-                );
-                let blend = self.compile_graphics_pipeline_full_ex(
-                    vs, ps, 0, s.format, 0, 0, 0, 3, &[], &[],
-                    1, 0, 0, 6, 7, 0, 1, 7, 0, 0xf,
-                );
-                match (opaque, blend) {
-                    (Some((l, po)), Some((_, pb))) => {
-                        *g = Some(BlitPso { fmt: s.format, layout: l, opaque: po, blend: pb });
-                    }
-                    _ => {
-                        tracing::warn!("native Vulkan present: blit pipeline failed");
-                        return false;
-                    }
-                }
-            }
-            let b = g.as_ref().unwrap();
-            (b.layout, b.opaque, b.blend)
+        let Some(s) = sc.as_ref() else { return false };
+        let Some([opaque, blend]) = self.blit_pipelines(s.format) else {
+            tracing::warn!("native Vulkan present: blit pipeline failed");
+            return false;
         };
-        let gd = vk.get_device_proc_addr;
-        let acquire: FnAcquire = unsafe { std::mem::transmute(gd(self.device, c"vkAcquireNextImageKHR".as_ptr())) };
-        let queue_present: FnQueuePresent = unsafe { std::mem::transmute(gd(self.device, c"vkQueuePresentKHR".as_ptr())) };
-        let cmd_barrier = vk.cmd_pipeline_barrier;
-        let submit = vk.queue_submit;
-        let mut image_idx = 0u32;
-        let ar = bounded_wait(
-            // SAFETY: a plain acquire: the swapchain, semaphore and out
-            // pointer are live; only the timeout varies.
-            |timeout| unsafe { acquire(self.device, s.swapchain, timeout, s.acquire_sem, std::ptr::null_mut(), &mut image_idx) },
+        let acquired = bounded_wait(
+            // SAFETY: a plain acquire: the swapchain and semaphore are live;
+            // only the timeout varies.
+            |timeout| unsafe {
+                self.swapchain_fn.acquire_next_image(s.swapchain, timeout, s.acquire_sem, vk::Fence::null())
+            },
             WAIT_TRY,
         );
-        if ar != 0 && ar != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = ar, "vkAcquireNextImageKHR failed"); return false; }
+        let image_idx = match acquired {
+            Ok((i, _suboptimal)) => i,
+            Err(rc) => {
+                tracing::warn!(?rc, "vkAcquireNextImageKHR failed");
+                if rc == vk::Result::ERROR_OUT_OF_DATE_KHR {
+                    self.drop_swapchain(&mut sc);
+                }
+                return false;
+            }
+        };
         let swap_image = s.images[image_idx as usize];
         let (sw, sh) = (s.width, s.height);
-        let color = super::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        let shader_read = super::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        let present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        let range = super::VkImageSubresourceRange { aspect_mask: 1, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        let b = |old: u32, new: u32, img: u64, src_a: u32, dst_a: u32| super::VkImageMemoryBarrier {
-            s_type: 45, p_next: std::ptr::null(), src_access_mask: src_a, dst_access_mask: dst_a,
-            old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
-            image: img, subresource_range: range,
-        };
-        // The view kept for this swapchain image since creation; `0` marks a
-        // view that failed to make (warned then), so the frame is dropped.
-        let Some(&swap_view) = s.views.get(image_idx as usize).filter(|&&v| v != 0) else {
+        // The view kept for this swapchain image since creation; a null view
+        // failed to make (warned then), so the frame is dropped.
+        let Some(&swap_view) = s.views.get(image_idx as usize).filter(|v| **v != vk::ImageView::null()) else {
             tracing::warn!(image_idx, "native Vulkan present: no view for the swapchain image");
             return false;
         };
+        let color = vk::ImageAspectFlags::COLOR;
+        let att = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let (cw, sr) = (vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::SHADER_READ);
+        // The swapchain image to color attachment, the planes to shader read;
+        // after, the planes back and the swapchain image to present. All at
+        // ALL_COMMANDS: the planes are read by fragment shaders and the image
+        // is written as an attachment, which a transfer-stage barrier (the
+        // old one) does not order.
+        let mut pre = vec![image_barrier(swap_image, color, (vk::ImageLayout::UNDEFINED, att), (vk::AccessFlags::empty(), cw))];
+        pre.extend(planes.iter().map(|&(img, _)| image_barrier(img, color, (att, read), (cw, sr))));
+        let mut post: Vec<_> = planes.iter().map(|&(img, _)| image_barrier(img, color, (read, att), (sr, cw))).collect();
+        post.push(image_barrier(swap_image, color, (att, vk::ImageLayout::PRESENT_SRC_KHR), (cw, vk::AccessFlags::empty())));
+        let extent = vk::Extent2D { width: sw, height: sh };
+        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+        let target = [vk::RenderingAttachmentInfo::default()
+            .image_view(swap_view)
+            .image_layout(att)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+        let ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&target);
+        // A positive-height viewport samples each plane 1:1.
+        let vp = vk::Viewport { x: 0.0, y: 0.0, width: sw as f32, height: sh as f32, min_depth: 0.0, max_depth: 1.0 };
         let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
-        let bi = super::VkCommandBufferBeginInfo {
-            s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),
-        };
-        unsafe {
-            let _ = (vk.reset_fences)(self.device, 1, &s.fence);
-            let _ = (vk.begin_cmd_buf)(cmd, &bi);
-            // The swapchain image to color attachment, the planes to shader read.
-            let mut pre: Vec<super::VkImageMemoryBarrier> = Vec::with_capacity(planes.len() + 1);
-            pre.push(b(0, color, swap_image, 0, 0x100));
-            for &(img, _) in &planes {
-                pre.push(b(color, shader_read, img, 0x100, 0x20));
-            }
-            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), pre.len() as u32, pre.as_ptr());
-            let att = super::VkRenderingAttachmentInfo {
-                s_type: 1_000_044_001, p_next: std::ptr::null(),
-                image_view: swap_view, image_layout: color,
-                resolve_mode: 0, resolve_image_view: 0, resolve_image_layout: 0,
-                load_op: 1, store_op: 0, clear_value: [0.0, 0.0, 0.0, 1.0],
-            };
-            let ri = super::VkRenderingInfo {
-                s_type: 1_000_044_000, p_next: std::ptr::null(), flags: 0,
-                render_area: super::VkRect2D { offset: [0, 0], extent: [sw, sh] },
-                layer_count: 1, view_mask: 0,
-                color_attachment_count: 1, color_attachments: &att,
-                depth_attachment: std::ptr::null(), stencil_attachment: std::ptr::null(),
-            };
-            (vk.cmd_begin_rendering)(cmd, &ri);
-            // A positive-height viewport samples each plane 1:1, like the
-            // vkCmdBlitImage the single-plane present uses.
-            let vp = super::VkViewport { x: 0.0, y: 0.0, width: sw as f32, height: sh as f32, min_depth: 0.0, max_depth: 1.0 };
-            let sciss = super::VkRect2D { offset: [0, 0], extent: [sw, sh] };
-            (vk.cmd_set_viewport)(cmd, 0, 1, &vp);
-            (vk.cmd_set_scissor)(cmd, 0, 1, &sciss);
-            for (i, &(_, view)) in planes.iter().enumerate() {
-                let pso = if i == 0 { pso_opaque } else { pso_blend };
-                (vk.cmd_bind_pipeline)(cmd, super::VK_PIPELINE_BIND_POINT_GRAPHICS, pso);
-                let set = self.alloc_current_desc_set();
-                self.update_descriptor_set_image(0, 2, view, 0, shader_read);
-                self.update_descriptor_set_image(
-                    super::GRAPHICS_MAX_SAMPLED_IMAGES, 0, 0, self.default_sampler(), 0,
-                );
-                (vk.cmd_bind_descriptor_sets)(cmd, super::VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, std::ptr::null());
-                (vk.cmd_draw)(cmd, 3, 1, 0, 0);
-            }
-            (vk.cmd_end_rendering)(cmd);
-            let mut post: Vec<super::VkImageMemoryBarrier> = Vec::with_capacity(planes.len() + 1);
-            for &(img, _) in &planes {
-                post.push(b(shader_read, color, img, 0x20, 0x100));
-            }
-            post.push(b(color, present, swap_image, 0x100, 0));
-            cmd_barrier(cmd, 0x1000, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), post.len() as u32, post.as_ptr());
-            let _ = (vk.end_cmd_buf)(cmd);
+        // The present records `reusable_cmd` like any one-shot, so it waits
+        // for the last one-shot first and signals `oneshot_fence` itself.
+        if !self.rearm_oneshot() {
+            return false;
         }
-        drop(cmd_guard);
-        let si = super::VkSubmitInfo {
-            s_type: 4, p_next: std::ptr::null(), wait_sem_count: 1, wait_sems: &s.acquire_sem,
-            wait_dst_stage_mask: &super::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
+        let d = &self.device;
+        let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is ours under `cmd_guard`, not pending (re-armed
+        // above). Every image and view is live; each plane's set is written
+        // before it is bound.
+        let recorded = unsafe {
+            d.begin_command_buffer(cmd, &bi).is_ok() && {
+                cmd_image_barriers(d, cmd, ALL_STAGES, &pre);
+                d.cmd_begin_rendering(cmd, &ri);
+                d.cmd_set_viewport(cmd, 0, &[vp]);
+                d.cmd_set_scissor(cmd, 0, &[area]);
+                for (i, &(_, view)) in planes.iter().enumerate() {
+                    let (layout, pso) = if i == 0 { opaque } else { blend };
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pso);
+                    let set = self.alloc_current_desc_set();
+                    self.bind_sampled_image(0, view);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+                    d.cmd_draw(cmd, 3, 1, 0, 0);
+                }
+                d.cmd_end_rendering(cmd);
+                cmd_image_barriers(d, cmd, ALL_STAGES, &post);
+                d.end_command_buffer(cmd).is_ok()
+            }
         };
-        // SAFETY: a closed command buffer; the swapchain's semaphore and
-        // fence are ours. The queue lock is held only across the submit.
+        if !recorded {
+            return false;
+        }
+        let (waits, signals, cmds) = ([s.acquire_sem], [s.present_sem], [cmd]);
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let si = vk::SubmitInfo::default()
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&stages)
+            .command_buffers(&cmds)
+            .signal_semaphores(&signals);
         {
             let _ql = self.queue_lock.lock();
-            if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 {
+            // SAFETY: a closed command buffer; the semaphores and fence are
+            // ours. The queue lock is held only across the submit.
+            if unsafe { d.queue_submit(self.queue, &[si], self.oneshot_fence) }.is_err() {
                 tracing::warn!("the present's submit failed; its acquired image is lost");
                 return false;
             }
         }
-        // As above: a fence that times out must not drop the frame — the
-        // acquired FIFO image would be leaked, and after image_count leaks
-        // the acquire starves forever (af-2..af-5's stall). The present goes
-        // through and waits the composite submission's semaphore; the views
-        // live with the swapchain, so a late frame leaves nothing to clean up
+        drop(cmd_guard);
+        // A fence that never signals must not hang the frame loop either —
+        // but dropping the frame here would leak the acquired FIFO image, and
+        // after image_count leaks no image is ever free again (af-2..af-5's
+        // stall: the acquire then times out forever while the present holds
+        // its locks). So the image goes back: the present waits the composite
+        // submission's semaphore, and whatever the wedged frame left in the
+        // image shows late instead of starving the swapchain. The views live
+        // with the swapchain, so a late frame leaves nothing to clean up
         // under a running submission.
         // SAFETY: a plain fence wait; only the timeout varies.
-        if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
+        if bounded_wait(|timeout| unsafe { d.wait_for_fences(&[self.oneshot_fence], true, timeout) }, WAIT_TRY).is_err() {
             tracing::warn!("the present's fence timed out; presenting anyway so the acquired image returns");
         }
-        let pi = VkPresentInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
-            wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
-            swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
+        let (swapchains, indices) = ([s.swapchain], [image_idx]);
+        let pi = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signals)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        let presented = {
+            let _ql = self.queue_lock.lock();
+            // SAFETY: the queue is used under `queue_lock`; the image was
+            // acquired above and its semaphore is signaled by the submit.
+            unsafe { self.swapchain_fn.queue_present(self.queue, &pi) }
         };
-        let pr = unsafe { queue_present(self.queue, &pi) };
-        if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
-        true
+        match presented {
+            Ok(_suboptimal) => true,
+            Err(rc) => {
+                tracing::warn!(?rc, "vkQueuePresentKHR failed");
+                if rc == vk::Result::ERROR_OUT_OF_DATE_KHR {
+                    self.drop_swapchain(&mut sc);
+                }
+                false
+            }
+        }
     }
 
+    /// Destroys an out-of-date swapchain so the next present makes a new one.
+    fn drop_swapchain(&self, sc: &mut Option<SwapchainState>) {
+        if let Some(old) = sc.take() {
+            let _ql = self.queue_lock.lock();
+            // SAFETY: the queue is used under `queue_lock`.
+            let _ = unsafe { self.device.queue_wait_idle(self.queue) };
+            self.destroy_swapchain_state(old);
+        }
+    }
 }
 
 /// A minimal SPIR-V assembler: writes the module header, appends one
@@ -605,12 +454,10 @@ impl Asm {
     fn strs(&self, s: &str) -> Vec<u32> {
         let mut b = s.as_bytes().to_vec();
         b.push(0);
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0);
         }
-        b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+        b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
     }
 
     fn finish(self) -> Vec<u32> {

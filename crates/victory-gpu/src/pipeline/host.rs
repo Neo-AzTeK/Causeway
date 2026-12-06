@@ -351,44 +351,6 @@ impl Stage {
     }
 }
 
-/// D3D12 `D3D12_BLEND` (1-based) to `VkBlendFactor`.
-fn d3d12_to_vk_blend_factor(b: i32) -> u32 {
-    match b {
-        1 => 0,  // ZERO
-        2 => 1,  // ONE
-        3 => 2,  // SRC_COLOR
-        4 => 3,  // INV_SRC_COLOR
-        5 => 6,  // SRC_ALPHA
-        6 => 7,  // INV_SRC_ALPHA
-        7 => 8,  // DEST_ALPHA
-        8 => 9,  // INV_DEST_ALPHA
-        9 => 4,  // DEST_COLOR
-        10 => 5, // INV_DEST_COLOR
-        11 => 14, // SRC_ALPHA_SAT
-        14 => 10, // BLEND_FACTOR
-        15 => 11, // INV_BLEND_FACTOR
-        _ => 1,
-    }
-}
-/// D3D12 `D3D12_COMPARISON_FUNC` (1-based) to `VkCompareOp` (0-based).
-fn d3d12_to_vk_compare_op(f: i32) -> u32 {
-    match f {
-        1..=8 => (f - 1) as u32, // NEVER..ALWAYS
-        _ => 3,                    // LESS_OR_EQUAL
-    }
-}
-
-/// D3D12 `D3D12_BLEND_OP` (1-based) to `VkBlendOp`.
-fn d3d12_to_vk_blend_op(op: i32) -> u32 {
-    match op {
-        1 => 0, // ADD
-        2 => 1, // SUBTRACT
-        3 => 2, // REV_SUBTRACT
-        4 => 3, // MIN
-        5 => 4, // MAX
-        _ => 0,
-    }
-}
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -425,21 +387,8 @@ pub(crate) struct HostPipeline {
     /// A native-Vulkan-only pipeline (D3D12 build refused, SPIR-V ok): its
     /// `pso`/`root` are null and the D3D12 draw path must not run it.
     pub(crate) native_only: bool,
-    /// D3D12-derived PSO state for the native Vulkan pipeline: blend enable,
-    /// cull mode (0=none,1=front,2=back), depth-test enable, its compare op,
-    /// and depth-write enable.
-    pub(crate) vk_blend_enable: u32,
-    pub(crate) vk_cull_mode: u32,
-    pub(crate) vk_depth_write: u32,
-    pub(crate) vk_depth_enable: u32,
-    pub(crate) vk_depth_compare: u32,
-    pub(crate) vk_src_blend: u32,
-    pub(crate) vk_dst_blend: u32,
-    pub(crate) vk_blend_op: u32,
-    pub(crate) vk_src_blend_alpha: u32,
-    pub(crate) vk_dst_blend_alpha: u32,
-    pub(crate) vk_blend_op_alpha: u32,
-    pub(crate) vk_write_mask: u32,
+    /// The D3D12-derived state of the native Vulkan pipeline.
+    pub(crate) vk_state: crate::vk::PsoState,
     /// The lazily-built D3D12 pipeline for `native_only` pipelines.
     #[allow(dead_code)]
     lazy: std::sync::OnceLock<Option<Box<HostPipeline>>>,
@@ -567,18 +516,7 @@ impl HostPipeline {
                     native_only: true,
                     lazy: std::sync::OnceLock::new(),
                 lazy_state: None,
-                    vk_blend_enable: 1,
-                    vk_cull_mode: 0,
-    vk_depth_write: 1,
-                    vk_depth_enable: 1,
-                    vk_depth_compare: 3,
-                    vk_src_blend: 6,
-                    vk_dst_blend: 7,
-                    vk_blend_op: 0,
-                    vk_src_blend_alpha: 1,
-                    vk_dst_blend_alpha: 7,
-                    vk_blend_op_alpha: 0,
-                    vk_write_mask: 0xf,
+                    vk_state: crate::vk::PsoState::default(),
                 });
             }
         }
@@ -668,22 +606,7 @@ impl HostPipeline {
             native_only: true,
                     lazy: std::sync::OnceLock::new(),
                 lazy_state: Some(g.clone()),
-            vk_blend_enable: g.blend.RenderTarget[0].BlendEnable.0 as u32,
-            vk_cull_mode: match g.rasterizer.CullMode {
-                D3D12_CULL_MODE_NONE => 0,
-                D3D12_CULL_MODE_FRONT => 1,
-                _ => 2,
-            },
-            vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
-            vk_depth_enable: u32::from(g.depth.DepthEnable.0 != 0),
-            vk_depth_compare: d3d12_to_vk_compare_op(g.depth.DepthFunc.0),
-            vk_src_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].SrcBlend.0),
-            vk_dst_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].DestBlend.0),
-            vk_blend_op: d3d12_to_vk_blend_op(g.blend.RenderTarget[0].BlendOp.0),
-            vk_src_blend_alpha: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].SrcBlendAlpha.0),
-            vk_dst_blend_alpha: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].DestBlendAlpha.0),
-            vk_blend_op_alpha: d3d12_to_vk_blend_op(g.blend.RenderTarget[0].BlendOpAlpha.0),
-            vk_write_mask: u32::from(g.blend.RenderTarget[0].RenderTargetWriteMask),
+            vk_state: crate::vk::PsoState::from_d3d12(&g.blend.RenderTarget[0], &g.rasterizer, &g.depth),
         })
     }
 
@@ -1102,18 +1025,7 @@ impl HostPipeline {
                 native_only: false,
                 lazy: std::sync::OnceLock::new(),
                 lazy_state: None,
-                vk_blend_enable: 1,
-                vk_cull_mode: 0,
-vk_depth_write: 1,
-                vk_depth_enable: 1,
-                vk_depth_compare: 3,
-                    vk_src_blend: 6,
-                    vk_dst_blend: 7,
-                    vk_blend_op: 0,
-                    vk_src_blend_alpha: 1,
-                    vk_dst_blend_alpha: 7,
-                    vk_blend_op_alpha: 0,
-                    vk_write_mask: 0xf,
+                vk_state: crate::vk::PsoState::default(),
             });
         }
         let Some(g) = g else {
@@ -1154,18 +1066,7 @@ vk_depth_write: 1,
                 native_only: false,
                 lazy: std::sync::OnceLock::new(),
                 lazy_state: None,
-                vk_blend_enable: 1,
-                vk_cull_mode: 0,
-vk_depth_write: 1,
-                vk_depth_enable: 1,
-                vk_depth_compare: 3,
-                    vk_src_blend: 6,
-                    vk_dst_blend: 7,
-                    vk_blend_op: 0,
-                    vk_src_blend_alpha: 1,
-                    vk_dst_blend_alpha: 7,
-                    vk_blend_op_alpha: 0,
-                    vk_write_mask: 0xf,
+                vk_state: crate::vk::PsoState::default(),
             });
         }
 
@@ -1266,22 +1167,7 @@ vk_depth_write: 1,
             native_only: false,
                 lazy: std::sync::OnceLock::new(),
                 lazy_state: Some(g.clone()),
-            vk_blend_enable: g.blend.RenderTarget[0].BlendEnable.0 as u32,
-            vk_cull_mode: match g.rasterizer.CullMode {
-                D3D12_CULL_MODE_NONE => 0,
-                D3D12_CULL_MODE_FRONT => 1,
-                _ => 2,
-            },
-            vk_depth_write: u32::from(g.depth.DepthWriteMask.0 != 0),
-            vk_depth_enable: u32::from(g.depth.DepthEnable.0 != 0),
-            vk_depth_compare: d3d12_to_vk_compare_op(g.depth.DepthFunc.0),
-            vk_src_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].SrcBlend.0),
-            vk_dst_blend: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].DestBlend.0),
-            vk_blend_op: d3d12_to_vk_blend_op(g.blend.RenderTarget[0].BlendOp.0),
-            vk_src_blend_alpha: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].SrcBlendAlpha.0),
-            vk_dst_blend_alpha: d3d12_to_vk_blend_factor(g.blend.RenderTarget[0].DestBlendAlpha.0),
-            vk_blend_op_alpha: d3d12_to_vk_blend_op(g.blend.RenderTarget[0].BlendOpAlpha.0),
-            vk_write_mask: u32::from(g.blend.RenderTarget[0].RenderTargetWriteMask),
+            vk_state: crate::vk::PsoState::from_d3d12(&g.blend.RenderTarget[0], &g.rasterizer, &g.depth),
         })
     }
 }

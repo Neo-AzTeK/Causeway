@@ -230,9 +230,9 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// Safely detiles mip 0 of a 2D title texture into linear bytes for Vulkan SRV
 /// upload, returning `(width, height, vk_format, linear_bytes)`.
 #[cfg(windows)]
-pub(crate) fn detile_mip0(resource: This) -> Option<(u32, u32, u32, Vec<u8>)> {
+pub(crate) fn detile_mip0(resource: This) -> Option<(u32, u32, ash::vk::Format, Vec<u8>)> {
     let (ptr, desc) = texture_memory(resource)?;
-    let (vk_fmt, block_dim, block_bytes) = crate::vk::VkContext::dxgi_to_vk_format(pc_format(desc.format))?;
+    let (vk_fmt, block_dim, block_bytes) = crate::vk::dxgi_to_vk_format(pc_format(desc.format))?;
     let tex = texture_layout(&desc)?;
     let plane = tex.planes.first()?;
     let tiled_len = usize::try_from(plane.layout.size).ok()?;

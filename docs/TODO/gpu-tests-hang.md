@@ -30,3 +30,7 @@ status: open
       been rejected", exit 9); run with `--test-threads=1` it ends, but 14
       `inplace::`, `memory::` and `watch::` tests fail (in-place views and
       guards; first: `a_buffer_in_a_view_is_used_in_place` reads 0).
+      2026-12-06, RX 6800S, vk-rework at 0928b4d5 and with the ash port on
+      top: `draw::`, `memory::`, `host::batch::`, `bindless::` give the same
+      15 failures and 21 passes both ways; the full parallel run aborts at
+      about test 193 of 410.

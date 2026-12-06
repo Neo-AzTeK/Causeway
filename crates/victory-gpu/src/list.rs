@@ -535,8 +535,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                             // SAFETY: a live resource.
                             unsafe { r.GetDesc() }
                         })
-                        .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
-                        .unwrap_or((0, 0, 37));
+                        .map(|d| (d.Width as u32, d.Height, crate::vk::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(ash::vk::Format::R8G8B8A8_UNORM, |(f, _, _)| f)))
+                        .unwrap_or((0, 0, ash::vk::Format::R8G8B8A8_UNORM));
                     native_only = vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
                         && crate::switch::kept("skip_mirrored_ops");
                 }
@@ -683,8 +683,8 @@ extern "system" fn copy_texture_region(
                         // SAFETY: a live resource.
                         unsafe { r.GetDesc() }
                     })
-                    .map(|d| (d.Width as u32, d.Height, crate::vk::VkContext::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(37, |(f, _, _)| f)))
-                    .unwrap_or((0, 0, 37));
+                    .map(|d| (d.Width as u32, d.Height, crate::vk::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(ash::vk::Format::R8G8B8A8_UNORM, |(f, _, _)| f)))
+                    .unwrap_or((0, 0, ash::vk::Format::R8G8B8A8_UNORM));
                 native_only = whole
                     && vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
                     && crate::switch::kept("skip_mirrored_ops");

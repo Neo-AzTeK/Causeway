@@ -2,22 +2,60 @@
 
 use super::*;
 
+/// What `VkContext::new` has made so far, destroyed in reverse on a failure.
+/// Destroying a null handle is a no-op in Vulkan, so every field starts null.
+#[derive(Default)]
+struct Made {
+    cmd_pools: Vec<vk::CommandPool>,
+    fences: Vec<vk::Fence>,
+    set_layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    /// Freed with `desc_pool`.
+    default_desc_set: vk::DescriptorSet,
+    sampler: vk::Sampler,
+}
+
+impl Made {
+    /// # Safety
+    /// Every handle was made on `device`, and nothing uses it any more.
+    unsafe fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the caller's contract; null handles are ignored by Vulkan.
+        unsafe {
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_descriptor_pool(self.desc_pool, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            for &f in &self.fences {
+                device.destroy_fence(f, None);
+            }
+            for &p in &self.cmd_pools {
+                device.destroy_command_pool(p, None);
+            }
+        }
+    }
+}
+
+/// A queue family that can do graphics, compute and sparse binding, else
+/// compute and sparse binding, else compute.
+fn pick_queue_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
+    let has = |q: &vk::QueueFamilyProperties, f: vk::QueueFlags| q.queue_flags.contains(f);
+    let all = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING;
+    let cs = vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING;
+    families
+        .iter()
+        .position(|q| has(q, all))
+        .or_else(|| families.iter().position(|q| has(q, cs)))
+        .or_else(|| families.iter().position(|q| has(q, vk::QueueFlags::COMPUTE)))
+        .map(|i| i as u32)
+}
+
 impl VkContext {
     pub fn new() -> Option<Self> {
-        let Some(vk) = VkLoader::load() else {
-            tracing::warn!("VkContext::new: VkLoader::load failed");
+        let Some(entry) = load_entry() else {
+            tracing::warn!("VkContext::new: vulkan-1.dll not loaded");
             return None;
         };
-        let app = VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: std::ptr::null(),
-            app_name: c"victory".as_ptr().cast(),
-            app_ver: 1,
-            engine_name: c"victory".as_ptr().cast(),
-            engine_ver: 1,
-            api_version: VK_API_VERSION_1_3,
-        };
-        let swapchain_exts = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+        let app = app_info();
+        let instance_exts = [ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
         // `VICTORY_VK_VALIDATION`: Khronos validation (or the named layers)
         // on the instance the title runs on — the instance the caps probe
         // makes is short-lived and stays without layers. Without a debug
@@ -28,445 +66,255 @@ impl VkContext {
         if !layers.is_empty() {
             tracing::info!(?layers, "native Vulkan instance layers on (VICTORY_VK_VALIDATION)");
         }
-        let ici = VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            app_info: &app,
-            layer_count: layer_ptrs.len() as u32,
-            layers: layer_ptrs.as_ptr().cast(),
-            ext_count: swapchain_exts.len() as u32,
-            exts: swapchain_exts.as_ptr().cast(),
-        };
-        let mut instance = std::ptr::null_mut();
-        let mut rc = unsafe { (vk.create_instance)(&ici, std::ptr::null(), &mut instance) };
-        if rc != VK_SUCCESS && !layers.is_empty() {
+        let ici = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_layer_names(&layer_ptrs)
+            .enabled_extension_names(&instance_exts);
+        // SAFETY: the create info and the arrays it points to are live.
+        let mut made = unsafe { entry.create_instance(&ici, None) };
+        if let Err(rc) = made
+            && !layers.is_empty()
+        {
             // A missing layer must not cost the backend: retry without any.
-            tracing::warn!(rc, "VkContext::new: vkCreateInstance failed with layers; retrying without");
-            let bare = VkInstanceCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-                p_next: std::ptr::null(),
-                flags: 0,
-                app_info: &app,
-                layer_count: 0,
-                layers: std::ptr::null(),
-                ext_count: swapchain_exts.len() as u32,
-                exts: swapchain_exts.as_ptr().cast(),
-            };
-            rc = unsafe { (vk.create_instance)(&bare, std::ptr::null(), &mut instance) };
+            tracing::warn!(?rc, "VkContext::new: vkCreateInstance failed with layers; retrying without");
+            let bare = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&instance_exts);
+            // SAFETY: as above.
+            made = unsafe { entry.create_instance(&bare, None) };
         }
-        if rc != VK_SUCCESS {
-            tracing::warn!(rc, "VkContext::new: vkCreateInstance failed");
-            return None;
-        }
-        let Some((pd, caps)) = probe_on_instance(&vk, instance) else {
-            tracing::warn!("VkContext::new: probe_on_instance failed");
-            unsafe { (vk.destroy_instance)(instance, std::ptr::null()) };
+        let instance = match made {
+            Ok(i) => i,
+            Err(rc) => {
+                tracing::warn!(?rc, "VkContext::new: vkCreateInstance failed");
+                return None;
+            }
+        };
+        // SAFETY: nothing made from `instance` is alive when `new` gives up.
+        let fail = |instance: &ash::Instance| unsafe { instance.destroy_instance(None) };
+
+        let Some((pd, caps)) = probe_on_instance(&instance) else {
+            tracing::warn!("VkContext::new: no Vulkan 1.3 device");
+            fail(&instance);
             return None;
         };
         if !caps.buffer_device_address {
             tracing::warn!("VkContext::new: missing bufferDeviceAddress");
-            unsafe { (vk.destroy_instance)(instance, std::ptr::null()) };
+            fail(&instance);
             return None;
         }
-        let mut qcount = 0u32;
-        unsafe { (vk.get_queue_families)(pd, &mut qcount, std::ptr::null_mut()) };
-        let mut qprops = vec![VkQueueFamilyProperties::default(); qcount as usize];
-        unsafe { (vk.get_queue_families)(pd, &mut qcount, qprops.as_mut_ptr()) };
-        let qfam = qprops
-            .iter()
-            .position(|q| (q.queue_flags & (0x1 | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)) == (0x1 | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT))
-            .or_else(|| qprops.iter().position(|q| (q.queue_flags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_SPARSE_BINDING_BIT)))
-            .or_else(|| qprops.iter().position(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0))? as u32;
+        // SAFETY: `pd` came from `instance`.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let Some(qfam) = pick_queue_family(&families) else {
+            tracing::warn!("VkContext::new: no compute queue");
+            fail(&instance);
+            return None;
+        };
+        // SAFETY: as above.
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(pd) };
 
-        let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
-        unsafe { (vk.get_mem_props)(pd, &mut mem_props) };
-
-        let prio = 1.0f32;
-        let qci = VkDeviceQueueCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            queue_family_index: qfam,
-            queue_count: 1,
-            queue_priorities: &prio,
+        // Ask again for what the device has, then turn on what the backend
+        // uses among it.
+        let mut has12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut has13 = vk::PhysicalDeviceVulkan13Features::default();
+        let has_core = {
+            let mut has = vk::PhysicalDeviceFeatures2::default().push_next(&mut has12).push_next(&mut has13);
+            // SAFETY: as above; the chain holds live structs.
+            unsafe { instance.get_physical_device_features2(pd, &mut has) };
+            has.features
         };
-        let mut qf13 = VkPhysicalDeviceVulkan13Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            ..Default::default()
-        };
-        let mut qf12 = VkPhysicalDeviceVulkan12Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            p_next: (&raw mut qf13).cast(),
-            ..Default::default()
-        };
-        let mut qfeats2 = VkPhysicalDeviceFeatures2 {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            p_next: (&raw mut qf12).cast(),
-            features: VkPhysicalDeviceFeatures::default(),
-        };
-        unsafe { (vk.get_feats2)(pd, &mut qfeats2) };
-
-        let mut f13 = VkPhysicalDeviceVulkan13Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            ..Default::default()
-        };
-        if caps.subgroup64 && qf13.f[feat::SUBGROUP_SIZE_CONTROL] != 0 {
-            f13.f[feat::SUBGROUP_SIZE_CONTROL] = 1;
-        }
-        if qf13.f[feat::DYNAMIC_RENDERING] != 0 {
-            f13.f[feat::DYNAMIC_RENDERING] = 1;
-        }
-        let mut f12 = VkPhysicalDeviceVulkan12Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            p_next: (&raw mut f13).cast(),
-            ..Default::default()
-        };
-        if qf12.f[feat::BUFFER_DEVICE_ADDRESS] != 0 {
-            f12.f[feat::BUFFER_DEVICE_ADDRESS] = 1;
-        }
-        let mut core_feats = VkPhysicalDeviceFeatures::default();
-        // The emitted SPIR-V declares `Int64`.
-        if qfeats2.features.f[feat::SHADER_INT64] != 0 {
-            core_feats.f[feat::SHADER_INT64] = 1;
-        }
-        // `caps` was read from these same bits, so each flag implies its
-        // features are there.
-        if caps.sparse_residency_buffer {
-            core_feats.f[feat::SPARSE_BINDING] = 1;
-            core_feats.f[feat::SPARSE_RESIDENCY_BUFFER] = 1;
-        }
-        if caps.sparse_residency_image_2d {
-            core_feats.f[feat::SPARSE_BINDING] = 1;
-            core_feats.f[feat::SPARSE_RESIDENCY_IMAGE_2D] = 1;
-        }
-        let mut exts: Vec<*const i8> = Vec::new();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .subgroup_size_control(caps.subgroup64 && has13.subgroup_size_control != 0)
+            .dynamic_rendering(has13.dynamic_rendering != 0);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        // The emitted SPIR-V declares `Int64`. `caps` was read from these
+        // same feature bits, so each sparse flag implies its features.
+        let core = vk::PhysicalDeviceFeatures::default()
+            .shader_int64(has_core.shader_int64 != 0)
+            .sparse_binding(caps.sparse_residency_buffer || caps.sparse_residency_image_2d)
+            .sparse_residency_buffer(caps.sparse_residency_buffer)
+            .sparse_residency_image2_d(caps.sparse_residency_image_2d);
+        let mut device_exts = vec![ash::khr::swapchain::NAME.as_ptr()];
         if caps.external_memory_host {
-            exts.push(c"VK_EXT_external_memory_host".as_ptr());
+            device_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
         if caps.descriptor_buffer {
-            exts.push(c"VK_EXT_descriptor_buffer".as_ptr());
+            device_exts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
         }
-        exts.push(c"VK_KHR_swapchain".as_ptr());
-        let dci = VkDeviceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: (&raw const f12).cast(),
-            flags: 0,
-            queue_create_info_count: 1,
-            queue_create_infos: &qci,
-            enabled_layer_count: 0,
-            enabled_layer_names: std::ptr::null(),
-            enabled_extension_count: exts.len() as u32,
-            enabled_extension_names: if exts.is_empty() { std::ptr::null() } else { exts.as_ptr().cast() },
-            enabled_features: &core_feats,
-        };
-        let mut device = std::ptr::null_mut();
-        let dev_rc = unsafe { (vk.create_device)(pd, &dci, std::ptr::null(), &mut device) };
-        if dev_rc != VK_SUCCESS {
-            tracing::warn!(rc = dev_rc, "VkContext::new: vkCreateDevice failed");
-            unsafe { (vk.destroy_instance)(instance, std::ptr::null()) };
-            return None;
-        }
-        let mut queue = std::ptr::null_mut();
-        unsafe { (vk.get_device_queue)(device, qfam, 0, &mut queue) };
-        let cpci = VkCommandPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            queue_family_index: qfam,
-        };
-        let mut cmd_pool = 0u64;
-        let pool_rc = unsafe { (vk.create_cmd_pool)(device, &cpci, std::ptr::null(), &mut cmd_pool) };
-        if pool_rc != VK_SUCCESS {
-            tracing::warn!(rc = pool_rc, "VkContext::new: vkCreateCommandPool failed");
-            unsafe {
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfam).queue_priorities(&prio)];
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&qci)
+            .enabled_extension_names(&device_exts)
+            .enabled_features(&core)
+            .push_next(&mut f12)
+            .push_next(&mut f13);
+        // SAFETY: the create info and everything it points to are live.
+        let device = match unsafe { instance.create_device(pd, &dci, None) } {
+            Ok(d) => d,
+            Err(rc) => {
+                tracing::warn!(?rc, "VkContext::new: vkCreateDevice failed");
+                fail(&instance);
+                return None;
             }
-            return None;
-        }
-        let mut graphics_cmd_pool = 0u64;
-        let gpool_rc = unsafe { (vk.create_cmd_pool)(device, &cpci, std::ptr::null(), &mut graphics_cmd_pool) };
-        if gpool_rc != VK_SUCCESS {
-            tracing::warn!(rc = gpool_rc, "VkContext::new: vkCreateCommandPool (graphics) failed");
-            unsafe {
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
-            }
-            return None;
-        }
-        let mut compute_cmd_pool = 0u64;
-        let cpool_rc = unsafe { (vk.create_cmd_pool)(device, &cpci, std::ptr::null(), &mut compute_cmd_pool) };
-        if cpool_rc != VK_SUCCESS {
-            tracing::warn!(rc = cpool_rc, "VkContext::new: vkCreateCommandPool (compute) failed");
-            unsafe {
-                (vk.destroy_cmd_pool)(device, graphics_cmd_pool, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
-            }
-            return None;
-        }
-        let cbai = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            command_pool: cmd_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
         };
-        let gcbai = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            command_pool: graphics_cmd_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-        };
-        let ccbai = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            command_pool: compute_cmd_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-        };
-        let mut reusable_cmd = std::ptr::null_mut();
-        let mut graphics_cmd = std::ptr::null_mut();
-        let mut compute_cmd = std::ptr::null_mut();
-        let cb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &cbai, &mut reusable_cmd) };
-        let gcb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &gcbai, &mut graphics_cmd) };
-        let ccb_rc = unsafe { (vk.alloc_cmd_bufs)(device, &ccbai, &mut compute_cmd) };
-        if cb_rc != VK_SUCCESS || gcb_rc != VK_SUCCESS || ccb_rc != VK_SUCCESS {
-            tracing::warn!(rc = cb_rc, grc = gcb_rc, crc = ccb_rc, "VkContext::new: vkAllocateCommandBuffers failed");
-            unsafe {
-                (vk.destroy_cmd_pool)(device, compute_cmd_pool, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, graphics_cmd_pool, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
+        // SAFETY: the queue family was asked for with one queue.
+        let queue = unsafe { device.get_device_queue(qfam, 0) };
+
+        let mut m = Made::default();
+        match Self::make_objects(&device, qfam, &mut m) {
+            Ok(objects) => {
+                let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
+                let win32_surface_fn = ash::khr::win32_surface::Instance::new(&entry, &instance);
+                let swapchain_fn = ash::khr::swapchain::Device::new(&instance, &device);
+                let Objects { cmd_pool, graphics_cmd_pool, compute_cmd_pool, cmds, batch_fence, oneshot_fence } = objects;
+                Some(Self {
+                    instance,
+                    phys_dev: pd,
+                    device,
+                    surface_fn,
+                    win32_surface_fn,
+                    swapchain_fn,
+                    queue,
+                    cmd_pool,
+                    graphics_cmd_pool,
+                    compute_cmd_pool,
+                    batch_fence,
+                    oneshot_fence,
+                    default_set_layout: m.set_layout,
+                    default_desc_pool: m.desc_pool,
+                    default_desc_set: m.default_desc_set,
+                    current_desc_set: crate::vklock::NativeMutex::new(m.default_desc_set),
+                    default_sampler: m.sampler,
+                    reusable_cmd: crate::vklock::NativeMutex::new(cmds[0]),
+                    graphics_cmd: crate::vklock::NativeMutex::new(cmds[1]),
+                    compute_cmd: crate::vklock::NativeMutex::new(cmds[2]),
+                    queue_lock: crate::vklock::NativeMutex::new(()),
+                    pending_graphics: crate::vklock::NativeMutex::new(false),
+                    pending_batch: crate::vklock::NativeMutex::new(PendingBatch::default()),
+                    rt_dirty: crate::vklock::NativeMutex::new(HashMap::new()),
+                    readback_staging: crate::vklock::NativeMutex::new(None),
+                    swapchain: crate::vklock::NativeMutex::new(None),
+                    pipeline_cache: crate::vklock::NativeMutex::new(HashMap::new()),
+                    graphics_cache: crate::vklock::NativeMutex::new(HashMap::new()),
+                    render_targets: crate::vklock::NativeMutex::new(HashMap::new()),
+                    depth_targets: crate::vklock::NativeMutex::new(HashMap::new()),
+                    sampled_images: crate::vklock::NativeMutex::new(HashMap::new()),
+                    retired_images: crate::vklock::NativeMutex::new(Vec::new()),
+                    upload_staging: crate::vklock::NativeMutex::new(UploadStaging::default()),
+                    descriptor_heap_buf: crate::vklock::NativeMutex::new(None),
+                    mem_props,
+                    caps,
+                })
             }
-            return None;
-        }
-        let fci = VkFenceCreateInfo {
-            s_type: 8, // VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
-            p_next: std::ptr::null(),
-            flags: 0,
-        };
-        let mut batch_fence = 0u64;
-        let fence_rc = unsafe { (vk.create_fence)(device, &fci, std::ptr::null(), &mut batch_fence) };
-        if fence_rc != VK_SUCCESS {
-            tracing::warn!(rc = fence_rc, "VkContext::new: vkCreateFence failed");
-            unsafe {
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
+            Err((what, rc)) => {
+                tracing::warn!(?rc, "VkContext::new: {what} failed");
+                // SAFETY: everything in `m` was made on `device`, and nothing
+                // else uses the device yet.
+                unsafe {
+                    m.destroy(&device);
+                    device.destroy_device(None);
+                }
+                fail(&instance);
+                None
             }
-            return None;
         }
-        // Signaled initially so the first `rearm_oneshot` wait succeeds.
-        let oneshot_fci = VkFenceCreateInfo {
-            s_type: 8, // VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
-            p_next: std::ptr::null(),
-            flags: 1, // VK_FENCE_CREATE_SIGNALED_BIT
-        };
-        let mut oneshot_fence = 0u64;
-        // SAFETY: a plain create with a valid out pointer.
-        let oneshot_rc = unsafe { (vk.create_fence)(device, &oneshot_fci, std::ptr::null(), &mut oneshot_fence) };
-        if oneshot_rc != VK_SUCCESS {
-            tracing::warn!(rc = oneshot_rc, "VkContext::new: vkCreateFence (oneshot) failed");
-            // SAFETY: cleanup of the objects this constructor made so far.
-            unsafe {
-                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
-            }
-            return None;
+    }
+
+    /// The command pools, command buffers, fences, the default descriptor set
+    /// (sampled images, samplers, one storage image) and the default sampler.
+    /// Each handle goes into `m` as soon as it exists, for the caller's cleanup.
+    fn make_objects(device: &ash::Device, qfam: u32, m: &mut Made) -> Result<Objects, (&'static str, vk::Result)> {
+        let cpci = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(qfam);
+        let mut pools = [vk::CommandPool::null(); 3];
+        let mut cmds = [vk::CommandBuffer::null(); 3];
+        for (pool, cmd) in pools.iter_mut().zip(&mut cmds) {
+            // SAFETY: a valid create info on a live device.
+            *pool = unsafe { device.create_command_pool(&cpci, None) }.map_err(|rc| ("vkCreateCommandPool", rc))?;
+            m.cmd_pools.push(*pool);
+            let cbai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(*pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            // SAFETY: `pool` was just made on `device`.
+            *cmd = unsafe { device.allocate_command_buffers(&cbai) }.map_err(|rc| ("vkAllocateCommandBuffers", rc))?[0];
         }
+        // SAFETY: plain create infos on a live device.
+        let batch_fence =
+            unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|rc| ("vkCreateFence", rc))?;
+        m.fences.push(batch_fence);
+        // Signaled at first so the first `rearm_oneshot` wait succeeds.
+        let signaled = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        // SAFETY: as above.
+        let oneshot_fence = unsafe { device.create_fence(&signaled, None) }.map_err(|rc| ("vkCreateFence (oneshot)", rc))?;
+        m.fences.push(oneshot_fence);
+
         let n = GRAPHICS_MAX_SAMPLED_IMAGES;
-        let mut dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = Vec::with_capacity((2 * n + 1) as usize);
-        for i in 0..n {
-            dsl_bindings.push(VkDescriptorSetLayoutBinding {
-                binding: i,
-                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_ALL,
-                immutable_samplers: std::ptr::null(),
-            });
-        }
-        for i in 0..n {
-            dsl_bindings.push(VkDescriptorSetLayoutBinding {
-                binding: n + i,
-                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_ALL,
-                immutable_samplers: std::ptr::null(),
-            });
-        }
-        dsl_bindings.push(VkDescriptorSetLayoutBinding {
-            binding: 2 * n,
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            descriptor_count: 1,
-            stage_flags: VK_SHADER_STAGE_ALL,
-            immutable_samplers: std::ptr::null(),
-        });
-        let dslci = VkDescriptorSetLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            binding_count: dsl_bindings.len() as u32,
-            bindings: dsl_bindings.as_ptr(),
+        let binding = |i: u32, ty: vk::DescriptorType| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(i)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::ALL)
         };
-        let mut default_set_layout = 0u64;
-        let dsl_rc = unsafe {
-            (vk.create_descriptor_set_layout)(device, &dslci, std::ptr::null(), &mut default_set_layout)
-        };
-        if dsl_rc != VK_SUCCESS {
-            tracing::warn!(rc = dsl_rc, "VkContext::new: vkCreateDescriptorSetLayout failed");
-            unsafe {
-                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
-            }
-            return None;
-        }
+        let bindings: Vec<_> = (0..n)
+            .map(|i| binding(i, vk::DescriptorType::SAMPLED_IMAGE))
+            .chain((0..n).map(|i| binding(n + i, vk::DescriptorType::SAMPLER)))
+            .chain([binding(2 * n, vk::DescriptorType::STORAGE_IMAGE)])
+            .collect();
+        let dslci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: as above.
+        m.set_layout =
+            unsafe { device.create_descriptor_set_layout(&dslci, None) }.map_err(|rc| ("vkCreateDescriptorSetLayout", rc))?;
         let pool_sizes = [
-            VkDescriptorPoolSize {
-                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                descriptor_count: n * 4096,
-            },
-            VkDescriptorPoolSize {
-                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                descriptor_count: n * 4096,
-            },
-            VkDescriptorPoolSize {
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                descriptor_count: 4096,
-            },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: n * 4096 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: n * 4096 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 4096 },
         ];
-        let dpci = VkDescriptorPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            max_sets: 4096,
-            pool_size_count: pool_sizes.len() as u32,
-            pool_sizes: pool_sizes.as_ptr(),
-        };
-        let mut default_desc_pool = 0u64;
-        let dp_rc = unsafe { (vk.create_descriptor_pool)(device, &dpci, std::ptr::null(), &mut default_desc_pool) };
-        if dp_rc != VK_SUCCESS {
-            tracing::warn!(rc = dp_rc, "VkContext::new: vkCreateDescriptorPool failed");
-            unsafe {
-                (vk.destroy_descriptor_set_layout)(device, default_set_layout, std::ptr::null());
-                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
-            }
-            return None;
+        let dpci = vk::DescriptorPoolCreateInfo::default().max_sets(4096).pool_sizes(&pool_sizes);
+        // SAFETY: as above.
+        m.desc_pool = unsafe { device.create_descriptor_pool(&dpci, None) }.map_err(|rc| ("vkCreateDescriptorPool", rc))?;
+        let layouts = [m.set_layout];
+        let dsai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(m.desc_pool).set_layouts(&layouts);
+        // SAFETY: the pool and layout were just made on `device`.
+        let set = unsafe { device.allocate_descriptor_sets(&dsai) }.map_err(|rc| ("vkAllocateDescriptorSets", rc))?[0];
+        m.default_desc_set = set;
+
+        let sci = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::REPEAT)
+            .address_mode_v(vk::SamplerAddressMode::REPEAT)
+            .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .max_anisotropy(1.0)
+            .max_lod(16.0);
+        // A missing default sampler is not fatal: binding `n` stays unwritten.
+        // SAFETY: as above.
+        if let Ok(sampler) = unsafe { device.create_sampler(&sci, None) } {
+            m.sampler = sampler;
+            let info = [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let w = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(n)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&info);
+            // SAFETY: `set` and `sampler` are live; no submission uses the set yet.
+            unsafe { device.update_descriptor_sets(&[w], &[]) };
         }
-        let dsai = VkDescriptorSetAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            descriptor_pool: default_desc_pool,
-            descriptor_set_count: 1,
-            set_layouts: &default_set_layout,
-        };
-        let mut default_desc_set = 0u64;
-        let ds_rc = unsafe { (vk.alloc_descriptor_sets)(device, &dsai, &mut default_desc_set) };
-        if ds_rc != VK_SUCCESS {
-            tracing::warn!(rc = ds_rc, "VkContext::new: vkAllocateDescriptorSets failed");
-            unsafe {
-                (vk.destroy_descriptor_pool)(device, default_desc_pool, std::ptr::null());
-                (vk.destroy_descriptor_set_layout)(device, default_set_layout, std::ptr::null());
-                (vk.destroy_fence)(device, batch_fence, std::ptr::null());
-                (vk.destroy_cmd_pool)(device, cmd_pool, std::ptr::null());
-                (vk.destroy_device)(device, std::ptr::null());
-                (vk.destroy_instance)(instance, std::ptr::null());
-            }
-            return None;
-        }
-        let sci = VkSamplerCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            mag_filter: 1, // VK_FILTER_LINEAR
-            min_filter: 1,
-            mipmap_mode: 1,
-            address_mode_u: 0, // VK_SAMPLER_ADDRESS_MODE_REPEAT
-            address_mode_v: 0,
-            address_mode_w: 0,
-            mip_lod_bias: 0.0,
-            anisotropy_enable: 0,
-            max_anisotropy: 1.0,
-            compare_enable: 0,
-            compare_op: 0,
-            min_lod: 0.0,
-            max_lod: 16.0,
-            border_color: 0,
-            unnormalized_coordinates: 0,
-        };
-        let mut default_sampler = 0u64;
-        if unsafe { (vk.create_sampler)(device, &sci, std::ptr::null(), &mut default_sampler) } == VK_SUCCESS {
-            let img_info = VkDescriptorImageInfo {
-                sampler: default_sampler,
-                image_view: 0,
-                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            };
-            let w = VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: std::ptr::null(),
-                dst_set: default_desc_set,
-                dst_binding: n,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_SAMPLER,
-                image_info: &img_info,
-                buffer_info: std::ptr::null(),
-                texel_buffer_view: std::ptr::null(),
-            };
-            unsafe { (vk.update_descriptor_sets)(device, 1, &w, 0, std::ptr::null()) };
-        }
-        Some(Self {
-            vk,
-            instance,
-            phys_dev: pd,
-            device,
-            queue,
-            cmd_pool,
-            graphics_cmd_pool,
-            compute_cmd_pool,
+        Ok(Objects {
+            cmd_pool: pools[0],
+            graphics_cmd_pool: pools[1],
+            compute_cmd_pool: pools[2],
+            cmds,
             batch_fence,
             oneshot_fence,
-            default_set_layout,
-            default_desc_pool,
-            default_desc_set,
-            current_desc_set: crate::vklock::NativeMutex::new(default_desc_set),
-            default_sampler,
-            reusable_cmd: crate::vklock::NativeMutex::new(reusable_cmd),
-            graphics_cmd: crate::vklock::NativeMutex::new(graphics_cmd),
-            compute_cmd: crate::vklock::NativeMutex::new(compute_cmd),
-            queue_lock: crate::vklock::NativeMutex::new(()),
-            pending_graphics: crate::vklock::NativeMutex::new(false),
-            pending_batch: crate::vklock::NativeMutex::new(PendingBatch::default()),
-            rt_dirty: crate::vklock::NativeMutex::new(HashMap::new()),
-            readback_staging: crate::vklock::NativeMutex::new(None),
-            swapchain: crate::vklock::NativeMutex::new(None),
-            pipeline_cache: crate::vklock::NativeMutex::new(HashMap::new()),
-            graphics_cache: crate::vklock::NativeMutex::new(HashMap::new()),
-            render_targets: crate::vklock::NativeMutex::new(HashMap::new()),
-            depth_targets: crate::vklock::NativeMutex::new(HashMap::new()),
-            sampled_images: crate::vklock::NativeMutex::new(HashMap::new()),
-            retired_images: crate::vklock::NativeMutex::new(Vec::new()),
-            upload_staging: crate::vklock::NativeMutex::new(UploadStaging::default()),
-            descriptor_heap_buf: crate::vklock::NativeMutex::new(None),
-            mem_props,
-            caps,
         })
     }
 
-    /// Whether the native Vulkan graphics path is enabled by the planner
-    /// (backend is `VulkanNative` and `VICTORY_NATIVE_VK_GRAPHICS` is not 0).
+    /// Whether the native Vulkan graphics path is enabled by the planner.
     pub fn graphics_enabled(&self) -> bool {
         !crate::caps::graphics_disabled()
     }
@@ -482,102 +330,87 @@ impl VkContext {
     }
 
     /// The shared default sampler (bound into the sampler array).
-    pub fn default_sampler(&self) -> u64 {
+    pub fn default_sampler(&self) -> vk::Sampler {
         self.default_sampler
     }
 
-    pub(super) fn find_memory_type(&self, type_bits: u32, req_flags: u32) -> Option<u32> {
-        for i in 0..self.mem_props.memory_type_count {
-            if (type_bits & (1 << i)) != 0 && (self.mem_props.memory_types[i as usize].property_flags & req_flags) == req_flags {
-                return Some(i);
-            }
-        }
-        None
+    pub(super) fn find_memory_type(&self, type_bits: u32, req: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.mem_props.memory_type_count).find(|&i| {
+            type_bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(req)
+        })
     }
+}
 
+/// The objects [`VkContext::make_objects`] hands back besides those in [`Made`].
+struct Objects {
+    cmd_pool: vk::CommandPool,
+    graphics_cmd_pool: vk::CommandPool,
+    compute_cmd_pool: vk::CommandPool,
+    /// Reusable (one-shot), graphics and compute command buffers.
+    cmds: [vk::CommandBuffer; 3],
+    batch_fence: vk::Fence,
+    oneshot_fence: vk::Fence,
 }
 
 impl Drop for VkContext {
     fn drop(&mut self) {
-        {
-            let mut cache = self.pipeline_cache.lock();
-            for (_, entry) in cache.drain() {
-                unsafe {
-                    (self.vk.destroy_pipeline)(self.device, entry.pipeline, std::ptr::null());
-                    (self.vk.destroy_pipeline_layout)(self.device, entry.layout, std::ptr::null());
-                }
-            }
-        }
-        {
-            let mut gcache = self.graphics_cache.lock();
-            for (_, (layout, pso)) in gcache.drain() {
-                unsafe {
-                    (self.vk.destroy_pipeline)(self.device, pso, std::ptr::null());
-                    (self.vk.destroy_pipeline_layout)(self.device, layout, std::ptr::null());
-                }
-            }
-        }
-        {
-            let mut rts = self.render_targets.lock();
-            for (_, (img, mem, view, _, _, _)) in rts.drain() {
-                self.destroy_image_view(view);
-                self.destroy_image(img);
-                self.free_memory(mem);
-            }
-        }
-        {
-            let mut dts = self.depth_targets.lock();
-            for (_, (img, mem, view, _, _, _)) in dts.drain() {
-                self.destroy_image_view(view);
-                self.destroy_image(img);
-                self.free_memory(mem);
-            }
-        }
-        {
-            let mut imgs = self.sampled_images.lock();
-            for (_, (img, mem, view, _, _, _)) in imgs.drain() {
-                self.destroy_image_view(view);
-                self.destroy_image(img);
-                self.free_memory(mem);
-            }
-        }
-        {
-            let mut retired = self.retired_images.lock();
-            for (img, mem, view) in retired.drain(..) {
-                self.destroy_image_view(view);
-                self.destroy_image(img);
-                self.free_memory(mem);
-            }
-        }
-        {
-            let mut st = self.upload_staging.lock();
-            for slot in st.slots.drain(..) {
-                // SAFETY: the slot's memory is mapped.
-                unsafe {
-                    (self.vk.unmap_mem)(self.device, slot.buf.memory);
-                }
-                self.free_buffer(slot.buf);
-            }
-        }
-        {
-            let mut dbuf = self.descriptor_heap_buf.lock();
-            if let Some(buf) = dbuf.take() {
-                self.free_buffer(buf);
-            }
-        }
+        // SAFETY: `Drop` has the device to itself; wait for its work first so
+        // nothing below is still in use.
         unsafe {
-            if self.default_sampler != 0 {
-                (self.vk.destroy_sampler)(self.device, self.default_sampler, std::ptr::null());
+            let _ = self.device.device_wait_idle();
+        }
+        for (_, entry) in self.pipeline_cache.lock().drain() {
+            // SAFETY: made on this device, idle.
+            unsafe {
+                self.device.destroy_pipeline(entry.pipeline, None);
+                self.device.destroy_pipeline_layout(entry.layout, None);
             }
-            (self.vk.destroy_descriptor_pool)(self.device, self.default_desc_pool, std::ptr::null());
-            (self.vk.destroy_descriptor_set_layout)(self.device, self.default_set_layout, std::ptr::null());
-            (self.vk.destroy_fence)(self.device, self.batch_fence, std::ptr::null());
-            (self.vk.destroy_fence)(self.device, self.oneshot_fence, std::ptr::null());
-            (self.vk.destroy_cmd_pool)(self.device, self.compute_cmd_pool, std::ptr::null());
-            (self.vk.destroy_cmd_pool)(self.device, self.graphics_cmd_pool, std::ptr::null());
-            (self.vk.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
-            (self.vk.destroy_device)(self.device, std::ptr::null());
-            (self.vk.destroy_instance)(self.instance, std::ptr::null());
+        }
+        for (_, (layout, pso)) in self.graphics_cache.lock().drain() {
+            // SAFETY: as above.
+            unsafe {
+                self.device.destroy_pipeline(pso, None);
+                self.device.destroy_pipeline_layout(layout, None);
+            }
+        }
+        let images: Vec<_> = [&self.render_targets, &self.depth_targets, &self.sampled_images]
+            .into_iter()
+            .flat_map(|m| m.lock().drain().map(|(_, (img, mem, view, ..))| (img, mem, view)).collect::<Vec<_>>())
+            .chain(self.retired_images.lock().drain(..))
+            .collect();
+        for (img, mem, view) in images {
+            self.destroy_image_view(view);
+            self.destroy_image(img);
+            self.free_memory(mem);
+        }
+        for slot in self.upload_staging.lock().slots.drain(..) {
+            // SAFETY: the slot's memory is mapped and idle.
+            unsafe { self.device.unmap_memory(slot.buf.memory) };
+            self.free_buffer(slot.buf);
+        }
+        if let Some((buf, mem, ..)) = self.readback_staging.lock().take() {
+            // SAFETY: made on this device, idle; freeing mapped memory unmaps it.
+            unsafe {
+                self.device.destroy_buffer(buf, None);
+                self.device.free_memory(mem, None);
+            }
+        }
+        if let Some(buf) = self.descriptor_heap_buf.lock().take() {
+            self.free_buffer(buf);
+        }
+        self.destroy_swapchain();
+        // SAFETY: made on this device, idle; null handles are ignored.
+        unsafe {
+            self.device.destroy_sampler(self.default_sampler, None);
+            self.device.destroy_descriptor_pool(self.default_desc_pool, None);
+            self.device.destroy_descriptor_set_layout(self.default_set_layout, None);
+            self.device.destroy_fence(self.batch_fence, None);
+            self.device.destroy_fence(self.oneshot_fence, None);
+            self.device.destroy_command_pool(self.compute_cmd_pool, None);
+            self.device.destroy_command_pool(self.graphics_cmd_pool, None);
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
         }
     }
 }
