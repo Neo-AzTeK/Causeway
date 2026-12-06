@@ -146,9 +146,27 @@ GPU part cut by about fifteen and the parts overlapped or cut.
 - [ ] Next, by size: (1) preparing (~266 ms live): its parts in
       `frame-preparing-cost` (the ~12.5 GB a frame of refreshes is ranges
       asked for, not copied; page-table rewrites cut from ~36 to ~16 ms);
-      (2) the live GPU part (~727 ms) is
-      ~240 ms over the replay's ~490: not submission round trips (~27 a
-      frame); measure where it goes (`VICTORY_GPU_TIMING=1` against the
-      replay of the same frame); (3) the GPU's long tail: per-program
+      (2) the live GPU part (below); (3) the GPU's long tail: per-program
       translation cost, judged program by program against `sim`.
+- [ ] The live GPU part (~700 ms) against the replay's ~490 (2026-12-06):
+      the frame line's "GPU" is now split by GPU stamps around each group
+      of a submission (copystat's "on the GPU per frame" line). Recording
+      our lists, the wait for the card to start and the wake are ~7 ms a
+      frame together: the time is the card's. The title's runs take
+      ~520-600 ms, the copies to video memory ~13 ms, the upload list
+      (each submission's first) ~90-120 ms, its other queues' copies and
+      detiling ~1-3 ms. Per command (`VICTORY_GPU_TIMING=1`) the live
+      frame sums ~600-660 ms against the replay's ~645 with the same
+      stamps: the title's commands are not slower live. Ruled out: the
+      card's clock dropping while idle between submissions (`replay
+      --pace` 25 and 60 ms: busy time unchanged), video memory pressure
+      (~3.9 of 7.6 GB). Tried, no gain in a merge gate, not merged:
+      detiling from a copy in video memory (branch `claude/detile-near`)
+      and the CPU way's copies on the copy queue by default (branch
+      `claude/copy-queue-default`; one hang in 27 parallel runs of the
+      unit tests, not seen again). Next: what in the upload list costs
+      ~4 ms a submission. It starts at once (stamped first command) and
+      holds few copies in the world; most of it is the state changes of
+      the ~265 textures a frame detiled on the compute queue. Time its
+      commands and barriers apart (the upload list's own stamps).
 - [ ] Preparing: `frame-preparing-cost`.

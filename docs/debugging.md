@@ -88,6 +88,13 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 
+Without `VICTORY_GPU_TIMING`, diagnostics builds log `on the GPU per frame` with the copy
+statistics: GPU stamps around each group of a waited submission split the
+frame line's GPU part into recording our lists, the wait for the card to
+start, the title's runs, the upload list (with the other queues' copies and
+detiling before it), the copies to video memory, the written-pages
+read-back, and the wake.
+
 Every diagnostics build also logs `evicted N idle host textures no heap slot holds` when lowered textures (`vram`), idle for 10 s and held by no heap slot, leave video memory.
 
 ### Reading a GPU hang (device removed)
