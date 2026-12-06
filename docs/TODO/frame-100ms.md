@@ -234,6 +234,21 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       (`VICTORY_PROBE_EXCHANGE_BARRIERS=0`, checked 863 -> 5 barriers) it
       runs 16.3-17.0 ms alone: the barriers cost ~6%. 75 programs of the
       frame have more than 20 such barriers (up to 1,706).
+      be6c is register-bound: Nsight 2025.4 (attached, no profiling)
+      gives it 255 registers and 34,048 bytes of shared memory a group
+      (the DXIL declares 536: the rest is the driver's spill, ~66 dwords a
+      thread), so 8 warps an SM (12.5%); the console program uses 72
+      VGPRs and ~100 SGPRs in 12,638 instructions, which become ~124k
+      lines of DXIL. Loads 4 dwords wide in place of one (3,023 -> 1,100)
+      change nothing (the driver joins them). The other costly programs
+      are not register-bound: 3b90 22 registers (groups of 32), f842 80
+      (16x16, 16 KB), e457 72, 0709 80, 5124 80, 90a0 64, caa7 56, aaf7
+      31, mesh 7c7f 32; f22a 128 (groups of 32, 25%). So register
+      pressure explains be6c (13 ms) and part of f22a (10 ms), not the
+      frame's spread. Registers of a program: Nsight Graphics 2025.4's
+      Frame Debugger on `replay <extract> --loops 100000 --present`
+      (environment `NSIGHT_SUGGEST_GRAPHICS_CAPTURE=0`), Linked Programs,
+      filter `pipeline <pso>`.
 - [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
       each prepared, run and copied back in turn. Copy-back's "title
       writes" ~85 ms; preparing's moves ~97 ms. The title's recording
