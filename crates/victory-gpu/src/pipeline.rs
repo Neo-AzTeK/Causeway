@@ -262,14 +262,18 @@ impl Shader {
 #[cfg(all(windows, feature = "diagnostics"))]
 impl Shader {
     /// With `VICTORY_DUMP_SHADERS=<dir>`: the program's root layout, used
-    /// resources and decoded instructions as `<hash>.txt` there, for the
-    /// hashes in `VICTORY_DUMP_HASHES` (comma list; all when unset). Derived
-    /// from the title: keep the folder outside the repository.
+    /// resources and decoded instructions as `<hash>.txt` there, and the
+    /// console container as `<hash>.cdxil` (a replay's `--retranslate` and
+    /// `sim` take it from a capture's `containers/`: programs the title
+    /// makes at run time are in none of its files), for the hashes in
+    /// `VICTORY_DUMP_HASHES` (comma list; all when unset). Derived from the
+    /// title: keep the folder outside the repository.
     fn dump(&self) {
         use std::fmt::Write as _;
         let Some(dir) = self.dump_dir() else {
             return;
         };
+        let _ = std::fs::write(dir.join(format!("{}.cdxil", self.hash)), &self.container);
         let Some(program) = victory_shader::Container::parse(&self.container)
             .ok()
             .and_then(|c| {
@@ -669,6 +673,9 @@ fn drop_reason(this: This) -> Option<String> {
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
+    if make::cause_of(&why) == 0 {
+        crate::replay::when::refused(&why);
+    }
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
@@ -758,6 +765,9 @@ pub(crate) extern "system" fn create_compute(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    // SAFETY: the title passes `size` bytes of shader code.
+    deserialize::probe::created_compute(code_of(&desc.stage).map(|c| unsafe { &*c }));
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
@@ -913,6 +923,7 @@ mod fallback;
 pub use fallback::counts as fallback_counts;
 #[cfg(windows)]
 pub(crate) use fallback::drew as fallback_drew;
+pub(crate) mod deserialize;
 pub(crate) mod host;
 #[cfg(windows)]
 mod library;

@@ -1,0 +1,278 @@
+# frame-100ms
+
+rank: 21  
+status: open
+
+**Effect:** a world frame takes about 1.8 s on the GTX 1070 (Series S
+settings); the owner's goal for testing is under 100 ms, about eighteen
+times less. The GPU is about three quarters of it, preparing about a sixth,
+copy-back the rest (root `README.md`, frame cost).
+
+**How sure:** frame parts from world lines of a quiet 300 s run; GPU parts
+from per-command timestamps (`VICTORY_GPU_TIMING=1`, whose own waits make
+every list run alone).
+
+A frame is preparing + GPU + copy-back one after the other: the host waits
+for each submission before preparing the next. So the goal needs both the
+GPU part cut by about fifteen and the parts overlapped or cut.
+
+## Next
+
+- [ ] The three slowest GPU programs (the BVH copy program sized by a header,
+      the builder-shaped indirect, the loop-free texture-writing indirect)
+      are worked in `gpu-long-lists`: not here.
+- [x] `VICTORY_ASYNC=1` (2026-12-06, one 300 s run against default, same
+      commit): frame unchanged; the wait for the GPU moves into preparing,
+      since the next submission is still prepared only once the last is
+      done. Overlap needs H7.1 itself: preparing while the GPU runs, which
+      the code's one-submission-at-a-time users forbid today (`host.rs`).
+      Measured and planned in `overlap-submissions` (2026-12-06): ~100 ms a
+      frame overlapped up to the first step over the running submission's
+      writes; at most the whole preparing (~240 ms) beyond.
+- [x] Copies in video memory (`VICTORY_PROBE_VRAM_COPIES=1`, same pairing):
+      frame unchanged now (a third off on 2026-11-29); GPU a little lower,
+      copy-back and preparing higher. Stays a probe.
+- [x] Where one frame's GPU time goes, on the card alone (scene wrec-35,
+      `victory replay --timing detailed`, 2026-12-06): ~1.4 s, dispatches
+      three quarters, indirect dispatches an eighth. The BVH copy program
+      and a BVH pass lead (~0.16 and ~0.12 s), then a long tail; our own
+      passes (argument clamps, mesh records) ~4%.
+- [x] Placement: on the same replay, the title's six buffers of 16 MB and
+      more (~370 MB; the replay names what `--buffers` moves) in video
+      memory take the frame ~13% down (alternated twice against the
+      unchanged frame; one at a time or in pairs the replay's spread
+      between loads, ~100 ms, hides it). The CPU finds each changed two or
+      three times a frame and shaders write them too, so on the card they
+      cost uploads and bring-backs. `VICTORY_PROBE_VRAM_COPIES=large` puts
+      only those on the card: one 300 s run against default, GPU 1,279
+      against 1,363 ms, frame 1,733 against 1,768 (within noise), transfers
+      a half and waits a fifth of `=1`'s. A second pair (its `large` side
+      on a busy machine): GPU 1,330 against 1,447 ms, frame equal. The
+      copystat split of preparing is alike in both (~380-400 ms), so the
+      world lines' higher preparing there was the load. The uploads run on
+      the GPU (one list first in each submission), ~77 MB a frame, a few
+      ms over the bus: fewer upload bytes would save little. What it saves
+      is ~80-120 ms of GPU a frame, under the frame's run-to-run spread
+      (~150 ms), so no frame gain is shown yet. Made the default
+      (2026-12-06, `=0` turns it off): merge gate against main, GPU 1,216
+      against 1,443 ms, frame 1,634 against 1,832 (within noise). Its
+      `detail_pct` flag (4.8 against 7.0) is which saved frames fall in the
+      white flashes of the cut after the world starts: every run, either
+      placement, has them; the steady frames after match, and against four
+      main-like runs (`compare --all`) it is within noise.
+- [ ] The next programs by GPU time, after the three in `gpu-long-lists`:
+      a BVH pass dispatched 50-160 times a frame, a small program
+      dispatched ~220 times, then a few at 10-60 ms a frame each.
+      Judged on wrec-35 (2026-12-06), whole frame, `replay --compare
+      --shaders A --shaders-b B`. Their containers come from no title file
+      (`XboxBvhBuilder.dll`'s programs are made at run time), so they were
+      dumped in a run (`VICTORY_DUMP_SHADERS` now writes `<hash>.cdxil`) and
+      copied into the capture's `containers/`; all seven now retranslate.
+      The BVH pass 5552 (58 dispatches, ~110 ms) is a bottom-up refit: each
+      lane climbs the tree with an atomic counter and coherent loads per
+      node, so it waits on memory. What our translation adds is small, by
+      timing-only hacks against the same frame (loop spread ~20 ms):
+      page marks loaded before their atomic: no change (dropped);
+      one page walk per root view instead of per lane: frame -45 ms, the
+      BVH copy program c42a 142 -> 113 ms, the rest unchanged; no UAV
+      fences on top: nothing more; no page marks at all on top: frame
+      -72 ms, 5552, 3df6 and f6e4 -8 to -13%. Placement (every buffer of
+      16 MB and more on the card): 5552 124 -> 106 ms. So neither the
+      walk, the marks, the fences nor placement makes these programs tens
+      of times slower than the console's whole frame; what does is not
+      measured yet (no D3D12 profiler with stall reasons on this machine).
+      Per-wave forms, measured the same way, gain nothing: the walk at the
+      first lane's address (no fallback, timing only) +47 ms (5552
+      117 -> 150, 3df6 61 -> 82; f6e4 36 -> 25), one mark atomic per wave
+      and word 1,310 against 1,314 ms. The per-view gain is the walk being
+      the same on every loop pass, so the compiler lifts it out of the
+      loop, or so it seemed. Built correctly (branch `claude/page-runs`,
+      not merged): page-table entries count their runs (bits 20-30), a
+      root view looks its base up once in the entry block, lanes past the
+      run look up their own; GPU and host tests pass. On a capture recorded
+      with it (wrec-40, yard shot at 180 s), runs used against ignored:
+      1,430 against 1,425 ms, c42a 130 against 126 ms: nothing. So hack
+      C's gain was lanes past the base's copy reading zeros (out of the
+      view) and the copy program doing less, not a faster walk. The first
+      recording run of that branch crashed at 150 s (a title memcpy from
+      a pointer of -FLT_MAX floats, the `title-read-minus-one` shape, run
+      `wrec-40-crash`); the second ran clean; not known whether the
+      branch played a part. Marks cost their code, not their atomics:
+      they cannot go. `sim` cannot time
+      such programs (`docs/replay.md`, extract).
+- [ ] The gap (2026-12-06, wrec-35, whole-frame replays): the card's
+      stores into copies in system memory. The BVH copy program c42a copies
+      at most ~2.3 MB a dispatch (its header's node count × 64 bytes, in
+      place; ~25 MB a frame over 44 dispatches) in ~3.5 ms, ~0.7 GB/s.
+      Left out, the frame is 148 ms shorter, so the time is its own. Its
+      stores sent to the null view (loads, walk and marks kept): c42a
+      153 -> under 14 ms. Its loads alone are cheap; marks alone were
+      ~nothing (above). The 54 title memory copies at 0x96... (4 MiB each,
+      221 MB; `--buffers vram --only-buffers "name=title memory 0x96"`)
+      in video memory: c42a 153 -> 37 ms, 5552 ~120 -> 89 ms, frame
+      ~1,375 -> 1,183 ms. These copies are made before shaders write
+      them and are 4 MiB, so `large` (16 MiB and more, decided when a
+      copy is made, never moved: `vramcopy.rs`) leaves them in system
+      memory. Every buffer the recorded card wrote (228, 550 MB;
+      `--only-buffers written`) on the card: frame ~1,375 -> 908 ms, the
+      ceiling of this lever.
+- [ ] Copies made for shaders' writes (root UAVs, unordered views) go to
+      video memory whatever their size (2026-12-06, the default;
+      `VICTORY_PROBE_VRAM_COPIES=size` for the size rule alone), and
+      page-table writes there come back in one list per list. Merge gate
+      against main: GPU 994 against 1,138 ms (improvement), frame 1,367
+      against 1,566 (within noise). It catches a part: by the run's end
+      shaders had written 119 copies in video memory (569 MB) and 512 in
+      system memory (1,056 MB), made first for a read, whose place is
+      then fixed (`copies shaders write (probe)` lines).
+- [x] The written list (2026-12-06): the title's addresses repeat from
+      run to run (c42a's 44 alike in wrec-35, 38 and 39), so a run
+      appends each copy shaders write in system memory to
+      `written-copies.txt` in the cache, and later runs make copies of
+      those ranges in video memory. A learning run wrote 613 ranges
+      (1,409 MB). Merge gate (seed with that list): frame 1,102 against
+      1,400 ms, GPU 727 against 1,011 (both improvements), copy-back and
+      the picture within noise. Uploads ~125 MB and bring-backs ~133 MB a
+      frame (in ~18 waits). The run saw 594 MB more written in system
+      memory and grew the list to 1,024 ranges (the gate seed holds it):
+      a cache gains over its first runs, within the budget.
+- [x] The frame's parts again (2026-12-06, a recording of the same shot
+      with the written list): ~490 ms on the card (replay without
+      per-command timestamps, which add ~150 ms; ~1,375 before). The BVH
+      programs and the three of `gpu-long-lists` are a few ms each; what
+      is left is a long tail, about a hundred programs over 1 ms, none
+      over ~30 ms; our own passes (argument clamps, mesh records,
+      detiling) ~10%. Every written buffer on the card on top: no change
+      (placement is used up). No unordered-access barriers: -31 ms;
+      merged barriers: nothing. Uploads and bring-backs: ~26 ms of the
+      card's time, preparing and copy-back within noise in the gate.
+- [ ] Next, by size: (1) preparing (~266 ms live): its parts in
+      `frame-preparing-cost` (the ~12.5 GB a frame of refreshes is ranges
+      asked for, not copied; page-table rewrites cut from ~36 to ~16 ms);
+      (2) the live GPU part (below); (3) the GPU's long tail: per-program
+      translation cost, judged program by program against `sim`.
+- [ ] The live GPU part (~700 ms) against the replay's ~490 (2026-12-06):
+      the frame line's "GPU" is now split by GPU stamps around each group
+      of a submission (copystat's "on the GPU per frame" and "upload list
+      on the GPU per frame" lines). Recording our lists, the wait for the
+      card to start and the wake are ~7 ms a frame together; the upload
+      list (each submission's first, ~300-700 texture state changes a
+      frame) under 1 ms, the other queues' copies and detiling ~2-25 ms,
+      the copies to video memory ~13 ms. The rest is the title's runs:
+      ~520-850 ms by run (runs of one commit differ that much). Per
+      command (`VICTORY_GPU_TIMING=1`) the live frame sums ~600-660 ms
+      against the replay's ~645 with the same stamps: the title's
+      commands are not slower one by one; untimed, the replay gains
+      ~150 ms and the live run nothing. Ruled out: the card's clock
+      dropping while idle between submissions (`replay --pace` 25 and
+      60 ms: busy time unchanged), video memory pressure (~3.9 of
+      7.6 GB), the calls between runs (`VICTORY_ONE_EXECUTE=1`, ~210 calls
+      a frame down to ~45: unchanged). Tried, no gain in a merge gate, not
+      merged: detiling from a copy in video memory (branch
+      `claude/detile-near`), the CPU way's copies on the copy queue by
+      default (branch `claude/copy-queue-default`; one hang in 27
+      parallel runs of the unit tests, not seen again). Found: CPU memory
+      traffic slows the card. The same replay while four processes copy
+      memory: busy 430 -> 521 ms, frame ~480 -> ~600. The card reads the
+      copies of title memory in system memory over the bus; live, the
+      title's threads run while it works. One copying process alone:
+      busy 435 -> 493 ms, frame ~488 -> ~556. Live, from the launch to
+      the wake (copystat's `CPU while the card works`, one 240 s run):
+      this process ~0.6-1.3 cores busy (~1 on most lines), other
+      processes ~0.3-0.5. So the CPU's traffic can be up to about one
+      copying process's worth, ~60 ms of the ~250 gap if it were all
+      copying; not the whole gap. By thread (two more 240 s runs, ten
+      stack dumps): nearly all of it is the title's threads (~700-950 ms
+      a frame), spread over many: one at ~20% of a core decodes Opus
+      audio in our code, the others are the title's workers recording
+      the next lists through ours (`execute_indirect`, binding, views,
+      shadow lookups, and in diagnostics builds the commands' texts);
+      our own threads a few ms (`dstorage` ~20-45). That is lookups and
+      formatting, not streams of copies, so its traffic is likely well
+      under one copying process's: the CPU explains a part of the gap,
+      likely small. Copies the card only reads, on the card (replay,
+      `--buffers vram --only-buffers '!written'` by size band): 64 KiB to
+      1 MiB (~185 MB the CPU sees) busy 428 -> 411 ms, over 4 MiB -> 421,
+      under 64 KiB no change; 1-4 MiB and all at once do not fit. Small.
+      Found (2026-12-06): most of the gap is device-removed data, on by
+      default in smoke runs (`VICTORY_D3D12_DRED`, diagnostics builds):
+      its breadcrumbs keep the card from overlapping commands, as
+      per-command stamps do. Title runs, median of the last six world
+      lines: four runs with it on 682-801 ms, two with it off 516 and
+      566 (world medians 737-868 against 611 and 670); preparing 377
+      and 440 off against 427-1,059 on (its notes are formatted on the
+      recording threads). Release builds have none of it. So frame
+      figures here, taken with it on, overstate the GPU part by ~150-
+      250 ms: timing runs for this goal pass `--env VICTORY_D3D12_DRED=0`.
+      Left against the replay's ~430 busy: ~50-100 ms.
+- [ ] Where the card's ~430 ms go (2026-12-06, wrec-41, `--timing
+      detailed`, ~17,000 commands and ~39,000 barriers): by their own
+      time, under 20 us ~21,000 commands ~115 ms, 20-200 us ~5,600
+      ~266 ms, over 200 us ~310 ~200 ms; the costliest program 28 ms. No
+      one lever: every program costs. Ruled out on the whole frame:
+      two waves of 32 kept in step for one of 64
+      (`VICTORY_PROBE_NO_LOCKSTEP=1`, 58 programs: 474 against 486 ms,
+      within the spread); the sub-dword store probe and read marks off
+      (`VICTORY_READ_MARKS=0`) change no program of this frame. Perfect
+      overlap of preparing with the card would give about max(preparing,
+      GPU) + copy-back, ~750-850 ms: the card's own time decides the goal.
+      No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
+      Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
+      Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
+      Debugger attaches to the replay but answers "Profiling functionality
+      is not supported on the detected GPU" (no Range Profiler); its frame
+      capture of this frame pages (~30 GB private) and had not finished
+      after 6 minutes. What it does show, per program: SASS registers
+      22-58 in the programs seen (full occupancy on Pascal needs 32 or
+      fewer), groups of 8x8, 32 and 1 threads. Why a program is slow is
+      left to our own measures: one command alone (`replay --extract`,
+      `victory sim`) against variants of it.
+      Our own passes in the detailed run: argument clamps 28.7 ms (4,675
+      commands), mesh records 13.3 (3,535), detiling 12.4 (594). The two
+      longest single commands are indirect dispatches: be6c (214:349,
+      2,223 groups of 8x16, 13.1 ms in the frame, 17.9 ms alone in `sim`)
+      and f22a (211:399, 10.1 ms; it reaches title memory through the page
+      table, so `sim` cannot time it). be6c has 431 exchanges between host
+      waves, 862 group barriers; without them
+      (`VICTORY_PROBE_EXCHANGE_BARRIERS=0`, checked 863 -> 5 barriers) it
+      runs 16.3-17.0 ms alone: the barriers cost ~6%. 75 programs of the
+      frame have more than 20 such barriers (up to 1,706).
+      be6c is register-bound: Nsight 2025.4 (attached, no profiling)
+      gives it 255 registers and 34,048 bytes of shared memory a group
+      (the DXIL declares 536: the rest is the driver's spill, ~66 dwords a
+      thread), so 8 warps an SM (12.5%); the console program uses 72
+      VGPRs and ~100 SGPRs in 12,638 instructions, which become ~124k
+      lines of DXIL. Loads 4 dwords wide in place of one (3,023 -> 1,100)
+      change nothing (the driver joins them). The other costly programs
+      are not register-bound: 3b90 22 registers (groups of 32), f842 80
+      (16x16, 16 KB), e457 72, 0709 80, 5124 80, 90a0 64, caa7 56, aaf7
+      31, mesh 7c7f 32; f22a 128 (groups of 32, 25%). So register
+      pressure explains be6c (13 ms) and part of f22a (10 ms), not the
+      frame's spread. Registers of a program: Nsight Graphics 2025.4's
+      Frame Debugger on `replay <extract> --loops 100000 --present`
+      (environment `NSIGHT_SUGGEST_GRAPHICS_CAPTURE=0`), Linked Programs,
+      filter `pipeline <pso>`.
+      Argument clamps: on wrec-41 leaving out their 4,675 dispatches
+      (`--compare --skip-shader "argument clamp"`, barriers kept) takes
+      the card from 486 to 461 ms (median of 5). 3,535 of them were
+      emulated mesh calls, whose records the mesh converter now bounds and
+      charges itself (merged 2026-12-06, gate `gate-mcf`, DRED off: frame
+      902 against 916 ms, GPU 568 against 563, within noise; no
+      regression). The other ~1,140 (indirect dispatches and draws) still
+      clamp one call at a time: each indirect dispatch here follows a
+      dispatch of the title's (its record pass), so they cannot be joined
+      in a list as recorded.
+- [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
+      each prepared, run and copied back in turn. Copy-back's "title
+      writes" ~85 ms; preparing's moves ~97 ms. The title's recording
+      threads spend ~1.3 s of CPU a frame in our layer (binding tables
+      ~930 ms, indirect calls ~880 ms) beside the GPU, not on that path.
+- [ ] Lazy reads (pages disk loads left without bytes, read when a
+      submission needs them): ~100-630 ms a frame while the world streams
+      in, ~1.6-2.0 s on the first world frame, a few ms once settled;
+      ~45,000-54,000 pages a 240 s run at ~0.16-0.18 ms each. Reading
+      each load ahead into the system's file cache when the title asks
+      for it (tried, one run against three): -15% at most, so not the
+      disk. Next: split a page's time into file read, decode (compressed
+      loads decode whole) and our own steps.
+- [ ] Preparing: `frame-preparing-cost`.

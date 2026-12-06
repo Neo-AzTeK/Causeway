@@ -270,6 +270,8 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         None => Holder(Box::new(crate::host::host()?.new_list().ok()?)),
     };
     let list = &*holder.0;
+    #[cfg(feature = "diagnostics")]
+    crate::host::stamp_upload_start(&list.list);
     let mut recorded = false;
     let mut done = std::collections::HashSet::new();
     let spread = spread_uploads();
@@ -354,11 +356,17 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                     }
                 }
                 let uploading = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Other);
                 let changed =
                     crate::texture::upload_changed(list, detiles.as_mut(), r as This, texture);
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Work);
                 SPLIT[2].fetch_add(uploading.elapsed().as_micros() as u64, Relaxed);
                 if changed {
                     crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::stamp_upload(&list.list, crate::host::UploadPart::Readable);
                     recorded = true;
                     #[cfg(feature = "diagnostics")]
                     UPLOADED.fetch_add(1, Relaxed);
@@ -396,13 +404,19 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
             if refreshed.load(Relaxed) {
                 #[cfg(test)]
                 tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + 1);
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Other);
                 let queued = copies
                     .as_mut()
                     .is_some_and(|c| crate::texture::record_copy(c, list, *r, texture, staging));
                 if !queued {
                     crate::texture::record_upload(list, *r, texture, staging);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Work);
                 crate::list::ensure_state(list, *r, SHADER_RESOURCE);
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Readable);
                 recorded = true;
                 #[cfg(feature = "diagnostics")]
                 UPLOADED.fetch_add(1, Relaxed);
@@ -424,6 +438,8 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + _copies);
     }
     drop(held);
+    #[cfg(feature = "diagnostics")]
+    crate::host::stamp_upload(&list.list, crate::host::UploadPart::Other);
     list.close();
     // Dropped (given back) if it has nothing to copy.
     let copies = copies.filter(|c| c.count() > 0).filter(|_| recorded);
@@ -907,6 +923,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// copy.
     #[test]
     fn heap_views_are_current() {
+        let _tables = crate::memory::tests::tables();
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
         let write = |base: u32, texel: u8| {
@@ -927,12 +944,53 @@ void main(uint3 id : SV_DispatchThreadID) {
         rounds(src, dst, |at| own_view(tex, at), write);
     }
 
+    /// Title textures of one memory share a host texture and its upload
+    /// state, made for whichever asked first. A heap viewing another of
+    /// them reads every change, though the first is in no heap (one the
+    /// title binds only in tables, or released).
+    #[test]
+    fn heap_views_of_a_texture_sharing_its_host_copy_are_current() {
+        let Some(host) = crate::host::host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let (a, _) = crate::watch::tests::twin_views(2);
+        let src = resource_at(a, 1, 256, 1, 0, 1);
+        let first = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);
+        let second = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);
+        let copy = |r| crate::resource::host_copy(r).expect("a host copy");
+        assert!(Arc::ptr_eq(&copy(first), &copy(second)), "one host texture");
+        // The first makes the upload state, outside any heap.
+        let list = host.new_list().unwrap();
+        let texture = crate::resource::host_resource(first).expect("a host texture");
+        assert!(crate::texture::upload_changed(&list, None, first, texture));
+        crate::list::ensure_state(&list, first, 0x40 | 0x80);
+        list.close();
+        host.execute(&[&list]);
+        let (_, tex_desc) = crate::resource::texture_memory(second).unwrap();
+        let size = crate::resource::texture_layout(&tex_desc).unwrap().planes[0]
+            .layout
+            .size as usize;
+        let write = |base: u32, texel: u8| {
+            // SAFETY: the buffer's and the texture's pages of the view.
+            unsafe {
+                let words = std::slice::from_raw_parts_mut(a as *mut u32, 64);
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = base + i as u32;
+                }
+                std::ptr::write_bytes((a + PAGE_BYTES) as *mut u8, texel, size);
+            }
+        };
+        rounds(src, output(), |at| own_view(second, at), write);
+    }
+
     /// The same with the texture viewed as memory the title placed itself
     /// (`create_placed_srv`), which no table reads: its slot waits in the
     /// heap's texture queue until `serve_textures` makes it, then reads the
     /// texels, not the null view's zeros.
     #[test]
     fn placed_textures_picked_by_index_are_read() {
+        let _tables = crate::memory::tests::tables();
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
         placed_rounds(src, dst, tex);
@@ -973,6 +1031,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// is written on a later serve, and reads the texels then.
     #[test]
     fn placed_textures_made_and_resident_later_are_read() {
+        let _tables = crate::memory::tests::tables();
         crate::resource::TEXTURES_ASYNC.set(true);
         let (src, dst) = (resource(1, 256, 1, 0, 1), output());
         let tex = resource(3, 4, 1, 28, LINEAR);
@@ -990,6 +1049,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// heaps through a pool view): every round must reach the shader.
     #[test]
     fn heap_views_follow_writes_through_another_mapping() {
+        let _tables = crate::memory::tests::tables();
         let (a, b) = crate::watch::tests::twin_views(2);
         let src = resource_at(a, 1, 256, 1, 0, 1);
         let tex = resource_at(a + PAGE_BYTES, 3, 4, 1, 28, LINEAR);

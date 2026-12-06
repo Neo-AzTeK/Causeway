@@ -1,5 +1,5 @@
 //! Runs a title unattended with the diagnostics build, skips its menus with
-//! scripted keys, and reports what the log says (see `report`). Everything
+//! scripted keys, and reports what the log says (see `report`). EXerything
 //! it writes is derived from the title, so it stays outside the repository.
 
 use std::collections::BTreeSet;
@@ -14,26 +14,44 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 
 use crate::machine::{self, Others};
+use crate::early::{self, Early};
 use crate::load;
+use crate::preflight;
+use crate::queue;
 use crate::report::sheet;
-use crate::report::{Baseline, Context as Inputs, End, Log, Status, flat_png, read_baseline};
+use crate::report::{Baseline, Context as Inputs, End, Log, Status, flat_inside_png, flat_png, read_baseline};
 
 #[derive(Args)]
 pub struct Smoke {
     /// The title executable.
-    #[arg(long, required_unless_present = "log")]
+    #[arg(long, required_unless_present_any = ["log", "check"])]
     exe: Option<PathBuf>,
     /// Where the report, log, frames and saves go: outside the repository,
     /// and new or empty unless only judging a log.
     #[arg(long)]
     out: PathBuf,
-    /// How long the title runs.
+    /// Reference folder (outside the repository, with `regions.toml`): the
+    /// digest then compares the world frames with it (`xtask refcmp`).
+    /// Default: the `VICTORY_REF_DIR` environment variable, else no compare.
+    #[arg(long)]
+    refs: Option<PathBuf>,
+    /// How long the title runs. Without --gate the world also ends it, after
+    /// `WORLD_CAP` seconds of world.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
     seconds: u64,
+    /// Why this run is needed, in one line: what a frame replay or a test
+    /// cannot show (command translation, timing, memory, a merge gate). It
+    /// goes into `run.txt` and the digest.
+    #[arg(long, required_unless_present_any = ["log", "check"])]
+    why: Option<String>,
+    /// A run whose whole length counts (merge gate, crash proof, steady-line
+    /// measure): no `WORLD_CAP`.
+    #[arg(long, conflicts_with = "log")]
+    gate: bool,
     /// Ends the run once this many world lines are logged after the world's
     /// warm-up. --seconds stays the cap: a run that ends short of them fails
-    /// the "steady world lines" area.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=100000))]
+    /// the "steady world lines" area. A measure: needs --gate.
+    #[arg(long, requires = "gate", value_parser = clap::value_parser!(u64).range(1..=100000))]
     world_lines: Option<u64>,
     /// Stop early if no world line appears this many seconds after the story
     /// pack opens (0 disables the early stop).
@@ -90,9 +108,34 @@ pub struct Smoke {
     /// A run whose timings count: refused while builds or tests run.
     #[arg(long, conflicts_with = "log")]
     quiet: bool,
+    /// Where this run waits in the GPU queue (`cargo xtask queue`): `gate`
+    /// and `owner` before `experiment`. Default: `gate` with --gate, else
+    /// `experiment`; `CAUSEWAY_QUEUE_PRIORITY` sets it for a whole session.
+    #[arg(long, value_enum, conflicts_with = "log")]
+    priority: Option<queue::Priority>,
     /// An earlier run's report.json: the digest shows each metric against it.
     #[arg(long)]
     baseline: Option<PathBuf>,
+    /// Only the preflight (config, out folder, capture disk, `--env` names,
+    /// build freshness), in seconds, and no queue ticket: what a launch
+    /// checks before it waits for the GPU.
+    #[arg(long, conflicts_with = "log")]
+    check: bool,
+    /// Plays the run out when the early stop would end it: no world picture
+    /// spread, refused pipelines far above their level before the world, a
+    /// removed device (a gate run is failed by such a stop).
+    #[arg(long, conflicts_with = "log")]
+    no_early_stop: bool,
+    /// The early stop for a flat picture: world frames in a row.
+    #[arg(long, default_value_t = early::FLAT_FRAMES, value_parser = clap::value_parser!(u64).range(1..=100000))]
+    flat_frames: u64,
+    /// Before the title starts, makes the pipelines the cache's early list
+    /// names (those earlier runs drew with) by the same build and cache
+    /// (`victory translate --cache --pipelines --early`, output in
+    /// `prebuild.txt`): a run whose translator changed then has none left
+    /// to make in its world. Its time goes to `run.txt` and the digest.
+    #[arg(long, conflicts_with = "log")]
+    prebuild: bool,
 }
 
 fn parse_env(text: &str) -> Result<(String, String), String> {
@@ -107,13 +150,18 @@ fn parse_env(text: &str) -> Result<(String, String), String> {
 /// A frame is saved this often, at the rate the title presents at most.
 const CAPTURE_EVERY: u64 = 100;
 const CAPTURE_FPS: u64 = 30;
-/// Where the world arrives, frames are slow (about one a second), so one in
+/// In the world frames are slow (about one a second), so one in
 /// `CAPTURE_EVERY` leaves a few world pictures and misses defects that come
-/// and go: from `WORLD_FROM` for `WORLD_SPAN` frames, one in `WORLD_EVERY`
-/// is saved too.
-const WORLD_FROM: u64 = 1000;
+/// and go: for `WORLD_SPAN` frames from the world's first, one in
+/// `WORLD_EVERY` is saved too (`VICTORY_CAPTURE_WORLD`). Counted from the
+/// world, not from the first frame: the world starts at another frame in
+/// every run, and world+N is the same scene in all of them.
 const WORLD_SPAN: u64 = 2000;
 const WORLD_EVERY: u64 = 10;
+/// Seconds of world (from the first world line) a run without --gate gets:
+/// the questions such a run answers are about a few frames, and the frame
+/// replay answers most of those without the title (`docs/replay.md`).
+const WORLD_CAP: f64 = 120.0;
 /// Frames saved at most: an environment variable holds 32,767 characters,
 /// and these numbers have 7 digits.
 const CAPTURES: u64 = 3000;
@@ -126,6 +174,11 @@ const INHERITED: &[&str] =
 
 pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     victory_core::ensure_outside_repo(&args.out)?;
+    if args.check {
+        preflight(root, args)?;
+        println!("preflight: ok");
+        return Ok(());
+    }
     let (log, end) = match &args.log {
         Some(log) => (log.clone(), None),
         None => {
@@ -163,7 +216,10 @@ pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     // The digest: pictures first, for the metrics hold their measure.
     let frames: Vec<PathBuf> =
         log.world_frames().into_iter().map(|f| beside(&log_path, f)).collect();
-    let visual = sheet::build(&frames, &args.out, |p| std::fs::read(p).ok());
+    let mut visual = sheet::build(&frames, &args.out, |p| std::fs::read(p).ok());
+    if let Some(refs) = crate::refcmp::refs_dir(args.refs.as_deref()) {
+        visual.reference = crate::refcmp::digest_lines(&refs, &frames);
+    }
     let (build, mut requested) = run_info(root, &log_path);
     requested.extend(args.envs.iter().cloned());
     let baseline = match &args.baseline {
@@ -215,8 +271,19 @@ fn run_info(root: &Path, log: &Path) -> (String, Vec<(String, String)>) {
             )
         }
     };
+    if let Some(runner) = get("runner ") {
+        build += &format!("
+prebuilt {}, run by the smoke of {runner}", get("build ").unwrap_or_default());
+    }
+    if let Some(why) = get("why ") {
+        let gate = if get("gate ").as_deref() == Some("yes") { " (gate: whole length)" } else { "" };
+        build += &format!("\nwhy: {why}{gate}");
+    }
     if let Some(config) = get("config ") {
         build += &format!("\nconfig: {config}");
+    }
+    if let Some(seconds) = get("prebuild ") {
+        build += &format!("\npre-build of the early list's pipelines: {seconds} (prebuild.txt)");
     }
     if let Some(machine) = get("machine ") {
         build += &format!("
@@ -232,38 +299,107 @@ fn git_state(root: &Path) -> (String, String) {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
     let commit = git(&["rev-parse", "--short=10", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let branch = git(&["branch", "--show-current"]).unwrap_or_else(|| "unknown".into());
+    let branch = match git(&["branch", "--show-current"]) {
+        Some(b) if b.is_empty() => "detached".to_owned(),
+        Some(b) => b,
+        None => "unknown".into(),
+    };
     (commit, branch)
+}
+
+/// The checkout a prebuilt `victory.exe` was built in: the git work tree
+/// that holds it (`target/` lies inside its checkout), if any.
+fn checkout_of(exe: &Path) -> Option<PathBuf> {
+    let dir = std::path::absolute(exe).ok()?.parent()?.to_owned();
+    let out = Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&dir).output().ok()?;
+    out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
 /// Written beside the log: what the digest needs of the build and of what
 /// the runner set. Switch values are not secrets; they stay out of the repo.
+/// The commit is the one the title was built from: with `--exe-victory`,
+/// the checkout that holds that build (`unknown` outside any), not this one,
+/// which is named on its own line (`runner`).
+#[allow(clippy::too_many_arguments)]
 fn write_run_info(
     root: &Path,
+    exe_victory: Option<&Path>,
     out: &Path,
     console: &str,
     config: &Path,
     wine: Option<&Path>,
     env: &[(String, OsString)],
+    (why, gate): (&str, bool),
 ) -> Result<()> {
-    let (commit, branch) = git_state(root);
-    let dirty = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .current_dir(root)
-        .output()
-        .is_ok_and(|o| !o.stdout.is_empty());
+    let built = match exe_victory {
+        Some(exe) => checkout_of(exe),
+        None => Some(root.to_owned()),
+    };
+    let (commit, branch, dirty) = match &built {
+        Some(tree) => {
+            let (commit, branch) = git_state(tree);
+            let dirty = Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=no"])
+                .current_dir(tree)
+                .output()
+                .is_ok_and(|o| !o.stdout.is_empty());
+            (commit, branch, if dirty { "yes" } else { "no" })
+        }
+        None => ("unknown".to_owned(), "unknown".to_owned(), "unknown"),
+    };
     let mut text = format!(
-        "commit {commit}\nbranch {branch}\ndirty {}\nconsole {console}\nconfig {}\n",
-        if dirty { "yes" } else { "no" },
-        config.display()
+        "commit {commit}
+branch {branch}
+dirty {dirty}
+console {console}
+config {}
+why {}
+gate {}
+",
+        config.display(),
+        one_line(why),
+        if gate { "yes" } else { "no" },
     );
     if let Some(wine) = wine {
         text += &format!("wine {}\n", wine.display());
     }
+    if let Some(exe) = exe_victory {
+        let (runner, _) = git_state(root);
+        text += &format!("build {}
+runner {runner}
+", one_line(&exe.display().to_string()));
+    }
     for (name, value) in env {
-        text += &format!("env {name}={}\n", value.to_string_lossy().replace(['\r', '\n'], " "));
+        text += &format!("env {name}={}
+", one_line(&value.to_string_lossy()));
     }
     std::fs::write(out.join("run.txt"), text).context("writing run.txt")
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+/// Where a run's config came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Source {
+    /// `victory.toml` in the folder `smoke` runs from.
+    Here,
+    /// Named by `VICTORY_CONFIG`.
+    Named,
+    /// This folder (a git worktree) has none: the main checkout's, which the
+    /// title is then told by `VICTORY_CONFIG`.
+    Main,
+}
+
+impl Source {
+    pub(crate) fn says(self) -> &'static str {
+        match self {
+            Source::Here => "in this folder",
+            Source::Named => "named by VICTORY_CONFIG",
+            Source::Main => "the main checkout's: this worktree has none (git ignores it); the title gets VICTORY_CONFIG",
+        }
+    }
 }
 
 /// The config file the title will read (`victory_core::Config::load`:
@@ -271,9 +407,9 @@ fn write_run_info(
 /// ours), refused when it is missing or has no `[paths]`. Without it the
 /// title still runs, on defaults (no PC upscaler among them), and takes
 /// another path, which `compare` then reports as a regression. A git
-/// worktree has no such file: git ignores it, so it stays in the main
-/// checkout.
-fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<PathBuf> {
+/// worktree has no such file (git ignores it): the main checkout's is used
+/// and said so (`Source::Main`).
+fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<(PathBuf, Source)> {
     let named = envs
         .iter()
         .rev()
@@ -283,22 +419,40 @@ fn title_config(root: &Path, cwd: &Path, envs: &[(String, String)]) -> Result<Pa
     check_config(cwd, named, main_checkout(root).as_deref())
 }
 
-fn check_config(cwd: &Path, named: Option<OsString>, main: Option<&Path>) -> Result<PathBuf> {
+fn check_config(
+    cwd: &Path,
+    named: Option<OsString>,
+    main: Option<&Path>,
+) -> Result<(PathBuf, Source)> {
     // An empty `VICTORY_CONFIG` is unset, as `Config::load` reads it.
-    let path = cwd.join(named.filter(|v| !v.is_empty()).unwrap_or_else(|| "victory.toml".into()));
-    let fix = match main.map(|m| m.join("victory.toml")).filter(|m| m.is_file() && *m != path) {
-        Some(main) => format!(
-            "copy {} and victory.hardware.toml beside it into {}, or set VICTORY_CONFIG={}",
-            main.display(),
-            cwd.display(),
-            main.display()
+    let named = named.filter(|v| !v.is_empty());
+    let source = if named.is_some() { Source::Named } else { Source::Here };
+    let mut path = cwd.join(named.unwrap_or_else(|| "victory.toml".into()));
+    let main_file = main.map(|m| m.join("victory.toml")).filter(|m| m.is_file() && *m != path);
+    let (mut source, fix) = match &main_file {
+        Some(main) => (
+            source,
+            format!(
+                "copy {} and victory.hardware.toml beside it into {}, or set VICTORY_CONFIG={}",
+                main.display(),
+                cwd.display(),
+                main.display()
+            ),
         ),
-        None => "run `cargo xtask setup --game-dir <folder>`, or set VICTORY_CONFIG".into(),
+        None => (source, "run `cargo xtask setup --game-dir <folder>`, or set VICTORY_CONFIG".into()),
     };
+    // A worktree has none: the main checkout's is the one the owner means.
+    if source == Source::Here
+        && !path.is_file()
+        && let Some(main) = main_file
+    {
+        path = main;
+        source = Source::Main;
+    }
     let text = std::fs::read_to_string(&path).map_err(|_| {
         anyhow::anyhow!(
-            "the title would read no config: {} does not exist (a git worktree has none, \
-             git ignores it); a run on defaults takes another path: {fix}",
+            "the title would read no config: {} does not exist; a run on defaults takes \
+             another path: {fix}",
             path.display()
         )
     })?;
@@ -308,7 +462,7 @@ fn check_config(cwd: &Path, named: Option<OsString>, main: Option<&Path>) -> Res
         "{} has no [paths]: a run on defaults takes another path: {fix}",
         path.display()
     );
-    Ok(std::path::absolute(path)?)
+    Ok((std::path::absolute(path)?, source))
 }
 
 /// The main checkout's folder, which holds the files git ignores.
@@ -326,7 +480,17 @@ fn create(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
-fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
+/// What the preflight found that the launch uses.
+struct Checked {
+    config: PathBuf,
+    source: Source,
+    keys: String,
+}
+
+/// The checks of a launch that need no GPU, made in seconds before the run
+/// asks the queue for its turn (`--check` makes only these): each refusal
+/// is one that would otherwise come after the wait, or after 5 minutes.
+fn preflight(root: &Path, args: &Smoke) -> Result<Checked> {
     let exe = args.exe.as_ref().context("--exe is required")?;
     ensure!(exe.is_file(), "{} is not a file", exe.display());
     let data = args.data_dir.clone().unwrap_or_else(|| args.out.join("data"));
@@ -341,12 +505,91 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     // script never accepts the title's terms unasked.
     let set_up = args.data_from.as_ref().or(args.data_dir.as_ref());
     check_terms(&keys, set_up.map(PathBuf::as_path), args.accept_terms)?;
-    let config = title_config(root, &std::env::current_dir()?, &args.envs)?;
+    let (config, source) = title_config(root, &std::env::current_dir()?, &args.envs)?;
+    println!("preflight: config {} ({})", config.display(), source.says());
+    preflight::out_is_free(&args.out)?;
+    println!("preflight: out {} is new or empty", args.out.display());
+
+    // Every switch must be one this build reads: a typo would run on defaults.
+    let known = match &args.exe_victory {
+        Some(build) => {
+            ensure!(build.is_file(), "{} is not a file", build.display());
+            let bytes = std::fs::read(build).with_context(|| format!("reading {}", build.display()))?;
+            Some((preflight::names_in(&bytes), format!("the strings of {}", build.display())))
+        }
+        None => Some((preflight::names_in_tree(root), "the sources of this tree".to_owned())),
+    };
+    if let Some((known, from)) = known {
+        let unknown = preflight::unknown_switches(&args.envs, &known);
+        ensure!(
+            unknown.is_empty(),
+            "--env names no build reads (looked in {from}): {}",
+            unknown.join(", ")
+        );
+        println!("preflight: {} --env switches, all known ({from})", args.envs.len());
+    }
+
+    // With VICTORY_RECORD_LIMIT_S the recorder gives its capture up after
+    // that long: a disk too slow for it makes a run that cannot answer.
+    let env = |name: &str| args.envs.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    if let Some(folder) = env("VICTORY_RECORD").filter(|v| !v.is_empty())
+        && let Some(need) = preflight::disk_need(env("VICTORY_RECORD_LIMIT_S"))
+    {
+        let speed = preflight::disk_speed(Path::new(folder))?;
+        ensure!(
+            preflight::disk_fast_enough(speed, need),
+            "the capture folder {folder} writes {speed:.0} MB/s; VICTORY_RECORD_LIMIT_S needs \
+             {need:.0} MB/s: use a faster disk or raise the limit"
+        );
+        println!("preflight: capture folder writes {speed:.0} MB/s, the limit needs {need:.0}");
+    }
+
+    // A build made before the last change of its tree tests something else.
+    if let Some(build) = args.exe_victory.as_ref() {
+        match preflight::tree_of(build) {
+            Some(tree) => {
+                if let (Some(newest), Ok(Ok(built))) =
+                    (preflight::newest_source(&tree), build.metadata().map(|m| m.modified()))
+                    && preflight::is_stale(built, newest)
+                {
+                    bail!("{} is older than the sources of {}: build it again", build.display(), tree.display());
+                }
+                if std::path::absolute(&tree)? != std::path::absolute(root)? {
+                    println!("preflight: the build is of {}, not of this tree", tree.display());
+                } else {
+                    println!("preflight: the build is newer than this tree's sources");
+                }
+            }
+            None => println!("preflight: the build is in no tree: not checked for age"),
+        }
+    }
+    if args.quiet && let Ok(now) = others(&[]) && may_start(&now, true).is_err() {
+        println!("preflight: note: a compiler or test runs now; a --quiet run waits for it to end");
+    }
+    Ok(Checked { config, source, keys })
+}
+
+fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
+    let exe = args.exe.as_ref().context("--exe is required")?;
+    let data = args.data_dir.clone().unwrap_or_else(|| args.out.join("data"));
+    let Checked { config, source, keys } = preflight(root, args)?;
     // Held until the title ends: two runs can reset the display driver. Waits
     // for the lock and for GPU processes to end, see `take_gpu`.
-    let _only = take_gpu(&lock_path(), &|| others(&[]), PATIENCE)?;
+    let priority = queue::Priority::choose(
+        args.priority,
+        if args.gate { queue::Priority::Gate } else { queue::Priority::Experiment },
+    );
+    // Every title run waits for the memory it needs, `--quiet` or not.
+    let need = load::Need::gb(args.quiet_commit_gb, args.quiet_ram_gb);
+    let ask = queue::Ask {
+        priority,
+        label: format!("smoke: {}", args.why.as_deref().unwrap_or("?")),
+        quiet: args.quiet,
+        memory: Some(need),
+    };
+    let _only = take_gpu_as(&ask)?;
     // Before the build, which is long; again after it.
-    may_start(&others(&[])?, args.quiet)?;
+    wait_for_machine(&|| others(&[]), args.quiet, Some((need, &load::free_memory)), PATIENCE)?;
     create(&args.out)?;
     // An old run's frames and saves would pass for this one's.
     ensure!(
@@ -359,9 +602,8 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         None => build(root)?,
     };
     // Here, so that a refusal leaves --out empty, to be used again. A GPU
-    // process that started during the build is waited for, not refused.
-    let at_start = wait_for_gpu(&|| others(&[]), PATIENCE)?;
-    may_start(&at_start, args.quiet)?;
+    // process (or for --quiet, a build) that started meanwhile is waited for.
+    let at_start = wait_for_machine(&|| others(&[]), args.quiet, Some((need, &load::free_memory)), PATIENCE)?;
     let out = std::path::absolute(&args.out)?;
     let frames = out.join("frames");
     create(&frames)?;
@@ -369,6 +611,36 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     if let Some(from) = &args.data_from {
         copy_dir(from, &data)?;
     }
+
+    // What the game process is meant to see: the runner's own, then the
+    // owner's `--env` (which win); the digest checks the log against these.
+    let mut set: Vec<(String, OsString)> = vec![
+        ("VICTORY_LOG".into(), "info".into()),
+        // Device-removed data costs little; without it a removal in an
+        // unwatched run is "no breadcrumbs" (`clean` drops the caller's).
+        ("VICTORY_D3D12_DRED".into(), "1".into()),
+        // A removal is logged (the digest still reports it) and the run goes
+        // on to its end, so the rest of the menus and the log are kept.
+        ("VICTORY_SURVIVE_REMOVAL".into(), "1".into()),
+        ("VICTORY_KEYS".into(), keys.clone().into()),
+        ("VICTORY_CAPTURE".into(), frames.clone().into_os_string()),
+        ("VICTORY_CAPTURE_FRAMES".into(), capture_frames(args.seconds).into()),
+        ("VICTORY_CAPTURE_WORLD".into(), capture_world().into()),
+        ("VICTORY_DATA_DIR".into(), std::path::absolute(&data)?.into_os_string()),
+    ];
+    // A worktree has no config: the title is told the main checkout's.
+    if source == Source::Main {
+        set.push(("VICTORY_CONFIG".into(), config.clone().into_os_string()));
+    }
+    for (name, value) in &args.envs {
+        set.retain(|(n, _)| n != name);
+        set.push((name.clone(), value.into()));
+    }
+    // Before the quiet wait: it keeps every processor busy for minutes.
+    let prebuilt = match args.prebuild {
+        true => Some(prebuild(&victory, exe, &out, &set)?),
+        false => None,
+    };
 
     // After the build and the copies, so that nothing of ours is going on when
     // the title starts. `log.txt` is made after it: it says the title started.
@@ -389,6 +661,13 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     std::fs::write(&record_path, load::Record::header(wait)).context("writing load.txt")?;
     let mut record = std::fs::OpenOptions::new().append(true).open(&record_path)?;
 
+    let why = args.why.as_deref().context("--why is required")?;
+    write_run_info(root, args.exe_victory.as_deref(), &out, &args.console, &config, args.wine.as_deref(), &set, (why, args.gate))?;
+    if let Some(seconds) = prebuilt {
+        let mut info = File::options().append(true).open(out.join("run.txt"))?;
+        std::io::Write::write_all(&mut info, format!("prebuild {seconds:.0} s\n").as_bytes())
+            .context("writing run.txt")?;
+    }
     let log = out.join("log.txt");
     let file = File::create(&log).context("creating log.txt")?;
     let mut command = match &args.wine {
@@ -402,26 +681,6 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         None => Command::new(&victory),
     };
     clean(&mut command, std::env::vars_os().map(|(name, _)| name));
-    // What the game process is meant to see: the runner's own, then the
-    // owner's `--env` (which win); the digest checks the log against these.
-    let mut set: Vec<(String, OsString)> = vec![
-        ("VICTORY_LOG".into(), "info".into()),
-        // Device-removed data costs little; without it a removal in an
-        // unwatched run is "no breadcrumbs" (`clean` drops the caller's).
-        ("VICTORY_D3D12_DRED".into(), "1".into()),
-        // A removal is logged (the digest still reports it) and the run goes
-        // on to its end, so the rest of the menus and the log are kept.
-        ("VICTORY_SURVIVE_REMOVAL".into(), "1".into()),
-        ("VICTORY_KEYS".into(), keys.clone().into()),
-        ("VICTORY_CAPTURE".into(), frames.clone().into_os_string()),
-        ("VICTORY_CAPTURE_FRAMES".into(), capture_frames(args.seconds).into()),
-        ("VICTORY_DATA_DIR".into(), std::path::absolute(&data)?.into_os_string()),
-    ];
-    for (name, value) in &args.envs {
-        set.retain(|(n, _)| n != name);
-        set.push((name.clone(), value.into()));
-    }
-    write_run_info(root, &out, &args.console, &config, args.wine.as_deref(), &set)?;
     for (name, value) in &set {
         command.env(name, value);
     }
@@ -435,9 +694,14 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         .stderr(file);
     let mut watch = Watch::new(&log, args.world_lines.map(|asked| asked as usize));
     watch.no_world_cap = args.no_world_cap as f64;
+    // A run that records a frame holds the title still while it captures
+    // (minutes for a world frame): it gets all of --seconds too.
+    let records = args.envs.iter().any(|(n, v)| n == "VICTORY_RECORD" && !v.is_empty());
+    watch.world_cap = (!args.gate && !records).then_some(WORLD_CAP);
     // A run played by hand, or through the first-start screens, may sit in the
     // menus for long: only a run on the default keys is stopped for no world.
     watch.no_world_stop = args.keys.is_none() && !args.accept_terms && args.no_world_cap > 0;
+    watch.early = (!args.no_early_stop).then(|| Early::new(args.flat_frames));
     let mut meter = load::Meter::default();
     let mut beside = Load::default();
     beside.sample(at_start);
@@ -473,6 +737,35 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
 ").as_bytes())
         .context("writing run.txt")?;
     Ok((log, end))
+}
+
+/// `--prebuild`: `victory translate --cache --pipelines --early` over the
+/// title's folder, with the environment the title gets (its cache and
+/// configuration), output in `prebuild.txt`; the seconds it took.
+fn prebuild(victory: &Path, exe: &Path, out: &Path, set: &[(String, OsString)]) -> Result<f64> {
+    let exe = std::path::absolute(exe)?;
+    let dir = exe.parent().context("the title executable has no folder")?;
+    let file = File::create(out.join("prebuild.txt")).context("creating prebuild.txt")?;
+    let mut command = Command::new(victory);
+    clean(&mut command, std::env::vars_os().map(|(name, _)| name));
+    for (name, value) in set {
+        command.env(name, value);
+    }
+    println!("pre-build: the early list's pipelines (prebuild.txt)");
+    let started = Instant::now();
+    let status = command
+        .arg("translate")
+        .arg(dir)
+        .args(["--cache", "--pipelines", "--early"])
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .status()
+        .with_context(|| format!("running {}", victory.display()))?;
+    ensure!(status.success(), "the pre-build failed ({status}): see prebuild.txt");
+    let seconds = started.elapsed().as_secs_f64();
+    println!("pre-build: {seconds:.0} s");
+    Ok(seconds)
 }
 
 /// What `one_run` says when the machine's lock is held.
@@ -536,7 +829,7 @@ fn may_start(others: &Others, quiet: bool) -> Result<()> {
 }
 
 // shortcut: one per user's temp folder; older branches' smoke takes it too.
-fn lock_path() -> PathBuf {
+pub(crate) fn lock_path() -> PathBuf {
     std::env::temp_dir().join("causeway-smoke.lock")
 }
 
@@ -559,58 +852,73 @@ pub(crate) const PATIENCE: Patience = Patience {
     cap: Duration::from_secs(60 * 60),
 };
 
-/// Waits until no GPU process runs, and returns the look that found none. A
-/// test binary or a title is waited for, never ended.
-pub(crate) fn wait_for_gpu(
+/// Waits until no GPU process runs, for a `quiet` run no build or test
+/// either (another session's build ends; the run starts after it, not
+/// refused), and `memory`'s need is free. What it waits for is never
+/// ended. Refuses once `patience.cap` has passed, naming what it waited for.
+pub(crate) fn wait_for_machine(
     snapshot: &dyn Fn() -> Result<Others>,
+    quiet: bool,
+    memory: Option<(load::Need, &dyn Fn() -> Option<load::Free>)>,
     patience: Patience,
 ) -> Result<Others> {
     let start = Instant::now();
     let mut said = None;
     loop {
         let found = snapshot()?;
-        if found.gpu.is_empty() {
-            return Ok(found);
-        }
-        let why = format!("the GPU is in use: {}", listed(&found.gpu));
-        wait_turn(start, &mut said, &why, patience)?;
-    }
-}
-
-/// Takes the lock once no GPU process runs. A GPU process that starts as the
-/// lock is taken lets go and waits again, so no run holds the lock while
-/// waiting on a process that may need it. Keeps the request: refuses only
-/// once `patience.cap` has passed, naming what it waited for. The lock is
-/// never broken.
-fn take_gpu(
-    lock: &Path,
-    snapshot: &dyn Fn() -> Result<Others>,
-    patience: Patience,
-) -> Result<File> {
-    let start = Instant::now();
-    let mut said = None;
-    loop {
-        let found = snapshot()?;
+        let free = memory.map(|(need, free)| (need, free()));
         let why = if !found.gpu.is_empty() {
             format!("the GPU is in use: {}", listed(&found.gpu))
+        } else if quiet && !found.busy.is_empty() {
+            format!("--quiet: the machine is busy: {}", listed(&found.busy))
+        } else if let Some((need, free)) = free
+            && !need.met(free)
+        {
+            format!("not enough free memory{}", free.map_or(String::new(), |f| format!(" ({f})")))
         } else {
-            match one_run(lock) {
-                Ok(file) => {
-                    if snapshot()?.gpu.is_empty() {
-                        return Ok(file);
-                    }
-                    drop(file);
-                    "the GPU came into use as the lock was taken".to_owned()
-                }
-                Err(_) => "a smoke run or `xtask alone` holds the lock".to_owned(),
-            }
+            return Ok(found);
         };
         wait_turn(start, &mut said, &why, patience)?;
     }
 }
 
+/// Takes the GPU's turn in the queue (`queue::take`): the lock once it is
+/// this request's turn and no GPU process runs. A GPU process that starts as
+/// the lock is taken lets go and waits again, so no run holds the lock while
+/// waiting on a process that may need it. Refuses only once `patience.cap`
+/// has passed, naming what it waited for. The lock is never broken.
+fn take_gpu_with(
+    lock: &Path,
+    snapshot: &dyn Fn() -> Result<Others>,
+    patience: Patience,
+    ask: &queue::Ask,
+) -> Result<queue::Ticket> {
+    let grab = || one_run(lock);
+    let machine = queue::Machine {
+        me: std::process::id(),
+        alive: &queue::process_alive,
+        grab: &grab,
+        snapshot,
+    };
+    queue::take(&queue::dir_for(lock), &machine, ask, patience)
+}
+
+/// `take_gpu_with` on this machine's lock, with the usual patience.
+pub(crate) fn take_gpu_as(ask: &queue::Ask) -> Result<queue::Ticket> {
+    take_gpu_with(&lock_path(), &|| others(&[]), PATIENCE, ask)
+}
+
+#[cfg(test)]
+fn take_gpu(
+    lock: &Path,
+    snapshot: &dyn Fn() -> Result<Others>,
+    patience: Patience,
+) -> Result<queue::Ticket> {
+    take_gpu_with(lock, snapshot, patience, &queue::Ask::plain("test"))
+}
+
 /// One turn of a wait: refuses past the cap, says why when due, then looks again later.
-fn wait_turn(
+pub(crate) fn wait_turn(
     start: Instant,
     said: &mut Option<Instant>,
     why: &str,
@@ -630,24 +938,32 @@ fn wait_turn(
 
 /// `cargo xtask alone`: runs a command that uses the GPU (tests) while no
 /// smoke run is on, and none can start. Waits for both, see `take_gpu`.
-pub fn alone(command: &[OsString]) -> Result<()> {
-    run_alone(&lock_path(), &|| others(&[]), PATIENCE, command)
+pub fn alone(command: &[OsString], priority: Option<queue::Priority>) -> Result<()> {
+    let priority = queue::Priority::choose(priority, queue::Priority::Owner);
+    run_alone(&lock_path(), &|| others(&[]), PATIENCE, priority, command)
 }
 
 fn run_alone(
     lock: &Path,
     snapshot: &dyn Fn() -> Result<Others>,
     patience: Patience,
+    priority: queue::Priority,
     command: &[OsString],
 ) -> Result<()> {
     // invariant(a_command_run_alone_and_a_smoke_run_exclude_each_other): the
     // lock a smoke run takes, held until the command ends.
-    let _only = take_gpu(lock, snapshot, patience)?;
     let (program, args) = command.split_first().context("no command")?;
+    let label = format!(
+        "alone: {}",
+        command.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join(" ")
+    );
+    let ask = queue::Ask { priority, label, quiet: false, memory: None };
+    let _only = take_gpu_with(lock, snapshot, patience, &ask)?;
     // Ended with this process, so that nothing runs on without the lock.
     let group = Group::new()?;
     let mut child = Command::new(program)
         .args(args)
+        .env(queue::HOLDER_VAR, std::process::id().to_string())
         .spawn()
         .with_context(|| format!("running {}", program.to_string_lossy()))?;
     if let Err(e) = group.add(&child) {
@@ -663,7 +979,7 @@ fn run_alone(
 /// The lock one smoke run (or `alone`) at a time holds on this machine: free once dropped
 /// or once the process is gone.
 // shortcut: a title started by hand (`victory run`) does not take it.
-fn one_run(path: &Path) -> Result<File> {
+pub(crate) fn one_run(path: &Path) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     // invariant(one_smoke_run_at_a_time): no sharing, so a second open fails
@@ -695,7 +1011,7 @@ fn check_terms(keys: &str, data: Option<&Path>, accepted: bool) -> Result<()> {
 }
 
 /// Copies the files and folders under `from` into `to`.
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry.context("reading --data-from")?;
         let target = to.join(entry.path().strip_prefix(from)?);
@@ -725,12 +1041,14 @@ fn clean(command: &mut Command, names: impl Iterator<Item = OsString>) {
 fn capture_frames(seconds: u64) -> String {
     let frames = seconds * CAPTURE_FPS;
     let every = CAPTURE_EVERY.max(frames.div_ceil(CAPTURES));
-    let world = (WORLD_FROM..WORLD_FROM + WORLD_SPAN).step_by(WORLD_EVERY as usize);
-    let mut listed: Vec<u64> = (1..=frames / every).map(|i| i * every).collect();
-    listed.extend(world.filter(|&f| f <= frames));
-    listed.sort_unstable();
-    listed.dedup();
+    let listed: Vec<u64> = (1..=frames / every).map(|i| i * every).collect();
     listed.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// `VICTORY_CAPTURE_WORLD`: frames counted from the world's first.
+fn capture_world() -> String {
+    let listed = (0..=WORLD_SPAN).step_by(WORLD_EVERY as usize);
+    listed.map(|k| k.to_string()).collect::<Vec<_>>().join(",")
 }
 
 /// The diagnostics build a run makes (`queue run` makes it ahead of one).
@@ -738,7 +1056,7 @@ pub(crate) const DIAG_BUILD: &[&str] =
     &["build", "--locked", "--profile", "diag", "-p", "victory", "--features", "diagnostics"];
 
 /// Builds the diagnostics build; its path.
-fn build(root: &Path) -> Result<PathBuf> {
+pub(crate) fn build(root: &Path) -> Result<PathBuf> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let built = Command::new(cargo)
         .args(DIAG_BUILD)
@@ -821,53 +1139,69 @@ fn no_world_stalled(pack: Option<f64>, world: Option<f64>, now: f64) -> bool {
     no_world_stalled_after(pack, world, now, NO_WORLD_CAP)
 }
 
-/// Follows the growing log: for `--world-lines`, and for the no-world stop.
+/// Follows the growing log: for `--world-lines`, the world cap and the
+/// no-world stop.
 struct Watch {
     log: Follow,
     asked: Option<usize>,
     reached: bool,
     no_world_stop: bool,
     no_world_cap: f64,
+    /// Seconds of world the run gets (`None`: --gate, all of --seconds).
+    world_cap: Option<f64>,
+    /// The early stop (`None`: --no-early-stop).
+    early: Option<Early>,
 }
 
 impl Watch {
     fn new(log_file: &Path, asked: Option<usize>) -> Watch {
-        Watch {
-            log: Follow::new(log_file),
-            asked,
-            reached: false,
-            no_world_stop: true,
-            no_world_cap: NO_WORLD_CAP,
-        }
+        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true, world_cap: None, early: None, no_world_cap: NO_WORLD_CAP }
     }
 
-    /// Whether the run is over early: the lines asked for were there at the
-    /// look before this one (the run goes on for one more, so that what a world
-    /// line brings with it, its drops by cause and reason, is in the log), or no
-    /// world line came `no_world_cap` seconds after the story pack opened. A log
-    /// that cannot be read is never enough: the run goes to its cap. `now` is
-    /// Unix time.
-    fn enough(&mut self, now: f64) -> bool {
+    /// Whether the run is over early, and why: the lines asked for were there
+    /// at the look before this one (the run goes on for one more, so that what
+    /// a world line brings with it, its drops by cause and reason, is in the
+    /// log), the world cap has passed, or no world line came `no_world_cap`
+    /// seconds after the story pack opened. A log that cannot be read is never
+    /// enough: the run goes to its cap. `now` is Unix time.
+    fn enough(&mut self, now: f64) -> Option<End> {
+        let stop = self.early.as_mut().and_then(|early| {
+            early.look(self.log.read(), |png| flat_inside_png(&std::fs::read(png).ok()?))
+        });
         let (steady, pack, world) = {
             let log = self.log.read();
             (log.steady_lines(), log.pack_opened(), log.world_start())
         };
         let reached = self.asked.is_some_and(|asked| steady >= asked);
         let was = std::mem::replace(&mut self.reached, reached);
-        (self.asked.is_some() && was)
-            || (self.no_world_stop && no_world_stalled_after(pack, world, now, self.no_world_cap))
+        if self.asked.is_some() && was {
+            Some(End::Enough)
+        } else if let Some(stop) = stop {
+            Some(End::Early(stop))
+        } else if world_capped(world, self.world_cap, now) {
+            Some(End::WorldCap)
+        } else if self.no_world_stop && no_world_stalled_after(pack, world, now, self.no_world_cap) {
+            Some(End::NoWorld)
+        } else {
+            None
+        }
     }
 }
 
-/// Runs a process for at most `time`, or until `enough` says so, then ends it
-/// and what it started. `enough` is asked every `LOOK`, and given the processor
+/// Whether a run has had the seconds of world it gets (all times Unix seconds).
+fn world_capped(world: Option<f64>, cap: Option<f64>, now: f64) -> bool {
+    world.zip(cap).is_some_and(|(at, cap)| now - at >= cap)
+}
+
+/// Runs a process for at most `time`, or until `enough` names why it is over,
+/// then ends it and what it started. `enough` is asked every `LOOK`, and given the processor
 /// time its processes have had (100 ns); `watch` is called with its job
 /// every turn. Also when it ended, or was ended (Unix time).
 fn run_for(
     mut command: Command,
     time: Duration,
     mut watch: impl FnMut(&Group),
-    mut enough: impl FnMut(Option<u64>) -> bool,
+    mut enough: impl FnMut(Option<u64>) -> Option<End>,
 ) -> Result<(End, f64)> {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64());
     let group = Group::new()?;
@@ -890,8 +1224,8 @@ fn run_for(
         }
         if looked.elapsed() >= LOOK {
             looked = Instant::now();
-            if enough(group.cpu_time()) {
-                end = End::Enough;
+            if let Some(early) = enough(group.cpu_time()) {
+                end = early;
                 break;
             }
         }
@@ -1131,6 +1465,51 @@ fn check_key(entry: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Stop;
+
+    #[test]
+    fn run_txt_names_the_checkout_a_prebuilt_title_comes_from() {
+        let base = std::env::temp_dir().join(format!("causeway-runinfo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (tree, out) = (base.join("tree"), base.join("out"));
+        std::fs::create_dir_all(tree.join("target/diag")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&tree)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&ok.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(tree.join("a"), "a").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-q", "-m", "a"]);
+        git(&["checkout", "-q", "--detach"]);
+        let built = git(&["rev-parse", "--short=10", "HEAD"]);
+        let exe = tree.join("target/diag/victory.exe");
+        let root = std::path::absolute(".").unwrap();
+        write_run_info(&root, Some(&exe), &out, "series-s", Path::new("c"), None, &[], ("w", true)).unwrap();
+        let text = std::fs::read_to_string(out.join("run.txt")).unwrap();
+        assert!(text.contains(&format!("commit {built}
+branch detached
+dirty no
+")), "{text}");
+        assert!(text.contains("
+runner "), "{text}");
+        // Outside any checkout: unknown, not this one's.
+        let loose = base.join("loose.exe");
+        write_run_info(&root, Some(&loose), &out, "series-s", Path::new("c"), None, &[], ("w", true)).unwrap();
+        let text = std::fs::read_to_string(out.join("run.txt")).unwrap();
+        assert!(text.starts_with("commit unknown
+branch unknown
+dirty unknown
+"), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn key_lists_are_checked() {
@@ -1179,10 +1558,9 @@ mod tests {
         assert_eq!(capture_frames(10), "100,200,300");
         assert_eq!(capture_frames(1), "");
         assert!((10_000..32_000).contains(&capture_frames(86400).len()));
-        // Where the world arrives, one frame in ten.
-        let long = capture_frames(300);
-        assert!(long.contains(",1000,1010,1020,") && long.contains(",2990,3000,3100,"), "{long}");
-        assert!(!long.contains(",3010,"));
+        // The world's frames are listed apart, counted from the world.
+        assert!(!capture_frames(300).contains(",1010,"));
+        assert!(capture_world().len() < 32_000);
     }
 
     #[test]
@@ -1211,10 +1589,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("causeway-alone-test-{}", std::process::id()));
         let shell = |script: &str| ["cmd", "/d", "/c", script].map(OsString::from);
         let smoke = one_run(&path).unwrap();
-        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, &shell("exit 0")).is_err());
+        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &shell("exit 0")).is_err());
         drop(smoke);
-        run_alone(&path, &no_gpu, REFUSE_NOW, &shell("exit 0")).unwrap();
-        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, &shell("exit 3")).is_err());
+        run_alone(&path, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &shell("exit 0")).unwrap();
+        assert!(run_alone(&path, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &shell("exit 3")).is_err());
 
         // While the command runs, the lock a smoke run takes is not free. The
         // command says it runs, so that trying the lock cannot take it first.
@@ -1225,7 +1603,7 @@ mod tests {
         // answer loopback, so the script says its own exit code.
         let script = format!("echo x>{}& ping -n 4 127.0.0.1 >nul & exit 0", started.display());
         let command = ["cmd", "/d", "/c", &script].map(OsString::from);
-        let running = std::thread::spawn(move || run_alone(&busy, &no_gpu, REFUSE_NOW, &command));
+        let running = std::thread::spawn(move || run_alone(&busy, &no_gpu, REFUSE_NOW, queue::Priority::Owner, &command));
         let start = Instant::now();
         while !started.exists() {
             assert!(start.elapsed() < Duration::from_secs(30), "the command never ran");
@@ -1283,7 +1661,7 @@ mod tests {
             cap: Duration::from_millis(50),
         };
         let err = take_gpu(&path, &no_gpu, short).err().unwrap().to_string();
-        assert!(err.contains("holds the lock") && err.contains("refused"), "{err}");
+        assert!(err.contains("outside the queue") && err.contains("refused"), "{err}");
         drop(held);
         std::fs::remove_file(path).unwrap();
     }
@@ -1305,8 +1683,40 @@ mod tests {
             every: Duration::from_secs(60),
             cap: Duration::from_secs(30),
         };
-        wait_for_gpu(&busy_then_quiet, patient).unwrap();
+        wait_for_machine(&busy_then_quiet, false, None, patient).unwrap();
         assert_eq!(looks.get(), 4);
+    }
+
+    #[test]
+    fn a_quiet_run_waits_for_a_build_to_end() {
+        let looks = std::cell::Cell::new(0);
+        let building_then_quiet = || -> Result<Others> {
+            looks.set(looks.get() + 1);
+            let busy = if looks.get() <= 2 { BTreeSet::from(["rustc.exe".to_owned()]) } else { BTreeSet::new() };
+            Ok(Others { gpu: BTreeSet::new(), busy })
+        };
+        let patient = Patience { poll: Duration::from_millis(1), every: Duration::from_secs(60), cap: Duration::from_secs(30) };
+        wait_for_machine(&building_then_quiet, true, None, patient).unwrap();
+        assert_eq!(looks.get(), 3);
+        // Not quiet: a build is not waited for.
+        looks.set(0);
+        wait_for_machine(&building_then_quiet, false, None, patient).unwrap();
+        assert_eq!(looks.get(), 1);
+        // A build that never ends: refused once the cap has passed, naming it.
+        let never = || -> Result<Others> { Ok(Others { gpu: BTreeSet::new(), busy: BTreeSet::from(["rustc.exe".to_owned()]) }) };
+        let short = Patience { cap: Duration::from_millis(5), ..patient };
+        let e = wait_for_machine(&never, true, None, short).unwrap_err().to_string();
+        assert!(e.contains("rustc.exe"), "{e}");
+        // Memory short, then freed: waited for, quiet or not.
+        let idle = || -> Result<Others> { Ok(Others::default()) };
+        let frees = std::cell::Cell::new(0u64);
+        let free = || {
+            frees.set(frees.get() + 1);
+            let ram = if frees.get() <= 2 { 1 << 30 } else { 8 << 30 };
+            Some(load::Free { commit: 64 << 30, ram })
+        };
+        wait_for_machine(&idle, false, Some((load::Need::gb(0, 4), &free)), patient).unwrap();
+        assert_eq!(frees.get(), 3);
     }
 
     #[test]
@@ -1350,8 +1760,12 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(&main).unwrap();
         std::fs::write(main.join("victory.toml"), "[paths]\ngame_dir = 'x'\n").unwrap();
-        let error = check_config(&worktree, None, Some(&main)).unwrap_err().to_string();
-        assert!(error.contains("no config") && error.contains("VICTORY_CONFIG="), "{error}");
+        // A worktree falls back to the main checkout's, and says so.
+        let (path, source) = check_config(&worktree, None, Some(&main)).unwrap();
+        assert_eq!(source, Source::Main);
+        assert!(path.ends_with("victory.toml") && path.starts_with(&main), "{path:?}");
+        let error = check_config(&worktree, None, None).unwrap_err().to_string();
+        assert!(error.contains("no config") && error.contains("VICTORY_CONFIG"), "{error}");
         // Named by the environment, it is read instead.
         let named = Some(main.join("victory.toml").into_os_string());
         assert!(check_config(&worktree, named, Some(&main)).is_ok());
@@ -1360,7 +1774,8 @@ mod tests {
         let error = check_config(&worktree, None, Some(&main)).unwrap_err().to_string();
         assert!(error.contains("no [paths]"), "{error}");
         std::fs::write(worktree.join("victory.toml"), "[paths]\n").unwrap();
-        assert!(check_config(&worktree, None, Some(&main)).unwrap().ends_with("victory.toml"));
+        let (here, source) = check_config(&worktree, None, Some(&main)).unwrap();
+        assert!(here.starts_with(std::path::absolute(&worktree).unwrap()) && source == Source::Here);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1370,7 +1785,10 @@ mod tests {
         let args = Smoke {
             exe: None,
             out: root.join("smoke-out"),
+            refs: None,
             seconds: 1,
+            why: None,
+            gate: false,
             world_lines: None,
             no_world_cap: 150,
             quiet_wait: 0,
@@ -1380,6 +1798,7 @@ mod tests {
             data_from: None,
             accept_terms: false,
             quiet: false,
+            priority: None,
             keys: None,
             exe_victory: None,
             wine: None,
@@ -1387,10 +1806,36 @@ mod tests {
             log: Some(root.join("README.md")),
             envs: vec![],
             baseline: None,
+            check: false,
+            no_early_stop: false,
+            flat_frames: early::FLAT_FRAMES,
+            prebuild: false,
         };
         let error = run(&root, &args).unwrap_err();
         assert!(error.is::<victory_core::PolicyError>(), "{error:#}");
         assert!(!args.out.exists());
+    }
+
+    #[test]
+    fn a_run_says_why_and_only_a_gate_measures() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            smoke: Smoke,
+        }
+        let parse = |extra: &[&str]| {
+            let base = ["smoke", "--exe", "t.exe", "--out", "o"];
+            Cli::try_parse_from(base.iter().chain(extra)).map(|c| c.smoke)
+        };
+        assert!(parse(&[]).is_err(), "no --why");
+        let run = parse(&["--why", "what replay cannot show"]).unwrap();
+        assert_eq!(run.why.as_deref(), Some("what replay cannot show"));
+        assert!(!run.gate);
+        assert!(parse(&["--why", "w", "--world-lines", "5"]).is_err(), "a measure needs --gate");
+        assert!(parse(&["--why", "w", "--gate", "--world-lines", "5"]).unwrap().gate);
+        // Judging a log needs no reason.
+        assert!(Cli::try_parse_from(["smoke", "--out", "o", "--log", "l.txt"]).is_ok());
     }
 
     /// A world line `at` seconds in.
@@ -1406,10 +1851,39 @@ mod tests {
     }
 
     #[test]
+    fn the_watch_ends_a_run_early_unless_asked_not_to() {
+        let path = std::env::temp_dir().join(format!("xtask-early-{}", std::process::id()));
+        let gone = "2026-01-01T00:01:00Z ERROR victory_gpu::host: host: host GPU device removed after a submission\n";
+        std::fs::write(&path, world_line(0) + gone).unwrap();
+        let mut watch = Watch::new(&path, None);
+        assert_eq!(watch.enough(0.0), None, "off unless the run turns it on");
+        watch.early = Some(Early::new(early::FLAT_FRAMES));
+        assert_eq!(watch.enough(0.0), Some(End::Early(Stop::Removed)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn an_early_stop_fails_the_run_and_check_needs_no_run() {
+        let areas = Log::parse(&world_line(0)).judge(Some(End::Early(Stop::Flat)), |_| None);
+        let a = areas.iter().find(|a| a.name == "early stop").unwrap();
+        assert_eq!(a.status, Status::Fail);
+        assert!(a.detail.contains("letterbox"), "{}", a.detail);
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            smoke: Smoke,
+        }
+        use clap::Parser as _;
+        let check = Cli::try_parse_from(["smoke", "--out", "o", "--check"]).unwrap().smoke;
+        assert!(check.check && !check.no_early_stop && check.flat_frames == early::FLAT_FRAMES);
+        assert!(Cli::try_parse_from(["smoke", "--out", "o"]).is_err(), "a run needs --exe");
+    }
+
+    #[test]
     fn a_growing_log_is_enough_one_look_after_its_last_line_asked_for() {
         let path = std::env::temp_dir().join(format!("xtask-watch-{}", std::process::id()));
         let mut watch = Watch::new(&path, Some(2));
-        assert!(!watch.enough(0.0), "no log yet");
+        assert_eq!(None, watch.enough(0.0), "no log yet");
         let append = |text: &str| {
             use std::io::Write as _;
             let mut file =
@@ -1419,17 +1893,17 @@ mod tests {
         std::fs::write(&path, world_line(0)).unwrap();
         append(&world_line(50));
         append(&world_line(95)); // The first steady one.
-        assert!(!watch.enough(0.0));
-        assert!(!watch.enough(0.0), "one steady line of two");
+        assert_eq!(None, watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0), "one steady line of two");
         // Half a line counts for nothing.
         let second = world_line(100);
         let (head, tail) = second.split_at(60);
         append(head);
-        assert!(!watch.enough(0.0));
-        assert!(!watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0));
         append(tail);
-        assert!(!watch.enough(0.0), "the look that sees it: what follows it may not be there");
-        assert!(watch.enough(0.0));
+        assert_eq!(None, watch.enough(0.0), "the look that sees it: what follows it may not be there");
+        assert_eq!(watch.enough(0.0), Some(End::Enough));
         assert_eq!(watch.log.read().steady_lines(), 2);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1461,11 +1935,40 @@ mod tests {
         let path = std::env::temp_dir().join(format!("xtask-watch-pack-{}", std::process::id()));
         std::fs::write(&path, pack_line(30)).unwrap();
         let mut watch = Watch::new(&path, None);
-        assert!(!watch.enough(JAN_1_2026 + 30.0 + 149.0));
-        assert!(watch.enough(JAN_1_2026 + 30.0 + 150.0));
+        assert_eq!(None, watch.enough(JAN_1_2026 + 30.0 + 149.0));
+        assert_eq!(watch.enough(JAN_1_2026 + 30.0 + 150.0), Some(End::NoWorld));
         watch.no_world_stop = false;
-        assert!(!watch.enough(JAN_1_2026 + 30.0 + 150.0), "a run played by hand goes on");
+        assert_eq!(None, watch.enough(JAN_1_2026 + 30.0 + 150.0), "a run played by hand goes on");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn without_gate_a_run_ends_after_its_seconds_of_world() {
+        let world = JAN_1_2026 + 60.0;
+        assert!(!world_capped(None, Some(WORLD_CAP), world + 1000.0), "no world yet");
+        assert!(!world_capped(Some(world), Some(WORLD_CAP), world + WORLD_CAP - 1.0));
+        assert!(world_capped(Some(world), Some(WORLD_CAP), world + WORLD_CAP));
+        assert!(!world_capped(Some(world), None, world + 10_000.0), "a gate run goes on");
+
+        let path = std::env::temp_dir().join(format!("xtask-watch-cap-{}", std::process::id()));
+        std::fs::write(&path, world_line(0)).unwrap();
+        let mut watch = Watch::new(&path, None);
+        watch.world_cap = Some(WORLD_CAP);
+        assert_eq!(watch.enough(JAN_1_2026 + WORLD_CAP - 1.0), None);
+        assert_eq!(watch.enough(JAN_1_2026 + WORLD_CAP), Some(End::WorldCap));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn world_frames_are_counted_from_the_world() {
+        let world = capture_world();
+        let listed: Vec<u64> = world.split(',').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(listed.first(), Some(&0), "the world's first frame itself");
+        assert_eq!(listed[1] - listed[0], WORLD_EVERY);
+        assert_eq!(listed.last(), Some(&WORLD_SPAN));
+        // Absolute frames stay one in `CAPTURE_EVERY`: menus and loading.
+        let frames = capture_frames(300);
+        assert!(frames.split(',').all(|n| n.parse::<u64>().unwrap() % CAPTURE_EVERY == 0));
     }
 
     #[cfg(windows)]
@@ -1479,7 +1982,7 @@ mod tests {
         let enough = |cpu: Option<u64>| {
             looks += 1;
             times.push(cpu.unwrap());
-            looks == 2
+            (looks == 2).then_some(End::Enough)
         };
         let (end, _) = run_for(command, Duration::from_secs(60), |_| {}, enough).unwrap();
         // The job's processor time only grows.
@@ -1496,7 +1999,7 @@ mod tests {
             c.args(["/d", "/c", script]).stdout(Stdio::null());
             c
         };
-        let exited = run_for(shell("exit 3"), Duration::from_secs(60), |_| {}, |_| false).unwrap();
+        let exited = run_for(shell("exit 3"), Duration::from_secs(60), |_| {}, |_| None).unwrap();
         assert_eq!(exited.0, End::Exited(Some(3)));
 
         // The grandchild holds the pipe: reading ends only when it is gone.
@@ -1507,7 +2010,7 @@ mod tests {
         // The job lists the shell and what it started.
         let mut seen = 0;
         let watch = |job: &Group| seen = seen.max(job.ids().unwrap().len());
-        let ended = run_for(command, Duration::from_secs(1), watch, |_| false).unwrap();
+        let ended = run_for(command, Duration::from_secs(1), watch, |_| None).unwrap();
         assert_eq!(ended.0, End::TimedOut);
         assert!(seen >= 2, "{seen}");
         std::io::Read::read_to_end(&mut read, &mut Vec::new()).unwrap();

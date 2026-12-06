@@ -102,6 +102,19 @@ pub(crate) enum Sym {
         lanes: u64,
         hi: u32,
     },
+    /// A double-precision sum's lane: `v_add_f64` over `lanes` of
+    /// `mask ? (src, hi) : 0.0`. The low dword's value holds it with
+    /// `high` clear, the high dword's with it set; the two move together
+    /// (each lane step the console compiler emits twice, once per
+    /// dword), and `v_add_f64` pairs them. An f64 add is not the two
+    /// dwords' adds (the carry), so the halves are never split.
+    Red64 {
+        src: Value,
+        hi: Value,
+        mask: Value,
+        lanes: u64,
+        high: bool,
+    },
 }
 
 /// What a value a section leaves holds in every lane.
@@ -118,6 +131,9 @@ pub(crate) enum Shape {
     /// [`Sym::Half`] over every lane: `op`, src, mask, identity, the lane
     /// giving the high half.
     Half(Op, Value, Value, u32, u32),
+    /// [`Sym::Red64`] over every lane: the low dword's value, the high
+    /// dword's, the mask, and which dword of the result this value is.
+    Double(Value, Value, Value, bool),
 }
 
 /// The section starting at instruction `start` of a block: its restore
@@ -244,6 +260,13 @@ fn single(s: Sym, all: u64) -> Option<Shape> {
             lanes,
             hi,
         } if lanes == all => Some(Shape::Half(op, src, mask, ident, hi)),
+        Sym::Red64 {
+            src,
+            hi,
+            mask,
+            lanes,
+            high,
+        } if lanes == all => Some(Shape::Double(src, hi, mask, high)),
         _ => None,
     }
 }
@@ -315,6 +338,80 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
             }
         }
         _ => Sym::Unknown,
+    }
+}
+
+/// One lane of a double-precision sum: `(a_lo, a_hi) + (b_lo, b_hi)`, the
+/// halves kept together. Each side is the pair a `v_cndmask` selected
+/// (two 32-bit `Sym::Red`s) or an earlier sum's [`Sym::Red64`]; `0.0` on
+/// both halves is the identity.
+fn combine64(a_lo: Sym, a_hi: Sym, b_lo: Sym, b_hi: Sym) -> (Sym, Sym) {
+    let halves = |lo: Sym, hi: Sym| -> Option<(Value, Value, Value, u64)> {
+        match (lo, hi) {
+            (
+                Sym::Red {
+                    op: None,
+                    src,
+                    mask,
+                    ident: 0,
+                    lanes,
+                },
+                Sym::Red {
+                    op: None,
+                    src: h,
+                    mask: hm,
+                    ident: 0,
+                    lanes: hl,
+                },
+            ) if mask == hm && lanes == hl => Some((src, h, mask, lanes)),
+            (
+                Sym::Red64 {
+                    src,
+                    hi,
+                    mask,
+                    lanes,
+                    high: false,
+                },
+                Sym::Red64 {
+                    src: s,
+                    hi: h2,
+                    mask: m2,
+                    lanes: l,
+                    high: true,
+                },
+            ) if (src, hi, mask) == (s, h2, m2) && lanes == l => Some((src, hi, mask, lanes)),
+            _ => None,
+        }
+    };
+    let zero = |lo: Sym, hi: Sym| matches!((lo, hi), (Sym::K(0), Sym::K(0)));
+    let merged = match (halves(a_lo, a_hi), halves(b_lo, b_hi)) {
+        (Some((s, h, m, la)), Some((s2, h2, m2, lb)))
+            if (s, h, m) == (s2, h2, m2) && la & lb == 0 =>
+        {
+            Some((s, h, m, la | lb))
+        }
+        (Some(x), None) if zero(b_lo, b_hi) => Some(x),
+        (None, Some(x)) if zero(a_lo, a_hi) => Some(x),
+        _ => None,
+    };
+    match merged {
+        Some((src, hi, mask, lanes)) => (
+            Sym::Red64 {
+                src,
+                hi,
+                mask,
+                lanes,
+                high: false,
+            },
+            Sym::Red64 {
+                src,
+                hi,
+                mask,
+                lanes,
+                high: true,
+            },
+        ),
+        _ => (Sym::Unknown, Sym::Unknown),
     }
 }
 
@@ -433,8 +530,16 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Lanes {
             {
                 masked.push(w);
             }
-            for &(_, w) in &inst.writes {
-                uni.entry(w).or_insert(Sym::Unknown);
+            for (&(_, w), &(reg, r)) in inst.writes.iter().zip(inst.reads.iter()) {
+                let copy = name.starts_with("s_mov_b")
+                    && matches!(reg, Reg::S(_))
+                    && inst.writes.len() == inst.reads.len();
+                let s = if copy {
+                    uni.get(&r).copied().unwrap_or(Sym::Unknown)
+                } else {
+                    Sym::Unknown
+                };
+                uni.entry(w).or_insert(s);
             }
             continue;
         }
@@ -467,6 +572,66 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Lanes {
             }
         };
         let modifiers = v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+        if name == "v_add_f64" && !modifiers && v.dpp.is_none() {
+            // A double-precision sum: the pair's dwords are not independent
+            // (the carry), so both move as one `Sym::Red64`, written to each
+            // of the destination's dwords. The halves of each operand
+            // travel together: every lane step the console compiler emits
+            // once per dword.
+            let second = |o: &Operand| -> Option<Operand> {
+                match *o {
+                    Operand::Vector { reg, dwords } => Some(Operand::Vector { reg: reg + 1, dwords }),
+                    Operand::Scalar { code, dwords } if code != NULL => {
+                        Some(Operand::Scalar { code: code + 1, dwords })
+                    }
+                    _ => None,
+                }
+            };
+            let pair = |o: &Operand| -> Option<(Vec<Sym>, Vec<Sym>)> {
+                let hi = second(o)?;
+                Some((lanes(o, &vec, &uni), lanes(&hi, &vec, &uni)))
+            };
+            if let (Some((a_lo, a_hi)), Some((b_lo, b_hi)), Some(Operand::Vector { reg: dreg, .. })) =
+                (v.src.first().and_then(pair), v.src.get(1).and_then(pair), v.dst)
+                && let (Some(lo), Some(hi)) =
+                    (inst.write(Reg::V(dreg)), inst.write(Reg::V(dreg + 1)))
+            {
+                let old_lo = lanes(
+                    &Operand::Vector {
+                        reg: dreg,
+                        dwords: 1,
+                    },
+                    &vec,
+                    &uni,
+                );
+                let second_old = lanes(
+                    &Operand::Vector {
+                        reg: dreg + 1,
+                        dwords: 1,
+                    },
+                    &vec,
+                    &uni,
+                );
+                let mut out_lo = Vec::with_capacity(wave as usize);
+                let mut out_hi = Vec::with_capacity(wave as usize);
+                for l in 0..wave as usize {
+                    let (x, y) = combine64(a_lo[l], a_hi[l], b_lo[l], b_hi[l]);
+                    out_lo.push(if exec >> l & 1 != 0 {
+                        x
+                    } else {
+                        old_lo[l]
+                    });
+                    out_hi.push(if exec >> l & 1 != 0 {
+                        y
+                    } else {
+                        second_old[l]
+                    });
+                }
+                vec.insert(lo, out_lo);
+                vec.insert(hi, out_hi);
+                continue;
+            }
+        }
         if name == "v_readlane_b32" {
             let (Some(Operand::Scalar { code, .. }), Some(src), Some(lane)) =
                 (v.dst, v.src.first(), v.src.get(1))

@@ -204,7 +204,10 @@
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
 //! * **Mesh shaders as compute** ([`Options::mesh_as_compute`]), for
-//!   hosts without mesh shaders: the mesh program is made
+//!   hosts without mesh shaders, and always for a mesh program past
+//!   what a host's mesh stage takes ([`MeshIo::beyond_host`], the outputs'
+//!   bytes [`MESH_OUTPUT_BYTES`]): the
+//!   mesh program is made
 //!   as a compute shader of the same group, which writes its vertices and
 //!   triangles to two raw root UAVs in [`MESH_SPACE`] instead of
 //!   outputting them. Group `g` (counted from the dispatch's first),
@@ -318,6 +321,25 @@ pub use shader::{
 /// its own (`lower::loop_bound`), under this one.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// What a host's mesh stage takes of a program's outputs, in bytes
+/// (D3D12; the validator's "vertex plus primitive output size"). A
+/// program past it is made as compute ([`mesh_output_bytes`]).
+pub const MESH_OUTPUT_BYTES: u32 = 32768;
+
+/// A mesh program's outputs as the validator counts them against
+/// [`MESH_OUTPUT_BYTES`]: four bytes for each component of each vertex
+/// element times the vertex maximum, and of each primitive element times
+/// the primitive maximum, both maxima rounded up to 32.
+fn mesh_output_bytes(
+    outputs: &[container::SigElement],
+    prims: &[container::SigElement],
+    ms: &crate::native::MeshIo,
+) -> u32 {
+    let components = |e: &[container::SigElement]| e.iter().map(|e| u32::from(e.cols)).sum::<u32>();
+    4 * (components(outputs) * ms.max_vertices.next_multiple_of(32)
+        + components(prims) * ms.max_primitives.next_multiple_of(32))
+}
+
 /// The loop limit setting. A named one is the iteration count after which
 /// any stage's loop is left, per lane and per entry into the loop;
 /// [`DEFAULT_LOOP_LIMIT`] stands for the stages' own limits.
@@ -341,14 +363,47 @@ pub fn loop_limit() -> u32 {
 
 /// With the `diagnostics` feature, `VICTORY_PROBE_PLAIN_SUBSTORES=1`: byte
 /// and half stores to buffers become a plain load, merge and store of their
-/// dword in place of two atomics on it. Wrong where lanes write one dword
-/// at once: it measures what those atomics cost (`docs/memory.md`).
+/// dword in place of a compare-exchange loop on it. Wrong where lanes
+/// write one dword at once: it measures what that loop costs
+/// (`docs/memory.md`).
 /// Part of the translation, so the shader cache keys on it.
 pub fn plain_substores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics")
             && std::env::var("VICTORY_PROBE_PLAIN_SUBSTORES").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// With the `diagnostics` feature, `VICTORY_PROBE_NO_LOCKSTEP=1`: the
+/// barriers that keep two host waves of 32 in step for one console wave of
+/// 64 (`lockstep`) are left out. Wrong where the halves exchange values: it
+/// measures what keeping them in step costs. Part of the translation, so
+/// the shader cache keys on it.
+pub fn no_lockstep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && std::env::var("VICTORY_PROBE_NO_LOCKSTEP").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// `VICTORY_PROBE_EXCHANGE_BARRIERS` (diagnostics builds): how many of the
+/// two barriers an exchange between host waves keeps (`lower::exchange`),
+/// 2 when unset. 1 drops the one after the reads, 0 both: the exchanges then
+/// race, so a run with it measures what the barriers cost, never a
+/// picture. Part of the translation, so the shader cache keys on it.
+pub fn exchange_barriers() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return 2;
+        }
+        match std::env::var("VICTORY_PROBE_EXCHANGE_BARRIERS").as_deref().map(str::trim) {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            _ => 2,
+        }
     })
 }
 
@@ -370,6 +425,8 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
+    /// The stage the host runs the DXIL as: a mesh program made as compute
+    /// is `Cs`.
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
     pub dxil: Vec<u8>,
@@ -479,12 +536,19 @@ pub struct Options {
     /// their host slot as read (module notes, "Read marks"); like write
     /// marks, the host binds the bitmap ([`HostShader::view_marks`]).
     pub view_reads: bool,
+    /// Diagnostics (the replay's `--picked`): every handle made from the
+    /// resource heap marks the host slot it is made from (an atomic each
+    /// time), whatever chose it: tables, control flow, loops, each lane's
+    /// own. The host's own uses of the marks do without.
+    pub view_reads_all: bool,
     /// Sampling with a least-level clamp (D3D12 TiledResources tier 2 or
     /// better). Without it `image_sample_d_cl` is refused.
     pub min_lod_clamp: bool,
     /// A mesh program is made as a compute shader writing its vertices and
     /// triangles (module notes, "Mesh shaders as compute"), for hosts
-    /// without mesh shaders. Other stages are unchanged.
+    /// without mesh shaders; a program past what a host's mesh stage takes
+    /// ([`crate::native::MeshIo::beyond_host`], [`MESH_OUTPUT_BYTES`]) is
+    /// made as compute whatever the host has. Other stages are unchanged.
     pub mesh_as_compute: bool,
     /// The host runs waves of 64 (`caps::wave64_native`): a console wave of
     /// 64 is asked for as such. Left off, a program that can be placed runs as
@@ -506,7 +570,75 @@ pub struct Options {
     /// from this byte on ([`STORE_PROBE_BYTES`]; the host makes every such
     /// bitmap that long, as a root view has no bounds).
     pub store_probe: Option<StoreProbe>,
+    /// Diagnostics: one lane's trace. Each register value an instruction
+    /// writes, of the lane [`ValueProbe`] names, is recorded in order in
+    /// the views' written-pages bitmap (`u1` in [`MEMORY_SPACE`]) from
+    /// [`VALUE_PROBE_AT`] on: the replay's `--values` binds a buffer of its
+    /// own there, one area per lane.
+    pub value_probe: Option<ValueProbes>,
 }
+
+/// The lane [`Options::value_probe`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueProbe {
+    /// A pixel program's lane at this pixel (whole pixels of `SV_Position`).
+    Pixel { x: u32, y: u32 },
+    /// A compute lane: its group and its host thread's flat index in it.
+    Thread { group: [u32; 3], thread: u32 },
+}
+
+/// The lanes [`Options::value_probe`] follows, at most [`VALUE_PROBE_LANES`]:
+/// lane `k` records in the area [`value_probe_area`]`(k)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueProbes {
+    lanes: [ValueProbe; VALUE_PROBE_LANES],
+    count: usize,
+}
+
+impl ValueProbes {
+    /// These lanes; `None` for none or more than [`VALUE_PROBE_LANES`].
+    pub fn new(lanes: &[ValueProbe]) -> Option<Self> {
+        if lanes.is_empty() || lanes.len() > VALUE_PROBE_LANES {
+            return None;
+        }
+        let mut all = [lanes[0]; VALUE_PROBE_LANES];
+        all[..lanes.len()].copy_from_slice(lanes);
+        Some(ValueProbes { lanes: all, count: lanes.len() })
+    }
+
+    /// The one lane alone.
+    pub fn one(lane: ValueProbe) -> Self {
+        Self::new(&[lane]).expect("one lane")
+    }
+
+    pub fn lanes(&self) -> &[ValueProbe] {
+        &self.lanes[..self.count]
+    }
+}
+
+/// The most lanes [`Options::value_probe`] follows at once.
+pub const VALUE_PROBE_LANES: usize = 16;
+
+/// Where lane `k` of [`Options::value_probe`] records.
+pub const fn value_probe_area(k: usize) -> u32 {
+    VALUE_PROBE_AT + VALUE_PROBE_BYTES * k as u32
+}
+
+/// Where [`Options::value_probe`] records: past both bit ranges of the
+/// bitmap. Its first record holds the number of records asked for; each
+/// after it, four dwords: the instruction's place in the program, the
+/// register ([`VALUE_PROBE_SCALAR`] set: scalar), its value, and the
+/// write's number in the instruction. Each lane has an area of
+/// [`VALUE_PROBE_BYTES`], the first from here.
+pub const VALUE_PROBE_AT: u32 = (VIEW_WRITE_BITS + VIEW_READ_BITS) / 8;
+/// Bytes of one record of [`Options::value_probe`].
+pub const VALUE_PROBE_RECORD: u32 = 16;
+/// The most records [`Options::value_probe`] keeps (the count goes on).
+pub const VALUE_PROBE_RECORDS: u32 = 1 << 16;
+/// Bytes of the area [`Options::value_probe`] writes to.
+pub const VALUE_PROBE_BYTES: u32 = VALUE_PROBE_RECORD * (VALUE_PROBE_RECORDS + 1);
+/// In a [`Options::value_probe`] record: the register is a scalar one.
+pub const VALUE_PROBE_SCALAR: u32 = 0x100;
 
 /// Diagnostics written into a translated program ([`Options::store_probe`]):
 /// both kinds of record go to the same area.
@@ -521,7 +653,19 @@ pub struct StoreProbe {
     /// [`PLACE_RECORD`], its first two register operands, the group, the
     /// thread and its next two operands (`VICTORY_PROBE_PLACES`).
     pub places: [u32; 4],
+    /// Compute loops are counted (`VICTORY_PROBE_LOOPS`): a lane past
+    /// [`LOOP_PROBE_FROM`] iterations of one loop raises the area's dword
+    /// [`LOOP_PROBE_MAX`] to its count, and one that reaches the loop's limit
+    /// adds 1 to the dword [`LOOP_PROBE_CUT`].
+    pub loops: bool,
 }
+
+/// Iterations of one loop after which [`StoreProbe::loops`] notes a lane.
+pub const LOOP_PROBE_FROM: u32 = 255;
+/// The dword of the probe area holding the most iterations a lane noted.
+pub const LOOP_PROBE_MAX: u32 = 6;
+/// The dword of the probe area counting lanes stopped by a loop's limit.
+pub const LOOP_PROBE_CUT: u32 = 5;
 
 /// The second dword of a [`StoreProbe::places`] record (no store's offset is
 /// this, as the far ones are below 2^32 - 1 past their view).
@@ -844,7 +988,15 @@ fn emit_once(
     for e in &mut prims {
         e.interp = 1;
     }
-    let mesh_compute = options.mesh_as_compute && native.stage == HwStage::Ms;
+    // A mesh program past what a host's mesh stage takes is made as
+    // compute whatever the options say (`MeshIo::beyond_host`, and the
+    // output budget, `mesh_output_bytes`): no host runs it as a mesh
+    // shader. Per-primitive outputs are refused.
+    let mesh_compute = native.stage == HwStage::Ms
+        && (options.mesh_as_compute
+            || matches!(&native.io, crate::native::StageIo::Ms(ms)
+                if ms.beyond_host()
+                    || mesh_output_bytes(&outputs, &prims, ms) > MESH_OUTPUT_BYTES));
     if mesh_compute && !prims.is_empty() {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -881,12 +1033,14 @@ fn emit_once(
                 prims: prims.clone(),
                 mesh_stride,
                 view_marks: options.view_marks,
-                view_reads: options.view_reads,
+                view_reads: options.view_reads || options.view_reads_all,
+                view_reads_all: options.view_reads_all,
                 min_lod_clamp: options.min_lod_clamp,
                 mesh_compute,
                 wave64_native: options.wave64_native,
                 thread_totals: options.thread_totals,
                 store_probe: options.store_probe,
+                value_probe: options.value_probe,
             };
             lower::lower_with(&parts, long_proofs)
         };
@@ -913,7 +1067,8 @@ fn emit_once(
         l => l?,
     };
     Ok(HostShader {
-        stage: native.stage,
+        // The stage the host runs: a mesh program made as compute is one.
+        stage: if mesh_compute { HwStage::Cs } else { native.stage },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1486,6 +1641,21 @@ mod tests {
         options: Options,
     ) -> Result<(Vec<u8>, HostShader), ShaderError> {
         let lanes = if wave64 { 64 } else { 32 };
+        triangle_mesh_sized(prim, wave64, group_z, slots_per_lane, (0, lanes), options)
+    }
+
+    /// [`triangle_mesh_with`] declaring `rows.0` more four-component
+    /// outputs after the position (which no lane writes) and `rows.1`
+    /// vertices.
+    fn triangle_mesh_sized(
+        prim: u32,
+        wave64: bool,
+        group_z: bool,
+        slots_per_lane: u32,
+        rows: (u32, u32),
+        options: Options,
+    ) -> Result<(Vec<u8>, HostShader), ShaderError> {
+        let lanes = if wave64 { 64 } else { 32 };
         // The position's z is the group number (as the console passes it in
         // v5, times the group's lanes) instead of 0.5 when `group_z`.
         let mut words: Vec<u32> = if group_z {
@@ -1526,7 +1696,7 @@ mod tests {
                 outputs: vec![],
                 clip_cntl: 0,
                 threads: lanes,
-                max_vertices: lanes,
+                max_vertices: rows.1,
                 max_primitives: lanes * slots_per_lane,
                 topology: 2,
                 lds_bytes: 0,
@@ -1545,7 +1715,15 @@ mod tests {
             usage: 0xF,
             half: false,
         };
-        let osg1 = container::signature(&[position], false);
+        let more = (1..=rows.0).map(|row| SigElement {
+            name: "TEXCOORD".into(),
+            index: row - 1,
+            kind: 0,
+            row: Some(row),
+            ..position.clone()
+        });
+        let elements: Vec<SigElement> = std::iter::once(position.clone()).chain(more).collect();
+        let osg1 = container::signature(&elements, false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes)?;
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1586,9 +1764,14 @@ mod tests {
                 let lanes = if wave64 { 64u32 } else { 32 };
                 // Last: twice as many primitive slots as lanes, the ones no
                 // lane exports culled.
-                for (prim, culled, per_lane) in
-                    [(TRIANGLE, false, 1), (TRIANGLE | EDGE_FLAGS | CULL, true, 1), (TRIANGLE, false, 2)]
-                {
+                for (prim, culled, per_lane) in [
+                    (TRIANGLE, false, 1),
+                    (TRIANGLE | EDGE_FLAGS | CULL, true, 1),
+                    (TRIANGLE, false, 2),
+                    // Nine slots a lane: 288 or 576 primitives, past the
+                    // 256 a host's mesh stage takes.
+                    (TRIANGLE, false, 9),
+                ] {
                     let what = format!("{label}, wave64 {wave64}, {prim:#x}, {per_lane} slots a lane");
                     let prims = lanes * per_lane;
                     // The group number arrives times the group's lanes (no
@@ -1734,6 +1917,77 @@ mod tests {
         }
         if ran == 0 {
             eprintln!("no SM 6.6 device; skipped");
+        }
+    }
+
+    /// A mesh program past what a host's mesh stage takes — nine primitive
+    /// slots a lane, 288 or 576 — is made as compute whatever the options
+    /// say: no host runs it as a mesh shader, and a host without mesh
+    /// shaders gets the same program. Within the limits the options decide.
+    #[test]
+    fn mesh_past_the_hosts_size_limit_is_made_as_compute() {
+        for wave64 in [false, true] {
+            let what = format!("wave64 {wave64}");
+            let compute = triangle_mesh_with(
+                TRIANGLE,
+                wave64,
+                false,
+                9,
+                Options {
+                    mesh_as_compute: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let either =
+                triangle_mesh_with(TRIANGLE, wave64, false, 9, Options::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(either.1.stage, HwStage::Cs, "{what}");
+            assert_eq!(either.1, compute.1, "{what}");
+            let within =
+                triangle_mesh_with(TRIANGLE, wave64, false, 1, Options::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(within.1.stage, HwStage::Ms, "{what}");
+        }
+    }
+
+    /// A mesh program whose outputs pass what a host's mesh stage takes
+    /// (vertex elements' components times the vertex maximum, four bytes
+    /// each, past 32768) is made as compute whatever the options say;
+    /// one at the budget stays a mesh shader. Seventeen four-component
+    /// rows of 128 vertices are 34816 bytes, sixteen exactly 32768. Both
+    /// forms pass dxil.dll, where there is one (the mesh form past the
+    /// budget is what it refused: "vertex plus primitive output size").
+    #[test]
+    fn mesh_past_the_hosts_output_budget_is_made_as_compute() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for wave64 in [false, true] {
+            for (extra, stage) in [(15, HwStage::Ms), (16, HwStage::Cs)] {
+                let what = format!("wave64 {wave64}, {} rows", extra + 1);
+                let made = |options| {
+                    triangle_mesh_sized(TRIANGLE, wave64, false, 1, (extra, 128), options)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"))
+                        .1
+                };
+                let shader = made(Options::default());
+                assert_eq!(shader.stage, stage, "{what}");
+                if stage == HwStage::Cs {
+                    let compute = made(Options {
+                        mesh_as_compute: true,
+                        ..Options::default()
+                    });
+                    assert_eq!(shader, compute, "{what}");
+                }
+                #[cfg(windows)]
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut shader.dxil.clone())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                }
+            }
         }
     }
 

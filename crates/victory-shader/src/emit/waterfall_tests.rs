@@ -64,6 +64,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         native: &native,
         p: &p,
         st: &st,
@@ -76,6 +77,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         min_lod_clamp: false,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     // One access with each lane's own heap index, no wave operation.

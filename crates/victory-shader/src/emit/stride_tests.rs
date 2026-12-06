@@ -136,6 +136,23 @@ const HALF_STORE_WAVE32: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// User data: s2 a table with a raw UAV. Lane `l` stores the byte
+/// `1 << (l >> 2)` at byte `l & 3`: eight lanes race for each byte of dword 0.
+const RACING_BYTES_WAVE32: &[u32] = &[
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x3602_0083, // v_and_b32 v1, 3, v0
+    0x2C04_0082, // v_lshrrev_b32 v2, 2, v0
+    0x7E06_0281, // v_mov_b32 v3, 1
+    0x3404_0702, // v_lshlrev_b32 v2, v2, v3
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE060_1000,
+    0x8004_0201, // buffer_store_byte v2, v1, s[16:19], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
 fn param(root: RootType, user_data: u8) -> RootParam {
     RootParam {
         root,
@@ -162,7 +179,7 @@ fn entry(kind: ResourceType, dwords: u8, user_data: u8) -> UsedResource {
 }
 
 fn build(words: &[u32], layout: Vec<RootParam>, used: Vec<UsedResource>, threads: u32) -> HostShader {
-    build_marking(words, layout, used, threads, false)
+    build_marking(words, layout, used, threads, (false, false), None)
 }
 
 /// [`build`], with read marks (`reads`) or without.
@@ -171,18 +188,46 @@ fn build_marking(
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
     threads: u32,
-    reads: bool,
+    (reads, all): (bool, bool),
+    value_probe: Option<super::ValueProbes>,
 ) -> HostShader {
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 8,
+    build_stage(
+        words,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
+        HwStage::Cs,
+        false,
+        false,
+        (reads, all),
+        value_probe,
+        StageIo::Cs(ComputeIo {
             rsrc2: 3 << 1,
             threads: [threads, 1, 1],
         }),
+    )
+}
+
+/// [`build`] of any stage, made as `wave64` and with view marks or read
+/// marks; the validator runs on what it made.
+#[allow(clippy::too_many_arguments)]
+fn build_stage(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    stage: HwStage,
+    wave64: bool,
+    view_marks: bool,
+    (view_reads, view_reads_all): (bool, bool),
+    value_probe: Option<super::ValueProbes>,
+    stage_io: StageIo,
+) -> HostShader {
+    let native = NativeProgram {
+        stage,
+        wave64,
+        vgprs: 8,
+        layout,
+        used,
+        io: stage_io,
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -194,6 +239,7 @@ fn build_marking(
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe,
         native: &native,
         p: &p,
         st: &st,
@@ -204,12 +250,13 @@ fn build_marking(
         prims: Vec::new(),
         mesh_stride: 0,
         min_lod_clamp: false,
-        view_marks: false,
-        view_reads: reads,
+        view_marks,
+        view_reads,
+        view_reads_all,
     })
     .expect("lower");
     let shader = HostShader {
-        stage: HwStage::Cs,
+        stage,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         static_samplers: lowered
@@ -502,8 +549,19 @@ fn a_heap_index_past_the_host_title_slots_reads_its_remapped_slot() {
 /// read itself is unchanged.
 #[test]
 fn a_heap_index_marks_the_host_slot_it_reads() {
+    read_marks(false, &[super::VIEW_WRITE_BITS + 1]);
+}
+
+/// With every read marked (`Options::view_reads_all`, the replay's
+/// `--picked`): the table's view (host slot 0) too.
+#[test]
+fn every_descriptor_marks_its_slot_when_all_are_asked_for() {
+    read_marks(true, &[super::VIEW_WRITE_BITS, super::VIEW_WRITE_BITS + 1]);
+}
+
+fn read_marks(all: bool, expected: &[u32]) {
     let layout = || vec![param(RootType::Constants, 0), param(RootType::ResourceHeap, 1), param(RootType::Table, 2)];
-    let shader = build_marking(HEAP_CONSTANT_WAVE32, layout(), vec![entry(ResourceType::Uav, 4, 2)], 32, true);
+    let shader = build_marking(HEAP_CONSTANT_WAVE32, layout(), vec![entry(ResourceType::Uav, 4, 2)], 32, (true, all), None);
     assert!(shader.view_marks, "the bitmap is bound");
     let plain = build(HEAP_CONSTANT_WAVE32, layout(), vec![entry(ResourceType::Uav, 4, 2)], 32);
     assert!(!plain.view_marks, "no bitmap without read marks");
@@ -557,7 +615,7 @@ fn a_heap_index_marks_the_host_slot_it_reads() {
         let bitmap = words.last().expect("the bitmap");
         let marked: Vec<u32> =
             (0..bitmap.len() as u32 * 32).filter(|&b| bitmap[(b / 32) as usize] >> (b % 32) & 1 != 0).collect();
-        assert_eq!(marked, [super::VIEW_WRITE_BITS + 1], "{label}: marks");
+        assert_eq!(marked, expected, "{label}: marks");
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
@@ -662,6 +720,51 @@ fn half_buffer_stores_leave_the_other_half_alone() {
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
 
+/// `buffer_store_byte` with lanes racing for one byte: the byte ends with
+/// one lane's value whole, as on the console, not a mix of theirs.
+#[test]
+fn byte_buffer_stores_racing_for_a_byte_leave_one_lanes_value() {
+    let shader = build(
+        RACING_BYTES_WAVE32,
+        vec![param(RootType::Table, 2)],
+        vec![entry(ResourceType::Uav, 4, 2)],
+        32,
+    );
+    let views = [View::RawUav(4)];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for (k, byte) in words[0][0].to_le_bytes().into_iter().enumerate() {
+            assert_eq!(byte.count_ones(), 1, "{label}: byte {k} is {byte:#04x}");
+        }
+        assert_eq!(&words[0][1..], &[0; 3], "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
 #[test]
 fn a_sampler_chosen_by_a_uniform_branch_samples_as_chosen() {
     let shader = build(
@@ -722,4 +825,206 @@ fn a_sampler_chosen_by_a_uniform_branch_samples_as_chosen() {
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// Lanes' traces (`Options::value_probe`): the register values each thread
+/// named wrote, in order, in its own area, and no other lane's.
+#[test]
+fn the_value_probe_records_what_its_lane_wrote() {
+    let layout = vec![param(RootType::Constants, 0), param(RootType::ResourceHeap, 1), param(RootType::Table, 2)];
+    let lanes = [
+        super::ValueProbe::Thread { group: [0, 0, 0], thread: 7 },
+        super::ValueProbe::Thread { group: [0, 0, 0], thread: 3 },
+        // (A pixel lane of a compute shader follows nothing.)
+        super::ValueProbe::Pixel { x: 1, y: 1 },
+    ];
+    let shader =
+        build_marking(HEAP_CONSTANT_WAVE32, layout, vec![entry(ResourceType::Uav, 4, 2)], 32, (true, false), super::ValueProbes::new(&lanes));
+    // As in `read_marks`: title slot 5 reads host slot 1.
+    let (data, last) = (vec![7u32, 8, 9, 10], vec![70u32, 80, 90, 100]);
+    let views = [
+        View::RawUav(32),
+        View::Buffer { data: &data, stride: Stride::Raw },
+        View::Buffer { data: &last, stride: Stride::Raw },
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dwords = (super::value_probe_area(lanes.len())) / 4;
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                RootType::Constants => 5,
+                RootType::Table => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (1, Root::View { srv: true, data: vec![super::VIEW_MARK_NONE, 0, super::VIEW_MARK_NONE, 0, super::VIEW_MARK_NONE, 0] }),
+                        (2, Root::Uav(dwords)),
+                        (3, Root::View { srv: true, data: vec![2, 2, 3, 3, 4, 4, 4, 2, 2, 1] }),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(words[0], vec![9; 32], "{label}: the read");
+        let bitmap = words.last().expect("the bitmap");
+        let area = &bitmap[(super::value_probe_area(0) / 4) as usize..];
+        let n = area[0] as usize;
+        let records: Vec<[u32; 4]> = area[4..][..4 * n].chunks(4).map(|r| [r[0], r[1], r[2], r[3]]).collect();
+        let at = |place: u32, reg: u32| records.iter().filter(|r| r[0] == place && r[1] == reg).map(|r| r[2]).collect::<Vec<_>>();
+        let second = &bitmap[(super::value_probe_area(1) / 4) as usize..];
+        assert_eq!(second[0], n as u32, "{label}: the same instructions ran in the other lane");
+        let other = |place: u32, reg: u32| {
+            second[4..][..4 * n].chunks(4).filter(|r| r[0] == place && r[1] == reg).map(|r| r[2]).collect::<Vec<_>>()
+        };
+        assert_eq!(other(0x38, 2), vec![3 * 4], "{label}: lane 3 in the second area");
+        assert_eq!(bitmap[(super::value_probe_area(2) / 4) as usize], 0, "{label}: no third area written");
+        assert_eq!(at(0, super::VALUE_PROBE_SCALAR | 4), vec![5 << 5], "{label}: s_lshl_b32 s4, s0, 5: {records:x?}");
+        assert_eq!(at(0x34, 1), vec![9], "{label}: v_mov_b32 v1, s20");
+        assert_eq!(at(0x38, 2), vec![7 * 4], "{label}: v_lshlrev_b32 v2, 2, v0 of lane 7 alone");
+        let places: Vec<u32> = records.iter().map(|r| r[0]).collect();
+        assert!(places.is_sorted(), "{label}: in the program's order: {places:x?}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A byte-address buffer (stride 1 in the resource table) whose record count
+/// the program reads from its descriptor (the compiler's `GetDimensions`):
+/// its size in bytes.
+#[test]
+fn a_byte_address_buffers_record_count_is_its_size_in_bytes() {
+    let words: &[u32] = &[
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100,
+        0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+        0xF408_0200,
+        0xFA00_0020, // s_load_dwordx4 s[8:11], s[0:1], 0x20
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8001_0100, // buffer_load_dword v1, v0, s[4:7], 0 offen
+        0x7E04_0206, // v_mov_b32 v2, s6 (the descriptor's record count)
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut input = entry(ResourceType::Srv, 4, 0);
+    input.stride = 1;
+    let mut output = entry(ResourceType::Uav, 4, 0);
+    output.table_offset_dwords = 8; // the next host slot
+    let shader = build(words, vec![param(RootType::Table, 0)], vec![input, output], 4);
+    let data: Vec<u32> = (0..6).collect();
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::RawUav(4),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0], vec![24; 4], "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// A vertex program writing a buffer (here a byte-address one, stride 1)
+/// validates. With view marks it declares the written-pages bitmap, and
+/// DXIL wants `UAVsAtEveryStage` for a declared UAV outside pixel and
+/// compute programs. One that only reads declares neither.
+#[test]
+fn a_vertex_program_writing_a_buffer_declares_uavs_at_every_stage() {
+    let load_store: &[u32] = &[
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0100,
+        0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0x0
+        0xF408_0200,
+        0xFA00_0020, // s_load_dwordx4 s[8:11], s[0:1], 0x20
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_1000,
+        0x8001_0100, // buffer_load_dword v1, v0, s[4:7], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8002_0103, // buffer_store_dword v1, v3, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let load_only = [&load_store[..10], &[0xBF81_0000]].concat();
+    for wave64 in [false, true] {
+        for (words, writes) in [(load_store, true), (&load_only[..], false)] {
+            let mut input = entry(ResourceType::Srv, 4, 0);
+            input.stride = 1;
+            let mut used = vec![input];
+            if writes {
+                let mut output = entry(ResourceType::Uav, 4, 0);
+                output.table_offset_dwords = 8;
+                used.push(output);
+            }
+            let io = StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            };
+            // `build_stage` runs the validator.
+            let shader = build_stage(
+                words,
+                vec![param(RootType::Table, 0)],
+                used,
+                HwStage::Vs,
+                wave64,
+                true,
+                (false, false),
+                None,
+                io,
+            );
+            let parts = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+            let sfi0 = parts.part(crate::dxbc::FourCC::SFI0).unwrap();
+            let features = u64::from_le_bytes(sfi0.data.try_into().unwrap());
+            assert_eq!(features & 4 != 0, writes, "wave64 {wave64}: {features:#x}");
+        }
+    }
 }

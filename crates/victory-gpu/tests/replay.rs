@@ -433,6 +433,9 @@ fn moved(
     }
 }
 
+/// The slot of a view of `sum` that an unordered access clear names.
+const CLEARED: usize = 4500;
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -482,6 +485,8 @@ struct Outcome {
     still: Vec<Still>,
     picture: Vec<u8>,
     image: Vec<u8>,
+    /// A texture a copy queue's list wrote.
+    queued: Vec<u8>,
     sum: Vec<u8>,
     shared: Vec<u8>,
 }
@@ -510,6 +515,8 @@ struct Scene {
     signature: ID3D12CommandSignature,
     views: ID3D12DescriptorHeap,
     step: usize,
+    /// The CPU side of an unordered access clear of `sum`.
+    clears: ID3D12DescriptorHeap,
     rtvs: ID3D12DescriptorHeap,
     dsvs: ID3D12DescriptorHeap,
     target: ID3D12Resource,
@@ -519,6 +526,7 @@ struct Scene {
     other: ID3D12Resource,
     _heap: ID3D12Heap,
     image: ID3D12Resource,
+    queued: ID3D12Resource,
     sum: ID3D12Resource,
     arguments: ID3D12Resource,
     scratch: ID3D12Resource,
@@ -705,6 +713,13 @@ impl Scene {
                 &texture_desc(16, rgba, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                 UAV,
             );
+            // Only a copy queue's list ever writes it; it is never moved by a barrier.
+            let (queued, _) = committed(
+                device,
+                In::Card,
+                &texture_desc(16, rgba, D3D12_RESOURCE_FLAG_NONE),
+                COMMON,
+            );
             let mut memory: Option<ID3D12Heap> = None;
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: 4 << 20,
@@ -810,6 +825,7 @@ impl Scene {
             for (r, n) in [
                 (&sum, "sum"),
                 (&image, "image"),
+                (&queued, "queued"),
                 (&target, "target"),
                 (&shared.0, "shared"),
                 (&one, "one"),
@@ -843,6 +859,11 @@ impl Scene {
                 signature: signature.unwrap(),
                 views,
                 step,
+                clears: heap(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    1,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                ),
                 rtvs,
                 dsvs,
                 target,
@@ -852,6 +873,7 @@ impl Scene {
                 other,
                 _heap: memory,
                 image,
+                queued,
                 sum,
                 arguments,
                 scratch,
@@ -919,6 +941,20 @@ impl Scene {
                 None,
                 scene.cpu(7),
             );
+            let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 256,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            for at in [scene.cpu(CLEARED), scene.clears.GetCPUDescriptorHandleForHeapStart()] {
+                device.CreateUnorderedAccessView(&scene.sum, None::<&ID3D12Resource>, Some(&raw), at);
+            }
             scene
         }
     }
@@ -1385,6 +1421,17 @@ impl Scene {
             let table = self.views.GetGPUDescriptorHandleForHeapStart().ptr + 7 * self.step as u64;
             l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
             l.SetComputeRootUnorderedAccessView(2, self.sum.GetGPUVirtualAddress());
+            // Cleared to a value of the frame first.
+            let cleared = self.views.GetGPUDescriptorHandleForHeapStart().ptr
+                + CLEARED as u64 * self.step as u64;
+            l.ClearUnorderedAccessViewUint(
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: cleared },
+                self.clears.GetCPUDescriptorHandleForHeapStart(),
+                &self.sum,
+                &[5 + n, 0, 0, 0],
+                &[],
+            );
+            l.ResourceBarrier(&[uav_barrier()]);
             for _ in 0..3 {
                 l.Dispatch(2, 2, 1);
                 l.ResourceBarrier(&[uav_barrier()]);
@@ -1396,11 +1443,20 @@ impl Scene {
             l.Close().unwrap();
             self.send(&[&second, &l]);
             self.wait();
+            // The CPU writes over what the card wrote to memory the CPU sees,
+            // and a later submission reads it: the replay must bring the
+            // CPU's word, not keep the card's.
+            self.give(30_000 + 8, 0xc0de_0000 + n);
             // Another queue fetches a result, as the host layer's relay does.
             let (queue, allocator, list) = &self.copies;
             allocator.Reset().unwrap();
             list.Reset(allocator, None).unwrap();
             list.CopyBufferRegion(&self.back.0, 1 << 18, &self.sum, 0, 1024);
+            list.CopyBufferRegion(&self.back.0, (1 << 19) + 4096, &self.shared.0, 30_000, 1024);
+            // And a texture in the common state: the copy promotes it to a
+            // destination, the end of the submission decays it again.
+            self.fill(32768, [90, 20 + 7 * n as u8, 160, 255]);
+            self.texture_copy(list, &self.queued, 32768);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             self.value += 1;
@@ -1442,6 +1498,8 @@ impl Scene {
             l.CopyTextureRegion(&to(1 << 18, 16), 0, 0, 0, &of(&self.image), None);
             l.ResourceBarrier(&[moved(&self.image, FROM, UAV)]);
             l.CopyBufferRegion(&self.back.0, 1 << 19, &self.sum, 0, 1024);
+            // In the common state (decayed): the copy promotes it to a source.
+            l.CopyTextureRegion(&to(3 << 18, 16), 0, 0, 0, &of(&self.queued), None);
             l.Close().unwrap();
             self.send(&[&l]);
             self.wait();
@@ -1452,6 +1510,7 @@ impl Scene {
                 still,
                 picture: at(0, (SIZE * 512) as usize),
                 image: rows(&at(1 << 18, 4096)),
+                queued: rows(&at(3 << 18, 4096)),
                 sum: at(1 << 19, 1024),
                 shared: std::slice::from_raw_parts(self.shared.1, 70_000).to_vec(),
             }
@@ -1551,6 +1610,8 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
     };
     assert_eq!(get("sum"), expected.sum, "{what}: sum");
     assert_eq!(rows(&get("image")), expected.image, "{what}: image");
+    assert_eq!(rows(&get("queued")), expected.queued, "{what}: texture a copy queue wrote");
+    assert!(expected.queued.iter().any(|&b| b != 0), "{what}: the copy queue wrote nothing");
     assert_eq!(get("target"), expected.picture, "{what}: target");
     assert!(
         get("shared") == expected.shared,
@@ -1573,8 +1634,10 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
     // Nothing was left out but what another queue ran.
     let known = [
         "submissions,",
+        "looks at what the CPU changed",
         "waits of the drawing queue",
-        "lists sent to a queue other than",
+        "lists of a copy queue were recorded as submissions of their own",
+        "kept apart (card.bin)",
     ];
     assert!(
         !report
@@ -1650,6 +1713,7 @@ fn a_frame_is_recorded_and_replayed() {
         at: At::Frame(1),
         frames: 1,
         always: false,
+        when: Vec::new(),
     };
     let folder = record::start(settings, &device).unwrap();
     assert!(record::on());
@@ -1660,7 +1724,8 @@ fn a_frame_is_recorded_and_replayed() {
                 folder: dir.path().to_owned(),
                 at: At::Trigger,
                 frames: 1,
-                always: false
+                always: false,
+                when: Vec::new()
             },
             &device
         )
@@ -1696,6 +1761,7 @@ fn a_frame_is_recorded_and_replayed() {
         "present.bin",
         "notes.txt",
         "frame-0.png",
+        "card.bin",
     ] {
         assert!(folder.join(name).exists(), "{name}");
     }
@@ -1704,12 +1770,58 @@ fn a_frame_is_recorded_and_replayed() {
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
 
+    // The capture says which queue each list was sent to.
+    let (mut kinds, mut copy_submissions) = (Vec::new(), Vec::new());
+    play::listing(dir.path(), (0, 10_000), &mut |l| {
+        if l.starts_with("list ") {
+            let kind = l.rsplit_once("kind ").unwrap().1.to_owned();
+            if kind == "3" {
+                let sub = l.split_once("of submission ").unwrap().1;
+                copy_submissions.push(sub.split(',').next().unwrap().parse::<u32>().unwrap());
+            }
+            kinds.push(kind);
+        }
+    })
+    .unwrap();
+    let copies = kinds.iter().filter(|k| *k == "3").count();
+    assert!(copies >= 1, "a copy queue's list has its kind: {kinds:?}");
+    assert!(kinds.iter().any(|k| k == "0"), "{kinds:?}");
+
+    // The textures kept still are named by nothing in the frame: they are
+    // made only when all resources are asked for, as here, to check their
+    // restore.
     let plain = Options {
         loops: 3,
+        all_resources: true,
         ..Default::default()
     };
+    {
+        let mut lean = Player::load(dir.path(), &Options::default()).unwrap();
+        for still in &expected.still {
+            let id = lean.named(still.name).unwrap();
+            assert!(lean.contents_of(id, 0).unwrap().is_none(), "{} is made", still.name);
+        }
+    }
+    // A run and the restore leave what a loop may change as loaded.
+    {
+        let mut fresh = Player::load(dir.path(), &plain).unwrap();
+        let mut said = Vec::new();
+        fresh.check_restore(&plain, &mut |l| said.push(l)).unwrap();
+        assert!(said.iter().any(|l| l.starts_with("0 of them differ")), "{said:?}");
+    }
     let mut player = Player::load(dir.path(), &plain).unwrap();
     check(&mut player, &plain, &expected, "unchanged");
+    // What the card wrote to memory the CPU sees was kept apart (the copy
+    // into `shared`), and the replay's card writes the same.
+    assert!(folder.join("card.bin").exists());
+    let mut said = Vec::new();
+    player.check_card(&plain, &mut |l| said.push(l)).unwrap();
+    println!("{}", said.join("\n"));
+    let last = said.last().unwrap();
+    assert!(
+        last.starts_with("all ") && !last.starts_with("all 0 "),
+        "{said:?}"
+    );
     let detailed = Options {
         detailed: true,
         ..plain.clone()
@@ -1788,6 +1900,17 @@ fn a_frame_is_recorded_and_replayed() {
         ..plain.clone()
     };
     player.run(&some).unwrap();
+    // Without the copy queue's submissions the texture only they write keeps
+    // what it held at the frame's start.
+    let queue_less = Options {
+        skip_submissions: copy_submissions,
+        ..plain.clone()
+    };
+    let report = player.run(&queue_less).unwrap();
+    assert!(report.notes.iter().any(|n| n.contains("--skip-submission")), "{:?}", report.notes);
+    let id = player.named("queued").unwrap();
+    assert_ne!(rows(&player.contents(id).unwrap().unwrap()), expected.queued);
+    check(&mut player, &plain, &expected, "after --skip-submission");
     let skip = Options {
         skip_shaders: vec!["a drawing".into()],
         ..plain.clone()

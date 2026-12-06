@@ -3,7 +3,7 @@
 //! compatible between versions beyond the number in [`VERSION`].
 
 /// Changes with every change of the layout.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 
@@ -277,6 +277,42 @@ impl Slot {
     pub fn set_address(&mut self, address: u64) {
         self.desc[..8].copy_from_slice(&address.to_le_bytes());
     }
+
+    /// The bytes of its resource a buffer view reads, from its start: None
+    /// for all of it (no description, or not a buffer view). Typed views
+    /// count 16 bytes an element, the most a format has. A constant buffer
+    /// view's address must be an offset in its resource (as the capture
+    /// keeps them).
+    pub fn buffer_bytes(&self) -> Option<(u64, u64)> {
+        const BUFFER: u32 = 1;
+        const RAW: u32 = 1;
+        if self.described == 0 {
+            return None;
+        }
+        let d = &self.desc;
+        let u32_at = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        let u64_at = |i: usize| u64::from(u32_at(i)) | u64::from(u32_at(i + 4)) << 32;
+        let elements = |first: u64, n: u32, stride: u32, flags: u32| {
+            let size = match stride {
+                0 if flags & RAW != 0 => 4,
+                0 => 16,
+                s => u64::from(s),
+            };
+            let from = first.saturating_mul(size);
+            Some((from, from.saturating_add(u64::from(n).saturating_mul(size))))
+        };
+        match self.kind {
+            slot::CBV => {
+                let at = self.address();
+                Some((at, at.saturating_add(u64::from(u32_at(8)))))
+            }
+            // D3D12_SHADER_RESOURCE_VIEW_DESC: the buffer's part at 16.
+            slot::SRV if u32_at(4) == BUFFER => elements(u64_at(16), u32_at(24), u32_at(28), u32_at(32)),
+            // D3D12_UNORDERED_ACCESS_VIEW_DESC: the buffer's part at 8.
+            slot::UAV if u32_at(4) == BUFFER => elements(u64_at(8), u32_at(16), u32_at(20), u32_at(32)),
+            _ => None,
+        }
+    }
 }
 
 impl Wire for Slot {
@@ -373,14 +409,114 @@ wire_enum! {
         31 Indirect { signature: u32, most: u32, args: u32, at: u64, count: u32, count_at: u64 },
         32 WriteImmediate { all: Vec<(Va, u32, i32)> },
         33 DepthBounds { min: f32, max: f32 },
+        /// `ClearUnorderedAccessViewUint` (`Float`: the values' bits): the
+        /// slot of the GPU handle, the view at the CPU one.
+        34 ClearUav { heap: u32, slot: u32, view: Slot, res: u32, values: [u32; 4], float: bool, rects: Vec<[i32; 4]> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 33;
+const LAST_CMD: u8 = 34;
+
+impl Va {
+    /// The resource it lies in, if one.
+    pub fn res(&self) -> Option<u32> {
+        match self {
+            Va::At { res, .. } => Some(*res),
+            _ => None,
+        }
+    }
+}
+
+impl Loc {
+    pub fn res(&self) -> u32 {
+        match self {
+            Loc::Sub { res, .. } | Loc::Placed { res, .. } => *res,
+        }
+    }
+}
 
 impl Cmd {
+    /// Whether it may write memory: all commands but those that set state
+    /// for later work, and barriers.
+    pub fn may_write(&self) -> bool {
+        !matches!(
+            self,
+            Cmd::Topology { .. }
+                | Cmd::Viewports { .. }
+                | Cmd::Scissors { .. }
+                | Cmd::BlendFactor { .. }
+                | Cmd::StencilRef { .. }
+                | Cmd::Pipeline { .. }
+                | Cmd::Barriers { .. }
+                | Cmd::Heaps { .. }
+                | Cmd::RootSignature { .. }
+                | Cmd::Table { .. }
+                | Cmd::Constants { .. }
+                | Cmd::RootView { .. }
+                | Cmd::IndexBuffer { .. }
+                | Cmd::VertexBuffers { .. }
+                | Cmd::Targets { .. }
+                | Cmd::DepthBounds { .. }
+        )
+    }
+
+    /// Every resource it names itself (views by the resources they hold;
+    /// not what a table or a root constant leads to).
+    pub fn resources(&self, each: &mut dyn FnMut(u32)) {
+        match self {
+            Cmd::CopyBuffer { dst, src, .. } | Cmd::CopyResource { dst, src } => {
+                each(*dst);
+                each(*src);
+            }
+            Cmd::CopyTexture { dst, src, .. } => {
+                each(dst.res());
+                each(src.res());
+            }
+            Cmd::Resolve { dst, src, .. } | Cmd::ResolveRegion { dst, src, .. } => {
+                each(*dst);
+                each(*src);
+            }
+            Cmd::Barriers { all } => {
+                for b in all {
+                    match b {
+                        Barrier::Transition { res, .. } | Barrier::Uav { res, .. } => each(*res),
+                        Barrier::Alias { before, after, .. } => {
+                            each(*before);
+                            each(*after);
+                        }
+                    }
+                }
+            }
+            Cmd::RootView { va, .. } => va.res().into_iter().for_each(&mut *each),
+            Cmd::IndexBuffer { view } => view.iter().filter_map(|v| v.0.res()).for_each(&mut *each),
+            Cmd::VertexBuffers { views, .. } => {
+                views.iter().flatten().filter_map(|v| v.0.res()).for_each(&mut *each)
+            }
+            Cmd::Targets { colors, depth } => {
+                colors.iter().chain(depth).for_each(|s| {
+                    each(s.res);
+                    each(s.counter);
+                })
+            }
+            Cmd::ClearDepth { view, .. } | Cmd::ClearTarget { view, .. } => each(view.res),
+            Cmd::Discard { res, .. } => each(*res),
+            Cmd::ResolveQuery { dst, .. } => each(*dst),
+            Cmd::Indirect { args, count, .. } => {
+                each(*args);
+                each(*count);
+            }
+            Cmd::WriteImmediate { all } => all.iter().filter_map(|w| w.0.res()).for_each(&mut *each),
+            Cmd::ClearUav { view, res, .. } => {
+                each(view.res);
+                each(view.counter);
+                each(*res);
+            }
+            _ => {}
+        }
+    }
+
     /// The commands of a list's bytes.
     pub fn all(bytes: &[u8]) -> Result<Vec<Cmd>, Bad> {
         let mut from = Dec::new(bytes);
@@ -403,6 +539,7 @@ impl Cmd {
                     | Cmd::ResolveRegion { .. }
                     | Cmd::ClearDepth { .. }
                     | Cmd::ClearTarget { .. }
+                    | Cmd::ClearUav { .. }
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
@@ -473,6 +610,9 @@ wire_struct! {
         /// Made after the frame started.
         late: bool,
         name: String,
+        /// The formats its views may take beside its family's
+        /// (`CreateCommittedResource3`, `CreateReservedResource2`).
+        castable: Vec<i32>,
     }
 }
 
@@ -557,6 +697,99 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// What a one-command capture (`victory replay --extract`) expects, in
+    /// `sim.bin` beside its `frame.bin` (docs/replay.md): the command it holds,
+    /// and what the command wrote when it ran in the capture it was taken from.
+    Sim {
+        /// The command as it reads in a listing, for reports.
+        what: String,
+        /// The capture it was taken from, with the command's place in it.
+        source: String,
+        /// The pipeline the command ran (its id in `Frame::pipelines`).
+        pso: u32,
+        /// The bytes after the command, in `expected.bin`: of a buffer `len`
+        /// bytes from `first`; of a texture the one subresource `first`, laid
+        /// out as `GetCopyableFootprints` lays it out.
+        outputs: Vec<Content>,
+    }
+}
+
+/// The first bytes of `sim.bin`.
+pub const SIM_MAGIC: [u8; 8] = *b"VICSIM\0\0";
+
+impl Sim {
+    pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = SIM_MAGIC.to_vec();
+        VERSION.put(&mut out);
+        self.put(&mut out);
+        std::fs::write(path, out)
+    }
+
+    pub fn read(path: &std::path::Path) -> anyhow::Result<Sim> {
+        let bytes = std::fs::read(path)?;
+        let mut from = Dec::new(&bytes);
+        if from.take(8)? != SIM_MAGIC {
+            return Err(Bad("it is not a one-command capture").into());
+        }
+        if u32::get(&mut from)? != VERSION {
+            return Err(Bad("it was made by another version").into());
+        }
+        let sim = Sim::get(&mut from)?;
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after its end").into());
+        }
+        Ok(sim)
+    }
+}
+
+wire_struct! {
+    /// What the card wrote to memory the CPU sees, in `card.bin` beside a
+    /// capture's `frame.bin`: for each submission, the pages that differed
+    /// once its work had run (bytes in `deltas.bin`). A capture that has it
+    /// holds the CPU's changes alone in [`Submit::deltas`], to the word; one
+    /// without it (made before) holds the card's results there too, by page.
+    CardWrites {
+        submits: Vec<Vec<Delta>>,
+        /// Submissions whose work had not run when looked at: what their
+        /// card wrote came with the next one's changes.
+        missed: Vec<u32>,
+    }
+}
+
+/// The first bytes of `card.bin`.
+pub const CARD_MAGIC: [u8; 8] = *b"VICCARD\0";
+
+impl CardWrites {
+    pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = CARD_MAGIC.to_vec();
+        VERSION.put(&mut out);
+        self.put(&mut out);
+        std::fs::write(path, out)
+    }
+
+    /// `None` without the file.
+    pub fn read(path: &std::path::Path) -> anyhow::Result<Option<CardWrites>> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut from = Dec::new(&bytes);
+        if from.take(8)? != CARD_MAGIC {
+            return Err(Bad("it is not what a card wrote").into());
+        }
+        if u32::get(&mut from)? != VERSION {
+            return Err(Bad("it was made by another version of the recorder").into());
+        }
+        let card = CardWrites::get(&mut from)?;
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after its end").into());
+        }
+        Ok(Some(card))
+    }
+}
+
+wire_struct! {
     Frame {
         adapter: String,
         vendor: u32,
@@ -638,6 +871,46 @@ pub(crate) mod tests {
             res: 3,
             offset: 1 << 40,
         }
+    }
+
+    #[test]
+    fn commands_name_the_resources_they_touch() {
+        let names = |c: &Cmd| {
+            let mut out = Vec::new();
+            c.resources(&mut |r| out.push(r));
+            out
+        };
+        for c in every_command() {
+            let named = names(&c);
+            let touches = !matches!(
+                c,
+                Cmd::Draw { .. }
+                    | Cmd::DrawIndexed { .. }
+                    | Cmd::Dispatch { .. }
+                    | Cmd::DispatchMesh { .. }
+                    | Cmd::Topology { .. }
+                    | Cmd::Viewports { .. }
+                    | Cmd::Scissors { .. }
+                    | Cmd::BlendFactor { .. }
+                    | Cmd::StencilRef { .. }
+                    | Cmd::Pipeline { .. }
+                    | Cmd::Heaps { .. }
+                    | Cmd::RootSignature { .. }
+                    | Cmd::Table { .. }
+                    | Cmd::Constants { .. }
+                    | Cmd::BeginQuery { .. }
+                    | Cmd::EndQuery { .. }
+                    | Cmd::DepthBounds { .. }
+                    | Cmd::IndexBuffer { view: None }
+                    | Cmd::VertexBuffers { views: None, .. }
+            );
+            // A view may be empty or at an address in no known buffer.
+            assert!(named.is_empty() || touches, "{c:?}: {named:?}");
+        }
+        let copy = Cmd::CopyTexture { dst: Loc::Sub { res: 7, sub: 0 }, at: [0; 3], src: Loc::Placed { res: 8, offset: 0, format: 0, size: [1; 3], pitch: 256 }, part: None };
+        assert_eq!(names(&copy), [7, 8]);
+        let barriers = Cmd::Barriers { all: vec![Barrier::Transition { flags: 0, res: 4, sub: 0, before: 0, after: 1 }, Barrier::Alias { flags: 0, before: 5, after: 6 }] };
+        assert_eq!(names(&barriers), [4, 5, 6]);
     }
 
     pub(crate) fn every_command() -> Vec<Cmd> {
@@ -777,6 +1050,15 @@ pub(crate) mod tests {
                 color: [1.0, 2.0, 3.0, 4.0],
                 rects: Vec::new(),
             },
+            Cmd::ClearUav {
+                heap: 2,
+                slot: 9,
+                view: view(),
+                res: 1,
+                values: [1, 2, 3, 4],
+                float: true,
+                rects: vec![[0, 0, 8, 8]],
+            },
             Cmd::Discard {
                 res: 1,
                 rects,
@@ -879,6 +1161,7 @@ pub(crate) mod tests {
             idle: false,
             late: true,
             name: "a texture".into(),
+            castable: vec![42, 67],
         };
         let frame = Frame {
             adapter: "a card".into(),

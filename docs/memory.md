@@ -54,8 +54,15 @@ Settled:
 - **H6.6:** a one-off second-long command is device trouble (paging, a GPU
   fault, a device drifting toward removal) landing on whatever runs. Rank
   programs only from runs without a device removal, outliers apart.
-- Sub-dword stores done as two atomics are not the main cost of the wave-64
-  programs.
+- Sub-dword stores done as two atomics were not the main cost of the wave-64
+  programs. They are a compare-exchange loop now, so that lanes racing for
+  one byte leave one value, as on the console.
+- **H6.3** parked: on `main` now the two wave-64 programs cost about a fifth
+  of what they did per dispatch (why is not traced), about 2% of timed GPU
+  work, so waves of 64 are not what a frame waits for on this card. An AMD
+  run would still show what pairing waves costs (`other-machine-runs`).
+- **H6.5:** idle gaps outside timed commands are about 5% of the GPU part
+  (GPU-timing runs on `main`); one run where they were larger did not repeat.
 
 Open, each with its test:
 
@@ -80,11 +87,8 @@ Open, each with its test:
   before. **H5.2:** one heap lock serialises recording threads. **H5.3
   (missing):** buffer descriptors read as addresses through the page table
   would remove most views.
-- **H6.3 (missing):** waves of 64 run as two waves of 32. Run the wave-64
-  programs on a wave-64 adapter (AMD).
 - **H6.4 (impl):** translated code does more per access (page-table lookups,
   bounds). Compare instruction counts for the top programs.
-- **H6.5 (impl):** measured GPU time includes idle gaps between submissions.
 - **H7.1 (design):** the wait after every submission exists for copy-back and
   snapshots; memory with a single home needs neither, so the next submission
   could be prepared while the GPU runs (keeping the order in
@@ -226,17 +230,24 @@ may not cover them.
 | 5 | textures made when read, evicted when not; system memory over budget | no slot reads empty for more than a frame; video memory under budget |
 | 6 | prepare the next submission while the GPU runs (H7.1) | frame time below preparing + GPU |
 
-**Step 4, first part** (probe only, `VICTORY_PROBE_VRAM_COPIES`): copies shaders
-use go to video memory, and what shaders wrote there is brought back before
-copy-back.
+**Step 4, first part** (`VICTORY_PROBE_VRAM_COPIES`; on by default since
+2026-12-06 for copies of 16 MiB and more, `docs/TODO/frame-100ms.md`): copies
+shaders use go to video memory, and what shaders wrote there is brought back
+before copy-back.
 
 1. **Written back:** in one list and one wait per submission, each byte once
    (`shadow::bring_back_due`). Built.
 2. **Within the budget** (`vram::has_room_for_copy`): host textures are lowered
    or evicted before buffers fall to system memory. Built; a copy's place is
-   fixed when it is made.
-3. **Smaller windows:** loose copies are 4 MiB windows around any address
-   shaders touch, about twice what views ask for. Blocked by `memory-misses`.
+   fixed when it is made: copies made for shaders' writes, or whose range an
+   earlier run saw shaders write (`written-copies.txt` in the cache), go
+   there whatever their size (frame ~1,400 -> ~1,100 ms,
+   `docs/TODO/frame-100ms.md`).
+3. **Smaller windows**, dropped: loose copies are 4 MiB windows, about twice
+   what views ask for, but nine tenths of them sit in video memory already.
+   1 MiB windows nearly halved their bytes, all in video memory, but nearly
+   doubled preparing and multiplied bring-back waits by six (more copies,
+   more pages held by two of them); that run also crashed once.
 
 ## Built so far
 
@@ -260,6 +271,7 @@ copy-back.
   unmaps fail and it crashes. Sections opened whole replaced it.
 - Heap slot search as a bitmap: recording fell, frame time did not.
 - A load before each written-page mark's atomic; one atomic per wave: no change.
+- 1 MiB loose windows (step 4, item 3): fewer bytes, a slower frame.
 
 ## Unknowns that decide the order
 

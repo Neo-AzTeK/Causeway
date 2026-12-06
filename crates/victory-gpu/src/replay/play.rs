@@ -21,6 +21,7 @@ use windows::core::Interface;
 use super::edit::{self, Clamp, RESULTS};
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
+use super::tweak::{self, Tweaks};
 use super::states::{
     self, COMMON, COPY_DEST, COPY_SOURCE, DEPTH_WRITE, RENDER_TARGET, RESOLVE_DEST, States,
     UNORDERED_ACCESS,
@@ -29,10 +30,19 @@ use super::wire::{
     self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
+mod card;
+mod compare;
 pub mod diverge;
 pub mod look;
 mod merge;
+pub mod missing;
+pub mod picked;
+pub mod values;
 pub mod pixel;
+pub mod query;
+mod rebase;
+mod restored;
+pub mod sim;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -78,7 +88,8 @@ pub struct Options {
     pub skip_hash_passes: bool,
     pub one_submit: bool,
     /// Copies of what the CPU wrote leave alone what the card wrote in this
-    /// run (`merge`).
+    /// run (`merge`), in a capture whose deltas hold the card's results too
+    /// (one without `card.bin`).
     pub merge: bool,
     /// A full wait after every command that works.
     pub wait_all: bool,
@@ -87,6 +98,8 @@ pub struct Options {
     /// Milliseconds the sender waits after each submission, as a title does
     /// that prepares the next one meanwhile: the card stands idle.
     pub pace: f64,
+    /// A present to a small window after each loop, for frame capture tools.
+    pub present: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
     /// The last command that runs (list, command); after it only barriers.
@@ -94,11 +107,18 @@ pub struct Options {
     /// Skip what runs a pipeline whose name or shader hash has one of
     /// these in it.
     pub skip_shaders: Vec<String>,
+    /// These submissions (by number) run their barriers alone: what they draw,
+    /// dispatch or copy is left out.
+    pub skip_submissions: Vec<u32>,
     /// Shaders taken from this folder where it has them: `<hash>.dxil`, by
     /// the hash the runtime names the title's shader by (ours: by their own).
     pub shaders: Option<PathBuf>,
     /// With `compare`: the folder the shaders of the second are from.
     pub shaders_b: Option<PathBuf>,
+    /// Every root signature gets the read-marks bitmap's root view where it
+    /// lacks one, and the bitmap is bound there as each is set: for shaders
+    /// translated to mark all their heap reads (`--picked`, `--values`).
+    pub marks: bool,
     /// Run the frame unchanged first, and compare.
     pub compare: bool,
     /// The debug layer, if it is installed.
@@ -106,6 +126,22 @@ pub struct Options {
     /// The system's breadcrumbs after every command, as
     /// `VICTORY_D3D12_DRED=light` has them.
     pub breadcrumbs: bool,
+    /// Pipeline state, root signatures and sampler descriptors changed where
+    /// they are made (`--pso`, `--root`, `--sampler`).
+    pub tweaks: Tweaks,
+    /// With `compare`: what each texture the frame writes holds after each
+    /// run, as a difference.
+    pub diff_targets: bool,
+    /// Root arguments set for some draws or dispatches alone (`--arg`).
+    pub args: Vec<edit::ArgEdit>,
+    /// The software adapter (WARP) instead of the card.
+    pub warp: bool,
+    /// Our passes' dispatches that would reach outside their buffers
+    /// ([`missing::outside`]) run as recorded, not with no groups.
+    pub keep_outside: bool,
+    /// Also the committed textures nothing of the frame names
+    /// ([`missing::unnamed_textures`]); by default they are not made.
+    pub all_resources: bool,
 }
 
 impl Default for Options {
@@ -127,20 +163,30 @@ impl Default for Options {
             wait_all: false,
             wait_lists: false,
             pace: 0.0,
+            present: false,
             only: None,
             until: None,
             skip_shaders: Vec::new(),
+            skip_submissions: Vec::new(),
             shaders: None,
             shaders_b: None,
+            marks: false,
             compare: false,
             debug: false,
             breadcrumbs: false,
+            tweaks: Tweaks::default(),
+            diff_targets: false,
+            args: Vec::new(),
+            warp: false,
+            keep_outside: false,
+            all_resources: false,
         }
     }
 }
 
 impl Options {
-    fn edited(&self) -> bool {
+    /// Whether the frame is played otherwise than recorded (experiments).
+    pub fn edited(&self) -> bool {
         self.no_barriers
             || self.merge_barriers
             || self.skip_clamps
@@ -150,6 +196,9 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || !self.skip_submissions.is_empty()
+            || !self.tweaks.is_empty()
+            || !self.args.is_empty()
     }
 
     /// The same without the experiments.
@@ -164,8 +213,48 @@ impl Options {
             wait_lists: false,
             only: None,
             skip_shaders: Vec::new(),
+            skip_submissions: Vec::new(),
+            tweaks: Tweaks::default(),
+            args: Vec::new(),
             ..self.clone()
         }
+    }
+}
+
+/// Upper bounds (microseconds) of [`Report::spread`]'s bands: which part of
+/// the card's time is many short commands, which a few long ones.
+const SPREAD: [f64; 7] = [5.0, 10.0, 20.0, 50.0, 200.0, 1000.0, f64::INFINITY];
+
+/// A small window each loop is presented to (`Options::present`): frame
+/// capture tools (Nsight Graphics, PIX) cut frames at presents, and the
+/// replay has none of its own.
+struct Presenter(IDXGISwapChain1);
+
+impl Presenter {
+    fn new(queue: &ID3D12CommandQueue) -> Result<Presenter> {
+        const SIDE: u32 = 256;
+        let hwnd = crate::host::window(SIDE, SIDE).context("a window to present to")?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: SIDE,
+            Height: SIDE,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        // SAFETY: a factory, and a swap chain on our queue for our window.
+        let chain = unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+        };
+        Ok(Presenter(chain))
+    }
+
+    fn present(&self) {
+        // SAFETY: our swap chain; its buffers are never drawn to.
+        let _ = unsafe { self.0.Present(0, DXGI_PRESENT(0)) };
     }
 }
 
@@ -184,6 +273,9 @@ pub struct Report {
     pub categories: Vec<(String, f64, u32)>,
     /// With detailed timing: ms, count and name of the costliest pipelines.
     pub shaders: Vec<(f64, u32, String)>,
+    /// With detailed timing, of the last loop: commands by their own time
+    /// ([`SPREAD`] bounds), as ms and count in each.
+    pub spread: Vec<(f64, u32)>,
     /// Against the presented picture: dB (infinite: the same), and whether
     /// its bytes are the same.
     pub picture: Option<(f64, bool)>,
@@ -234,6 +326,14 @@ impl Report {
                 let _ = writeln!(t, "    {ms:8.2}  {n:6}  {name}");
             }
         }
+        if !self.spread.is_empty() {
+            let _ = writeln!(t, "  commands by their own time, ms (commands):");
+            let mut low = 0.0;
+            for (&high, &(ms, n)) in SPREAD.iter().zip(&self.spread) {
+                let _ = writeln!(t, "    {low:>6} to {high:<6} us: {ms:8.2}  {n:6}");
+                low = high;
+            }
+        }
         if !self.shaders.is_empty() {
             let _ = writeln!(t, "  costliest pipelines, ms (commands):");
             for (ms, n, name) in &self.shaders {
@@ -273,14 +373,18 @@ impl Report {
 
 /// Whether `--only-buffers` means a buffer: all of `only` match it.
 /// `name=<text in its name>`, `min=<bytes>`, `max=<bytes>`,
-/// `seen=<how the CPU saw it>`, `id=<a>..<b>`; with `!` in front: that does not.
-fn chosen(r: &wire::Resource, only: &[String]) -> bool {
+/// `seen=<how the CPU saw it>`, `id=<a>..<b>`, `written` (the recorded card
+/// wrote it: `written` holds those); with `!` in front: that does not.
+fn chosen(r: &wire::Resource, only: &[String], written: &HashSet<u32>) -> bool {
     only.iter().all(|f| {
         let (no, f) = match f.strip_prefix('!') {
             Some(f) => (true, f),
             None => (false, f.as_str()),
         };
-        let (key, value) = f.split_once('=').unwrap_or(("name", f));
+        let (key, value) = match f {
+            "written" => ("written", ""),
+            f => f.split_once('=').unwrap_or(("name", f)),
+        };
         let number = value.parse().unwrap_or(0u64);
         let is = match key {
             "min" => r.desc.width >= number,
@@ -288,6 +392,7 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
             "seen" => {
                 matches!(&r.place, Place::Committed { props, .. } if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value))
             }
+            "written" => written.contains(&r.id),
             "id" => value.split_once("..").is_some_and(|(a, b)| {
                 (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
             }),
@@ -295,6 +400,59 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
         };
         is != no
     })
+}
+
+/// A heap's flags for the replay: one only buffers are placed in says so,
+/// whatever it was made with. A heap opened over existing memory names no
+/// kind, and on resource heap tier 1 a heap that may hold all kinds is
+/// refused; holding only buffers is allowed on every tier.
+fn heap_flags(flags: i32, buffers_only: bool) -> i32 {
+    let kinds = D3D12_HEAP_FLAG_DENY_BUFFERS.0
+        | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0
+        | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+    if buffers_only && flags & kinds == 0 {
+        flags | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0
+    } else {
+        flags
+    }
+}
+
+/// The CPU's writes of each submission, split into those that stand at the
+/// frame's start (the first submission's, and, in memory the card cannot
+/// write (`upload`), those whose pages no other submission writes) and,
+/// for each submission, the rest.
+///
+/// A write of a page that other submissions write too comes at its own
+/// time (a pooled upload buffer the host gives to one texture's detiling,
+/// then to another's): put in early, a later texture's tables stood under
+/// an earlier one's (whose writes, exact to the word, leave out what did
+/// not change), or stayed in a run not restored first (`--no-restore`),
+/// and the detiling read past the buffer's end and hung the card.
+fn split_deltas(per_submit: Vec<Vec<Delta>>, upload: &HashSet<u32>) -> (Vec<Delta>, Vec<Vec<Delta>>) {
+    fn pages(d: &Delta) -> impl Iterator<Item = (u32, u64)> + use<> {
+        let res = d.res;
+        (d.at / 4096..(d.at + d.len).div_ceil(4096)).map(move |p| (res, p))
+    }
+    // The first and last submission that write each page of such memory.
+    let mut writers: HashMap<(u32, u64), (usize, usize)> = HashMap::new();
+    for (i, all) in per_submit.iter().enumerate() {
+        for d in all.iter().filter(|d| upload.contains(&d.res)) {
+            for p in pages(d) {
+                writers.entry(p).and_modify(|w| w.1 = i).or_insert((i, i));
+            }
+        }
+    }
+    let mut all = per_submit.into_iter().enumerate();
+    let mut first = all.next().map(|(_, d)| d).unwrap_or_default();
+    let mut rest: Vec<Vec<Delta>> = vec![Vec::new()];
+    for (i, deltas) in all {
+        let (early, late): (Vec<Delta>, Vec<Delta>) = deltas.into_iter().partition(|d| {
+            upload.contains(&d.res) && pages(d).all(|p| writers.get(&p) == Some(&(i, i)))
+        });
+        first.extend(early);
+        rest.push(late);
+    }
+    (first, rest)
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -429,7 +587,7 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
             if here < lists.0 || here > lists.1 {
                 continue;
             }
-            line(&format!("list {here} of submission {i}"));
+            line(&format!("list {here} of submission {i}, kind {}", frame.lists[l as usize].kind));
             for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
                 match c {
                     Cmd::Pipeline { pso } => {
@@ -455,24 +613,41 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             image,
             ..options.plain()
         };
-        let mut a = player.prepare(&plain)?;
-        // The lists of the first hold its pipelines by name alone: kept.
-        let _pipelines = match &options.shaders_b {
-            Some(folder) => {
-                let kept = std::mem::take(&mut player.pipelines);
-                player.make_pipelines(Some(folder))?;
-                kept
-            }
-            None => HashMap::new(),
-        };
+        let a = player.prepare(&plain)?;
+        // The lists of the first hold its objects by name alone: kept.
+        let kept = player.again(options)?;
         let mut b = player.prepare(options)?;
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
-            stamps_a.push(player.once(&plain, &mut a)?);
+        let loops = options.loops.max(1);
+        let dir = player.folder.join("diff-a");
+        let (mut a, mut saved, mut lines) = (Some(a), None, Vec::new());
+        let mut first = None;
+        for k in 0..loops {
+            let Some(mut run) = a.take() else { bail!("the first run is gone") };
+            stamps_a.push(player.once(&plain, &mut run)?);
+            if k + 1 == loops {
+                // Its picture is what the memory holds now: reported before the
+                // second run overwrites it.
+                if options.diff_targets {
+                    saved = Some(player.save_targets(&dir)?);
+                }
+                first = Some(player.finish(&plain, run, &stamps_a)?);
+            } else {
+                a = Some(run);
+            }
             stamps_b.push(player.once(options, &mut b)?);
+            if let Some(saved) = saved.as_ref().filter(|_| k + 1 == loops) {
+                lines = player.diff_against(saved, options.top)?;
+            }
         }
-        out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
-        out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
+        if let Some(r) = first.take() {
+            out.push(("unchanged".into(), r));
+        }
+        let mut with = player.finish(options, b, &stamps_b)?;
+        with.notes.extend(lines);
+        let _ = std::fs::remove_dir_all(&dir);
+        out.push(("with the experiments".into(), with));
+        drop(kept);
         return Ok(out);
     }
     let what = if options.edited() {
@@ -498,6 +673,120 @@ struct Version {
     gpu: u64,
 }
 
+/// A heap whose versions would not fit as heaps of their own (a card has
+/// room for about a million views in shader-visible heaps, and one that is
+/// out of room may be lost rather than fail the creation): one heap, the
+/// changes of each version written into it between submissions once the
+/// card is idle, as the title's host did.
+struct Rewrite {
+    visible: ID3D12DescriptorHeap,
+    /// The slots as at the frame's start.
+    base: ID3D12DescriptorHeap,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    step: usize,
+    count: u32,
+    /// For each version with changes: the version, its views, their slots.
+    changes: Vec<(usize, ID3D12DescriptorHeap, Vec<u32>)>,
+}
+
+/// The pipeline library a capture's pipelines are kept in after a load.
+const PIPELINE_CACHE: &str = "pipelines.cache";
+
+/// The same with the read marks' view added to their root signatures
+/// ([`Options::marks`]).
+const MARKED_PIPELINE_CACHE: &str = "pipelines-marked.cache";
+
+/// A pipeline library read from its file, and saved again if pipelines were
+/// added to it.
+struct Kept {
+    file: PathBuf,
+    /// The bytes it was made from, which must outlive it.
+    _blob: Vec<u8>,
+    library: Option<ID3D12PipelineLibrary1>,
+    had: bool,
+    /// Whether a pipeline was stored since the library was last written (the
+    /// lock of [`super::pso::Library`]).
+    stored: std::sync::RwLock<bool>,
+    /// Whether the library was written.
+    wrote: std::sync::atomic::AtomicBool,
+}
+
+impl Kept {
+    fn open(device: &ID3D12Device, file: PathBuf) -> Result<Kept> {
+        let blob = std::fs::read(&file).unwrap_or_default();
+        let device1: ID3D12Device1 = device.cast()?;
+        // SAFETY: `blob` is kept with the library and outlives it (`Drop
+        // for Kept`); an empty one makes an empty library.
+        let library = unsafe {
+            device1
+                .CreatePipelineLibrary(&blob)
+                .or_else(|_| device1.CreatePipelineLibrary(&[]))
+                .ok()
+        };
+        Ok(Kept {
+            file,
+            had: !blob.is_empty(),
+            _blob: blob,
+            library,
+            stored: std::sync::RwLock::new(false),
+            wrote: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Writes the library to its file if pipelines were added since it was
+    /// last written. No pipeline is stored meanwhile, nor is it written by
+    /// another thread (the lock is held).
+    fn save(&self) {
+        let Some(library) = self.library.as_ref() else {
+            return;
+        };
+        let mut stored = self.stored.write().unwrap_or_else(|e| e.into_inner());
+        if !*stored {
+            return;
+        }
+        *stored = false;
+        // SAFETY: a buffer of the size the library asks for.
+        let bytes = unsafe {
+            let mut bytes = vec![0u8; library.GetSerializedSize()];
+            library.Serialize(&mut bytes).map(|()| bytes)
+        };
+        let saved = bytes.map_err(anyhow::Error::from).and_then(|bytes| {
+            let part = self.file.with_extension("part");
+            std::fs::write(&part, bytes)?;
+            std::fs::rename(&part, &self.file)?;
+            Ok(())
+        });
+        drop(stored);
+        match saved {
+            Ok(()) => self.wrote.store(true, Ordering::Relaxed),
+            Err(e) => tracing::warn!("{} was not saved: {e}", self.file.display()),
+        }
+    }
+
+    /// What to note once the pipelines are made.
+    fn note(&self) -> Option<String> {
+        let file = self.file.display();
+        match (self.wrote.load(Ordering::Relaxed), self.had) {
+            (false, _) => None,
+            (true, true) => Some(format!("pipelines not in {file} were added to it")),
+            (true, false) => Some(format!("pipelines kept in {file} for the next load")),
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // Before the bytes it was made from.
+        self.library = None;
+    }
+}
+
+/// Slots of a heap's versions, all together, that are made as heaps of
+/// their own; past it the heap is rewritten (`Rewrite`).
+const VIEW_ROOM: u64 = 1 << 20;
+/// The same for sampler heaps (2048 samplers in shader-visible heaps).
+const SAMPLER_ROOM: u64 = 2048;
+
 pub struct Player {
     pub folder: PathBuf,
     frame: Frame,
@@ -508,17 +797,33 @@ pub struct Player {
     objects: HashMap<u32, Object>,
     _heaps: HashMap<u32, ID3D12Heap>,
     roots: HashMap<u32, ID3D12RootSignature>,
+    /// With [`Options::marks`]: each root signature's parameter of the
+    /// bitmap's root view (given one where it had none).
+    mark_params: HashMap<u32, u32>,
+    marks: bool,
+    /// With [`Options::marks`]: the read-marks bitmap of the capture.
+    marks_bitmap: Option<u32>,
     pipelines: HashMap<u32, ID3D12PipelineState>,
     signatures: HashMap<u32, ID3D12CommandSignature>,
     queries: HashMap<u32, ID3D12QueryHeap>,
     /// Descriptor heaps by id, in their versions; each submission's version.
     descriptors: HashMap<u32, (Vec<Version>, u64)>,
+    rewrites: Vec<Rewrite>,
+    /// The version the rewritten heaps hold.
+    applied: usize,
     version_of: Vec<usize>,
     /// Render target and depth views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
     /// Copies of what the frame changes, as at its start.
     masters: Vec<(u32, ID3D12Resource)>,
+    /// What the frame changes that has no copy: put back from the capture's
+    /// files (`contents.bin`, and the CPU's writes that stand at the
+    /// frame's start) each time.
+    reload: Vec<u32>,
+    /// The CPU's writes put in at the frame's start: (write, bytes, place
+    /// in `deltas.bin`).
+    first_deltas: Vec<(Delta, u64, u64)>,
     /// What the CPU wrote between submissions, and for each submission
     /// where in it.
     deltas: Option<ID3D12Resource>,
@@ -531,6 +836,9 @@ pub struct Player {
     merging: bool,
     /// Resources the card may write in the frame.
     card_writes: HashSet<u32>,
+    /// What the card wrote to memory the CPU sees in each submission of the
+    /// recorded run (`card.bin`); with it the deltas are the CPU's alone.
+    card: Option<wire::CardWrites>,
     /// The results of clamp passes ([`RESULTS`]).
     results: Option<ID3D12Resource>,
     /// Other buffers of ours that commands name.
@@ -540,8 +848,17 @@ pub struct Player {
     fresh: bool,
     /// States as the last run left them (`diverge`).
     at: States,
+    /// The state experiments the objects were made with.
+    tweaks: Tweaks,
+    /// Of each `--pso` edit for some draws alone (by its place in
+    /// `tweaks.pso`): the edited copy of each pipeline it names.
+    copies: HashMap<usize, HashMap<u32, u32>>,
     notes: Vec<String>,
 }
+
+/// The ids of pipelines made as edited copies (`--pso ...@<list>:...`) start
+/// here: above the capture's, below [`COPY_TO`].
+const COPIES: u32 = 1 << 30;
 
 /// What a command of a list is timed as.
 type Stamp = (usize, &'static str, u32);
@@ -565,7 +882,7 @@ impl Player {
         let folder = find(folder)?;
         let began = Instant::now();
         let frame = Frame::read(&folder.join("frame.bin"))?;
-        let (device, info) = make_device(&frame, options.debug, options.breadcrumbs)?;
+        let (device, info) = make_device(&frame, options.debug, options.breadcrumbs, options.warp)?;
         // SAFETY: plain creation and queries.
         let (queue, frequency) = unsafe {
             let queue: ID3D12CommandQueue =
@@ -590,14 +907,21 @@ impl Player {
             objects: HashMap::new(),
             _heaps: HashMap::new(),
             roots: HashMap::new(),
+            mark_params: HashMap::new(),
+            marks: options.marks,
+            marks_bitmap: None,
             pipelines: HashMap::new(),
             signatures: HashMap::new(),
             queries: HashMap::new(),
             descriptors: HashMap::new(),
+            rewrites: Vec::new(),
+            applied: 0,
             version_of: Vec::new(),
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
+            reload: Vec::new(),
+            first_deltas: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
             start: HashMap::new(),
@@ -605,11 +929,14 @@ impl Player {
             merger: None,
             merging: false,
             card_writes: HashSet::new(),
+            card: None,
             results: None,
             extra: HashMap::new(),
             commands,
             fresh: true,
             at: States::default(),
+            tweaks: Tweaks::default(),
+            copies: HashMap::new(),
             notes: frame
                 .notes
                 .iter()
@@ -618,27 +945,59 @@ impl Player {
             frame,
         };
         player.check()?;
+        player.card = wire::CardWrites::read(&player.folder.join("card.bin"))?;
+        if let Some(card) = &mut player.card {
+            player.notes.push(
+                "the CPU's changes are kept apart from the card's (card.bin): put as recorded, without the merge"
+                    .into(),
+            );
+            let moved = missing::take_cpu_writes(&mut player.frame, card)?;
+            if moved > 0 {
+                player.notes.push(format!(
+                    "{moved:#x} bytes card.bin put down to the card it cannot have written (memory it cannot write, a submission of barriers alone, or pages no command of the submission may write): CPU writes made while a submission ran, put in before that submission"
+                ));
+            }
+        }
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
             steps.push((what, at.elapsed()));
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
+        let r = player.make_resources(options.buffers, &options.only_buffers, options.all_resources);
+        player.loading(r, "making the resources")?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
+        // (A comparison starts with the objects as recorded.)
+        if !options.compare {
+            player.tweaks = options.tweaks.clone();
+        }
+        let tweaks = player.tweaks.clone();
+        if options.marks {
+            player.marks_bitmap = player
+                .frame
+                .resources
+                .iter()
+                .find(|r| r.name == crate::shadow::VIEW_MARKS_NAME)
+                .map(|r| r.id);
+            // (A one-command capture has none: `--values` runs on it, and
+            // `--picked` says so itself.)
+        }
+        let r = player.make_pipelines(options.shaders.as_deref(), &tweaks);
+        player.loading(r, "making the pipelines")?;
         step("pipelines", &mut at);
-        player.make_descriptors()?;
+        let r = player.make_descriptors(false);
+        player.loading(r, "making the descriptors")?;
         step("descriptors", &mut at);
         if let Err(e) = player.load_contents() {
             // (The report that lists them is never reached.)
             if let Some(q) = &player.info {
                 debug_messages(q).iter().for_each(|m| eprintln!("{m}"));
             }
-            return Err(e);
+            return player.loading(Err(e), "loading the contents");
         }
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
+        let r = player.make_masters(options.buffers, options.restore);
+        player.loading(r, "making the copies to restore from")?;
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -660,6 +1019,19 @@ impl Player {
             steps.join(", ")
         ));
         Ok(player)
+    }
+
+    /// A loading step's outcome, with what the card reports if it was lost.
+    fn loading<T>(&self, r: Result<T>, what: &str) -> Result<T> {
+        r.map_err(|e| {
+            // SAFETY: a plain query of a live device.
+            let lost = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+            let report = if lost { self.lost_report() } else { String::new() };
+            if let Some(q) = &self.info {
+                debug_messages(q).iter().for_each(|m| eprintln!("{m}"));
+            }
+            e.context(format!("{what}{report}"))
+        })
     }
 
     fn note(&mut self, n: String) {
@@ -718,12 +1090,17 @@ impl Player {
 
     fn va(&self, va: &Va) -> u64 {
         match va {
-            Va::At { res, offset } => self.objects.get(res).map_or(0, |o| o.va + offset),
+            Va::At { res, offset } => match self.objects.get(res) {
+                Some(o) => o.va + offset,
+                // A buffer of the replay's own (`extra`).
+                // SAFETY: a live resource.
+                None => self.extra.get(res).map_or(0, |b| unsafe { b.GetGPUVirtualAddress() } + offset),
+            },
             _ => 0,
         }
     }
 
-    fn make_resources(&mut self, buffers: Buffers, only: &[String]) -> Result<()> {
+    fn make_resources(&mut self, buffers: Buffers, only: &[String], all: bool) -> Result<()> {
         // A heap of memory the CPU sees becomes one the card may write too:
         // what the CPU wrote is put back by the card.
         let props = |p: &wire::HeapProps, buffer: bool| -> D3D12_HEAP_PROPERTIES {
@@ -755,10 +1132,12 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed; and not resident (0x800), which
-        // the host layer makes its bigger resources with and then makes resident: here nothing would,
-        // and the first copy into one hung the card (a timeout, device removed).
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; shader atomics (0x400), which
+        // only heaps shared across adapters take (one opened over existing memory has it, and a
+        // custom heap made with it is refused); and not resident (0x800), which the host layer makes
+        // its bigger resources with and then makes resident: here nothing would, and the first copy
+        // into one hung the card (a timeout, device removed).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x400 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -805,26 +1184,57 @@ impl Player {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: D3D12_HEAP_FLAGS(heap_flags(h.flags & !DROP, used_by_buffers_only.contains(&h.id))),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }
-                .with_context(|| format!("heap {}", h.id))?;
+                .with_context(|| {
+                    format!(
+                        "heap {}: {} bytes, alignment {}, flags {:#x} (recorded {:#x}), properties {:?} (recorded {:?})",
+                        h.id,
+                        desc.SizeInBytes,
+                        desc.Alignment,
+                        desc.Flags.0,
+                        h.flags,
+                        desc.Properties,
+                        h.props
+                    )
+                })?;
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
+        // What nothing of the frame names takes the card's memory for
+        // nothing (a live run need not have had it resident).
+        let unnamed: HashSet<u32> = if all || lean.is_some() {
+            HashSet::new()
+        } else {
+            let (ids, bytes) = missing::unnamed_textures(&self.frame)?;
+            if !ids.is_empty() {
+                self.notes.push(format!(
+                    "{} committed textures (~{} MB) nothing of the frame names are not made (--all-resources makes them)",
+                    ids.len(),
+                    bytes >> 20
+                ));
+            }
+            ids.into_iter().collect()
+        };
+        // What the recorded run's card wrote (`card.bin`): `--only-buffers written`.
+        let written: HashSet<u32> = self.card.iter().flat_map(|c| &c.submits).flatten().map(|d| d.res).collect();
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        // The buffers moved, named when few are, so a choice can be narrowed.
+        let mut moved_names: Vec<String> = Vec::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
-            if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) {
+            if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) || unnamed.contains(&r.id) {
                 continue;
             }
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-            let moved = is_buffer && chosen(r, only);
+            let moved = is_buffer && chosen(r, only, &written);
             if moved && let Place::Committed { props, .. } = &r.place {
                 let seen = gpu::seen(props);
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
+                moved_names.push(format!("id {} {} bytes {:?}", r.id, r.desc.width, r.name));
             }
             let desc = gpu::to_desc(&r.desc);
             let mut made: Option<ID3D12Resource> = None;
@@ -835,6 +1245,9 @@ impl Player {
             let clear = clear.as_ref().map(|c| c as *const _);
             // A reserved texture's tiled layout is made with the driver's own.
             let mut desc = desc;
+            // Heaps are made without sharing across adapters (`DROP`), so
+            // what lay in such a heap is made without it too.
+            desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             if !matches!(r.place, Place::Placed { .. }) && desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE {
                 desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             }
@@ -852,6 +1265,37 @@ impl Player {
                         ),
                         None => Err(windows::core::Error::empty()),
                     },
+                    Place::Committed { props: p, flags } if !r.castable.is_empty() => {
+                        // Views in formats of other families need the list.
+                        let formats: Vec<DXGI_FORMAT> =
+                            r.castable.iter().map(|&f| DXGI_FORMAT(f)).collect();
+                        let desc1 = D3D12_RESOURCE_DESC1 {
+                            Dimension: desc.Dimension,
+                            Alignment: desc.Alignment,
+                            Width: desc.Width,
+                            Height: desc.Height,
+                            DepthOrArraySize: desc.DepthOrArraySize,
+                            MipLevels: desc.MipLevels,
+                            Format: desc.Format,
+                            SampleDesc: desc.SampleDesc,
+                            Layout: desc.Layout,
+                            Flags: desc.Flags,
+                            ..Default::default()
+                        };
+                        match self.device.cast::<ID3D12Device10>() {
+                            Ok(device) => device.CreateCommittedResource3(
+                                &props(p, moved),
+                                D3D12_HEAP_FLAGS(flags & !DROP),
+                                &desc1,
+                                D3D12_BARRIER_LAYOUT_COMMON,
+                                clear,
+                                None,
+                                Some(&formats),
+                                &mut made,
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Place::Committed { props: p, flags } => {
                         let p = props(p, moved);
                         let state = if p.Type == D3D12_HEAP_TYPE_READBACK {
@@ -920,18 +1364,57 @@ impl Player {
             self.notes.push(format!(
                 "--buffers is of, by how the CPU saw them (buffers, bytes): {moves:?}"
             ));
+            if moved_names.len() <= 16 {
+                self.notes.push(format!("--buffers moved: {}", moved_names.join("; ")));
+            }
         }
         Ok(())
     }
 
-    fn make_pipelines(&mut self, shaders: Option<&Path>) -> Result<()> {
+    /// Whether a selector names the root signature `id`: by its number, or by
+    /// a pipeline of it.
+    fn root_selected(&self, select: &tweak::Select, id: u32) -> bool {
+        match select {
+            tweak::Select::All => true,
+            tweak::Select::Id(i) => *i == id,
+            tweak::Select::Text(_) => self.frame.pipelines.iter().any(|p| {
+                p.parts.iter().any(|x| matches!(x, wire::Part::Root { root } if *root == id))
+                    && select.matches_pipeline(p.id, &p.name, &self.hashes(p))
+            }),
+        }
+    }
+
+    fn make_pipelines(&mut self, shaders: Option<&Path>, tweaks: &Tweaks) -> Result<()> {
+        let fresh = self.roots.is_empty();
+        let mut root_hits = vec![0u32; tweaks.root.len()];
         for (id, blob) in &self.frame.roots {
             if self.roots.contains_key(id) {
                 // (Made for another set of shaders: the root signatures are the same.)
                 continue;
             }
+            let mut bytes = std::borrow::Cow::Borrowed(&blob.0[..]);
+            for (k, e) in tweaks.root.iter().enumerate() {
+                if self.root_selected(&e.select, *id) {
+                    let edited = tweak::edit_root_blob(&bytes, e)
+                        .map_err(|x| anyhow!("--root {}: root signature {id}: {x}", e.text))?;
+                    bytes = std::borrow::Cow::Owned(edited);
+                    root_hits[k] += 1;
+                }
+            }
+            if self.marks {
+                let added = tweak::add_root_uav(&bytes, victory_shader::emit::VIEW_WRITES, victory_shader::emit::MEMORY_SPACE)
+                    .map_err(|x| anyhow!("root signature {id}, the marks' view: {x}"))?;
+                // (A root signature that has the view already, as the host
+                // makes them, is bound by the title only where its own
+                // shaders mark: the bitmap is bound there too.)
+                let (edited, param) = added;
+                if let Some(edited) = edited {
+                    bytes = std::borrow::Cow::Owned(edited);
+                }
+                self.mark_params.insert(*id, param);
+            }
             // SAFETY: a blob the host took.
-            let made: windows::core::Result<ID3D12RootSignature> = unsafe { self.device.CreateRootSignature(0, &blob.0) };
+            let made: windows::core::Result<ID3D12RootSignature> = unsafe { self.device.CreateRootSignature(0, &bytes) };
             match made {
                 Ok(root) => {
                     self.roots.insert(*id, root);
@@ -939,6 +1422,14 @@ impl Player {
                 // (Another vendor's card than the one recorded on may refuse one: what
                 // uses it is then not made.)
                 Err(e) => tracing::warn!("root signature {id} not made ({} bytes): {e}", blob.0.len()),
+            }
+        }
+        if fresh {
+            for (e, hits) in tweaks.root.iter().zip(&root_hits) {
+                if *hits == 0 {
+                    bail!("--root {}: no root signature of the capture is named by that", e.text);
+                }
+                self.notes.push(format!("--root {}: {hits} root signatures changed", e.text));
             }
         }
         for s in &self.frame.signatures {
@@ -973,20 +1464,106 @@ impl Player {
             unsafe { self.device.CreateQueryHeap(&desc, &mut made)? };
             self.queries.extend(made.map(|m| (q.id, m)));
         }
+        // Pipeline state changed by `--pso`: the parts the pipelines are made from.
+        let mut edited: HashMap<u32, Vec<wire::Part>> = HashMap::new();
+        // Those for some draws alone come after: copies of the pipelines as
+        // the others leave them.
+        let order: Vec<usize> = (0..tweaks.pso.len())
+            .filter(|&k| tweaks.pso[k].at.is_none())
+            .chain((0..tweaks.pso.len()).filter(|&k| tweaks.pso[k].at.is_some()))
+            .collect();
+        let mut copied: Vec<(u32, u32, Vec<wire::Part>)> = Vec::new();
+        self.copies.clear();
+        for e in order.iter().map(|&k| (k, &tweaks.pso[k])) {
+            let (k, e) = e;
+            let (mut done, mut skipped) = (0u32, 0u32);
+            let mut changes: BTreeMap<String, u32> = BTreeMap::new();
+            let mut why = String::new();
+            for p in &self.frame.pipelines {
+                if !e.select.matches_pipeline(p.id, &p.name, &self.hashes(p)) {
+                    continue;
+                }
+                let base = edited.get(&p.id).map_or(&p.parts[..], |v| &v[..]);
+                match e.apply(base) {
+                    Ok((parts, c)) => {
+                        done += 1;
+                        for c in c {
+                            *changes.entry(c).or_default() += 1;
+                        }
+                        if e.at.is_some() {
+                            let id = COPIES + copied.len() as u32;
+                            self.copies.entry(k).or_default().insert(p.id, id);
+                            copied.push((id, p.id, parts));
+                        } else {
+                            edited.insert(p.id, parts);
+                        }
+                    }
+                    Err(w) => {
+                        skipped += 1;
+                        why = w;
+                    }
+                }
+            }
+            if done == 0 {
+                let w = if skipped > 0 { format!(" ({skipped} named, none editable: {why})") } else { String::new() };
+                bail!("--pso {}: no pipeline of the capture is edited by that{w}", e.text);
+            }
+            let list: Vec<String> = changes.iter().take(6).map(|(c, n)| format!("{c} x{n}")).collect();
+            self.notes.push(format!(
+                "--pso {}: {done} pipelines edited, {skipped} not ({}); changes: {}",
+                e.text,
+                if skipped > 0 { &why } else { "-" },
+                if list.is_empty() { "none: it was set so already".to_owned() } else { list.join(", ") }
+            ));
+        }
+        let edited = &edited;
+        // What is made: the capture's pipelines, then the edited copies.
+        let todo: Vec<(u32, &wire::Pipeline, &[wire::Part])> = self
+            .frame
+            .pipelines
+            .iter()
+            .map(|p| (p.id, p, edited.get(&p.id).map_or(&p.parts[..], |v| &v[..])))
+            .chain(copied.iter().filter_map(|(id, of, parts)| {
+                let p = self.frame.pipelines.iter().find(|p| p.id == *of)?;
+                Some((*id, p, &parts[..]))
+            }))
+            .collect();
+        let todo = &todo;
         let file = File::open(self.folder.join("shaders.bin"))?;
         let device: ID3D12Device2 = self.device.cast()?;
+        // The pipelines as the driver made them, kept beside the capture:
+        // made from it in seconds the next time (on the same driver; with
+        // the marks' view, in a library of their own). Those with a shader
+        // of a folder given are kept in that folder's own library when the
+        // folder is complete (`done` in it: its shaders do not change), else
+        // made each time.
+        let recorded_kept = Kept::open(&self.device, self.folder.join(if self.marks { MARKED_PIPELINE_CACHE } else { PIPELINE_CACHE }))?;
+        let given_kept = match shaders {
+            Some(dir) if dir.join("done").exists() => Some(Kept::open(&self.device, dir.join(PIPELINE_CACHE))?),
+            _ => None,
+        };
+        let (recorded_kept, given_kept) = (&recorded_kept, given_kept.as_ref());
+        // The file of a folder's shader for a pipeline's blob, if it has one.
+        let given = |p: &wire::Pipeline, i: u32| -> Option<PathBuf> {
+            let dir = shaders?;
+            let own = || self.frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
+            let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
+            Some(dir.join(format!("{hash}.dxil"))).filter(|f| f.exists())
+        };
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
         let made: std::sync::Mutex<Vec<(u32, Made)>> = std::sync::Mutex::default();
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .max(1);
+        let began = Instant::now();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let (frame, roots) = (&self.frame, &self.roots);
         let (swapped, kept) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let times = super::pso::Times::default();
+        let times = &times;
+        let written = std::sync::Mutex::new(Instant::now());
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some(&(id, p, parts)) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let recorded = |i: u32| {
                             let c = frame.codes.get(i as usize)?;
                             let mut bytes = vec![0; c.len as usize];
@@ -994,30 +1571,46 @@ impl Player {
                             Some(bytes)
                         };
                         let root = |id: u32| roots.get(&id).cloned();
-                        let taken = std::cell::Cell::new(false);
-                        let mut m = super::pso::make(&device, &p.parts, root, |i| {
-                            let other = shaders.and_then(|dir| {
-                                let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
-                                let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
-                                std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
-                            });
-                            taken.set(taken.get() || other.is_some());
-                            other.or_else(|| recorded(i))
-                        });
-                        if taken.get() && m.is_err() {
+                        let swaps = parts.iter().any(|part| matches!(part, wire::Part::Code { blob, .. } if given(p, *blob).is_some()));
+                        let name = windows::core::HSTRING::from(format!("pipeline {id}"));
+                        let into = if swaps { given_kept } else { Some(recorded_kept) };
+                        let library = into.and_then(|k| Some((k.library.as_ref()?, &name, &k.stored, times)));
+                        let mut m = super::pso::make(&device, parts, root, |i| {
+                            given(p, i).and_then(|f| std::fs::read(f).ok()).or_else(|| recorded(i))
+                        }, library);
+                        if swaps && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
-                            m = super::pso::make(&device, &p.parts, root, recorded);
-                        } else if taken.get() {
+                            m = super::pso::make(&device, parts, root, recorded, None);
+                        } else if swaps {
                             swapped.fetch_add(1, Ordering::Relaxed);
                         }
-                        made.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((p.id, m));
+                        let mut all = made.lock().unwrap_or_else(|e| e.into_inner());
+                        all.push((id, m));
+                        let mut last = written.lock().unwrap_or_else(|e| e.into_inner());
+                        if last.elapsed().as_secs() >= 30 {
+                            *last = Instant::now();
+                            tracing::info!("pipelines: {} of {} ({})", all.len(), todo.len(), times.text());
+                            // What is made so far is kept, for a load that
+                            // is stopped before the end.
+                            drop((all, last));
+                            for k in std::iter::once(recorded_kept).chain(given_kept) {
+                                k.save();
+                            }
+                        }
                     }
                 });
             }
         });
+        let note = format!("pipelines on {threads} threads in {:.1} s: {}", began.elapsed().as_secs_f64(), times.text());
+        tracing::info!("{note}");
+        self.notes.push(note);
+        for k in std::iter::once(recorded_kept).chain(given_kept) {
+            k.save();
+            if let Some(note) = k.note() {
+                self.notes.push(note);
+            }
+        }
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {
@@ -1169,7 +1762,46 @@ impl Player {
         }
     }
 
-    fn make_descriptors(&mut self) -> Result<()> {
+    /// The objects of the second run of a comparison: pipelines and root
+    /// signatures made again with the second shader folder and the state
+    /// experiments, sampler heaps with the sampler experiments. The first
+    /// run's, which its lists name, are given back to keep alive.
+    fn again(&mut self, o: &Options) -> Result<Box<dyn std::any::Any>> {
+        let remake = o.shaders_b.is_some() || !o.tweaks.pso.is_empty() || !o.tweaks.root.is_empty();
+        let mut kept: (HashMap<u32, ID3D12PipelineState>, HashMap<u32, ID3D12RootSignature>, HashMap<u32, ID3D12CommandSignature>, Vec<(Vec<Version>, u64)>) = Default::default();
+        self.tweaks = o.tweaks.clone();
+        if remake {
+            kept.0 = std::mem::take(&mut self.pipelines);
+            kept.1 = std::mem::take(&mut self.roots);
+            kept.2 = std::mem::take(&mut self.signatures);
+            let shaders = o.shaders_b.as_deref().or(o.shaders.as_deref());
+            self.make_pipelines(shaders, &o.tweaks)?;
+        }
+        if !o.tweaks.sampler.is_empty() {
+            kept.3 = self.make_descriptors(true)?;
+            let n: usize = o.tweaks.sampler.iter().map(|e| e.sets.len()).sum();
+            self.notes.push(format!("--sampler: {n} changes to the sampler descriptors"));
+        }
+        Ok(Box::new(kept))
+    }
+
+    /// A sampler slot as the experiments leave it.
+    fn sampled_as(&self, s: &Slot, index: u32) -> Slot {
+        let mut s = *s;
+        if s.kind == slot::SAMPLER && s.described != 0 {
+            self.tweaks.sampler_slot(index, &mut s.desc);
+        }
+        s
+    }
+
+    /// Makes the descriptor heaps (with `only_samplers`: again, the sampler
+    /// ones, with the experiments' changes) and the views of targets. The
+    /// versions of heaps it replaced.
+    fn make_descriptors(&mut self, only_samplers: bool) -> Result<Vec<(Vec<Version>, u64)>> {
+        let mut replaced_heaps = Vec::new();
+        if only_samplers {
+            self.version_of.clear();
+        }
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
         // so a heap cannot be written between them.
@@ -1217,10 +1849,14 @@ impl Player {
             }
             self.version_of.push(versions.len() - 1);
         }
-        let mut made = HashMap::new();
+        let mut made = if only_samplers { std::mem::take(&mut self.descriptors) } else { HashMap::new() };
+        let mut rewrites = Vec::new();
         let mut full = 0;
         for h in &self.frame.descriptor_heaps {
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
+            if only_samplers && !sampler {
+                continue;
+            }
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE(h.kind);
             let make = |flags| -> windows::core::Result<ID3D12DescriptorHeap> {
                 let d = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1250,11 +1886,82 @@ impl Player {
                     filled += n;
                 }
                 for (first, n, s) in &h.runs {
+                    if sampler && !self.tweaks.sampler.is_empty() {
+                        // Each slot as the experiments leave it.
+                        for i in 0..*n {
+                            self.view(&self.sampled_as(s, first + i), at(first + i), sampler);
+                        }
+                        continue;
+                    }
                     self.view(s, at(*first), sampler);
                     for i in 1..*n {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
+                }
+                let later = versions
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.iter().any(|x| x.0 == h.id))
+                    .count() as u64;
+                let room = if sampler { SAMPLER_ROOM } else { VIEW_ROOM };
+                if later > 0 && u64::from(h.count) * (later + 1) > room {
+                    let changes_of = |c: &Vec<(u32, u32, Slot)>| -> Vec<(u32, Slot)> {
+                        c.iter()
+                            .filter(|x| x.0 == h.id && x.1 < h.count)
+                            .map(|x| (x.1, x.2))
+                            .collect()
+                    };
+                    if let Some(first) = versions.first() {
+                        for (i, s) in changes_of(first) {
+                            self.view(&s, at(i), sampler);
+                        }
+                    }
+                    let visible = make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+                    self.device.CopyDescriptorsSimple(
+                        h.count,
+                        visible.GetCPUDescriptorHandleForHeapStart(),
+                        start,
+                        kind,
+                    );
+                    let gpu = visible.GetGPUDescriptorHandleForHeapStart().ptr;
+                    let mut changes = Vec::new();
+                    for (k, c) in versions.iter().enumerate().skip(1) {
+                        let mine = changes_of(c);
+                        if mine.is_empty() {
+                            continue;
+                        }
+                        let staged: ID3D12DescriptorHeap =
+                            self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                Type: kind,
+                                NumDescriptors: mine.len() as u32,
+                                ..Default::default()
+                            })?;
+                        let from = staged.GetCPUDescriptorHandleForHeapStart();
+                        for (j, (_, s)) in mine.iter().enumerate() {
+                            let to = D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: from.ptr + j * step,
+                            };
+                            self.view(s, to, sampler);
+                        }
+                        changes.push((k, staged, mine.iter().map(|m| m.0).collect()));
+                    }
+                    let all = (0..versions.len())
+                        .map(|_| Version {
+                            heap: visible.clone(),
+                            gpu,
+                        })
+                        .collect();
+                    replaced_heaps.extend(made.insert(h.id, (all, step as u64)));
+                    rewrites.push(Rewrite {
+                        visible,
+                        base: cpu,
+                        kind,
+                        step,
+                        count: h.count,
+                        changes,
+                    });
+                    continue;
                 }
                 let mut all = Vec::new();
                 for changes in &versions {
@@ -1262,7 +1969,7 @@ impl Player {
                         changes.iter().filter(|(id, _, _)| *id == h.id).collect();
                     for (_, i, s) in &mine {
                         if *i < h.count {
-                            self.view(s, at(*i), sampler);
+                            self.view(&self.sampled_as(s, *i), at(*i), sampler);
                         }
                     }
                     if mine.is_empty()
@@ -1308,10 +2015,29 @@ impl Player {
                     let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
                     all.push(Version { heap, gpu });
                 }
-                made.insert(h.id, (all, step as u64));
+                replaced_heaps.extend(made.insert(h.id, (all, step as u64)));
             }
         }
         self.descriptors = made;
+        if only_samplers {
+            // The sampler heaps were made again: their rewrites are the new
+            // ones; the other kinds keep theirs. Every rewritten heap is put
+            // back to the frame's start before the next send (the version
+            // applied is unknown).
+            self.rewrites.retain(|r| r.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            self.rewrites.extend(rewrites);
+            self.applied = usize::MAX;
+            return Ok(replaced_heaps);
+        }
+        if !rewrites.is_empty() {
+            self.notes.push(format!(
+                "{} descriptor heaps are rewritten between submissions (their versions would not \
+                 fit): the card is idle before each change",
+                rewrites.len()
+            ));
+        }
+        self.rewrites = rewrites;
+        self.applied = 0;
         if versions.len() > 1 {
             self.notes.push(format!(
                 "{} versions of the descriptor heaps (views replaced during the frame)",
@@ -1334,6 +2060,36 @@ impl Player {
                 Cmd::ClearTarget { view, .. } => _ = views[0].insert(*view),
                 Cmd::ClearDepth { view, .. } => _ = views[1].insert(*view),
                 _ => {}
+            }
+        }
+        // The views unordered access clears take at a CPU handle.
+        let clears: HashSet<Slot> = self
+            .commands
+            .iter()
+            .flatten()
+            .filter_map(|c| match c {
+                Cmd::ClearUav { view, .. } => Some(*view),
+                _ => None,
+            })
+            .collect();
+        if !clears.is_empty() {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain creation; slots of the heap just made.
+            unsafe {
+                let heap: ID3D12DescriptorHeap =
+                    self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: clears.len() as u32,
+                        ..Default::default()
+                    })?;
+                let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
+                let mut at = heap.GetCPUDescriptorHandleForHeapStart();
+                for s in &clears {
+                    self.view(s, at, false);
+                    self.targets.insert(*s, at);
+                    at.ptr += step;
+                }
+                self._target_heaps.push(heap);
             }
         }
         for (i, all) in views.iter().enumerate() {
@@ -1402,7 +2158,7 @@ impl Player {
                 self._target_heaps.push(heap);
             }
         }
-        Ok(())
+        Ok(replaced_heaps)
     }
 
     /// Reads parts of files into upload memory and has `copy` record what
@@ -1500,13 +2256,51 @@ impl Player {
         Ok(())
     }
 
+    /// Records the copies of `parts` of the capture's contents (each with
+    /// its bytes and its place in `staging`) into their resources, which
+    /// are in the copy destination state.
+    fn copy_contents(
+        player: &Player,
+        list: &ID3D12GraphicsCommandList,
+        parts: &[(&Content, u64, u64)],
+        staging: &ID3D12Resource,
+    ) {
+        for (c, len, at) in parts {
+            let Some(o) = player.objects.get(&c.res) else {
+                continue;
+            };
+            let r = &player.frame.resources[o.index];
+            if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
+                tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
+            }
+            // SAFETY: an open list; live resources.
+            unsafe {
+                if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                    list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
+                    continue;
+                }
+                let (all, _) = gpu::footprints(
+                    &player.device,
+                    &gpu::to_desc(&r.desc),
+                    c.first as u32,
+                    c.count,
+                );
+                for (i, mut f) in all.into_iter().enumerate() {
+                    f.Offset += at;
+                    let to = gpu::sub_location(&o.res, c.first as u32 + i as u32);
+                    list.CopyTextureRegion(&to, 0, 0, 0, &gpu::placed_location(staging, f), None);
+                }
+            }
+        }
+    }
+
     fn load_contents(&mut self) -> Result<()> {
         // `VICTORY_REPLAY_WHERE=<res>,...`: where in `contents.bin` and `deltas.bin` the bytes of
         // these resources lie (to change a value of the captured frame in a copy of its files).
         if let Ok(v) = std::env::var("VICTORY_REPLAY_WHERE") {
             let wanted: HashSet<u32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
             for r in self.frame.resources.iter().filter(|r| wanted.contains(&r.id)) {
-                println!("where {} is {:?}", r.id, r.place);
+                println!("where {} is {:?} made_in {} late {} idle {} subs {}", r.id, r.place, r.made_in, r.late, r.idle, r.state.len());
             }
             if v.trim() == "all" {
                 let mut kinds: std::collections::BTreeMap<String, (u32, u32, u32, u32)> = Default::default();
@@ -1517,6 +2311,13 @@ impl Player {
                     e.2 = if e.2 == 0 { r.id } else { e.2.min(r.id) };
                     e.3 = e.3.max(r.id);
                 }
+                let late: Vec<&super::wire::Resource> = self.frame.resources.iter().filter(|r| r.late).collect();
+                println!(
+                    "where all late: {} resources made during the frame ({} textures), ids {:?}",
+                    late.len(),
+                    late.iter().filter(|r| r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0).count(),
+                    late.iter().take(40).map(|r| (r.id, r.made_in)).collect::<Vec<_>>()
+                );
                 for (k, (b, t, lo, hi)) in kinds {
                     println!("where all {k}: {b} buffers, {t} textures, ids {lo}..{hi}");
                 }
@@ -1598,42 +2399,7 @@ impl Player {
             })?;
         }
         let file = File::open(self.folder.join("contents.bin"))?;
-        self.upload(&textures, &file, |player, list, parts, staging| {
-            for (c, len, at) in parts {
-                let Some(o) = player.objects.get(&c.res) else {
-                    continue;
-                };
-                let r = &player.frame.resources[o.index];
-                if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
-                    tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
-                }
-                // SAFETY: an open list; live resources.
-                unsafe {
-                    if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
-                        list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
-                        continue;
-                    }
-                    let (all, _) = gpu::footprints(
-                        &player.device,
-                        &gpu::to_desc(&r.desc),
-                        c.first as u32,
-                        c.count,
-                    );
-                    for (i, mut f) in all.into_iter().enumerate() {
-                        f.Offset += at;
-                        let to = gpu::sub_location(&o.res, c.first as u32 + i as u32);
-                        list.CopyTextureRegion(
-                            &to,
-                            0,
-                            0,
-                            0,
-                            &gpu::placed_location(staging, f),
-                            None,
-                        );
-                    }
-                }
-            }
-        })?;
+        self.upload(&textures, &file, Self::copy_contents)?;
         // To the states of the frame's start.
         let mut back = Vec::new();
         for r in &self.frame.resources {
@@ -1675,27 +2441,12 @@ impl Player {
             .filter(|r| matches!(&r.place, Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0))
             .map(|r| r.id)
             .collect();
-        let mut first = of(&self.frame.submits[0]);
-        let mut seen: HashSet<(u32, u64)> = HashSet::new();
-        let pages = |d: &Delta| {
-            (d.at / 4096..(d.at + d.len).div_ceil(4096))
-                .map(|p| (d.res, p))
-                .collect::<Vec<_>>()
-        };
-        first.iter().for_each(|d| seen.extend(pages(d)));
-        let mut rest: Vec<Vec<Delta>> = vec![Vec::new()];
-        for s in self.frame.submits.iter().skip(1) {
-            let (early, late): (Vec<Delta>, Vec<Delta>) = of(s).into_iter().partition(|d| {
-                upload.contains(&d.res) && pages(d).iter().all(|p| !seen.contains(p))
-            });
-            early.iter().for_each(|d| seen.extend(pages(d)));
-            first.extend(early);
-            rest.push(late);
-        }
+        let (first, rest) = split_deltas(self.frame.submits.iter().map(of).collect(), &upload);
         let first: Vec<(Delta, u64, u64)> = first
             .into_iter()
             .map(|d| (d.clone(), d.len, d.file))
             .collect();
+        self.first_deltas = first.clone();
         self.upload(&first, &file, |player, list, parts, staging| {
             for (d, len, at) in parts {
                 if let Some(o) = player.objects.get(&d.res) {
@@ -1920,6 +2671,15 @@ impl Player {
         }
         let mut total = 0u64;
         let mut in_pc = 0u64;
+        // Copies are made while both budgets have room for them; what does
+        // not fit is loaded again from the capture's files each time
+        // (`reload`): a frame that fills the card leaves no room for copies,
+        // and copies past the budgets end with the system refusing memory
+        // to the frame itself.
+        let (mut card_room, mut pc_room) = self.room().unwrap_or((u64::MAX, u64::MAX));
+        const CARD_SPARE: u64 = 512 << 20;
+        const PC_SPARE: u64 = 2 << 30;
+        let (mut reload_bytes, mut failed) = (0u64, 0u32);
         for id in ids {
             let o = &self.objects[&id];
             let r = &self.frame.resources[o.index];
@@ -1932,12 +2692,17 @@ impl Player {
             }
             // SAFETY: a plain query.
             let size = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
-            let room = self.room();
             let buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
+            let in_card = card_room >= size.saturating_add(if buffer { 1 << 30 } else { CARD_SPARE });
+            let in_pc_room = buffer && pc_room >= size.saturating_add(PC_SPARE);
             // With all buffers in the card's memory there is no room for
             // their copies as well.
-            let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+            let pc = buffer && (buffers == Buffers::Card || !in_card);
+            if !(in_card || in_pc_room) || (pc && !in_pc_room) {
+                reload_bytes += size;
+                self.reload.push(id);
+                continue;
+            }
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -1966,18 +2731,37 @@ impl Player {
             match (result, made) {
                 (Ok(()), Some(m)) => {
                     total += size;
-                    in_pc += if pc { size } else { 0 };
+                    if pc {
+                        in_pc += size;
+                        pc_room = pc_room.saturating_sub(size);
+                    } else {
+                        card_room = card_room.saturating_sub(size);
+                    }
                     self.masters.push((id, m));
                 }
-                (e, _) => self.note(format!(
-                    "no copy of resource {id} to restore it from ({e:?})"
-                )),
+                (e, _) => {
+                    if failed == 0 {
+                        self.note(format!("no copy of resource {id} to restore it from ({e:?})"));
+                    }
+                    failed += 1;
+                    reload_bytes += size;
+                    self.reload.push(id);
+                }
             }
+        }
+        if !self.reload.is_empty() {
+            self.note(format!(
+                "{} resources ({} MB) are restored from the capture's files each time, not from copies (no room for them; {failed} refused)",
+                self.reload.len(),
+                reload_bytes >> 20
+            ));
         }
         tracing::info!(
             resources = self.masters.len(),
             mb = total >> 20,
             in_pc_memory_mb = in_pc >> 20,
+            pc_free_mb = free_memory().map_or(0, |f| f.0 >> 20),
+            reloaded = self.reload.len(),
             "copies of what the frame changes"
         );
         // Filled now: the resources are as at the frame's start. Masters
@@ -2036,9 +2820,14 @@ impl Player {
         ])
     }
 
-    /// What is free of the card's memory budget.
-    fn room(&self) -> Option<u64> {
+    /// What is free of the card's memory budget, and of the PC's memory the
+    /// card uses: its budget, but no more than the PC has free now (the
+    /// budget does not count what other programs hold; copies past what is
+    /// free page, and their first copy can stall for minutes and end with
+    /// the device lost).
+    fn room(&self) -> Option<(u64, u64)> {
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut pc = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: plain queries.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
@@ -2048,8 +2837,95 @@ impl Player {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut pc)
+                .ok()?;
         }
-        Some(own.Budget.saturating_sub(own.CurrentUsage))
+        let budget = pc.Budget.saturating_sub(pc.CurrentUsage);
+        Some((own.Budget.saturating_sub(own.CurrentUsage), pc_room(budget, free_memory())))
+    }
+
+    /// Loads `ids` (in the copy destination state) again as at the frame's
+    /// start: their contents from `contents.bin` (a buffer without any was
+    /// all zero), then the CPU's writes that stand at the start.
+    fn reload_from_files(&mut self, ids: &HashSet<u32>) -> Result<()> {
+        let mut parts: Vec<(Content, u64, u64)> = self
+            .frame
+            .contents
+            .iter()
+            .filter(|c| ids.contains(&c.res))
+            .map(|c| (c.clone(), c.len, c.file))
+            .collect();
+        let with: HashSet<u32> = parts.iter().map(|p| p.0.res).collect();
+        // A committed texture's subresources the capture holds nothing of
+        // were as made when the frame started (zero; one made during the
+        // frame is made anew in the replay): a run may have written them. A
+        // placed one shares its heap's bytes with others, which put it back.
+        let mut held: HashMap<u32, HashSet<u32>> = HashMap::new();
+        for (c, _, _) in &parts {
+            held.entry(c.res).or_default().extend(c.first as u32..c.first as u32 + c.count);
+        }
+        for &id in ids {
+            let Some(o) = self.objects.get(&id) else {
+                continue;
+            };
+            let r = &self.frame.resources[o.index];
+            let committed = matches!(r.place, Place::Committed { .. });
+            if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 || r.idle || !committed {
+                continue;
+            }
+            let desc = gpu::to_desc(&r.desc);
+            for sub in (0..o.subs).filter(|s| !held.get(&id).is_some_and(|h| h.contains(s))) {
+                let (_, len) = gpu::footprints(&self.device, &desc, sub, 1);
+                let c = Content {
+                    res: id,
+                    first: u64::from(sub),
+                    count: 1,
+                    len,
+                    file: ZERO,
+                };
+                parts.push((c, len, ZERO));
+            }
+        }
+        for &id in ids.iter().filter(|id| !with.contains(id)) {
+            let Some(o) = self.objects.get(&id) else {
+                continue;
+            };
+            let r = &self.frame.resources[o.index];
+            if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                continue;
+            }
+            let mut first = 0;
+            while first < r.desc.width {
+                let len = (r.desc.width - first).min(STAGING / 2);
+                let c = Content {
+                    res: id,
+                    first,
+                    count: 0,
+                    len,
+                    file: ZERO,
+                };
+                parts.push((c, len, ZERO));
+                first += len;
+            }
+        }
+        let file = File::open(self.folder.join("contents.bin"))?;
+        self.upload(&parts, &file, Self::copy_contents)?;
+        let writes: Vec<(Delta, u64, u64)> = self
+            .first_deltas
+            .iter()
+            .filter(|(d, _, _)| ids.contains(&d.res))
+            .cloned()
+            .collect();
+        let file = File::open(self.folder.join("deltas.bin"))?;
+        self.upload(&writes, &file, |player, list, parts, staging| {
+            for (d, len, at) in parts {
+                if let Some(o) = player.objects.get(&d.res) {
+                    // SAFETY: an open list; live buffers.
+                    unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
+                }
+            }
+        })
     }
 
     /// Puts back what a run changed.
@@ -2062,16 +2938,22 @@ impl Player {
         } else {
             HashMap::new()
         };
-        let (mut idle, mut into, mut back, mut plain) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let reload: HashSet<u32> = if contents {
+            self.reload.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        let (mut idle, mut into, mut back, mut plain, mut reload_back) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (id, start) in &self.start {
             let Some(o) = self.objects.get(id) else {
                 continue;
             };
             let end = self.end.get(id).unwrap_or(start);
-            if restored.contains_key(id) {
+            if restored.contains_key(id) || reload.contains(id) {
                 gpu::moves(&o.res, end, &[COPY_DEST], &mut into);
-                gpu::moves(&o.res, &[COPY_DEST], start, &mut back);
+                let back = if reload.contains(id) { &mut reload_back } else { &mut back };
+                gpu::moves(&o.res, &[COPY_DEST], start, back);
             } else if self.frame.resources[o.index].idle {
                 gpu::moves(&o.res, end, start, &mut idle);
             } else {
@@ -2100,6 +2982,13 @@ impl Player {
                 barriers(list, &back);
             }
         })?;
+        if !reload.is_empty() {
+            self.reload_from_files(&reload)?;
+            self.worker.run(|list| {
+                // SAFETY: an open list; live resources.
+                unsafe { barriers(list, &reload_back) };
+            })?;
+        }
         self.fresh = true;
         Ok(())
     }
@@ -2119,7 +3008,7 @@ impl Player {
         o: &Options,
         report: &mut Report,
         clamps: &[Vec<Clamp>],
-    ) -> Vec<Vec<Vec<Cmd>>> {
+    ) -> Result<Vec<Vec<Vec<Cmd>>>> {
         let skip: HashSet<u32> = self
             .frame
             .pipelines
@@ -2141,18 +3030,69 @@ impl Player {
         }
         let mut hash = self.pipelines_named(COMPARE);
         hash.extend(self.pipelines_named(COMPARE_BATCH));
+        // Our dispatches that would hang the card run with no groups.
+        let mut outside: HashMap<u32, Vec<usize>> = HashMap::new();
+        if !o.keep_outside {
+            match missing::outside(&self.folder, &self.frame) {
+                Ok((all, _)) => {
+                    let bad: Vec<_> = all.iter().filter(|b| !b.why.is_empty()).collect();
+                    for b in &bad {
+                        outside.entry(b.at.0).or_default().push(b.at.1);
+                    }
+                    if !bad.is_empty() {
+                        report.notes.push(format!(
+                            "{} dispatches of our passes that would reach outside their buffers run with no groups (`--missing` says why; --keep-outside: as recorded)",
+                            bad.len()
+                        ));
+                    }
+                }
+                Err(e) => report.notes.push(format!("dispatches of our passes not checked: {e:#}")),
+            }
+        }
+        // Our own buffers' addresses in root constants: the replay's.
+        let converters = rebase::converters(&self.frame);
+        let mut addresses = rebase::Rebase::default();
+        if !converters.is_empty() {
+            match rebase::converter_buffers(&self.frame) {
+                Ok(buffers) => {
+                    let vas: Vec<u64> = buffers.iter().map(|b| self.objects.get(b).map_or(0, |o| o.va)).collect();
+                    if vas.contains(&0) {
+                        report.notes.push("mesh record converter: its buffers were not made; addresses as recorded".into());
+                    } else {
+                        addresses.words = crate::mesh::CONVERTER_ADDRESSES.iter().copied().zip(vas).collect();
+                        addresses.psos = converters;
+                    }
+                }
+                Err(e) => report.notes.push(format!("mesh record converter: {e}; addresses as recorded")),
+            }
+        }
+        let mut rebased = 0;
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
         // `VICTORY_REPLAY_SKIP=<list>,<list>`: these lists run their barriers alone, so what
         // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
         let skip_lists: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
-        for s in &self.frame.submits {
+        let mut left_out = 0;
+        let mut set_args = 0;
+        for (number, s) in self.frame.submits.iter().enumerate() {
             let mut lists = Vec::new();
+            let whole = o.skip_submissions.contains(&(number as u32));
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
+                for &n in outside.get(&here).into_iter().flatten() {
+                    if let Some(Cmd::Dispatch { groups }) = cmds.get_mut(n) {
+                        *groups = [0; 3];
+                    }
+                }
+                rebased += rebase::apply(&mut cmds, &addresses);
+                if whole {
+                    left_out += 1;
+                    lists.push(edit::barriers_only(cmds));
+                    continue;
+                }
                 if skip_lists.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
                     continue;
@@ -2164,10 +3104,35 @@ impl Player {
                     let rest = cmds.split_off(from);
                     cmds.extend(edit::barriers_only(rest));
                 }
+                // Before the edits that leave commands out: they are named by
+                // their recorded numbers, which `--until` keeps.
+                let mut moved = None;
+                let args: Vec<&edit::ArgEdit> = o.args.iter().filter(|e| e.list == here).collect();
+                let swaps: Vec<edit::PsoSwap> = o
+                    .tweaks
+                    .pso
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, e)| {
+                        let (list, from, to) = e.at?;
+                        let to_pso = self.copies.get(&k).filter(|_| list == here)?;
+                        Some(edit::PsoSwap { from, to, to_pso })
+                    })
+                    .collect();
+                if !args.is_empty() || !swaps.is_empty() {
+                    let (edited, n, map) = edit::set_args(cmds, &args, &swaps)
+                        .map_err(|e| anyhow::anyhow!("--arg or --pso ...@ on list {here}: {e}"))?;
+                    (cmds, moved) = (edited, Some(map));
+                    set_args += n;
+                }
                 if o.skip_clamps
                     && let Some(c) = clamps.get(here as usize)
                 {
-                    cmds = edit::skip_clamps(cmds, c);
+                    let c: Vec<Clamp> = c
+                        .iter()
+                        .map(|c| Clamp { at: moved.as_ref().map_or(c.at, |m| m[c.at]), ..*c })
+                        .collect();
+                    cmds = edit::skip_clamps(cmds, &c);
                 }
                 let mut n;
                 if !skip.is_empty() {
@@ -2190,10 +3155,26 @@ impl Player {
             }
             out.push(lists);
         }
+        if !o.args.is_empty() || o.tweaks.pso.iter().any(|e| e.at.is_some()) {
+            report.notes.push(format!(
+                "--arg, --pso ...@: {set_args} draws and dispatches got other root arguments or an edited pipeline"
+            ));
+        }
+        if rebased > 0 {
+            report
+                .notes
+                .push(format!("mesh record converter: {rebased} constant commands take the replay's buffer addresses"));
+        }
         if !skip.is_empty() {
             report
                 .notes
                 .push(format!("--skip-shader left out {skipped} commands"));
+        }
+        if !o.skip_submissions.is_empty() {
+            report.notes.push(format!(
+                "--skip-submission {:?}: {left_out} lists run their barriers alone",
+                o.skip_submissions
+            ));
         }
         if o.skip_hash_passes {
             report
@@ -2210,7 +3191,7 @@ impl Player {
                 "--merge-barriers joined {merged} barrier calls to ones before them"
             ));
         }
-        out
+        Ok(out)
     }
 
     /// The clamp passes of each list of the frame, in order, and their
@@ -2236,7 +3217,12 @@ impl Player {
             next >> 10
         ));
         if n == 0 {
-            return Ok(clamps);
+            // The clamp of `crate::indirect` rewrites the arguments in place
+            // (root views 1 and 2); this finds the form that wrote a scratch
+            // buffer (root view 3), which no capture of ours has.
+            bail!(
+                "--skip-clamps: no clamp pass that writes a scratch buffer in this capture (ours clamps the arguments in place): nothing to skip"
+            );
         }
         self.results = Some(
             gpu::buffer(
@@ -2287,10 +3273,23 @@ impl Player {
             count.max(1) as u64 * 8,
             D3D12_RESOURCE_FLAG_NONE,
         )?;
+        // A run that ends early (`until`) takes no later submission's CPU writes: they are
+        // of what runs after it.
+        let stop = o.until.and_then(|(list, _)| {
+            let mut lists = 0;
+            self.frame.submits.iter().position(|s| {
+                lists += s.lists.iter().filter(|&&l| l != MISSING).count() as u32;
+                lists > list
+            })
+        });
         let mut next = 0u32;
         let mut steps = Vec::new();
         for (i, lists) in submits.iter().enumerate() {
-            let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
+            let parts = self
+                .delta_parts
+                .get(i)
+                .filter(|p| !p.is_empty())
+                .filter(|_| stop.is_none_or(|s| i <= s));
             let delta = match (parts, &self.deltas) {
                 (Some(parts), Some(from)) => {
                     let open = self.open(&heap, &mut next)?;
@@ -2351,6 +3350,23 @@ impl Player {
                     open.1.Close()?;
                 }
                 joints.push(open);
+            }
+        }
+        // Named for the breadcrumbs of a lost card (`lost_report`).
+        if o.breadcrumbs {
+            let mut n = 0;
+            for (i, (delta, lists)) in steps.iter().enumerate() {
+                let name = |l: &Built, text: String| {
+                    // SAFETY: a plain call on a live list.
+                    let _ = unsafe { l.list.SetName(&windows::core::HSTRING::from(text)) };
+                };
+                if let Some(d) = delta {
+                    name(d, format!("what the CPU wrote before submission {i}"));
+                }
+                for l in lists {
+                    name(l, format!("list {n}"));
+                    n += 1;
+                }
             }
         }
         let resolve = {
@@ -2765,12 +3781,24 @@ impl Player {
                         .collect();
                     l.SetDescriptorHeaps(&all);
                 }
-                Cmd::RootSignature { graphics, root } => {
-                    let root = self.roots.get(root);
+                Cmd::RootSignature { graphics, root: id } => {
+                    let root = self.roots.get(id);
                     if *graphics {
                         l.SetGraphicsRootSignature(root)
                     } else {
                         l.SetComputeRootSignature(root)
+                    }
+                    // `Options::marks`: the bitmap, bound as the signature is
+                    // set (no command is added: the numbers hold).
+                    if let Some(&param) = self.mark_params.get(id)
+                        && let Some(bitmap) = self.marks_bitmap
+                    {
+                        let va = self.va(&Va::At { res: bitmap, offset: 0 });
+                        if *graphics {
+                            l.SetGraphicsRootUnorderedAccessView(param, va);
+                        } else {
+                            l.SetComputeRootUnorderedAccessView(param, va);
+                        }
                     }
                 }
                 Cmd::Table {
@@ -2891,6 +3919,32 @@ impl Player {
                     let rects = (!rects.is_empty()).then_some(&rects[..]);
                     if self.objects.contains_key(&v.res) {
                         l.ClearRenderTargetView(view(v), color, rects);
+                    }
+                }
+                Cmd::ClearUav {
+                    heap,
+                    slot,
+                    view: v,
+                    res: id,
+                    values,
+                    float,
+                    rects,
+                } => {
+                    let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
+                    let gpu = self
+                        .descriptors
+                        .get(heap)
+                        .and_then(|(versions, step)| Some((versions.get(version)?, step)))
+                        .map(|(v, step)| D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: v.gpu + u64::from(*slot) * step,
+                        });
+                    if let (Some(gpu), Some(r)) = (gpu, res(*id)) {
+                        if *float {
+                            let values = values.map(f32::from_bits);
+                            l.ClearUnorderedAccessViewFloat(gpu, view(v), r, &values, &rects);
+                        } else {
+                            l.ClearUnorderedAccessViewUint(gpu, view(v), r, values, &rects);
+                        }
                     }
                 }
                 Cmd::Discard {
@@ -3024,13 +4078,121 @@ impl Player {
         })
     }
 
+    /// With `--breadcrumbs`, after the card was lost: the faulting address
+    /// and the resource it lies in, and each list that did not finish
+    /// (numbered as `--listing` numbers them) with the command it stopped
+    /// at. Empty without breadcrumbs.
+    fn lost_report(&self) -> String {
+        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+            return String::new();
+        };
+        let mut text = String::new();
+        // SAFETY: the outputs are the runtime's, valid while the device
+        // lives; nodes are walked as linked, histories have their counts.
+        unsafe {
+            match dred.GetPageFaultAllocationOutput1() {
+                Ok(fault) if fault.PageFaultVA != 0 => {
+                    let va = fault.PageFaultVA;
+                    let within = self
+                        .objects
+                        .iter()
+                        .filter(|(_, o)| o.va != 0 && o.va <= va)
+                        .max_by_key(|(_, o)| o.va)
+                        .map(|(id, o)| {
+                            let size = self.frame.resources[o.index].desc.width;
+                            let inside = if va - o.va < size { "in" } else { "past the end of" };
+                            format!("{inside} resource {id} at {:#x} ({size} bytes)", va - o.va)
+                        })
+                        .unwrap_or_else(|| "below every buffer".into());
+                    text.push_str(&format!("\n  page fault at {va:#x}: {within}"));
+                }
+                Ok(_) => text.push_str("\n  no page fault reported"),
+                Err(e) => text.push_str(&format!("\n  no page fault data ({e})")),
+            }
+            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+                Ok(crumbs) => crumbs,
+                Err(e) => {
+                    text.push_str(&format!("\n  no breadcrumbs ({e}): run with --breadcrumbs"));
+                    return text;
+                }
+            };
+            let mut node = crumbs.pHeadAutoBreadcrumbNode;
+            while let Some(p) = node.as_ref() {
+                node = p.pNext;
+                let count = p.BreadcrumbCount;
+                let done = if p.pLastBreadcrumbValue.is_null() { 0 } else { *p.pLastBreadcrumbValue };
+                if done >= count {
+                    continue;
+                }
+                let list = if p.pCommandListDebugNameW.is_null() {
+                    "a list of the replay's own".to_string()
+                } else {
+                    p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                };
+                let ops = std::slice::from_raw_parts(p.pCommandHistory, count as usize);
+                let at = ops.get(done as usize).map_or("?".into(), |op| format!("{op:?}"));
+                // Which draw or dispatch it is, counted as `--listing` counts commands of a kind.
+                let same = ops[..done as usize].iter().filter(|op| Some(*op) == ops.get(done as usize)).count();
+                text.push_str(&format!(
+                    "\n  {list}: stopped at breadcrumb {done} of {count}: {at} (the {}th of its kind)",
+                    same + 1
+                ));
+            }
+        }
+        text
+    }
+
     /// Sends the frame, waits for it, and reads the timestamps.
+    /// The rewritten heaps (`Rewrite`) made as submission `submit` reads
+    /// them. The card must not be running what reads them.
+    fn views_for(&mut self, submit: usize) -> Result<()> {
+        if self.rewrites.is_empty() {
+            return Ok(());
+        }
+        let v = self.version_of.get(submit).copied().unwrap_or(0);
+        if v == self.applied {
+            return Ok(());
+        }
+        let back = v < self.applied;
+        let since = if back { 0 } else { self.applied };
+        // SAFETY: slots of live heaps the card is not reading.
+        unsafe {
+            for r in &self.rewrites {
+                let to = r.visible.GetCPUDescriptorHandleForHeapStart();
+                if back {
+                    let from = r.base.GetCPUDescriptorHandleForHeapStart();
+                    self.device.CopyDescriptorsSimple(r.count, to, from, r.kind);
+                }
+                for (_, staged, slots) in r.changes.iter().filter(|c| c.0 > since && c.0 <= v) {
+                    let from = staged.GetCPUDescriptorHandleForHeapStart();
+                    for (j, &i) in slots.iter().enumerate() {
+                        self.device.CopyDescriptorsSimple(
+                            1,
+                            D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: to.ptr + i as usize * r.step,
+                            },
+                            D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: from.ptr + j * r.step,
+                            },
+                            r.kind,
+                        );
+                    }
+                }
+            }
+        }
+        self.applied = v;
+        Ok(())
+    }
+
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
-        for (delta, lists) in &s.steps {
+        // The frame's submission each is part of.
+        let mut of: Vec<usize> = Vec::new();
+        for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
+                of.push(i);
             }
             let mut all = Vec::new();
             for l in lists {
@@ -3038,9 +4200,12 @@ impl Player {
             }
             if !all.is_empty() {
                 submissions.push(all);
+                of.push(i);
             }
         }
         if o.one_submit {
+            // One submission sees the rewritten heaps as at its start.
+            of = vec![0];
             let mut all = Vec::new();
             for (i, lists) in submissions.into_iter().enumerate() {
                 if i > 0
@@ -3054,7 +4219,13 @@ impl Player {
         }
         // SAFETY: closed lists whose last run has finished.
         unsafe {
-            for all in &submissions {
+            for (all, &i) in submissions.iter().zip(&of) {
+                if !self.rewrites.is_empty()
+                    && self.version_of.get(i).copied().unwrap_or(0) != self.applied
+                {
+                    self.worker.idle()?;
+                    self.views_for(i)?;
+                }
                 if !o.wait_lists {
                     self.worker.queue.ExecuteCommandLists(all);
                     if o.pace > 0.0 {
@@ -3074,9 +4245,10 @@ impl Player {
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            let report = self.lost_report();
+            return Err(anyhow::Error::new(e).context(format!("the card was lost running the frame{report}")));
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3084,9 +4256,13 @@ impl Player {
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
+        let presenter = o.present.then(|| Presenter::new(&self.worker.queue)).transpose()?;
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
+            if let Some(p) = &presenter {
+                p.present();
+            }
         }
         self.finish(o, made, &stamps)
     }
@@ -3097,13 +4273,13 @@ impl Player {
             notes: self.notes.clone(),
             ..Default::default()
         };
-        self.set_merging(o.merge)?;
+        self.set_merging(self.merges(o))?;
         let clamps = if o.skip_clamps {
             self.clamp_results(&mut report)?
         } else {
             Vec::new()
         };
-        let submits = self.edited(o, &mut report, &clamps);
+        let submits = self.edited(o, &mut report, &clamps)?;
         Ok((self.build(&submits, o)?, report))
     }
 
@@ -3111,7 +4287,17 @@ impl Player {
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
         self.restore(o.restore)?;
         self.fresh = false;
-        let stamps = self.send(built, o)?;
+        // A card lost between submissions (a wait inside) is reported as
+        // one lost at the end is: page fault and breadcrumbs.
+        let stamps = self.send(built, o).map_err(|e| {
+            let said = format!("{e:#}").contains("the card was lost");
+            // SAFETY: a plain query of a live device.
+            if !said && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                e.context(format!("the card was lost running the frame{}", self.lost_report()))
+            } else {
+                e
+            }
+        })?;
         if let Some((db, _, hash, _)) = self.picture_now()? {
             report.pictures.push((db, hash));
         }
@@ -3183,6 +4369,21 @@ impl Player {
                     }
                 }
             }
+            // The last loop's commands by their own time, barriers left out.
+            let mut spread = vec![(0.0, 0u32); SPREAD.len()];
+            for l in built.steps.iter().flat_map(|(_, l)| l) {
+                let mut before = stamps[l.first as usize];
+                for &(at, kind, _) in &l.stamps {
+                    let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
+                    before = before.max(stamps[at]);
+                    if kind == "barriers" {
+                        continue;
+                    }
+                    let band = SPREAD.iter().position(|&h| ms * 1e3 < h).unwrap_or(SPREAD.len() - 1);
+                    spread[band] = (spread[band].0 + ms, spread[band].1 + 1);
+                }
+            }
+            report.spread = spread;
             for (k, (ms, n)) in of_kind {
                 let all = kinds.entry(k).or_default();
                 all.0.push(ms);
@@ -3433,7 +4634,7 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
+fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool, warp: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
     // SAFETY: plain creation and queries.
     unsafe {
         if debug {
@@ -3461,7 +4662,13 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
         }
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let mut adapter = None;
+        if warp {
+            adapter = Some(factory.EnumWarpAdapter::<IDXGIAdapter1>()?);
+        }
         for i in 0.. {
+            if adapter.is_some() {
+                break;
+            }
             let Ok(a) = factory.EnumAdapters1(i) else {
                 break;
             };
@@ -3527,9 +4734,59 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
         .collect()
 }
 
+/// The PC's free memory now: physical, and what may still be committed.
+fn free_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a plain query into a structure of its size.
+    let read = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (read != 0).then_some((status.ullAvailPhys, status.ullAvailPageFile))
+}
+
+/// The room for copies in the PC's memory: what is free of the card's
+/// budget of it, and no more than the free physical memory or commit
+/// (`free`, unknown: the budget alone).
+fn pc_room(budget: u64, free: Option<(u64, u64)>) -> u64 {
+    free.map_or(budget, |(ram, commit)| budget.min(ram).min(commit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_in_the_pc_memory_fit_in_what_is_free() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(pc_room(16 * GB, Some((3 * GB, 40 * GB))), 3 * GB, "little RAM free");
+        assert_eq!(pc_room(16 * GB, Some((30 * GB, 2 * GB))), 2 * GB, "little commit free");
+        assert_eq!(pc_room(4 * GB, Some((30 * GB, 40 * GB))), 4 * GB, "the budget");
+        assert_eq!(pc_room(4 * GB, None), 4 * GB, "free memory unknown");
+    }
+
+    #[test]
+    fn writes_stand_at_the_start_only_where_one_submission_writes() {
+        let d = |res, at, len| Delta { res, at, len, file: at };
+        let upload: HashSet<u32> = [1, 2].into();
+        let (first, rest) = split_deltas(
+            vec![
+                vec![d(1, 0, 16)],
+                // 1: a page of its own (stands at the start) and a page
+                // submission 3 writes again (a pooled buffer reused).
+                vec![d(1, 0x1000, 0x1000), d(2, 0x5000, 64), d(3, 0, 8)],
+                vec![],
+                vec![d(2, 0x5010, 4), d(2, 0x9000, 4)],
+            ],
+            &upload,
+        );
+        assert_eq!(first, vec![d(1, 0, 16), d(1, 0x1000, 0x1000), d(2, 0x9000, 4)]);
+        assert_eq!(rest[0], vec![]);
+        // Not in memory the card cannot write: stays.
+        assert_eq!(rest[1], vec![d(2, 0x5000, 64), d(3, 0, 8)]);
+        assert_eq!(rest[3], vec![d(2, 0x5010, 4)]);
+    }
 
     #[test]
     fn captures_are_found() {
@@ -3547,6 +4804,18 @@ mod tests {
             find(&dir.path().join("capture-2")).unwrap(),
             dir.path().join("capture-2")
         );
+    }
+
+    #[test]
+    fn heaps_of_buffers_say_so() {
+        let textures =
+            D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+        assert_eq!(heap_flags(0, true), textures);
+        assert_eq!(heap_flags(0, false), 0);
+        // A kind already named stays as it was.
+        let rt = D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0;
+        assert_eq!(heap_flags(rt, true), rt);
+        assert_eq!(heap_flags(textures, true), textures);
     }
 
     #[test]

@@ -9,10 +9,25 @@ status: open
 
 ## Next
 
+- [x] Page-table rewrites (2026-12-06): a world rewrites one a frame; its
+      step took ~36 ms with ~15,000 page faults (the build's vectors and a
+      map of ~125,000 section pages made afresh each time). Built in kept
+      memory, the map only for the misses probe: ~16 ms and ~4,200 faults
+      (merge gate; preparing as a whole within its noise).
+- [ ] Preparing's other parts, per frame (copy stats, gate runs): refresh
+      batches ~55 ms, the last batch ~39 ms, heaps ~30 ms and heaps synced
+      ~28 ms (~344,000 slots checked, ~31,000 made), GPU writes ~24 ms. The
+      copy stats' "refreshes … MB" (~12.5 GB a frame) sums the ranges asked
+      for, not bytes copied: ~5,400 refreshes run, in ~28 ms.
+
 - [ ] Indirect calls: um-4 records about 2,800 a frame at about 2 ms each
       (5.5 s summed over title threads, binding included). The copystat
       line now splits off records refreshed and clamped (unrun): measure.
 
+- [ ] Reserved textures: preparing rose with them on (2026-11-29, measured
+      with residency without waiting switched on together). The per-texture
+      look it was traced to is gone with the ready list; confirm by A/B,
+      `VICTORY_RESERVED_TEXTURES=0` alone, same commit, 3 runs a side.
 - [ ] Build textures from loads, tile by tile, in its order: events first
       (`docs/memory.md`).
 - [ ] Find what holds idle host textures (CPU-only heap slots, retired lists),

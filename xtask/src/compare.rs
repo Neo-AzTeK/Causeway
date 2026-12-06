@@ -7,6 +7,9 @@
 //! of nothing. Fidelity counters (draws, dropped draws by cause and kind,
 //! refused and untranslated shaders, black frames, non-flat pixels) are judged
 //! the same way, except counts of whole-run things, where any rise is one.
+//! Untranslated shaders are counted among those every run bound (`first
+//! bind` lines), where the logs say: a shader one run alone reached says how
+//! far it got, not how well it translates; those are named apart.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +54,62 @@ struct Loaded {
     /// What other processes used over the lines measured; `None` when the run
     /// has no `load.txt` for them.
     load: Option<Summary>,
+    /// The shaders it met and could not translate (`report.json`): hash, stage.
+    untranslated: std::collections::BTreeMap<String, String>,
+    /// The shaders it met (`first bind` log lines): hashes.
+    met: std::collections::BTreeSet<String>,
+    /// Its pipelines were pre-built before it started (`run.txt` has a
+    /// `prebuild` line): it makes fewer of them in its world.
+    prebuilt: bool,
+}
+
+/// The hashes of the shaders a log says were bound (`first bind ... hash=`).
+fn met_of(log: &str) -> std::collections::BTreeSet<String> {
+    log.lines()
+        .filter(|l| l.contains("first bind"))
+        .filter_map(|l| {
+            // Colour codes may stand between a field's name and its `=`.
+            let plain: String =
+                l.split('\u{1b}').map(|part| part.find('m').map_or(part, |at| &part[at + 1..])).collect();
+            let at = plain.find("hash=")? + 5;
+            let hash: String = plain[at..].chars().take_while(char::is_ascii_hexdigit).collect();
+            (!hash.is_empty()).then_some(hash)
+        })
+        .collect()
+}
+
+/// Shaders untranslated among those every run met, for each of `all` (the
+/// run, then its baselines), and how many untranslated ones were left out: a
+/// shader that some runs alone reached says how far they got, not how well
+/// they translate. `None` when a run lacks the shaders it met or its
+/// untranslated list (an old log or report).
+fn untranslated_met_by_all(all: &[&Loaded]) -> Option<(Vec<f64>, usize)> {
+    let lacks = |l: &Loaded| {
+        l.met.is_empty() || (l.untranslated.is_empty() && l.metric("untranslated_shaders").unwrap_or(0.0) > 0.0)
+    };
+    if all.iter().any(|l| lacks(l)) {
+        return None;
+    }
+    let shared: std::collections::BTreeSet<&String> =
+        all[0].met.iter().filter(|h| all[1..].iter().all(|l| l.met.contains(*h))).collect();
+    let counts = all.iter().map(|l| l.untranslated.keys().filter(|h| shared.contains(h)).count() as f64).collect();
+    let left_out = all.iter().map(|l| l.untranslated.keys().filter(|h| !shared.contains(h)).count()).sum();
+    Some((counts, left_out))
+}
+
+/// The `untranslated` list of a `report.json` (one object a line, as
+/// `report` writes it): hash and stage of each.
+fn untranslated_of(json: &str) -> std::collections::BTreeMap<String, String> {
+    let field = |line: &str, key: &str| {
+        let at = line.find(&format!("\"{key}\": \""))? + key.len() + 5;
+        Some(line[at..].split('"').next()?.to_owned())
+    };
+    json.lines()
+        .skip_while(|l| !l.trim_start().starts_with("\"untranslated\": ["))
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with(']'))
+        .filter_map(|l| Some((field(l, "hash")?, field(l, "stage").unwrap_or_default())))
+        .collect()
 }
 
 impl Loaded {
@@ -73,13 +132,24 @@ impl Loaded {
             |n| n.to_string_lossy().into_owned(),
         );
         let record = Record::beside(&log);
-        Ok(Self::from_text(&name, &String::from_utf8_lossy(&bytes), detail, record.as_ref()))
+        let mut loaded = Self::from_text(&name, &String::from_utf8_lossy(&bytes), detail, record.as_ref());
+        loaded.untranslated = std::fs::read_to_string(&report).map(|j| untranslated_of(&j)).unwrap_or_default();
+        loaded.prebuilt = log.parent().is_some_and(|d| prebuilt_of(&d.join("run.txt")));
+        Ok(loaded)
     }
 
     fn from_text(name: &str, text: &str, detail: Option<f64>, record: Option<&Record>) -> Loaded {
         let log = Log::parse(text);
         let load = record.and_then(|r| r.summary(log.measured_window()));
-        Loaded { name: name.to_owned(), series: log.series(), metrics: log.metrics(detail), load }
+        Loaded {
+            name: name.to_owned(),
+            series: log.series(),
+            metrics: log.metrics(detail),
+            load,
+            untranslated: Default::default(),
+            met: met_of(text),
+            prebuilt: false,
+        }
     }
 
     fn busy(&self) -> bool {
@@ -337,8 +407,16 @@ fn rows(run: &Loaded, bases: &[Loaded]) -> Vec<Row> {
     ] {
         push(name, false, spread(1.0, 0.05), &|l| from_series(name, l));
     }
+    let all: Vec<&Loaded> = std::iter::once(run).chain(bases).collect();
+    let met = untranslated_met_by_all(&all);
     for name in ["refused_pipelines", "untranslated_shaders", "black_frames"] {
-        push(name, false, Judge::Count, &|l| Dist::scalar(l.metric(name)));
+        match (&met, name) {
+            (Some((counts, _)), "untranslated_shaders") => {
+                let of = |l: &Loaded| all.iter().position(|a| std::ptr::eq(*a, l)).map(|i| counts[i]);
+                push(name, false, Judge::Count, &|l| Dist::scalar(of(l)));
+            }
+            _ => push(name, false, Judge::Count, &|l| Dist::scalar(l.metric(name))),
+        }
     }
     push("detail_pct", true, Judge::Share { rel: 0.2 }, &|l| {
         Dist::scalar(l.metric("detail_pct"))
@@ -389,6 +467,31 @@ fn busy_reason(run: &Loaded, bases: &[Loaded]) -> Option<String> {
     (!why.is_empty()).then(|| why.join(" and "))
 }
 
+/// Whether the run's `run.txt` says its pipelines were pre-built.
+fn prebuilt_of(run_txt: &Path) -> bool {
+    std::fs::read_to_string(run_txt).is_ok_and(|t| t.lines().any(|l| l.starts_with("prebuild ")))
+}
+
+/// Baselines whose pipelines were made otherwise than the run's: one side
+/// pre-built them, the other made them in its world, which costs it frames
+/// and draws whatever the change.
+fn prebuild_unlike(run: &Loaded, bases: &[Loaded]) -> Vec<String> {
+    let word = |b: bool| if b { "pre-built" } else { "not pre-built" };
+    bases
+        .iter()
+        .filter(|b| b.prebuilt != run.prebuilt)
+        .map(|b| {
+            format!(
+                "{} {} and {} {}: give --prebuild to both sides or neither",
+                run.name,
+                word(run.prebuilt),
+                b.name,
+                word(b.prebuilt)
+            )
+        })
+        .collect()
+}
+
 /// What stops any judgement of speed, whatever the rows say.
 fn too_short(run: &Loaded, bases: &[Loaded]) -> Vec<String> {
     let mut out = Vec::new();
@@ -407,6 +510,7 @@ fn compare(run: &Loaded, bases: &[Loaded], any: bool) -> Outcome {
     let mut cells: Vec<Vec<String>> = Vec::new();
     let (mut regressions, mut improvements) = (Vec::new(), Vec::new());
     let mut unjudged = too_short(run, bases);
+    unjudged.extend(prebuild_unlike(run, bases));
     for row in &rows {
         let lines = matches!(row.judge, Judge::Spread { .. } | Judge::Info);
         let verdicts: Vec<Verdict> =
@@ -482,6 +586,37 @@ fn compare(run: &Loaded, bases: &[Loaded], any: bool) -> Outcome {
     for row in &body {
         line(row);
     }
+    // A shader untranslated in the run and in no baseline: met by the run
+    // alone (where the logs say which shaders were bound), or translated by
+    // the baselines' builds, which is a loss.
+    let all: Vec<&Loaded> = std::iter::once(run).chain(bases).collect();
+    if let Some((_, left_out)) = untranslated_met_by_all(&all)
+        && left_out > 0
+    {
+        text += &format!(
+            "untranslated_shaders counts the shaders every run met: {left_out} untranslated ones met by some runs only are left out\n"
+        );
+    }
+    let known = bases.iter().all(|b| !b.met.is_empty());
+    let (mut alone, mut lost) = (Vec::new(), Vec::new());
+    for (hash, stage) in &run.untranslated {
+        if bases.iter().any(|b| b.untranslated.contains_key(hash)) {
+            continue;
+        }
+        let what = format!("{stage} {hash}");
+        if known && !bases.iter().any(|b| b.met.contains(hash)) {
+            alone.push(what);
+        } else {
+            lost.push(what);
+        }
+    }
+    if !alone.is_empty() {
+        text += &format!("untranslated, met by {} alone: {}\n", run.name, alone.join(", "));
+    }
+    if !lost.is_empty() {
+        let how = if known { "translated by the baselines' builds" } else { "met by this run alone, or translated by the baselines' builds" };
+        text += &format!("untranslated in {} and in no baseline ({how}): {}\n", run.name, lost.join(", "));
+    }
     let busy = busy_reason(run, bases);
     let mut outcome = Outcome { text, regressions, unjudged, busy };
     let mut parts = Vec::new();
@@ -511,6 +646,45 @@ fn compare(run: &Loaded, bases: &[Loaded], any: bool) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untranslated_shaders_count_only_those_every_run_met() {
+        let bind = |hashes: &[&str]| {
+            hashes
+                .iter()
+                .map(|h| format!("\u{1b}[2mx\u{1b}[0m first bind \u{1b}[3mhash\u{1b}[0m\u{1b}[2m=\u{1b}[0m{h}\n"))
+                .collect::<String>()
+        };
+        let mut run = Loaded::from_text("r", &bind(&["aa", "bb", "cc"]), None, None);
+        run.untranslated = [("aa".into(), "pixel".into()), ("cc".into(), "compute".into())].into();
+        let mut base = Loaded::from_text("b", &bind(&["aa", "bb"]), None, None);
+        base.untranslated = [("aa".into(), "pixel".into())].into();
+        assert_eq!(run.met.len(), 3);
+        // `cc`, met by the run alone, is left out: one each, no regression.
+        assert_eq!(untranslated_met_by_all(&[&run, &base]), Some((vec![1.0, 1.0], 1)));
+        // A run without bind lines (an old log): counted as reported.
+        let old = Loaded::from_text("o", "", None, None);
+        assert_eq!(untranslated_met_by_all(&[&run, &old]), None);
+    }
+
+    #[test]
+    fn untranslated_shaders_are_read_from_the_report() {
+        let json = "{
+  \"metrics\": {
+    \"untranslated_shaders\": 2
+  },
+  \"untranslated\": [
+    {\"hash\": \"aa11\", \"stage\": \"compute\", \"error\": \"x\"},
+    {\"hash\": \"bb22\", \"stage\": \"pixel\", \"error\": \"y\"}
+  ],
+  \"refused\": [
+    {\"hash\": \"cc33\", \"stage\": \"pixel\"}
+  ]
+}
+";
+        let got = untranslated_of(json);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), [("aa11".into(), "compute".into()), ("bb22".into(), "pixel".into())]);
+    }
     use crate::load::Sample;
 
     const SPREAD: Judge = Judge::Spread { abs: 1.0, rel: 0.05 };
@@ -681,6 +855,31 @@ mod tests {
         let out = compare(&loaded("r", &same_log(20)), &base(), true);
         assert!(out.failures().is_empty(), "{}", out.text);
         assert!(out.text.contains("load not recorded"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_pre_build_on_one_side_only_is_not_judged() {
+        let run = || Loaded { prebuilt: true, ..loaded("r", &same_log(20)) };
+        let out = compare(&run(), &[loaded("a", &same_log(20))], true);
+        assert!(out.failures().iter().any(|f| f.contains("r pre-built and a not pre-built")), "{}", out.text);
+        let out = compare(&run(), &[Loaded { prebuilt: true, ..loaded("a", &same_log(20)) }], true);
+        assert!(out.failures().is_empty(), "{}", out.text);
+    }
+
+    #[test]
+    fn the_pre_build_is_read_from_run_txt() {
+        let dir = std::env::temp_dir().join(format!("causeway-compare-prebuild-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.txt");
+        std::fs::write(&file, "why x
+prebuild 38 s
+").unwrap();
+        assert!(prebuilt_of(&file));
+        std::fs::write(&file, "why x
+").unwrap();
+        assert!(!prebuilt_of(&file));
+        assert!(!prebuilt_of(&dir.join("missing.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

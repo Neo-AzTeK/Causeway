@@ -603,6 +603,7 @@ mod tests {
     /// otherwise ends the title as hung.
     #[test]
     fn a_submission_is_held_time_for_the_title() {
+        let _tables = crate::memory::tests::tables();
         use std::sync::atomic::Ordering;
         let Some(host) = super::host() else {
             eprintln!("skipped: no host GPU");
@@ -684,6 +685,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_list_stamps_past_one_chunk_and_reads_each_stamp_back() {
+        let _tables = crate::memory::tests::tables();
         use super::{STAMPS, Stamps, host};
         let Some(host) = host() else {
             println!("skipped: no host GPU");
@@ -777,6 +779,7 @@ mod tests {
     /// zeroes the bitmap, so the next submission reads none.
     #[test]
     fn marks_are_in_video_memory_read_back_and_zeroed() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = host() else {
             return; // no host GPU here
         };
@@ -815,6 +818,7 @@ mod tests {
     /// or one the title waits on, then they run together, in order.
     #[test]
     fn title_lists_nothing_waits_on_run_with_the_next() {
+        let _tables = crate::memory::tests::tables();
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
         let Some(host) = host() else {
@@ -868,6 +872,7 @@ mod tests {
 
     #[test]
     fn a_submission_left_running_completes_before_the_signals_held_for_it() {
+        let _tables = crate::memory::tests::tables();
         use crate::object::{This, slot};
         use std::sync::Arc;
         use std::sync::atomic::AtomicU64;
@@ -992,6 +997,7 @@ mod tests {
 
     #[test]
     fn list_scratch_grows_to_fit_and_reuses_fenced_chunks() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = host() else { return };
         let list = host.new_list().unwrap();
         let first = list.scratch(1).unwrap();
@@ -1118,6 +1124,7 @@ mod tests {
     /// list the runtime records under another object.
     #[test]
     fn is_node_reads_the_name_the_runtime_copied() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = host() else { return };
         let Ok(list) = host.new_list() else { return };
         let mut wide: Vec<u16> = list_name(list.id).encode_utf16().collect();
@@ -1358,6 +1365,216 @@ fn stamp_chunk(device: &ID3D12Device) -> Option<(ID3D12QueryHeap, ID3D12Resource
             .ok()?;
     }
     Some((heap?, back?))
+}
+
+/// Diagnostics: a stamp list before each group of a submission's lists and
+/// after the last, so the wall time from the end of preparing to the wake
+/// after the wait splits into recording our lists, the wait for the card to
+/// start, each group's run on the card and the wake (`copystat`'s "on the
+/// GPU per frame" line). Only for waited submissions that time no single
+/// list: the lists are reset each time, which needs the last submission
+/// done.
+#[cfg(feature = "diagnostics")]
+struct Bracket {
+    /// Stamp list `k` writes slot `k`; made as submissions need more.
+    lists: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+}
+
+// SAFETY: used only in `submit`, one waited submission at a time.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Bracket {}
+// SAFETY: as above.
+#[cfg(feature = "diagnostics")]
+unsafe impl Sync for Bracket {}
+
+#[cfg(feature = "diagnostics")]
+impl Bracket {
+    fn get(device: &ID3D12Device) -> Option<&'static Bracket> {
+        static MADE: OnceLock<Option<Bracket>> = OnceLock::new();
+        MADE.get_or_init(|| {
+            let (heap, back) = stamp_chunk(device)?;
+            Some(Bracket {
+                lists: Mutex::new(Vec::new()),
+                heap,
+                back,
+            })
+        })
+        .as_ref()
+    }
+
+    /// `n` stamp lists, recorded afresh; list `last`, the last sent,
+    /// resolves them all.
+    fn record(&self, device: &ID3D12Device, n: usize, last: usize) -> Option<Vec<ID3D12CommandList>> {
+        if n >= UPLOAD_PARTS as usize {
+            return None;
+        }
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        while lists.len() < n {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                list.Close().ok()?;
+                name(&list, || "gpu bracket".into());
+                (allocator, list)
+            };
+            lists.push(made);
+        }
+        let mut out = Vec::with_capacity(n);
+        for (k, (allocator, list)) in lists[..n].iter().enumerate() {
+            // SAFETY: the last submission is done (waited), so no stamp list
+            // runs; our heap and read-back buffer, slot `k` in it.
+            unsafe {
+                allocator.Reset().ok()?;
+                list.Reset(allocator, None).ok()?;
+                list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, k as u32);
+                if k == last {
+                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, &self.back, 0);
+                    let at = u64::from(UPLOAD_PARTS) * 8;
+                    let parts = STAMPS - UPLOAD_PARTS;
+                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_PARTS, parts, &self.back, at);
+                }
+                list.Close().ok()?;
+            }
+            out.push(list.cast().ok()?);
+        }
+        Some(out)
+    }
+
+    /// The `n` stamps, the upload list's first and its `parts` part ends
+    /// as QPC counts, after the last stamp list ran.
+    fn read(&self, queue: &ID3D12CommandQueue, n: usize, parts: usize) -> Option<(Vec<i64>, i64, Vec<i64>)> {
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: STAMPS as usize * 8,
+        };
+        let (mut gpu, mut cpu) = (0u64, 0u64);
+        let mut qpc_frequency = 0i64;
+        // SAFETY: the last stamp list resolved `n` stamps here and ran;
+        // plain queries.
+        let (stamps, frequency) = unsafe {
+            self.back.Map(0, Some(&range), Some(&mut data)).ok()?;
+            let all = std::slice::from_raw_parts(data.cast::<u64>(), STAMPS as usize);
+            let first = UPLOAD_PARTS as usize;
+            let s = (all[..n].to_vec(), all[UPLOAD_SLOT as usize], all[first..first + parts].to_vec());
+            self.back.Unmap(0, None);
+            queue.GetClockCalibration(&mut gpu, &mut cpu).ok()?;
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_frequency);
+            (s, queue.GetTimestampFrequency().ok()? as f64)
+        };
+        let at = |t: u64| cpu as i64 - ((gpu as f64 - t as f64) / frequency * qpc_frequency as f64) as i64;
+        Some((
+            stamps.0.into_iter().map(at).collect(),
+            at(stamps.1),
+            stamps.2.into_iter().map(at).collect(),
+        ))
+    }
+}
+
+/// The bracket's slot the upload list's first command stamps.
+#[cfg(feature = "diagnostics")]
+const UPLOAD_SLOT: u32 = STAMPS - 1;
+
+/// The bracket's slots for stamps inside the upload list
+/// ([`stamp_upload`]), up to [`UPLOAD_SLOT`].
+#[cfg(feature = "diagnostics")]
+const UPLOAD_PARTS: u32 = 3072;
+
+/// What the upload list ran up to a stamp ([`stamp_upload`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+pub(crate) enum UploadPart {
+    /// Neither below (looks, earlier barriers).
+    Other,
+    /// A texture's update: its copies, or the barriers around the compute
+    /// queue's detiling.
+    Work,
+    /// Its move to the shader-readable state.
+    Readable,
+}
+
+/// The kinds of the parts stamped in the upload list since its start.
+#[cfg(feature = "diagnostics")]
+static UPLOAD_PARTS_SEEN: Mutex<Vec<UploadPart>> = Mutex::new(Vec::new());
+
+/// Diagnostics: stamps the upload list where a part of kind `part` ends.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_upload(list: &ID3D12GraphicsCommandList, part: UploadPart) {
+    let mut seen = UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if UPLOAD_PARTS as usize + seen.len() >= UPLOAD_SLOT as usize {
+        return;
+    }
+    if let Some(b) = host().and_then(|h| Bracket::get(&h.device)) {
+        let slot = UPLOAD_PARTS + seen.len() as u32;
+        // SAFETY: an open list; our heap, the slot in it.
+        unsafe { list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot) };
+        seen.push(part);
+    }
+}
+
+/// Diagnostics: stamps the start of the upload list (`bindless::uploads`),
+/// so the bracket tells the card waiting before it from its commands.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_upload_start(list: &ID3D12GraphicsCommandList) {
+    UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if let Some(b) = host().and_then(|h| Bracket::get(&h.device)) {
+        // SAFETY: an open list; our heap, the slot in it.
+        unsafe { list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_SLOT) };
+    }
+}
+
+/// `VICTORY_ONE_EXECUTE=1` (diagnostics): a submission's title runs in one
+/// `ExecuteCommandLists`.
+#[cfg(feature = "diagnostics")]
+fn one_execute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ONE_EXECUTE").is_ok_and(|v| v == "1"))
+}
+
+/// QPC now, and microseconds between two QPC counts (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn qpc() -> i64 {
+    let mut count = 0i64;
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
+    count
+}
+
+#[cfg(feature = "diagnostics")]
+fn qpc_us(from: i64, to: i64) -> u64 {
+    let mut frequency = 0i64;
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
+    ((to - from).max(0) as f64 * 1e6 / frequency.max(1) as f64) as u64
+}
+
+/// Processor time so far, user and kernel, in 100 ns units: of this
+/// process (every thread, the title's and ours), and of every process
+/// (diagnostics). Their changes over a submission's time on the card say
+/// how busy the CPU was, and so its memory traffic could be, while the
+/// card read system memory.
+#[cfg(feature = "diagnostics")]
+fn cpu_busy() -> (u64, u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+    let v = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut t;
+    // SAFETY: four times of our own process into our own variables.
+    unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    let process = v(kernel) + v(user);
+    let mut s = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 3];
+    let [idle, kernel, user] = &mut s;
+    // SAFETY: three system times into our own variables.
+    unsafe { GetSystemTimes(idle, kernel, user) };
+    // The system's kernel time counts its idle time.
+    (process, (v(kernel) + v(user)).saturating_sub(v(idle)))
 }
 
 /// Where a list of `commands` noted commands puts its end stamp, given
@@ -1832,8 +2049,12 @@ impl Host {
         if !crate::pause::holding() {
             tests::PREPARED_UNHELD.store(true, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
         self.wait_landed();
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::overlapprobe::begin(started - waiting);
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
         #[cfg(feature = "diagnostics")]
@@ -2084,9 +2305,23 @@ impl Host {
         // unless diagnostics time each list (`VICTORY_GPU_TIMING`).
         // Runs left empty (nothing submitted for them, above) drop out; the
         // run each group belongs to is kept beside it.
-        let (ranges, group_runs) = submission_groups(&firsts, lists.len());
+        #[allow(unused_mut)]
+        let (ranges, mut group_runs) = submission_groups(&firsts, lists.len());
         let mut groups: Vec<&[Option<ID3D12CommandList>]> =
             ranges.iter().map(|&(a, b)| &lists[a..b]).collect();
+        // Diagnostics, `VICTORY_ONE_EXECUTE=1`: the title's runs (after the
+        // upload run) in one call, as a replay sends a submission's lists:
+        // what the calls between them cost the card. Timing only: a run's
+        // prelude may expect the buffers the last left to have decayed.
+        #[cfg(feature = "diagnostics")]
+        if one_execute() && !timing() {
+            let start = usize::from(uploads.is_some());
+            if groups.len() > start + 1 {
+                groups.truncate(start);
+                groups.push(&lists[ranges[start].0..]);
+                group_runs.truncate(start + 1);
+            }
+        }
         // First, with the probe on: what the refreshes wrote, to the copies
         // in video memory (`crate::vramcopy`).
         #[cfg(feature = "diagnostics")]
@@ -2131,6 +2366,8 @@ impl Host {
             started.elapsed().as_micros() as u64,
         );
         #[cfg(feature = "diagnostics")]
+        crate::overlapprobe::prepared();
+        #[cfg(feature = "diagnostics")]
         crate::copystat::add(
             crate::copystat::C::FaultsPrep,
             crate::copystat::page_faults().saturating_sub(faults),
@@ -2160,7 +2397,37 @@ impl Host {
         if let Some(vk) = crate::vk::global() {
             vk.flush_compute_batch(crate::vk::sparse());
         }
-        for (i, group) in groups.iter().enumerate() {
+        // Waited submissions timing no single list: a stamp before each
+        // group and after the last. `order` is the groups as sent, each
+        // with its index in `groups` (none for a stamp).
+        #[cfg(feature = "diagnostics")]
+        let bracket = (!leave && !each)
+            .then(|| Bracket::get(&self.device))
+            .flatten()
+            .and_then(|b| Some((b, b.record(&self.device, groups.len() + 3, groups.len())?)));
+        #[cfg(feature = "diagnostics")]
+        let stamps: Vec<[Option<ID3D12CommandList>; 1]> = bracket
+            .iter()
+            .flat_map(|(_, l)| l.iter().map(|l| [Some(l.clone())]))
+            .collect();
+        #[allow(unused_mut)]
+        let mut order: Vec<(&[Option<ID3D12CommandList>], Option<usize>)> =
+            groups.iter().enumerate().map(|(i, g)| (*g, Some(i))).collect();
+        #[cfg(feature = "diagnostics")]
+        if !stamps.is_empty() {
+            order = groups
+                .iter()
+                .enumerate()
+                .flat_map(|(i, g)| [(&stamps[i][..], None), (*g, Some(i))])
+                .chain([(&stamps[groups.len()][..], None)])
+                .collect();
+        }
+        #[cfg(feature = "diagnostics")]
+        let (recorded, executed, cpu) = (prepared.elapsed(), qpc(), cpu_busy());
+        #[cfg(feature = "diagnostics")]
+        let threads = bracket.is_some().then(crate::threadcpu::sample);
+        let sends = order.len();
+        for (i, &(group, of)) in order.iter().enumerate() {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::SUBMITTED, *submitted, 0);
@@ -2173,8 +2440,19 @@ impl Host {
                         if !before.is_empty() {
                             crate::ledger::probe(|| self.queue.ExecuteCommandLists(before));
                         }
+                        // The bracket's stamps around the other queues' work.
+                        #[cfg(feature = "diagnostics")]
+                        let inner = stamps.get(groups.len() + 1..);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(s) = inner {
+                            self.queue.ExecuteCommandLists(&s[0]);
+                        }
                         for run in [copies, detiles].into_iter().flatten() {
                             run.run(&self.queue);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(s) = inner {
+                            self.queue.ExecuteCommandLists(&s[1]);
                         }
                         crate::ledger::probe(|| self.queue.ExecuteCommandLists(upload));
                     }
@@ -2184,7 +2462,7 @@ impl Host {
                         }
                     }
                 }
-                if leaving && i + 1 == groups.len() {
+                if leaving && i + 1 == sends {
                     *submitted += 1;
                     let left = self.queue.Signal(&self.fence, *submitted).and_then(|()| {
                         self.fence.SetEventOnCompletion(*submitted, self.left_event)
@@ -2195,7 +2473,7 @@ impl Host {
                         tracing::warn!(error = %e, "host submission not waited for");
                         leaving = false;
                     }
-                } else if each || i + 1 == groups.len() {
+                } else if each || i + 1 == sends {
                     *submitted += 1;
                     let waited = self
                         .queue
@@ -2212,9 +2490,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
-            let run = i
-                .checked_sub(lead)
-                .and_then(|group| group_runs.get(group).copied());
+            let run = of.and_then(|g| g.checked_sub(lead)).and_then(|g| group_runs.get(g).copied());
             #[cfg(feature = "diagnostics")]
             if let Some(r) = run.filter(|_| each) {
                 // SAFETY: a plain query.
@@ -2259,6 +2535,69 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        #[cfg(feature = "diagnostics")]
+        if let Some((b, _)) = &bracket {
+            let (woke, cpu_woke) = (qpc(), cpu_busy());
+            if let Some(threads) = &threads {
+                crate::threadcpu::account(threads, &crate::threadcpu::sample());
+            }
+            let kinds = UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((at, upload, ends)) = b.read(&self.queue, groups.len() + 3, kinds.len()) {
+                use crate::copystat::{C, add};
+                add(C::GpuRecordUs, recorded.as_micros() as u64);
+                add(C::GpuLaunchUs, qpc_us(executed, at[0]));
+                add(C::GpuWakeUs, qpc_us(at[groups.len()], woke));
+                add(C::GpuBracketed, 1);
+                // From the launch to the wake: wall time, and processor time
+                // (100 ns units to microseconds) of this process and of others.
+                let process = cpu_woke.0.saturating_sub(cpu.0) / 10;
+                add(C::GpuWindowUs, qpc_us(executed, woke));
+                add(C::GpuProcessCpuUs, process);
+                add(C::GpuOthersCpuUs, (cpu_woke.1.saturating_sub(cpu.1) / 10).saturating_sub(process));
+                for (g, group) in groups.iter().enumerate() {
+                    let kind = if g < lead {
+                        C::GpuToVideoUs
+                    } else if uploads.is_some() && std::ptr::eq(group.as_ptr(), lists.as_ptr()) {
+                        C::GpuUploadRunUs
+                    } else if g.checked_sub(lead).is_some_and(|g| group_runs.get(g).is_some()) {
+                        C::GpuCardUs
+                    } else {
+                        C::GpuTailUs
+                    };
+                    let (first, next) = (at[g], at[g + 1]);
+                    if matches!(kind, C::GpuCardUs) {
+                        add(C::GpuTitleExecutes, 1);
+                    }
+                    if queued && matches!(kind, C::GpuUploadRunUs) {
+                        // Prelude, the other queues' copies and detiling,
+                        // the upload list.
+                        let (a, b) = (at[groups.len() + 1], at[groups.len() + 2]);
+                        add(C::GpuPreludeUs, qpc_us(first, a));
+                        add(C::GpuSideQueuesUs, qpc_us(a, b));
+                        add(C::GpuUploadWaitUs, qpc_us(b, upload));
+                        add(kind, qpc_us(upload, next));
+                        // The upload list's parts, each to its stamp; the
+                        // last stamp to its end is closing it.
+                        let mut from = upload;
+                        for (part, &end) in kinds.iter().zip(&ends) {
+                            let c = match part {
+                                UploadPart::Other => C::GpuUploadOtherUs,
+                                UploadPart::Work => C::GpuUploadWorkUs,
+                                UploadPart::Readable => C::GpuUploadReadableUs,
+                            };
+                            add(c, qpc_us(from, end));
+                            if matches!(part, UploadPart::Readable) {
+                                add(C::GpuUploadTextures, 1);
+                            }
+                            from = end;
+                        }
+                        add(C::GpuUploadCloseUs, qpc_us(from, next));
+                    } else {
+                        add(kind, qpc_us(first, next));
+                    }
+                }
+            }
+        }
         // A listed frame's draws, dumped once it is complete.
         #[cfg(feature = "diagnostics")]
         let mut targets: Vec<(usize, String)> = Vec::new();
@@ -2476,6 +2815,9 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        // `VICTORY_RECORD_WHEN=slow-submission>=<ms>`.
+        #[cfg(feature = "diagnostics")]
+        crate::replay::when::submission(gpu.as_secs_f64() * 1e3);
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -2562,6 +2904,21 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::vramcopy::begin_back();
         let marked = crate::shadow::take_marks(&withheld);
+        #[cfg(feature = "diagnostics")]
+        crate::overlapprobe::written(
+            back.iter()
+                .map(|(_, a, n, _)| (*a, a + n))
+                .chain(marked.iter().map(|(_, page)| (*page, page + crate::watch::PAGE)))
+                .chain(written_in_place.iter().map(|&(a, n)| (a as usize, (a + n) as usize))),
+        );
+        // `VICTORY_WRITER`: the pipelines of a submission that marked a
+        // watched buffer's pages.
+        #[cfg(feature = "diagnostics")]
+        crate::writer::marked(marked.iter().map(|(_, page)| *page), || {
+            runs.iter()
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .collect()
+        });
         crate::shadow::bring_back_due(&marked, &back);
         crate::shadow::copy_back_marked_pages(&marked);
         crate::descriptor::host::note_reads(crate::shadow::take_reads());
@@ -2961,8 +3318,11 @@ impl HostList {
         let by = by.get_or_insert_with(Default::default);
         for (i, ticks) in command_ticks(&read, notes.len()) {
             let sum = by.entry(program_key(&notes[i].0)).or_default();
-            sum.0 += ticks as f64 * 1e3 / frequency.max(1) as f64;
+            let ms = ticks as f64 * 1e3 / frequency.max(1) as f64;
+            sum.0 += ms;
             sum.1 += 1;
+            // `VICTORY_RECORD_WHEN=slow-dispatch:<hash>>=<ms>`.
+            crate::replay::when::timed(&notes[i].0, ms);
         }
     }
 
@@ -3719,6 +4079,12 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::overlapprobe::{Hit, touch};
+                        touch(Hit::Copy, dst, dst + len);
+                        touch(Hit::Copy, src, src + len);
+                    }
                     batch.title_written();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     len
@@ -3729,6 +4095,8 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::overlapprobe::touch(crate::overlapprobe::Hit::Copy, src, src + len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     len
                 }
@@ -3759,6 +4127,8 @@ impl HostList {
                     if !marked {
                         batch.flush();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::overlapprobe::touch(crate::overlapprobe::Hit::Snapshot, *address, address + len);
                     shadow.writing(*address, *len, *marked);
                     continue;
                 }
@@ -4441,6 +4811,9 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
         crate::memory::log_frame();
+        // `VICTORY_RECORD_WHEN=refused>=<n>` counts per frame.
+        #[cfg(feature = "diagnostics")]
+        crate::replay::when::frame();
         #[cfg(feature = "diagnostics")]
         {
             let of = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
@@ -4507,6 +4880,10 @@ impl Meter {
             {
                 crate::wsfaults::start();
                 crate::wsfaults::log(frames);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(line) = crate::pipeline::deserialize::probe::line() {
+                tracing::info!("{line}");
             }
             let (refused, flat_pipelines, flat_draws) = crate::pipeline::fallback_counts();
             if refused > 0 {
@@ -5329,7 +5706,7 @@ pub(crate) fn transition(
 }
 
 /// A window of the given client size, owned by its own message thread.
-fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
+pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("victory-window".into())

@@ -354,7 +354,11 @@ pub(crate) fn dispatched() -> u64 {
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB,
 /// other views as 1 MiB (both cut at their buffer's end).
 fn root_view(list: &HostList, address: u64, srv: bool, uav: bool) -> Option<u64> {
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = if uav {
+        crate::shadow::for_writes(|| crate::shadow::find(address, 1))?
+    } else {
+        crate::shadow::find(address, 1)?
+    };
     let len = shadow
         .left(address)
         .min(if srv || uav { 1 << 20 } else { 1 << 16 });
@@ -883,6 +887,20 @@ impl State {
             // their addresses go into the page table.
             let mut roots = Vec::new();
             if let Some((param, dwords)) = stage.user_data {
+                // Root UAVs first: a copy an SRV of the same memory shares
+                // is made for shaders' writes.
+                for u in &t.host.user_data {
+                    let uav = t.used.iter().any(|r| {
+                        r.slot == u.slot && r.root == RootType::Descriptor && r.kind == ResourceType::Uav
+                    });
+                    if u.root == RootType::Descriptor
+                        && ((uav && u.dword == 0) || u.dword == victory_shader::emit::ROOT_UAV_VIEW)
+                        && let Some(address) =
+                            self.roots_ref(compute).get(usize::from(u.slot)).and_then(Root::address)
+                    {
+                        crate::shadow::for_writes(|| crate::shadow::find(address, 1));
+                    }
+                }
                 let mut values = vec![0u32; dwords as usize];
                 for u in &t.host.user_data {
                     if u.root == RootType::Descriptor
@@ -928,7 +946,9 @@ impl State {
                     }
                 }
             }
-            for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
+            // UAVs first: a copy views of the same memory share is made for
+            // shaders' writes.
+            for (views, kind) in [(&stage.root_uavs, 2), (&stage.root_cbvs, 0), (&stage.root_srvs, 1)] {
                 for &(slot, param) in views {
                     if kind == 1 && slot == victory_shader::emit::VIEW_STRIDES {
                         // The bound view heap's stride table; without one
@@ -1081,7 +1101,12 @@ impl State {
             once!(slot, "a shader reads a root view the title did not set: dropped");
             return Err("root view not set by the title");
         };
-        let Some(shadow) = crate::shadow::find(address, 1) else {
+        let found = if uav {
+            crate::shadow::for_writes(|| crate::shadow::find(address, 1))
+        } else {
+            crate::shadow::find(address, 1)
+        };
+        let Some(shadow) = found else {
             return Err("root view outside title buffers");
         };
         let Ok(offset) = u32::try_from(shadow.offset(address)) else {
@@ -2620,6 +2645,7 @@ impl State {
             self.probe_small(list, true);
             self.probe_window(list);
             self.probe_count(list, [x, y, z], None, None, true);
+            self.probe_when(list, true);
             self.probe_writers(list, true);
         }
         // SAFETY: an open list with everything set.
@@ -2878,8 +2904,9 @@ impl State {
     }
 
     /// Indirect mesh dispatches through an emulated mesh pipeline
-    /// ([`crate::mesh::run_indirect`]): `max` clamped records `stride`
-    /// bytes apart at host address `args`, their count at `count` if given.
+    /// ([`crate::mesh::run_indirect`], which bounds them): `max` records
+    /// `stride` bytes apart at host address `args`, their count at `count`
+    /// if given.
     fn execute_mesh_emulated(
         &mut self,
         list: &HostList,
@@ -3401,6 +3428,11 @@ impl State {
             }
             for (address, recorded) in &views {
                 let copy = crate::shadow::find(*address, 16).and_then(|s| s.peek_bytes(*address, bytes)).map(|b| words(&b));
+                if let (Some(limit), Some(c)) = (arm_limit(), &copy)
+                    && c.get(1).is_some_and(|w| w.wrapping_shl(6).wrapping_add(64) >= limit)
+                {
+                    arm_writers(*address & !0xFFFF, 0x2_0000);
+                }
                 let _ = write!(
                     text,
                     " | view {address:#x} recorded {recorded:x?} title {:x?} copy {copy:x?} {}",
@@ -3425,6 +3457,38 @@ impl State {
                 }
             }
             tracing::info!(target: "victory_gpu::trace", "count {text}");
+        });
+    }
+
+    /// With `VICTORY_RECORD_WHEN=root-word:<hash>:<where>:<dword>>=<value>`: once
+    /// the list has run, the dword of the buffer this dispatch's roots name
+    /// (a root view, or an address in two root constants), read from its host
+    /// copy, is judged (`replay::when`).
+    #[cfg(feature = "diagnostics")]
+    fn probe_when(&self, list: &HostList, compute: bool) {
+        use crate::replay::when;
+        if !when::on() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let hashes: Vec<String> = p.stages.iter().map(|s| s.shader.hash.clone()).collect();
+        if !when::wants_root_word(&hashes.iter().map(String::as_str).collect::<Vec<_>>()) {
+            return;
+        }
+        let (mut constants, mut views) = (Vec::new(), Vec::new());
+        for root in self.roots_ref(compute) {
+            match root {
+                Root::Constants(c) => constants.extend_from_slice(c),
+                Root::View(address) => views.push(*address),
+                _ => {}
+            }
+        }
+        list.defer_after(move || {
+            let read = |at: u64| -> Option<u32> {
+                let b = crate::shadow::find(at, 4).and_then(|s| s.peek_bytes(at, 4))?;
+                Some(u32::from_le_bytes([*b.first()?, *b.get(1)?, *b.get(2)?, *b.get(3)?]))
+            };
+            when::root_word(&hashes.iter().map(String::as_str).collect::<Vec<_>>(), &constants, &views, &read);
         });
     }
 
@@ -3966,8 +4030,13 @@ impl State {
                 s.refresh(list, *at, 4);
             }
         }
-        // Bounded first: the clamp binds a compute pipeline of its own.
-        let bounded = {
+        // Bounded first: the clamp binds a compute pipeline of its own. An
+        // emulated mesh dispatch's records are bounded by the pass that
+        // converts them (`crate::indirect`, module notes), which reads them
+        // as words.
+        let bounded = if emulated.is_some() {
+            args.gpu(arguments).is_multiple_of(4) && stride.is_multiple_of(4)
+        } else {
             #[cfg(feature = "diagnostics")]
             let _part = crate::copystat::rec(crate::copystat::Rec::IndirectClamp);
             crate::indirect::bound(list, &args.buffer, args.gpu(arguments), (kind, stride, max))
@@ -3979,8 +4048,6 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         if let Some(e) = emulated {
-            // The clamped records are read as unordered access.
-            crate::indirect::done(list, &args.buffer);
             #[cfg(feature = "diagnostics")]
             self.probe_count(list, [0; 3], Some((arguments, len)), counter.as_ref().map(|c| c.1), false);
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
@@ -4040,6 +4107,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if kind == DISPATCH || kind == MESH {
             self.probe_count(list, [0; 3], Some((arguments, len)), count, kind == DISPATCH);
+        }
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            self.probe_when(list, true);
         }
         #[cfg(feature = "diagnostics")]
         self.probe_small(list, kind == DISPATCH);
@@ -4290,8 +4361,46 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 /// watched range.
 #[cfg(feature = "diagnostics")]
 fn writers_range() -> Option<(u64, u64)> {
-    static SPEC: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
-    *SPEC.get_or_init(|| std::env::var("VICTORY_PROBE_WRITERS").ok().and_then(|v| parse_range(&v)))
+    static SPEC: std::sync::OnceLock<(Option<(u64, u64)>, bool)> = std::sync::OnceLock::new();
+    let (fixed, auto) = SPEC.get_or_init(|| match std::env::var("VICTORY_PROBE_WRITERS") {
+        Ok(v) if v.trim() == "auto" => (None, true),
+        Ok(v) => (parse_range(&v), false),
+        Err(_) => (None, false),
+    });
+    if *auto {
+        *ARMED.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        *fixed
+    }
+}
+
+/// The range `VICTORY_PROBE_WRITERS=auto` watches, once [`arm_writers`] set it.
+#[cfg(feature = "diagnostics")]
+static ARMED: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+/// `VICTORY_PROBE_ARM_WORD1=<hex bytes>`: with `VICTORY_PROBE_COUNT` and
+/// `VICTORY_PROBE_WRITERS=auto`, the first root view whose host copy holds a
+/// second dword that, as a copy program reads it (`dword * 64 + 64`, 32
+/// bits), is at least this many bytes (a size word read as garbage) makes
+/// that view's 128 KiB the watched range, from then on.
+#[cfg(feature = "diagnostics")]
+fn arm_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_PROBE_ARM_WORD1")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+    })
+}
+
+/// Sets the range of `VICTORY_PROBE_WRITERS=auto` once; later calls change nothing.
+#[cfg(feature = "diagnostics")]
+fn arm_writers(start: u64, len: u64) {
+    let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    if armed.is_none() && std::env::var("VICTORY_PROBE_WRITERS").is_ok_and(|v| v.trim() == "auto") {
+        *armed = Some((start, len));
+        tracing::info!(target: "victory_gpu::trace", "writers armed on {start:#x}+{len:#x} frame {}", crate::queue::presented() + 1);
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -4644,6 +4753,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// never written, over what the shader wrote.
     #[test]
     fn root_views_reach_their_copy_and_read_zeros_past_it() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -4828,6 +4938,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// bridged by a copy at the read.
     #[test]
     fn a_texture_written_in_one_format_reads_in_another_through_a_placed_view() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -4903,6 +5014,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// the other one.
     #[test]
     fn a_view_in_the_titles_format_of_a_stand_in_takes_the_stand_in() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -4964,6 +5076,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// 16 bits.
     #[test]
     fn a_depth_texture_written_through_unordered_views_reads_as_depth() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -5120,6 +5233,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// every depth slice, -1), and a shader view reads it.
     #[test]
     fn unordered_1d_and_3d_textures_keep_their_writes() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };

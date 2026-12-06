@@ -1149,16 +1149,13 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
-    // The GPU side uses the section in place where it can open it whole.
-    victory_gpu::title_memory_section(
-        base,
-        len,
-        slice.section.3,
-        slice.section.0 as isize,
-        slice.section.2 as u64,
-        (slice.index * PAGE) as u64,
-    );
+    let (section, handle, size, offset) =
+        (slice.section.3, slice.section.0 as isize, slice.section.2 as u64, (slice.index * PAGE) as u64);
     shown(physical, base, len, slice);
+    // The GPU side uses the section in place where it can open it whole.
+    // After `shown`: the remap it reports forgets the section views there,
+    // this one too if it were known by then.
+    victory_gpu::title_memory_section(base, len, section, handle, size, offset);
     true
 }
 
@@ -1577,6 +1574,9 @@ mod tests {
         assert!(!a.is_null() && !b.is_null());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        // The GPU side knows the view after the remap the mapping reports.
+        let known = |p: *mut c_void| victory_gpu::title_memory_section_holds(p as usize);
+        assert!(known(a) && known(at(a, 2)), "a mapped view is known to the GPU side");
 
         // The same page at a second address shows the same bytes.
         assert_eq!(
@@ -1609,6 +1609,7 @@ mod tests {
             at(a, 1)
         );
         assert_eq!(query(at(a, 1)).host.State, MEM_RESERVE);
+        assert!(!known(at(a, 1)) && known(a), "an unmapped view is forgotten, its neighbours kept");
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(query(at(a, 2)).host.State, MEM_COMMIT);
         // SAFETY: still mapped.
@@ -1630,6 +1631,7 @@ mod tests {
         assert_eq!(query(at(a, 1)).host.State, MEM_RESERVE);
         // The GPU's page-mapping copy: what `a + 2 pages` shows, at `b`.
         assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
+        assert!(known(b), "a page-mapping copy's view is known to the GPU side");
         // SAFETY: mapped read-write.
         assert_eq!(unsafe { b.cast::<u8>().read() }, 7);
         let mut both = others(at(a, 2));

@@ -135,6 +135,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         native: &native,
         p: &p,
         st: &st,
@@ -147,6 +148,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         min_lod_clamp: false,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })?;
 
     let shader = HostShader {
@@ -1228,6 +1230,7 @@ fn lower_cs32(words: &[u32], used: &[(u8, ResourceType, u32, u8)], validate: boo
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         native: &native,
         p: &p,
         st: &st,
@@ -1240,6 +1243,7 @@ fn lower_cs32(words: &[u32], used: &[(u8, ResourceType, u32, u8)], validate: boo
         min_lod_clamp: true,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     let shader = HostShader {

@@ -16,7 +16,9 @@ flicker and motion blur are not judged.
        stops darker than the reference and clip to black, while the sky outside
        is about right, so the sky-to-room contrast is far too large. The
        reference has no black: its shadows are lifted and soft. Same cause as
-       the dark-surfaces item of `scene-blocker`.
+       the dark-surfaces item of `scene-blocker`. A measured part: the GI
+       probes of the room get no light at all, because the lights carry room
+       0 and the room's surfaces room 75 (`scene-blocker`, #2915 bullet).
 2. [ ] The low warm sun through the window is missing: no key light on the hair
        edge, shirt, window frame, wall or bunk, no gradient across the wall, no
        bounce light. Only a small grey patch of light lands beside the head.
@@ -74,8 +76,20 @@ is left, most damaging first:
         the tiled lighting pass leaves the whole bunk corner, papers
         included, near zero. The blocks come and go per frame: none of the
         three dumped frames had them, so which pass writes the blue is still
-        open. Next: dump the per-tile light list that pass reads (see
-        `scene-blocker`) at a late world frame and read the corner's tiles.
+        open. The per-tile light list is dumped (`scene-blocker`): the
+        corner's tiles are 0 because both point lights' own shadow maps hide
+        it, and those maps agree with the lookup where the receiver is the
+        surface they saw (shirt: 0.561 stored against 0.556), so the bunk
+        corner is shadowed from both point lights in the real game too.
+        The lighting program has no ambient or bounce term (offline replay
+        of 207:583, `scene-blocker`): besides the point lights, the room's
+        only light is the sun term, and it is 0 on every wall and the bunk.
+        At a left-wall pixel the sun programs sum three 56-byte records of
+        a buffer the frame does not write, all zero: whether the real game
+        has them zero is the open question (`scene-blocker`). Evaluated
+        offline, the colour lookup would make an orange-red bunk base
+        colour 1.9 stops brighter and warm than the white-grey in our
+        target (item 14).
 13. [ ] Hair is black even brightened, where the reference is brown with
         highlights. The barycentric-reading programs once suspected are
         bloom and grid resampling, not the hair: no lead now.

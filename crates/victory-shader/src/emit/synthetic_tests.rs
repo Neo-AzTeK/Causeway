@@ -166,6 +166,7 @@ pub(super) fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::S
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         native,
         p: &p,
         st,
@@ -178,6 +179,7 @@ pub(super) fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::S
         min_lod_clamp: false,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     };
     let mut lowered = lower_as(&st)?;
@@ -657,6 +659,7 @@ fn a_program_past_the_round_limit_is_refused() {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         native: &native,
         p: &p,
         st: &st,
@@ -669,6 +672,7 @@ fn a_program_past_the_round_limit_is_refused() {
         min_lod_clamp: false,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     };
     let what = |r: Result<lower::Lowered, crate::ShaderError>| match r {
         Ok(_) => "lowered",

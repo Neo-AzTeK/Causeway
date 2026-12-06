@@ -232,7 +232,7 @@ fn small(v: u32, bits: u32) -> f32 {
 }
 
 /// Bytes of a texel that [`texel`] knows.
-fn texel_bytes(format: i32) -> Option<usize> {
+pub(super) fn texel_bytes(format: i32) -> Option<usize> {
     Some(match format {
         1..=4 => 16,
         5..=8 => 12,
@@ -246,7 +246,7 @@ fn texel_bytes(format: i32) -> Option<usize> {
 
 /// A texel as numbers (typeless formats as their usual ones; R32 as a
 /// number as R9G9B9E5, which is what it mostly stands for).
-fn texel(format: i32, b: &[u8]) -> [f32; 4] {
+pub(super) fn texel(format: i32, b: &[u8]) -> [f32; 4] {
     let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let f32_at = |i: usize| f32::from_bits(u32_at(i));
     let u16_at = |i: usize| f32::from(u16::from_le_bytes([b[i], b[i + 1]]));

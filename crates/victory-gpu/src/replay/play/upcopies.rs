@@ -78,7 +78,7 @@ impl Player {
     }
 
     /// Bytes of buffers, as they are now.
-    fn slices(&mut self, all: &[(ID3D12Resource, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+    pub(super) fn slices(&mut self, all: &[(ID3D12Resource, u64, u64)]) -> Result<Vec<Vec<u8>>> {
         let total: u64 = all.iter().map(|a| a.2).sum();
         if total == 0 {
             return Ok(vec![Vec::new(); all.len()]);
@@ -141,7 +141,7 @@ impl Player {
     pub fn upcopies(&mut self, o: &Options, say: &mut dyn FnMut(String)) -> Result<()> {
         let mut report = Report::default();
         self.set_merging(true)?;
-        let submits = self.edited(o, &mut report, &[]);
+        let submits = self.edited(o, &mut report, &[])?;
         let built = self.build(&submits, o)?;
         let ids: Vec<u32> = self
             .masters
@@ -195,6 +195,7 @@ impl Player {
                 Vec::new()
             };
             for (i, (delta, lists)) in built.steps.iter().enumerate() {
+                self.views_for(i)?;
                 if let Some(d) = delta {
                     // SAFETY: a closed list, waited for.
                     unsafe {

@@ -11,8 +11,15 @@
 //! counted by cause and skipped. The library is saved as it grows: an
 //! interrupted pre-build keeps its work, and the next one finds those
 //! pipelines there.
+//!
+//! With `early` (`translate --cache --pipelines --early`) only the records
+//! the cache's early list names are made: the pipelines earlier runs drew
+//! or dispatched with, which a run would otherwise make in its first
+//! minutes (`docs/TODO/fixed/compile-backlog.md`), and no other container is
+//! translated. A run whose translator changed then starts with none of
+//! them still to make, for the cost of what it uses, not of the pack.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,14 +36,16 @@ use crate::shader::{MAX_FILE, Source, sources};
 /// Where a native program's container is: file, source, and its stage.
 type Found = (usize, usize, HwStage);
 
-/// One pipeline to make: a graphics or compute record of the pack.
+/// One pipeline to make: a graphics or compute record of the pack, or a
+/// compute container (file, source) that no compute record names.
 #[derive(Clone, Copy, Debug)]
 enum Job {
     Graphics(usize),
     Compute(usize),
+    Loose(usize, usize),
 }
 
-pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
+pub fn run(paths: &[PathBuf], threads: usize, early: bool) -> Result<()> {
     let started = Instant::now();
     pipeline::use_pipeline_cache(victory_core::Config::load()?.cache_subdir("pipelines")?);
     // The files that hold shaders (or the pack itself).
@@ -100,12 +109,15 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         named.blend.len(),
     );
 
+    // As the title passes it: the container's own size.
+    let sized = |f: usize, i: usize| -> Option<Vec<u8>> {
+        let bytes = sources[f][i].bytes()?;
+        let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
+        Some(bytes.get(..size)?.to_vec())
+    };
     let container = |code: &[u8]| -> Option<(Vec<u8>, HwStage)> {
         let &(f, i, stage) = programs.get(&shaderpack::program_id(code)?)?;
-        let bytes = sources[f][i].bytes()?;
-        // As the title passes it: the container's own size.
-        let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
-        Some((bytes.get(..size)?.to_vec(), stage))
+        Some((sized(f, i)?, stage))
     };
     // A job's pipeline, or why it has none.
     let prepare = |job: Job| -> Result<Prebuild, String> {
@@ -115,6 +127,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
                 let (cs, _) = container(compute[i].stage.program).ok_or("shader not found")?;
                 return Ok(Prebuild::compute(&cs));
             }
+            Job::Loose(f, i) => return Ok(Prebuild::compute(&sized(f, i).ok_or("shader not found")?)),
         };
         let [ps, vs, gs, ..] = g.stages;
         if g.stages[3..].iter().any(Option::is_some) {
@@ -150,6 +163,10 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     // A job's shaders as a run names them (diagnostics).
     let shaders_of = |job: Job| {
         let stages: Vec<(&str, &[u8])> = match job {
+            Job::Loose(f, i) => {
+                let hash = sized(f, i).map(|c| blake3::hash(&c).to_hex()[..16].to_owned());
+                return format!("[compute {}]", hash.as_deref().unwrap_or("?"));
+            }
             Job::Compute(i) => vec![("compute", compute[i].stage.program)],
             Job::Graphics(i) => {
                 let [ps, vs, gs, ..] = graphics[i].stages;
@@ -172,6 +189,19 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     };
     let mut jobs: Vec<Job> = (0..compute.len()).map(Job::Compute).collect();
     jobs.extend((0..graphics.len()).map(Job::Graphics));
+    // Compute programs no compute record names, such as a library's own
+    // beside the title: a compute pipeline is its container alone, so the
+    // title's is made here as from the pack.
+    let in_records: HashSet<[u8; 24]> =
+        compute.iter().filter_map(|c| shaderpack::program_id(c.stage.program)).collect();
+    let mut loose: Vec<(usize, usize)> = (programs.iter())
+        .filter(|(id, found)| found.2 == HwStage::Cs && !in_records.contains(*id))
+        .map(|(_, &(f, i, _))| (f, i))
+        .collect();
+    loose.sort_unstable();
+    loose.dedup();
+    let loose_count = loose.len();
+    jobs.extend(loose.into_iter().map(|(f, i)| Job::Loose(f, i)));
     // Diagnostics, `VICTORY_PREBUILD_KEYS=<file>`: make nothing, list each
     // record's key (what a run lists pipelines by) with its shaders and
     // state as a run's `VICTORY_PIPELINE_LOG` has them, or why it is
@@ -201,12 +231,20 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     let listed = AtomicUsize::new(0);
+    let not_early = AtomicUsize::new(0);
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
         Ok(p) if pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
-        Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
+        Ok(p) => {
+            let later = !pipeline::wanted_early(&p.key());
+            if early && later {
+                not_early.fetch_add(1, Ordering::Relaxed);
+            } else {
+                lock(&todo).push((later, job));
+            }
+        }
         Err(why) => {
             if keys_only.is_some() {
                 lock(&lines).push(format!("-\t{job:?}\t{}\t{why}", shaders_of(job)));
@@ -249,11 +287,14 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     pipeline::save_pipeline_cache();
     let (made, loaded) = counts();
     println!(
-        "pipelines    {} in the pack, {:.1} s: {made} made, {} already in the library",
-        jobs.len(),
+        "pipelines    {} in the pack and {loose_count} other compute, {:.1} s: {made} made, {} already in the library",
+        jobs.len() - loose_count,
         started.elapsed().as_secs_f64(),
         listed + loaded as usize,
     );
+    if early {
+        println!("  {:>7}  not in the early list", not_early.into_inner());
+    }
     for (why, n) in lock(&skipped).iter() {
         println!("  {n:>7}  skipped: {why}");
     }

@@ -9,7 +9,7 @@
 //! captured, since the title records lists before they run.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -39,8 +39,12 @@ pub struct Settings {
     /// Frames to capture.
     pub frames: u32,
     /// Record lists from the start on, not only once a capture is near: for
-    /// a title that submits lists it recorded long before.
+    /// a title that submits lists it recorded long before. On unless
+    /// `VICTORY_RECORD_ALWAYS=0`; only runs that record pay for it.
     pub always: bool,
+    /// Conditions that arm the recorder as well as `at`
+    /// (`VICTORY_RECORD_WHEN`, [`super::when`]).
+    pub when: Vec<super::when::Cond>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,7 +64,9 @@ pub enum At {
 
 impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, `f<frame>` or `w<frames after the world's first>`),
-    /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
+    /// `VICTORY_RECORD_FRAMES`, `VICTORY_RECORD_ALWAYS` (`0` turns it off) and
+    /// `VICTORY_RECORD_WHEN` (conditions, [`super::when::parse`]; one that
+    /// does not parse stops the title: a wrong one would never fire).
     pub fn from_env() -> Option<Settings> {
         let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
         let at = parse_at(&std::env::var("VICTORY_RECORD_AT").unwrap_or_default());
@@ -68,12 +74,17 @@ impl Settings {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1);
-        let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_some_and(|v| v == "1");
+        let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_none_or(|v| v != "0");
+        let when = match std::env::var("VICTORY_RECORD_WHEN") {
+            Ok(text) => super::when::parse(&text).unwrap_or_else(|e| panic!("VICTORY_RECORD_WHEN: {e}")),
+            Err(_) => Vec::new(),
+        };
         Some(Settings {
             folder,
             at,
             frames: std::cmp::max(frames, 1),
             always,
+            when,
         })
     }
 }
@@ -218,29 +229,41 @@ impl Drop for Heap {
     }
 }
 
+/// Where a heap's CPU handles lie: its slot step, the start's remainder by
+/// that step, its start. A handle is an address on some hosts and a small
+/// tag plus slot times step on others (CBV/SRV/UAV heaps on NVIDIA: starts
+/// 0x3, 0x4, ...), where the ranges of live heaps interleave; a handle is
+/// in the heap whose start it shares the remainder with.
+type CpuKey = (usize, usize, usize);
+
 #[derive(Default)]
 pub(super) struct Heaps {
-    by_cpu: BTreeMap<usize, Arc<Heap>>,
+    by_cpu: BTreeMap<CpuKey, Arc<Heap>>,
     by_gpu: BTreeMap<u64, Arc<Heap>>,
+    /// The slot steps of the heaps in `by_cpu`.
+    steps: BTreeSet<usize>,
 }
 
 impl Heaps {
     fn add(&mut self, heap: Arc<Heap>) {
+        let (step, rest) = (heap.step, heap.cpu % heap.step);
         let end = heap.cpu + heap.count as usize * heap.step;
-        let gone: Vec<usize> = self
+        let gone: Vec<CpuKey> = self
             .by_cpu
-            .range(..end)
+            .range((step, rest, 0)..(step, rest, end))
             .rev()
             .take_while(|(_, h)| h.cpu + h.count as usize * h.step > heap.cpu)
             .map(|(&k, _)| k)
             .collect();
         for k in gone {
+            // A heap whose end was not seen: its handles are the new one's.
             self.by_cpu.remove(&k);
         }
         if heap.visible() {
             self.by_gpu.insert(heap.gpu, heap.clone());
         }
-        self.by_cpu.insert(heap.cpu, heap);
+        self.steps.insert(step);
+        self.by_cpu.insert((step, rest, heap.cpu), heap);
     }
 
     fn remove(&mut self, id: u32) {
@@ -248,10 +271,52 @@ impl Heaps {
         self.by_gpu.retain(|_, h| h.id != id);
     }
 
+    /// The heaps around handle `at`, for a report of a handle in none.
+    fn around(&self, at: usize) -> String {
+        let text = |h: &Arc<Heap>| {
+            format!(
+                "heap {} kind {} at {:#x}..{:#x} ({} slots of {} bytes{})",
+                h.id,
+                h.kind,
+                h.cpu,
+                h.cpu + h.count as usize * h.step,
+                h.count,
+                h.step,
+                if h.visible() { ", shader-visible" } else { "" }
+            )
+        };
+        let near: Vec<String> = self
+            .steps
+            .iter()
+            .map(|&step| {
+                let rest = at % step;
+                let below = self
+                    .by_cpu
+                    .range((step, rest, 0)..=(step, rest, at))
+                    .next_back()
+                    .map(|(_, h)| text(h));
+                let above = self
+                    .by_cpu
+                    .range((step, rest, at + 1)..(step, rest + 1, 0))
+                    .next()
+                    .map(|(_, h)| text(h));
+                format!(
+                    "step {step}: below {}, above {}",
+                    below.as_deref().unwrap_or("none"),
+                    above.as_deref().unwrap_or("none")
+                )
+            })
+            .collect();
+        format!("{at:#x}: {}; {} heaps known", near.join("; "), self.by_cpu.len())
+    }
+
     fn cpu(&self, at: usize) -> Option<(&Arc<Heap>, u32)> {
-        let (_, h) = self.by_cpu.range(..=at).next_back()?;
-        let i = (at - h.cpu) / h.step;
-        (i < h.count as usize).then_some((h, i as u32))
+        self.steps.iter().find_map(|&step| {
+            let rest = at % step;
+            let (_, h) = self.by_cpu.range((step, rest, 0)..=(step, rest, at)).next_back()?;
+            let i = (at - h.cpu) / h.step;
+            (i < h.count as usize).then_some((h, i as u32))
+        })
     }
 
     fn gpu(&self, at: u64) -> Option<(&Arc<Heap>, u32)> {
@@ -348,6 +413,8 @@ pub(super) struct Recorder {
     pub(super) signatures: Mutex<HashMap<u32, wire::Signature>>,
     pub(super) queries: Mutex<HashMap<u32, wire::QueryHeap>>,
     pub(super) names: Mutex<HashMap<u32, String>>,
+    /// The castable formats of the resources made with some.
+    pub(super) castable: Mutex<HashMap<u32, Vec<i32>>>,
     pub(super) codes: Mutex<Codes>,
     pub(super) states: Mutex<States>,
     pub(super) queues: Mutex<Vec<(ID3D12CommandQueue, i32)>>,
@@ -433,6 +500,7 @@ impl Recorder {
             signatures: Mutex::default(),
             queries: Mutex::default(),
             names: Mutex::default(),
+            castable: Mutex::default(),
             codes: Mutex::new(Codes {
                 file: Some(file),
                 at: 0,
@@ -467,6 +535,15 @@ impl Recorder {
             tracing::warn!("frame recorder: {what}");
         }
         *seen += n;
+    }
+
+    /// The first few times of a problem (already counted) told with `detail`.
+    fn problem_detail(&self, what: &str, detail: &str) {
+        const TOLD: u64 = 8;
+        let seen = lock(&self.problems).get(what).copied().unwrap_or(0);
+        if seen <= TOLD {
+            tracing::warn!("frame recorder: {what}: {detail}");
+        }
     }
 
     /// The problems so far.
@@ -609,6 +686,19 @@ impl Recorder {
         id
     }
 
+    /// Keeps the castable formats a resource was made with.
+    ///
+    /// # Safety
+    /// `formats` holds `n` formats, or `n` is 0.
+    unsafe fn castable_formats(&self, id: u32, n: u32, formats: *const DXGI_FORMAT) {
+        if n == 0 || formats.is_null() {
+            return;
+        }
+        // SAFETY: the caller's.
+        let all = unsafe { std::slice::from_raw_parts(formats, n as usize) };
+        lock(&self.castable).insert(id, all.iter().map(|f| f.0).collect());
+    }
+
     fn gone(&self, what: &Gone) {
         match *what {
             Gone::Resource { id, ptr, va } => {
@@ -630,6 +720,7 @@ impl Recorder {
                 }
                 lock(&self.states).remove(id);
                 lock(&self.names).remove(&id);
+                lock(&self.castable).remove(&id);
             }
             Gone::List { ptr } => {
                 write(&self.lists).remove(&ptr);
@@ -676,8 +767,10 @@ impl Recorder {
     fn set_view(&self, at: usize, s: &Slot) {
         let all = read(&self.descriptors);
         let Some((h, i)) = all.cpu(at) else {
+            let around = all.around(at);
             drop(all);
             self.problem("a view was made in no descriptor heap seen made");
+            self.problem_detail("a view was made in no descriptor heap seen made", &around);
             return;
         };
         h.set(i, s);
@@ -694,8 +787,10 @@ impl Recorder {
     fn copy_views(&self, to: usize, from: usize, n: u32) {
         let all = read(&self.descriptors);
         let (Some((a, i)), Some((b, j))) = (all.cpu(to), all.cpu(from)) else {
+            let around = format!("to {}; from {}", all.around(to), all.around(from));
             drop(all);
             self.problem("descriptors were copied in no heap seen made");
+            self.problem_detail("descriptors were copied in no heap seen made", &around);
             return;
         };
         for k in 0..n {
@@ -842,6 +937,7 @@ pub(crate) fn from_env(device: &ID3D12Device) {
 /// Starts the recorder (once a process) and hooks `device`, which must have
 /// made nothing the frame will use. Where the capture will be.
 pub fn start(settings: Settings, device: &ID3D12Device) -> std::io::Result<PathBuf> {
+    let when = settings.when.clone();
     let r = Recorder::new(settings)?;
     let folder = r.folder.clone();
     if RECORDER.set(r).is_err() {
@@ -850,6 +946,7 @@ pub fn start(settings: Settings, device: &ID3D12Device) -> std::io::Result<PathB
     let r = recorder().ok_or_else(|| std::io::Error::other("no recorder"))?;
     *lock(&r.device) = Some(device.clone());
     r.arm(r.settings.always);
+    super::when::set(when);
     // The newer interfaces may be other pointers (they are the same one
     // without the debug layer).
     let mut all = vec![device.as_raw()];
@@ -1157,6 +1254,14 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList_Vtbl.ClearRenderTargetView = clear_target
     );
+    set!(
+        t,
+        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint = clear_uav_uint
+    );
+    set!(
+        t,
+        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat = clear_uav_float
+    );
     set!(t, ID3D12GraphicsCommandList_Vtbl.DiscardResource = discard);
     set!(t, ID3D12GraphicsCommandList_Vtbl.BeginQuery = begin_query);
     set!(t, ID3D12GraphicsCommandList_Vtbl.EndQuery = end_query);
@@ -1190,8 +1295,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList_Vtbl.CopyTiles,
         ID3D12GraphicsCommandList_Vtbl.ExecuteBundle,
         ID3D12GraphicsCommandList_Vtbl.SOSetTargets,
-        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint,
-        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat,
         ID3D12GraphicsCommandList_Vtbl.SetPredication,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT64,
@@ -1317,8 +1420,7 @@ unsafe extern "system" fn create_list(
             }
             {
                 let mut inner = lock(&state.inner);
-                inner.whole =
-                    r.armed.load(Ordering::SeqCst) && kind == D3D12_COMMAND_LIST_TYPE_DIRECT;
+                inner.whole = r.armed.load(Ordering::SeqCst) && snap::recorded_kind(kind.0);
                 begin(&mut inner, r, pso);
             }
             for q in all {
@@ -1721,7 +1823,8 @@ unsafe extern "system" fn create_reserved2(
         );
         if let Some((r, p)) = made(hr, out) {
             // A layout starts the texture in the common state for a replay.
-            r.add(p, reserved(), D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            let id = r.add(p, reserved(), D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            r.castable_formats(id, castable, formats);
         }
         hr
     }
@@ -1751,7 +1854,8 @@ unsafe extern "system" fn create_committed3(
                 props: gpu::from_props(&*props),
                 flags: flags.0,
             };
-            r.add(p, place, D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            let id = r.add(p, place, D3D12_RESOURCE_STATE_COMMON.0, clear_of(clear));
+            r.castable_formats(id, castable, formats);
         }
         hr
     }
@@ -2008,12 +2112,18 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             return go();
         };
         let kind = hook::state::<QueueState>(this).kind;
+        let all = std::slice::from_raw_parts(lists, n as usize);
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
-            snap::other_queue(r, n);
+            // A compute or copy queue's lists are part of the frame, in the
+            // order they were sent.
+            if r.watching.load(Ordering::SeqCst) && snap::recorded_kind(kind) {
+                snap::other_queue(r, kind, n);
+                return snap::submit(r, &borrow::<ID3D12CommandQueue>(this), kind, all, go);
+            }
+            snap::other_queue(r, kind, n);
             return go();
         }
-        let all = std::slice::from_raw_parts(lists, n as usize);
-        snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
+        snap::submit(r, &borrow::<ID3D12CommandQueue>(this), kind, all, go);
     }
 }
 
@@ -2063,8 +2173,7 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
         {
             let mut inner = lock(&state.inner);
             inner.closed = None;
-            inner.whole =
-                r.armed.load(Ordering::SeqCst) && state.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0;
+            inner.whole = r.armed.load(Ordering::SeqCst) && snap::recorded_kind(state.kind);
             begin(&mut inner, r, pso);
         }
         hr
@@ -2702,6 +2811,76 @@ unsafe extern "system" fn clear_target(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn clear_uav(
+    r: &Recorder,
+    gpu: u64,
+    cpu: usize,
+    res: Ptr,
+    values: [u32; 4],
+    float: bool,
+    rects: Vec<[i32; 4]>,
+) -> Cmd {
+    let (heap, slot) = match read(&r.descriptors).gpu(gpu) {
+        Some((h, i)) => (h.id, i),
+        None => {
+            r.problem("an unordered access clear in no heap seen made");
+            (NONE, 0)
+        }
+    };
+    Cmd::ClearUav {
+        heap,
+        slot,
+        view: r.view(cpu),
+        res: r.resource(res),
+        values,
+        float,
+        rects,
+    }
+}
+
+unsafe extern "system" fn clear_uav_uint(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    values: *const u32,
+    n: u32,
+    all: *const RECT,
+) {
+    // SAFETY: as above.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint)(
+            this, gpu, cpu, res, values, n, all,
+        );
+        note(this, |r| {
+            let values = values.cast::<[u32; 4]>().read();
+            clear_uav(r, gpu.ptr, cpu.ptr, res, values, false, rects(n, all))
+        });
+    }
+}
+
+unsafe extern "system" fn clear_uav_float(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    values: *const f32,
+    n: u32,
+    all: *const RECT,
+) {
+    // SAFETY: as above.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat)(
+            this, gpu, cpu, res, values, n, all,
+        );
+        note(this, |r| {
+            let values = values.cast::<[f32; 4]>().read().map(f32::to_bits);
+            clear_uav(r, gpu.ptr, cpu.ptr, res, values, true, rects(n, all))
+        });
+    }
+}
+
 unsafe extern "system" fn discard(this: Ptr, res: Ptr, region: *const D3D12_DISCARD_REGION) {
     // SAFETY: as above.
     unsafe {
@@ -2869,5 +3048,36 @@ mod tests {
         h.set(2, &s);
         assert_eq!(h.all(), [Slot::EMPTY, s]);
         assert_eq!(h.get(9), Slot::EMPTY);
+    }
+
+    #[test]
+    fn descriptor_heaps_found_by_tagged_handles() {
+        // Handles as NVIDIA gives them for view heaps: a small tag per heap
+        // plus slot times step, so live heaps' ranges interleave.
+        let heap = |id, cpu, count| {
+            let d = D3D12_DESCRIPTOR_HEAP_DESC {
+                NumDescriptors: count,
+                ..Default::default()
+            };
+            Arc::new(Heap::new(id, &d, cpu, 0, 32))
+        };
+        let mut all = Heaps::default();
+        all.add(heap(1, 0x3, 1024));
+        all.add(heap(2, 0x4, 1));
+        all.add(heap(3, 0x9, 475_136));
+        all.add(heap(4, 0x229_2d46_2e40, 1024));
+        let at = |all: &Heaps, p| all.cpu(p).map(|(h, i)| (h.id, i));
+        assert_eq!(at(&all, 0x3), Some((1, 0)));
+        assert_eq!(at(&all, 0x3 + 1023 * 32), Some((1, 1023)));
+        assert_eq!(at(&all, 0x3 + 1024 * 32), None, "past its end");
+        assert_eq!(at(&all, 0x4), Some((2, 0)));
+        assert_eq!(at(&all, 0x4 + 32), None);
+        assert_eq!(at(&all, 0x9 + 400_000 * 32), Some((3, 400_000)));
+        assert_eq!(at(&all, 0x229_2d46_2e40 + 64), Some((4, 2)));
+        assert_eq!(at(&all, 0x5), None);
+        // A heap given a dead one's tag takes its place.
+        all.add(heap(5, 0x4, 8));
+        assert_eq!(at(&all, 0x4 + 32), Some((5, 1)));
+        assert_eq!(at(&all, 0x3 + 32), Some((1, 1)));
     }
 }

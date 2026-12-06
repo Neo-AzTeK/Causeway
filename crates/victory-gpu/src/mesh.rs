@@ -121,7 +121,8 @@ fn make() -> windows::core::Result<Scratch> {
         }
         bases.Unmap(0, None);
     }
-    crate::host::name(&scratch, || "mesh scratch".to_owned());
+    crate::host::name(&scratch, || SCRATCH_NAME.to_owned());
+    crate::host::name(&bases, || BASES_NAME.to_owned());
     Ok(Scratch {
         buffer: scratch,
         bases,
@@ -142,18 +143,24 @@ pub(crate) const DRAW_RECORD: u32 = 44;
 /// Where the draw records start in the commands buffer.
 pub(crate) const DRAWS_AT: u32 = RECORDS * DISPATCH_RECORD;
 
-/// Turns clamped mesh dispatch records into the compute pass's dispatch
-/// records and the draw pass's draw records. One lane walks the records in
-/// order: record `r`'s groups take the scratch from where record `r - 1`'s
-/// end (its vertices, then its triangles); a record whose groups do not
-/// fit, or past the count, runs empty.
+/// Turns mesh dispatch records into the compute pass's dispatch records
+/// and the draw pass's draw records. One lane walks the records in order,
+/// bounding each as `crate::indirect`'s clamp does (at most 65,535 groups,
+/// one-dimensional, charged to the list's budget at 128 threads a group;
+/// the first record that does not fit takes what is left), so no clamp
+/// runs before it: record `r`'s groups take the scratch from where record
+/// `r - 1`'s end (its vertices, then its triangles); a record whose groups
+/// do not fit, past the budget or past the count, runs empty. The title's
+/// records are read, not written.
 #[cfg(windows)]
 const CONVERT: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=13, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 cbuffer Call : register(b0) {
     uint stride; uint records; uint counted; uint vertex_bytes;
     uint index_bytes; uint capacity; uint primitives; uint scratch_lo;
     uint scratch_hi; uint bases_lo; uint bases_hi; uint draws_at;
+    // `crate::indirect`'s: no list budget (`VICTORY_OFF=budget`).
+    uint unbounded;
 };
 // Read as words: Wine's HLSL compiler has no Load or InterlockedAdd method
 // on a read-write byte address buffer (stores it has).
@@ -162,6 +169,9 @@ RWStructuredBuffer<uint> count : register(u1);
 RWByteAddressBuffer commands : register(u2);
 // Groups that ran empty, past the scratch, in all calls so far.
 RWStructuredBuffer<uint> lost : register(u3);
+// The list's indirect work so far (`crate::indirect`'s budget word).
+RWStructuredBuffer<uint> budget : register(u4);
+static const uint BUDGET = 1u << 27;
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
@@ -169,12 +179,21 @@ void main() {
     if (counted != 0) {
         n = min(count[0], records);
     }
+    uint left = unbounded != 0 ? BUDGET : BUDGET - min(budget[0], BUDGET);
     uint used = 0;
     uint past = 0;
     for (uint r = 0; r < records; r++) {
         uint at3 = r * (stride / 4);
         // One-dimensional: the other two counts mean nothing (`crate::indirect`).
-        uint x = r < n ? args[at3] : 0;
+        uint x = r < n ? min(args[at3], 65535u) : 0;
+        if (x * 128 > left) {
+            // The first record that does not fit takes what is left, so
+            // those after it run empty too.
+            x = 0;
+            left = 0;
+        } else {
+            left -= x * 128;
+        }
         if (x > capacity - used) {
             past += x;
             x = 0;
@@ -197,6 +216,9 @@ void main() {
     if (past != 0) {
         uint before;
         InterlockedAdd(lost[0], past, before);
+    }
+    if (unbounded == 0) {
+        budget[0] = BUDGET - left;
     }
 }
 "#;
@@ -233,15 +255,39 @@ fn make_converter() -> windows::core::Result<Converter> {
     use windows::core::s;
     let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
     let (root, pso) = crate::rootsig::compute_pipeline(device, CONVERT, s!("mesh records"), 0, "mesh record converter")?;
+    crate::host::name(&pso, || CONVERTER_NAME.into());
     Ok(Converter { root, pso })
 }
 
-/// Records, in `list`, the conversion of `records` clamped mesh dispatch
-/// records `stride` bytes apart at host address `args` (unordered access),
-/// their count at `count` if given (likewise), into the commands buffer,
-/// left as indirect arguments. `layout`: vertex bytes and triangles per
-/// group, groups the scratch holds. Replaces the list's compute root
-/// signature and pipeline. False without the converter.
+/// Names a frame capture knows the converter and its buffers by
+/// (`crate::replay`): its root constants hold the buffers' GPU addresses
+/// (`CONVERTER_ADDRESSES`), which a replay made at other addresses rewrites.
+pub(crate) const CONVERTER_NAME: &str = "victory: mesh records";
+pub(crate) const SCRATCH_NAME: &str = "mesh scratch";
+pub(crate) const BASES_NAME: &str = "mesh group bases";
+/// Where, in the converter's root constants, the scratch's and the group
+/// base table's addresses sit (low word, then high word).
+#[cfg(feature = "diagnostics")]
+pub(crate) const CONVERTER_ADDRESSES: [usize; 2] = [7, 9];
+/// Bytes of the group base table.
+#[cfg(feature = "diagnostics")]
+pub(crate) const BASES_BYTES: u64 = BASES as u64 * 4;
+
+/// The converter's code, as its pipeline is made from it: a capture made
+/// before the pipeline was named knows it by these bytes.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn converter_code() -> Option<Vec<u8>> {
+    crate::rootsig::compile_compute(CONVERT, windows::core::s!("mesh records"), 0, "mesh record converter").ok()
+}
+
+/// Records, in `list`, the conversion of `records` mesh dispatch records
+/// `stride` bytes apart at host address `args` (unordered access), their
+/// count at `count` if given (likewise), into the commands buffer, left as
+/// indirect arguments; the records are bounded and charged to the list's
+/// budget as they are read ([`CONVERT`]). `layout`: vertex bytes and
+/// triangles per group, groups the scratch holds. Replaces the list's
+/// compute root signature and pipeline. False without the converter or the
+/// list's budget.
 #[cfg(windows)]
 pub(crate) fn convert(
     list: &crate::host::HostList,
@@ -250,7 +296,7 @@ pub(crate) fn convert(
     (stride, records): (u32, u32),
     (vertex_bytes, primitives, capacity): (u32, u32, u32),
 ) -> bool {
-    let Some(c) = converter() else {
+    let (Some(c), Some(budget)) = (converter(), list.budget()) else {
         return false;
     };
     let l = &list.list;
@@ -269,6 +315,7 @@ pub(crate) fn convert(
         bases as u32,
         (bases >> 32) as u32,
         DRAWS_AT,
+        u32::from(!crate::switch::kept("budget")),
     ];
     // SAFETY: an open list; our root signature, pipeline and buffers, and
     // title buffers' host copies the caller's list holds.
@@ -280,11 +327,12 @@ pub(crate) fn convert(
         l.SetComputeRootUnorderedAccessView(2, count.unwrap_or(args));
         l.SetComputeRootUnorderedAccessView(3, scratch.commands.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, scratch.lost.0.GetGPUVirtualAddress());
-        l.ResourceBarrier(&[crate::host::transition(
-            &scratch.commands,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
+        l.SetComputeRootUnorderedAccessView(5, budget);
+        // Earlier shader writes (the title's record passes) first.
+        l.ResourceBarrier(&[
+            crate::indirect::uav_barrier(),
+            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
         l.Dispatch(1, 1, 1);
         l.ResourceBarrier(&[crate::host::transition(
             &scratch.commands,
@@ -436,8 +484,8 @@ pub(crate) fn run_direct(
     true
 }
 
-/// Records indirect mesh dispatches: `max` clamped records `stride` bytes
-/// apart at host address `args` (unordered access), their count at
+/// Records indirect mesh dispatches: `max` records `stride` bytes apart at
+/// host address `args` (unordered access; bounded by [`convert`]), their count at
 /// `count` if given, become dispatch and draw records ([`convert`]); then
 /// `bind(true)` binds the compute pass, which runs the dispatches, and
 /// `bind(false)` the draw pass, which runs the draws (`signatures`:
@@ -541,8 +589,58 @@ pub(crate) fn chunks(groups: u32, per_chunk: u32) -> impl Iterator<Item = (u32, 
     (0..groups.div_ceil(step)).map(move |k| (k * step, step.min(groups - k * step)))
 }
 
+/// Of one dispatch of the converter: what it would read or write outside
+/// its buffers (the shader checks nothing). `constants` as dispatched (see
+/// `CONVERT`), and the bytes its root views reach: the records, their
+/// count, the commands it writes and the lost-groups word.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn outside(constants: &[u32], args: u64, count: u64, commands: u64, lost: u64, budget: Option<u64>) -> Vec<String> {
+    let word = |i: usize| u64::from(constants.get(i).copied().unwrap_or(0));
+    let (stride, records, counted, draws_at) = (word(0), word(1), word(2), word(11));
+    let mut bad = Vec::new();
+    if records > 0 {
+        let end = ((records - 1) * (stride / 4) + 1) * 4;
+        if end > args {
+            bad.push(format!(
+                "{records} records {stride} bytes apart reach {end:#x}, past the records' end ({args:#x})"
+            ));
+        }
+    }
+    if counted != 0 && count < 4 {
+        bad.push(format!("the count word is past its buffer's end ({count:#x} bytes)"));
+    }
+    for (what, end) in [("dispatch", records * 36), ("draw", draws_at + records * 44)] {
+        if records > 0 && end > commands {
+            bad.push(format!("its {what} commands reach {end:#x}, past the commands' end ({commands:#x})"));
+        }
+    }
+    if lost < 4 {
+        bad.push(format!("the lost-groups word is past its buffer's end ({lost:#x} bytes)"));
+    }
+    // A converter that charges no budget has no view of it.
+    if budget.is_some_and(|b| b < 4) {
+        bad.push(format!("the budget word is past its buffer's end ({:#x} bytes)", budget.unwrap_or(0)));
+    }
+    bad
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_conversion_past_its_buffers_is_named() {
+        let mut c = [0u32; 12];
+        (c[0], c[1], c[11]) = (12, 4, 4 * 36);
+        let fits = 4 * 36 + 4 * 44;
+        assert!(super::outside(&c, 3 * 12 + 4, 0, fits, 4, Some(4)).is_empty());
+        assert!(super::outside(&c, 3 * 12, 0, fits, 4, Some(4))[0].contains("records' end"));
+        assert!(super::outside(&c, 40, 0, fits - 4, 4, Some(4))[0].contains("draw commands"));
+        c[2] = 1;
+        assert!(super::outside(&c, 40, 0, fits, 4, Some(4))[0].contains("count word"));
+        assert!(super::outside(&c, 40, 4, fits, 0, Some(4))[0].contains("lost-groups"));
+        assert!(super::outside(&c, 40, 4, fits, 4, Some(0))[0].contains("budget word"));
+        assert!(super::outside(&c, 40, 4, fits, 4, None).is_empty(), "a capture's converter of before the budget");
+    }
+
     use super::*;
 
     #[test]
@@ -962,14 +1060,18 @@ pub(crate) mod gpu_tests {
             assert_eq!(address(at), base + first * group, "record {r}: drawn vertices");
             assert_eq!(commands[at + 6], groups * LANES * 3, "record {r}: indices");
         }
-        // A record of more groups than the scratch holds runs empty and is
-        // counted.
+        // A record whose groups do not fit in what the scratch has left
+        // runs empty and is counted. (No record alone is past the scratch:
+        // it holds as many groups as the bound lets one record have.)
         // SAFETY: our mapped dword and buffer; the list has run before they
         // are read.
         let before = unsafe { (scratch.lost.1 as *const u32).read_volatile() };
-        let past = groups_per_chunk(p.layout.stride, LANES, LANES) + 1;
+        let capacity = groups_per_chunk(p.layout.stride, LANES, LANES);
         // SAFETY: our mapped buffer, written before the list runs.
-        unsafe { data.cast::<u32>().write_volatile(past) };
+        unsafe {
+            data.cast::<u32>().write_volatile(capacity);
+            data.cast::<u32>().add(3).write_volatile(2);
+        }
         let (rt, heap, list) = target(host);
         assert!(run_indirect(
             &list,
@@ -977,15 +1079,72 @@ pub(crate) mod gpu_tests {
             &p.layout,
             (&signatures.0, &signatures.1),
             (gpu, None),
-            (12, 1),
+            (12, 2),
             binder(&list, &p, &heap),
         )
         .is_ok());
-        let (lit, _) = finish(host, list, &rt, (&scratch.commands, 0, 4));
-        assert!(lit.iter().all(|&l| !l), "a record past the scratch drew");
+        let (_, commands) = finish(host, list, &rt, (&scratch.commands, 0, u64::from(2 * DISPATCH_RECORD)));
+        assert_eq!(commands[6], capacity, "the record that fills the scratch runs");
+        assert_eq!(commands[DISPATCH_RECORD as usize / 4 + 6], 0, "a record past the scratch ran");
         // SAFETY: as above.
         let after = unsafe { (scratch.lost.1 as *const u32).read_volatile() };
-        assert_eq!(after - before, past, "groups counted as lost");
+        assert_eq!(after - before, 2, "groups counted as lost");
         eprintln!("indirect emulated mesh dispatches drew ({})", host.caps.adapter.name);
+    }
+
+    /// The converter bounds records as the clamp would: a record of more
+    /// than 65,535 groups runs 65,535, and once the list's budget (2^27
+    /// threads, 128 a group: 16 such records) is spent the records after
+    /// run empty. Past the scratch, a bounded record's groups are counted
+    /// as lost and those of a record past the budget are not.
+    #[test]
+    fn indirect_mesh_records_are_bounded_and_charged() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _tables = crate::memory::tests::tables();
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let scratch = scratch().expect("mesh scratch");
+        let p = passes(host);
+        let signatures = signatures(&host.device, (&p.compute.0, p.layout.compute), (&p.draw.0, p.layout.draw)).unwrap();
+        let records = 18u32;
+        let (args, data) = host.shared_buffer(u64::from(records) * 12).unwrap();
+        // SAFETY: our mapped buffer, written before the list runs.
+        unsafe {
+            for r in 0..records as usize {
+                data.cast::<u32>().add(r * 3).write_volatile(70_000);
+            }
+        }
+        // SAFETY: our mapped dword, read before and after the list runs.
+        let before = unsafe { (scratch.lost.1 as *const u32).read_volatile() };
+        let (rt, heap, list) = target(host);
+        // SAFETY: a live buffer.
+        let gpu = unsafe { args.GetGPUVirtualAddress() };
+        assert!(run_indirect(
+            &list,
+            scratch,
+            &p.layout,
+            (&signatures.0, &signatures.1),
+            (gpu, None),
+            (12, records),
+            binder(&list, &p, &heap),
+        )
+        .is_ok());
+        let (_, commands) = finish(host, list, &rt, (&scratch.commands, 0, u64::from(records * DISPATCH_RECORD)));
+        // SAFETY: as above.
+        let after = unsafe { (scratch.lost.1 as *const u32).read_volatile() };
+        assert_eq!(groups_per_chunk(p.layout.stride, LANES, LANES), 65_535, "the test's scratch holds one bounded record");
+        // The first record, bounded, fills the scratch; the next 15 are
+        // past it, so lost; the 17th does not fit in the budget's last
+        // 2,048 threads, and it and the 18th run empty, not lost.
+        assert_eq!(after - before, 15 * 65_535, "groups counted as lost");
+        for r in 0..records as usize {
+            let groups = if r == 0 { 65_535 } else { 0 };
+            assert_eq!(commands[r * DISPATCH_RECORD as usize / 4 + 6], groups, "record {r}: groups");
+        }
+        // SAFETY: our mapped buffer; the list has run.
+        let title = unsafe { data.cast::<u32>().read_volatile() };
+        assert_eq!(title, 70_000, "the title's records are read, not written");
     }
 }

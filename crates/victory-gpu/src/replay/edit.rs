@@ -178,6 +178,9 @@ pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Cla
     for (at, c) in cmds.iter().enumerate() {
         match c {
             Cmd::Pipeline { pso } => bound = *pso,
+            // Arguments of another pass (the mesh record converter's
+            // commands are a root view 3 too) are not the clamp's.
+            Cmd::RootSignature { graphics: false, .. } => (constants, to) = ([0; 6], None),
             Cmd::Constants {
                 graphics: false,
                 param: 0,
@@ -302,9 +305,325 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
     out
 }
 
+/// Root arguments of some draws or dispatches of one list, changed for them
+/// alone: `--arg <list>:<from>[..<to>]:<field>=<value>[,...]`, the commands
+/// by their recorded numbers. A field is `c<param>[<offset>]` (a root
+/// constant; no `[<offset>]`: 0), `t<param>` (the heap slot a descriptor
+/// table starts at, in the heap it was bound from) or `v<param>` (a root
+/// view: `v<param>=<resource>[+<offset>]` binds that buffer at that byte,
+/// `v<param>+=<bytes>` or `v<param>-=<bytes>` moves the bound address).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArgEdit {
+    pub list: u32,
+    pub from: usize,
+    pub to: usize,
+    pub sets: Vec<ArgSet>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArgSet {
+    Constant { param: u32, offset: u32, value: u32 },
+    Table { param: u32, slot: u32 },
+    View { param: u32, to: ViewTo },
+}
+
+/// Where an edited root view points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewTo {
+    /// A buffer of the capture and a byte of it.
+    At { res: u32, offset: u64 },
+    /// The bound address moved by so many bytes.
+    By(i64),
+}
+
+fn number(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    match t.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => t.parse(),
+    }
+    .map_err(|_| format!("{t}: not a number (decimal or 0x)"))
+}
+
+fn small(text: &str) -> Result<u32, String> {
+    u32::try_from(number(text)?).map_err(|_| format!("{text}: over 32 bits"))
+}
+
+impl ArgEdit {
+    pub fn parse(text: &str) -> Result<ArgEdit, String> {
+        let usage = || format!("{text}: expected <list>:<from>[..<to>]:<field>=<value>[,...]");
+        let mut parts = text.splitn(3, ':');
+        let (Some(list), Some(range), Some(pairs)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(usage());
+        };
+        let list = small(list)?;
+        let (from, to) = match range.split_once("..") {
+            Some((a, b)) => (number(a)? as usize, number(b)? as usize),
+            None => (number(range)? as usize, number(range)? as usize),
+        };
+        if to < from {
+            return Err(format!("{text}: the range ends before it starts"));
+        }
+        let mut sets = Vec::new();
+        for pair in pairs.split(',') {
+            let (field, value) = pair.split_once('=').ok_or_else(usage)?;
+            let field = field.trim();
+            if let Some(rest) = field.strip_prefix('v') {
+                let by = |sign: i64, param: &str| -> Result<ArgSet, String> {
+                    let n = i64::try_from(number(value)?).map_err(|_| format!("{value}: too large"))?;
+                    Ok(ArgSet::View { param: small(param)?, to: ViewTo::By(sign * n) })
+                };
+                sets.push(match (rest.strip_suffix('+'), rest.strip_suffix('-')) {
+                    (Some(param), _) => by(1, param)?,
+                    (_, Some(param)) => by(-1, param)?,
+                    _ => {
+                        let (res, offset) = value.split_once('+').unwrap_or((value, "0"));
+                        ArgSet::View { param: small(rest)?, to: ViewTo::At { res: small(res)?, offset: number(offset)? } }
+                    }
+                });
+                continue;
+            }
+            let value = small(value)?;
+            let set = if let Some(rest) = field.strip_prefix('c') {
+                let (param, offset) = match rest.split_once('[') {
+                    Some((p, o)) => (p, o.strip_suffix(']').ok_or_else(usage)?),
+                    None => (rest, "0"),
+                };
+                ArgSet::Constant { param: small(param)?, offset: small(offset)?, value }
+            } else if let Some(param) = field.strip_prefix('t') {
+                ArgSet::Table { param: small(param)?, slot: value }
+            } else {
+                return Err(format!("{field}: not c<param>[<offset>], t<param> or v<param>"));
+            };
+            sets.push(set);
+        }
+        Ok(ArgEdit { list, from, to, sets })
+    }
+}
+
+/// The root arguments a list has set so far, per side (compute, graphics).
+#[derive(Default)]
+struct Args {
+    pso: Option<u32>,
+    signature: [bool; 2],
+    constants: [HashMap<(u32, u32), u32>; 2],
+    tables: [HashMap<u32, (u32, u32)>; 2],
+    views: [HashMap<u32, (u8, Va)>; 2],
+}
+
+impl Args {
+    fn note(&mut self, c: &Cmd) {
+        match c {
+            Cmd::Pipeline { pso } => self.pso = Some(*pso),
+            Cmd::RootSignature { graphics, .. } => {
+                let s = usize::from(*graphics);
+                self.signature[s] = true;
+                self.constants[s].clear();
+                self.tables[s].clear();
+                self.views[s].clear();
+            }
+            Cmd::RootView { graphics, kind, param, va } => {
+                self.views[usize::from(*graphics)].insert(*param, (*kind, va.clone()));
+            }
+            Cmd::Constants { graphics, param, offset, values } => {
+                for (k, v) in values.iter().enumerate() {
+                    self.constants[usize::from(*graphics)].insert((*param, offset + k as u32), *v);
+                }
+            }
+            Cmd::Table { graphics, param, heap, slot } => {
+                self.tables[usize::from(*graphics)].insert(*param, (*heap, *slot));
+            }
+            _ => {}
+        }
+    }
+
+    /// The side a work command takes its root arguments from.
+    fn side(&self, c: &Cmd) -> Result<bool, String> {
+        match c {
+            Cmd::Dispatch { .. } => Ok(false),
+            Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => Ok(true),
+            _ => match self.signature {
+                [true, false] => Ok(false),
+                [false, true] => Ok(true),
+                _ => Err("an indirect call in a list with both or no root signatures: its side is not known".into()),
+            },
+        }
+    }
+
+    /// The commands that set `set` on `side`, and those that put back what
+    /// the list had.
+    fn swap(&self, set: ArgSet, graphics: bool) -> Result<(Cmd, Cmd), String> {
+        let s = usize::from(graphics);
+        match set {
+            ArgSet::Constant { param, offset, value } => {
+                let old = self.constants[s]
+                    .get(&(param, offset))
+                    .copied()
+                    .ok_or_else(|| format!("c{param}[{offset}] is set nowhere before it in its list"))?;
+                let put = |v| Cmd::Constants { graphics, param, offset, values: vec![v] };
+                Ok((put(value), put(old)))
+            }
+            ArgSet::Table { param, slot } => {
+                let (heap, old) = self.tables[s]
+                    .get(&param)
+                    .copied()
+                    .ok_or_else(|| format!("t{param} is set nowhere before it in its list"))?;
+                let put = |slot| Cmd::Table { graphics, param, heap, slot };
+                Ok((put(slot), put(old)))
+            }
+            ArgSet::View { param, to } => {
+                let (kind, old) = self.views[s]
+                    .get(&param)
+                    .cloned()
+                    .ok_or_else(|| format!("v{param} is set nowhere before it in its list"))?;
+                let new = match (to, &old) {
+                    (ViewTo::At { res, offset }, _) => Va::At { res, offset },
+                    (ViewTo::By(n), Va::At { res, offset }) => Va::At {
+                        res: *res,
+                        offset: offset
+                            .checked_add_signed(n)
+                            .ok_or_else(|| format!("v{param}: moved by {n} it is before its buffer"))?,
+                    },
+                    (ViewTo::By(_), other) => return Err(format!("v{param} is {other:?}, not in a buffer of the capture: give v{param}=<resource>+<offset>")),
+                };
+                let put = |va| Cmd::RootView { graphics, kind, param, va };
+                Ok((put(new), put(old)))
+            }
+        }
+    }
+}
+
+/// Draws and dispatches of one list that bind another pipeline: those of
+/// `from..=to` (recorded numbers) whose bound pipeline is a key of `to_pso`
+/// get its value.
+pub struct PsoSwap<'a> {
+    pub from: usize,
+    pub to: usize,
+    pub to_pso: &'a HashMap<u32, u32>,
+}
+
+/// The list with each edit's arguments (and swap's pipeline) set right
+/// before each draw or dispatch it names and put back right after; how many
+/// commands were edited, and where each recorded command went
+/// (`map[recorded]`).
+pub fn set_args(
+    cmds: Vec<Cmd>,
+    edits: &[&ArgEdit],
+    swaps: &[PsoSwap],
+) -> Result<(Vec<Cmd>, u32, Vec<usize>), String> {
+    let mut args = Args::default();
+    let mut out = Vec::with_capacity(cmds.len());
+    let mut map = Vec::with_capacity(cmds.len());
+    let mut edited = 0;
+    for (at, c) in cmds.into_iter().enumerate() {
+        let named: Vec<&ArgEdit> = edits.iter().copied().filter(|e| (e.from..=e.to).contains(&at)).collect();
+        let swap = args.pso.and_then(|bound| {
+            swaps
+                .iter()
+                .filter(|s| (s.from..=s.to).contains(&at))
+                .find_map(|s| s.to_pso.get(&bound))
+                .map(|&other| (other, bound))
+        });
+        if (named.is_empty() && swap.is_none()) || !c.runs_shaders() {
+            args.note(&c);
+            map.push(out.len());
+            out.push(c);
+            continue;
+        }
+        let graphics = args.side(&c).map_err(|e| format!("command {at}: {e}"))?;
+        let mut back = Vec::new();
+        if let Some((other, bound)) = swap {
+            out.push(Cmd::Pipeline { pso: other });
+            back.push(Cmd::Pipeline { pso: bound });
+        }
+        for set in named.iter().flat_map(|e| &e.sets) {
+            let (put, old) = args.swap(*set, graphics).map_err(|e| format!("command {at}: {e}"))?;
+            out.push(put);
+            back.push(old);
+        }
+        map.push(out.len());
+        out.push(c);
+        // In reverse: a field set twice ends as the list had it.
+        out.extend(back.into_iter().rev());
+        edited += 1;
+    }
+    for e in edits {
+        if !(e.from..=e.to).any(|at| at < map.len()) {
+            return Err(format!("--arg {}:{}..{}: past the list's {} commands", e.list, e.from, e.to, map.len()));
+        }
+    }
+    Ok((out, edited, map))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_argument_is_set_for_the_named_draw_alone() {
+        let cmds = vec![
+            Cmd::RootSignature { graphics: false, root: 1 },
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![7, 8] },
+            Cmd::Table { graphics: false, param: 1, heap: 4, slot: 100 },
+            go(),
+            go(),
+        ];
+        let e = ArgEdit::parse("3:4:c0[1]=0x20,t1=200").unwrap();
+        let (out, n, map) = set_args(cmds, &[&e], &[]).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(map, vec![0, 1, 2, 3, 6]);
+        assert_eq!(out[4], Cmd::Constants { graphics: false, param: 0, offset: 1, values: vec![0x20] });
+        assert_eq!(out[5], Cmd::Table { graphics: false, param: 1, heap: 4, slot: 200 });
+        assert_eq!(out[6], go());
+        assert_eq!(out[7], Cmd::Table { graphics: false, param: 1, heap: 4, slot: 100 });
+        assert_eq!(out[8], Cmd::Constants { graphics: false, param: 0, offset: 1, values: vec![8] });
+        assert_eq!(out.len(), 9);
+    }
+
+    #[test]
+    fn an_argument_the_list_never_set_is_refused() {
+        let cmds = vec![Cmd::RootSignature { graphics: true, root: 1 }, Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 }];
+        let e = ArgEdit::parse("0:1:c2=1").unwrap();
+        assert!(set_args(cmds.clone(), &[&e], &[]).unwrap_err().contains("set nowhere"));
+        let past = ArgEdit::parse("0:5..9:c2=1").unwrap();
+        assert!(set_args(cmds, &[&past], &[]).unwrap_err().contains("past the list"));
+    }
+
+    #[test]
+    fn a_named_draw_binds_the_edited_copy_and_the_next_the_pipeline_again() {
+        let cmds = vec![pso(5), go(), go(), pso(6), go()];
+        let to_pso = HashMap::from([(5, 900)]);
+        let swap = PsoSwap { from: 1, to: 4, to_pso: &to_pso };
+        let (out, n, map) = set_args(cmds, &[], &[swap]).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(out, vec![pso(5), pso(900), go(), pso(5), pso(900), go(), pso(5), pso(6), go()]);
+        assert_eq!(map, vec![0, 2, 5, 7, 8]);
+    }
+
+    #[test]
+    fn a_root_view_is_moved_or_rebound_for_the_named_draw_alone() {
+        let view = |offset| Cmd::RootView { graphics: false, kind: 2, param: 3, va: Va::At { res: 40, offset } };
+        let cmds = vec![Cmd::RootSignature { graphics: false, root: 1 }, view(0x100), go()];
+        let e = ArgEdit::parse("0:2:v3+=0x20").unwrap();
+        let (out, ..) = set_args(cmds.clone(), &[&e], &[]).unwrap();
+        assert_eq!(out[2..], [view(0x120), go(), view(0x100)]);
+        let e = ArgEdit::parse("0:2:v3=41+8").unwrap();
+        let (out, ..) = set_args(cmds.clone(), &[&e], &[]).unwrap();
+        assert_eq!(out[2], Cmd::RootView { graphics: false, kind: 2, param: 3, va: Va::At { res: 41, offset: 8 } });
+        let e = ArgEdit::parse("0:2:v3-=0x200").unwrap();
+        assert!(set_args(cmds, &[&e], &[]).unwrap_err().contains("before its buffer"));
+    }
+
+    #[test]
+    fn argument_edits_parse() {
+        assert_eq!(
+            ArgEdit::parse("12:3..5:c2=9").unwrap(),
+            ArgEdit { list: 12, from: 3, to: 5, sets: vec![ArgSet::Constant { param: 2, offset: 0, value: 9 }] }
+        );
+        assert!(ArgEdit::parse("12:3:x2=9").is_err());
+        assert!(ArgEdit::parse("12:5..3:c2=9").is_err());
+        assert!(ArgEdit::parse("12:3").is_err());
+    }
 
     fn pso(pso: u32) -> Cmd {
         Cmd::Pipeline { pso }
@@ -417,6 +736,22 @@ mod tests {
             merge_barriers(list).0,
             vec![barriers(&[part(0, 4, 8), part(1, 4, 8), part(ALL, 8, 64)])]
         );
+    }
+
+    /// Our clamp rewrites its arguments in place (root views 1 and 2): a
+    /// root view 3 bound under another root signature is not its scratch.
+    #[test]
+    fn another_pass_view_is_no_clamp_scratch() {
+        let view3 = Cmd::RootView { graphics: false, kind: 3, param: 3, va: Va::At { res: 7, offset: 0 } };
+        let cmds = vec![
+            Cmd::RootSignature { graphics: false, root: 1 },
+            view3,
+            Cmd::RootSignature { graphics: false, root: 2 },
+            pso(9),
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![2, 12, 4, 0] },
+            go(),
+        ];
+        assert!(find_clamps(&cmds, &HashSet::from([9]), &mut 0).is_empty());
     }
 
     #[test]

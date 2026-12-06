@@ -157,9 +157,11 @@ fn program(cache: u32, delay: usize, probe: Option<(u32, u32)>) -> HostShader {
         mesh_compute: false,
         wave64_native: false,
         thread_totals: false,
-        store_probe: probe.map(|p| super::StoreProbe { at: p.0, stores: true, places: [u32::MAX; 4] }),
+        store_probe: probe.map(|p| super::StoreProbe { at: p.0, stores: true, places: [u32::MAX; 4], loops: false }),
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes, "the program uses title memory");

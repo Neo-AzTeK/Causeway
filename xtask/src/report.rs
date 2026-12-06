@@ -83,7 +83,33 @@ pub enum End {
     Enough,
     /// Ended by us: no world line long after the story pack opened.
     NoWorld,
+    /// Ended by us: a run without --gate had its seconds of world.
+    WorldCap,
+    /// Ended by us: the run can no longer answer (see `early`).
+    Early(Stop),
     Exited(Option<i32>),
+}
+
+/// Why a run was ended early: what it showed that no more of the run would
+/// change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    /// The picture inside the letterbox had no spread for a run of world frames.
+    Flat,
+    /// Refused pipelines per frame far above the run's own level before the world.
+    Refusals,
+    /// The host GPU device was removed.
+    Removed,
+}
+
+impl Stop {
+    pub fn why(self) -> &'static str {
+        match self {
+            Stop::Flat => "the world's picture inside the letterbox had no spread",
+            Stop::Refusals => "refused pipelines per frame stayed far above the level before the world",
+            Stop::Removed => "the host GPU device was removed",
+        }
+    }
 }
 
 /// The log's "fps, ms/frame" line.
@@ -227,6 +253,9 @@ pub struct Log {
     resources: BTreeSet<String>,
     /// Frames saved, and whether the world had been reached.
     captures: Vec<(PathBuf, bool)>,
+    /// The world's first frame as the diagnostics build counts it (the first
+    /// with 500 draws): what world-relative captures count from.
+    world_frame: Option<u64>,
     /// The stand-in pad, and a real one, were connected.
     stand_in: bool,
     pad: bool,
@@ -356,6 +385,22 @@ impl Log {
         !self.crashes.is_empty() || !self.removed.is_empty()
     }
 
+    /// Whether the host GPU device was logged as removed.
+    pub fn device_removed(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
+    /// The world's first frame as the diagnostics build counts it.
+    pub fn world_first_frame(&self) -> Option<u64> {
+        self.world_frame
+    }
+
+    /// Each "dropped by cause" interval: when it was logged (Unix time),
+    /// whether it was in the world, and the draws per frame dropped as refused.
+    pub fn refused_series(&self) -> Vec<(f64, bool, f64)> {
+        self.blocks.iter().zip(&self.causes).filter_map(|(b, c)| Some((b.at?, b.world, c[0]))).collect()
+    }
+
     /// When the first world line was logged (Unix time).
     pub fn world_start(&self) -> Option<f64> {
         self.world().find_map(|r| unix_time(&r.time))
@@ -461,6 +506,12 @@ impl Log {
                 Some(4) => self.stand_in = true,
                 _ => {}
             }
+        }
+        if line.contains("victory_gpu::capture: the world's first frame") {
+            if self.world_frame.is_none() {
+                self.world_frame = field(line, "frame").and_then(|f| f.parse().ok());
+            }
+            return;
         }
         if line.contains("victory_gpu::capture: frame saved") {
             // The line's last field: a path may hold spaces.
@@ -617,10 +668,14 @@ impl Log {
 
         add("crash", match (self.crashes.first(), end) {
             (Some(first), _) => (Status::Fail, clip(first)),
-            (None, Some(End::TimedOut | End::Enough | End::NoWorld)) if silence.is_none() => {
+            (None, Some(End::TimedOut | End::Enough | End::NoWorld | End::WorldCap | End::Early(_)))
+                if silence.is_none() =>
+            {
                 (Status::Unknown, "no crash line, but no frame-rate line either".into())
             }
-            (None, Some(End::TimedOut | End::Enough | End::NoWorld)) if hung => {
+            (None, Some(End::TimedOut | End::Enough | End::NoWorld | End::WorldCap | End::Early(_)))
+                if hung =>
+            {
                 (Status::Unknown, "no crash line, but it hung".into())
             }
             (None, Some(End::TimedOut)) => {
@@ -629,8 +684,14 @@ impl Log {
             (None, Some(End::Enough)) => {
                 (Status::Pass, "running until it had the world lines asked for".into())
             }
+            (None, Some(End::WorldCap)) => {
+                (Status::Pass, "running until its seconds of world were up (no --gate)".into())
+            }
             (None, Some(End::NoWorld)) => {
                 (Status::Unknown, "no crash line; stopped early, no world after the story pack".into())
+            }
+            (None, Some(End::Early(_))) => {
+                (Status::Unknown, "no crash line; stopped early, see \"early stop\"".into())
             }
             (None, Some(End::Exited(code))) => {
                 let code = code.map_or("no code".into(), |c| format!("{c:#x}"));
@@ -773,6 +834,16 @@ impl Log {
         });
         let modules = ["victory_gpu::resource", "victory_gpu::descriptor::host"];
         add("textures/views not made", set(&self.resources, &modules));
+        if let Some(End::Early(stop)) = end {
+            add("early stop", (
+                Status::Fail,
+                format!(
+                    "stopped early, the run could not answer more: {} (it counts as failed; \
+                     --no-early-stop plays it out)",
+                    stop.why()
+                ),
+            ));
+        }
         areas
     }
 
@@ -989,9 +1060,10 @@ fn quote(text: &str) -> String {
     out
 }
 
-/// Whether a frame saved by the diagnostics build is one color; `None` for
-/// anything but the 8-bit RGB, filter 0, single chunk files it writes.
-pub fn flat_png(png: &[u8]) -> Option<bool> {
+/// A frame saved by the diagnostics build: its width and its rows, each led
+/// by its filter byte (0); `None` for anything but the 8-bit RGB, filter 0,
+/// single chunk files it writes.
+fn decode(png: &[u8]) -> Option<(usize, Vec<u8>)> {
     let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     let (mut width, mut data) = (0, None);
     while rest.len() >= 12 {
@@ -1012,15 +1084,50 @@ pub fn flat_png(png: &[u8]) -> Option<bool> {
     }
     let row = width.checked_mul(3)?.checked_add(1)?;
     let raw = miniz_oxide::inflate::decompress_to_vec_zlib(data?).ok()?;
-    if width == 0 || raw.is_empty() || raw.len() % row != 0 {
+    if width == 0 || raw.is_empty() || raw.len() % row != 0 || raw.chunks_exact(row).any(|l| l[0] != 0) {
         return None;
     }
+    Some((width, raw))
+}
+
+/// Whether a frame saved by the diagnostics build is one color; `None` for
+/// anything but the 8-bit RGB, filter 0, single chunk files it writes.
+pub fn flat_png(png: &[u8]) -> Option<bool> {
+    let (width, raw) = decode(png)?;
     let (mut low, mut high) = ([u8::MAX; 3], [0; 3]);
-    for line in raw.chunks_exact(row) {
-        if line[0] != 0 {
-            return None;
-        }
+    for line in raw.chunks_exact(width * 3 + 1) {
         for pixel in line[1..].as_chunks::<3>().0 {
+            for c in 0..3 {
+                low[c] = low[c].min(pixel[c]);
+                high[c] = high[c].max(pixel[c]);
+            }
+        }
+    }
+    Some((0..3).all(|c| high[c] - low[c] <= FLAT_RANGE))
+}
+
+/// The brightest channel a letterbox bar may have.
+const BAR: u8 = 12;
+
+/// Whether the picture inside the letterbox (what is left once the dark rows
+/// and columns at the edges are cut) is one color. A frame that is all bar is
+/// flat. `None`: as `flat_png`.
+pub fn flat_inside_png(png: &[u8]) -> Option<bool> {
+    let (width, raw) = decode(png)?;
+    let rows: Vec<&[[u8; 3]]> = raw.chunks_exact(width * 3 + 1).map(|l| l[1..].as_chunks::<3>().0).collect();
+    let dark = |p: &[u8; 3]| p.iter().all(|&c| c <= BAR);
+    let row_dark: Vec<bool> = rows.iter().map(|r| r.iter().all(dark)).collect();
+    let col_dark: Vec<bool> = (0..width).map(|x| rows.iter().all(|r| dark(&r[x]))).collect();
+    let first = |v: &[bool]| v.iter().position(|&d| !d);
+    let last = |v: &[bool]| v.iter().rposition(|&d| !d);
+    let (Some(y0), Some(y1), Some(x0), Some(x1)) =
+        (first(&row_dark), last(&row_dark), first(&col_dark), last(&col_dark))
+    else {
+        return Some(true);
+    };
+    let (mut low, mut high) = ([u8::MAX; 3], [0; 3]);
+    for row in &rows[y0..=y1] {
+        for pixel in &row[x0..=x1] {
             for c in 0..3 {
                 low[c] = low[c].min(pixel[c]);
                 high[c] = high[c].max(pixel[c]);
@@ -1049,6 +1156,20 @@ mod tests {
 
     /// When every synthetic line was logged.
     const THEN: f64 = 1_767_225_600.0;
+
+    #[test]
+    fn the_worlds_first_frame_is_read_once() {
+        let line = |n: u32| {
+            gpu(
+                "INFO",
+                &format!(
+                    "capture: the world's first frame (VICTORY_CAPTURE_WORLD and                      VICTORY_RECORD_AT=w<n> count from it) frame={n} draws=1995"
+                ),
+            )
+        };
+        assert_eq!(Log::parse(&(line(1519) + &line(1600))).world_frame, Some(1519));
+        assert_eq!(Log::parse("").world_frame, None);
+    }
 
     /// As we run it, up to `end`; or the log of another run.
     fn judge(text: &str, end: Option<End>) -> Vec<Area> {

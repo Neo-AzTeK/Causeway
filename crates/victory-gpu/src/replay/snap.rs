@@ -27,24 +27,69 @@ const STAGING: u64 = 256 << 20;
 const STAGINGS: usize = 4;
 /// The most of a buffer in one piece.
 const PIECE: u64 = 32 << 20;
+/// The most one copy list of the card's memory reads (a piece over it goes
+/// alone): short lists, so that one never runs long on a card that is
+/// already busy for seconds a frame.
+const BATCH: u64 = 32 << 20;
 
 /// How long the capture of the card's memory may take before it is given up
-/// (`VICTORY_RECORD_LIMIT_S`, 20 when unset; 0: no limit). The title's
-/// threads stand still while it runs, and the title ends itself when one of
-/// them has not moved for 30 s.
+/// (`VICTORY_RECORD_LIMIT_S`; unset or 0: no limit). The title's threads
+/// stand still while it runs, held time for its watchdog (`pause`), so a
+/// limit only bounds how long a run waits for a slow disk.
 fn time_limit() -> Option<std::time::Duration> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let s = *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_RECORD_LIMIT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+        std::env::var("VICTORY_RECORD_LIMIT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     });
     (s > 0).then(|| std::time::Duration::from_secs(s))
 }
+/// Resources whose contents the capture leaves out
+/// (`VICTORY_RECORD_LEAVE_OUT=<item>[,<item>]`): an item is a resource's
+/// number, or its description as `contents-progress.txt` writes it
+/// ([`describe`]), which names it again in another run.
+fn left_out(res: &Res) -> bool {
+    static ITEMS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let items = ITEMS.get_or_init(|| {
+        std::env::var("VICTORY_RECORD_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty())
+            .collect()
+    });
+    !items.is_empty() && {
+        let (id, key) = (res.id.to_string(), describe(res));
+        items.iter().any(|i| *i == id || *i == key)
+    }
+}
+
+/// A resource's description, the same in every run of a title:
+/// `<dimension>:<width>x<height>x<depth>:f<format>:m<levels>`.
+fn describe(res: &Res) -> String {
+    let d = &res.desc;
+    format!("d{}:{}x{}x{}:f{}:m{}", d.dimension, d.width, d.height, d.depth, d.format, d.mips)
+}
+
 /// What the CPU changes is kept in units of.
 const PAGE: usize = 4096;
 /// What one thread compares at a time.
 const CHUNK: usize = 1 << 20;
 /// Frames waited, at the most, for one whose lists are all recorded.
 const PATIENCE: u64 = 100;
+/// How long the look after a submission waits for its work to run, at the
+/// least: a queue may wait for a fence the title signals only later.
+const CARD_WAIT_MS: u32 = 5000;
+
+/// How long the look after a submission waits for its work to run: past the
+/// system's GPU timeout, by which a list has either run or the device is
+/// removed (a world list can take seconds), and at least [`CARD_WAIT_MS`].
+fn card_wait_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let timeout_s = crate::tdr::Tdr::read().delay.unwrap_or(2);
+        CARD_WAIT_MS.max(timeout_s.saturating_add(2).saturating_mul(1000))
+    })
+}
 
 #[derive(Default)]
 enum Stage {
@@ -73,13 +118,32 @@ impl Phase {
     }
 }
 
-/// A submission to a queue other than the drawing one: left out.
-pub(super) fn other_queue(r: &Recorder, lists: u32) {
+/// Lists of these types are recorded: those of the drawing queue and of the
+/// compute and copy queues, which the replay sends on its one queue.
+pub(super) fn recorded_kind(kind: i32) -> bool {
+    [
+        D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE.0,
+        D3D12_COMMAND_LIST_TYPE_COPY.0,
+    ]
+    .contains(&kind)
+}
+
+/// A submission to a queue other than the drawing one, while a frame is
+/// captured: told in the notes (a compute or copy queue's lists are in the
+/// capture as submissions of their own; their fences are not replayed).
+pub(super) fn other_queue(r: &Recorder, kind: i32, lists: u32) {
     if r.watching.load(Ordering::SeqCst) {
-        r.problem_times(
-            "lists sent to a queue other than the drawing one are not in the capture",
-            u64::from(lists),
-        );
+        let what = match kind {
+            k if k == D3D12_COMMAND_LIST_TYPE_COMPUTE.0 => {
+                "lists of a compute queue were recorded as submissions of their own, replayed on the drawing queue"
+            }
+            k if k == D3D12_COMMAND_LIST_TYPE_COPY.0 => {
+                "lists of a copy queue were recorded as submissions of their own, replayed on the drawing queue"
+            }
+            _ => "lists sent to a queue of another kind are not in the capture",
+        };
+        r.problem_times(what, u64::from(lists));
     }
 }
 
@@ -87,6 +151,7 @@ pub(super) fn other_queue(r: &Recorder, lists: u32) {
 pub(super) fn submit(
     r: &Recorder,
     queue: &ID3D12CommandQueue,
+    kind: i32,
     lists: &[*mut std::ffi::c_void],
     go: impl FnOnce(),
 ) {
@@ -109,11 +174,49 @@ pub(super) fn submit(
             .map(|c| c.as_ref().and_then(|c| c.0.clone()))
             .collect();
         let _ours = Ours::new();
-        if let Err(e) = c.submit(r, queue, &commands) {
+        let first = !c.started;
+        if first {
+            // The title's threads have no names: our own frames of the stack
+            // say which path submits.
+            let stack = std::backtrace::Backtrace::force_capture().to_string();
+            let ours: Vec<&str> = stack
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains("victory") && !l.starts_with("at ") && !l.contains("backtrace"))
+                .take(12)
+                .collect();
+            tracing::info!(
+                kind,
+                thread = ?std::thread::current().id(),
+                hold = crate::pause::state(),
+                stack = ours.join(" < "),
+                "frame recorder: the capture starts at this submission"
+            );
+        }
+        // The recorder's own time is the host's, whoever submits: kept out
+        // of the title's long sleeps (`pause`).
+        let held = crate::pause::hold();
+        if let Err(e) = c.submit(r, queue, kind, &commands) {
+            stop(r, &mut phase, &*e);
+        }
+        if first {
+            tracing::info!(
+                hold = crate::pause::state(),
+                "frame recorder: the card's contents and the first look are taken"
+            );
+        }
+        drop(held);
+    }
+    go();
+    if let Stage::Capturing(c) = &mut phase.stage
+        && c.started
+    {
+        let _ours = Ours::new();
+        let _held = crate::pause::hold();
+        if let Err(e) = c.after(queue) {
             stop(r, &mut phase, &*e);
         }
     }
-    go();
     let mut states = lock(&r.states);
     for change in closed.iter().flatten().flat_map(|c| c.1.iter()) {
         states.change(change);
@@ -150,7 +253,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                     .is_some_and(|w| crate::queue::presented() >= w + n),
                 At::Trigger => false,
             };
-            if due || r.settings.folder.join("go").exists() {
+            if due || super::when::has_fired() || r.settings.folder.join("go").exists() {
                 tracing::info!(presents, "frame recorder: lists are recorded from now on");
                 r.arm(true);
                 phase.stage = Stage::Armed(presents);
@@ -176,6 +279,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
         }
         Stage::Capturing(c) if c.started => {
             let _ours = Ours::new();
+            let _held = crate::pause::hold();
             let done = c.present(r, texture, state).and_then(|()| {
                 if c.frame < r.settings.frames {
                     return Ok(false);
@@ -204,42 +308,96 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
 }
 
 /// What a submission reads of buffers, by id: parts of them (copied from),
-/// or all (read some other way).
+/// or all (read some other way); and of those, what it may write (`wrote_*`:
+/// UAV root views, copy and resolve destinations, immediate writes).
 #[derive(Default)]
 struct Reads {
     all: HashSet<u32>,
     parts: HashMap<u32, Vec<(u64, u64)>>,
+    wrote_all: HashSet<u32>,
+    wrote_parts: HashMap<u32, Vec<(u64, u64)>>,
+    /// Bound as UAV root views: written only if shaders run.
+    views_wrote: HashSet<u32>,
+    /// Whether the submission runs shaders (draws or dispatches).
+    works: bool,
 }
 
 impl Reads {
     fn note(&mut self, cmds: &[Cmd]) {
         let (all, parts) = (&mut self.all, &mut self.parts);
+        let (wrote_all, wrote_parts) = (&mut self.wrote_all, &mut self.wrote_parts);
+        let (views_wrote, works) = (&mut self.views_wrote, &mut self.works);
         let mut whole = |va: &Va| {
             if let Va::At { res, .. } = va {
                 all.insert(*res);
             }
         };
+        let mut wrote = |va: &Va| {
+            if let Va::At { res, .. } = va {
+                wrote_all.insert(*res);
+            }
+        };
         for c in cmds {
             match c {
-                Cmd::RootView { va, .. }
-                | Cmd::IndexBuffer {
+                Cmd::RootView { va, kind, .. } => {
+                    whole(va);
+                    if *kind == slot::UAV
+                        && let Va::At { res, .. } = va
+                    {
+                        views_wrote.insert(*res);
+                    }
+                }
+                Cmd::Draw { .. }
+                | Cmd::DrawIndexed { .. }
+                | Cmd::Dispatch { .. }
+                | Cmd::DispatchMesh { .. } => *works = true,
+                Cmd::IndexBuffer {
                     view: Some((va, _, _)),
                 } => whole(va),
                 Cmd::VertexBuffers {
                     views: Some(views), ..
                 } => views.iter().for_each(|(va, _, _)| whole(va)),
                 Cmd::Indirect { args, count, .. } => {
+                    *works = true;
                     for res in [*args, *count] {
                         whole(&Va::At { res, offset: 0 });
                     }
                 }
-                Cmd::CopyResource { src, .. } => whole(&Va::At {
-                    res: *src,
-                    offset: 0,
-                }),
+                // Destinations too: the look after the submission takes
+                // what the card wrote of the parts looked at before it.
+                Cmd::CopyResource { src, dst } => {
+                    for res in [*src, *dst] {
+                        whole(&Va::At { res, offset: 0 });
+                    }
+                    wrote(&Va::At { res: *dst, offset: 0 });
+                }
                 Cmd::CopyBuffer {
-                    src, src_at, len, ..
-                } => parts.entry(*src).or_default().push((*src_at, src_at + len)),
+                    src,
+                    src_at,
+                    dst,
+                    dst_at,
+                    len,
+                } => {
+                    parts.entry(*src).or_default().push((*src_at, src_at + len));
+                    parts.entry(*dst).or_default().push((*dst_at, dst_at + len));
+                    wrote_parts.entry(*dst).or_default().push((*dst_at, dst_at + len));
+                }
+                Cmd::ResolveQuery { count, dst, at, .. } => {
+                    // At the most: pipeline statistics are 88 bytes each.
+                    parts
+                        .entry(*dst)
+                        .or_default()
+                        .push((*at, at + 88 * u64::from(*count)));
+                    wrote_parts.entry(*dst).or_default().push((*at, at + 88 * u64::from(*count)));
+                }
+                Cmd::WriteImmediate { all } => all.iter().for_each(|(va, _, _)| {
+                    whole(va);
+                    wrote(va);
+                }),
+                Cmd::ClearUav { res, .. } => {
+                    whole(&Va::At { res: *res, offset: 0 });
+                    wrote(&Va::At { res: *res, offset: 0 });
+                }
                 Cmd::CopyTexture {
                     src:
                         Loc::Placed {
@@ -255,6 +413,21 @@ impl Reads {
                     let len = u64::from(*pitch) * u64::from(size[1]) * u64::from(size[2].max(1));
                     parts.entry(*res).or_default().push((*offset, offset + len));
                 }
+                Cmd::CopyTexture {
+                    dst:
+                        Loc::Placed {
+                            res,
+                            offset,
+                            size,
+                            pitch,
+                            ..
+                        },
+                    ..
+                } => {
+                    let len = u64::from(*pitch) * u64::from(size[1]) * u64::from(size[2].max(1));
+                    parts.entry(*res).or_default().push((*offset, offset + len));
+                    wrote_parts.entry(*res).or_default().push((*offset, offset + len));
+                }
                 _ => {}
             }
         }
@@ -262,32 +435,100 @@ impl Reads {
 
     /// The whole pages read of a buffer of `size` bytes; `viewed` by a
     /// descriptor, all of it is.
-    fn pages(&self, id: u32, size: usize, viewed: bool) -> Vec<(usize, usize)> {
-        if viewed || self.all.contains(&id) {
-            return vec![(0, size)];
+    fn pages(&self, id: u32, size: usize, viewed: &Viewed) -> Vec<(usize, usize)> {
+        pages_of((&self.all, &self.parts), id, size, viewed)
+    }
+
+    /// Of [`Reads::pages`], those the submission may write: `writable` is
+    /// what UAV descriptors name. Views are written only by shaders: a
+    /// submission that runs none writes only its copies, clears, resolves
+    /// and immediate writes (what the CPU writes meanwhile is the CPU's).
+    fn written_pages(&self, id: u32, size: usize, writable: &Viewed) -> Vec<(usize, usize)> {
+        if !self.works {
+            return pages_of((&self.wrote_all, &self.wrote_parts), id, size, &Viewed::default());
         }
-        let Some(parts) = self.parts.get(&id) else {
-            return Vec::new();
-        };
-        let mut pages: Vec<(usize, usize)> = parts
-            .iter()
-            .map(|&(from, to)| {
-                (
-                    from as usize / PAGE * PAGE,
-                    (to as usize).next_multiple_of(PAGE).min(size),
-                )
-            })
-            .filter(|(from, to)| from < to)
-            .collect();
-        pages.sort_unstable();
-        let mut out: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in pages {
-            match out.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => out.push((from, to)),
+        let all: HashSet<u32> = self.wrote_all.union(&self.views_wrote).copied().collect();
+        pages_of((&all, &self.wrote_parts), id, size, writable)
+    }
+}
+
+/// The whole pages of a buffer of `size` bytes that `all` or `parts` name,
+/// or a view in `viewed`.
+fn pages_of(
+    (all, parts): (&HashSet<u32>, &HashMap<u32, Vec<(u64, u64)>>),
+    id: u32,
+    size: usize,
+    viewed: &Viewed,
+) -> Vec<(usize, usize)> {
+    if viewed.whole.contains(&id) || all.contains(&id) {
+        return vec![(0, size)];
+    }
+    let parts = parts.get(&id).into_iter().flatten();
+    let views = viewed.parts.get(&id).into_iter().flatten();
+    let mut pages: Vec<(usize, usize)> = parts
+        .chain(views)
+        .map(|&(from, to)| {
+            (
+                (from.min(size as u64) as usize) / PAGE * PAGE,
+                (to.min(size as u64) as usize).next_multiple_of(PAGE).min(size),
+            )
+        })
+        .filter(|(from, to)| from < to)
+        .collect();
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in pages {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// What descriptors name of buffers: all of some, parts of others (merged,
+/// in order).
+#[derive(Default)]
+struct Viewed {
+    whole: HashSet<u32>,
+    parts: HashMap<u32, Vec<(u64, u64)>>,
+}
+
+impl Viewed {
+    fn add(&mut self, s: &Slot) {
+        if s.counter != NONE {
+            self.whole.insert(s.counter);
+        }
+        if s.res == NONE || self.whole.contains(&s.res) {
+            return;
+        }
+        match s.buffer_bytes() {
+            Some((from, to)) => {
+                let all = self.parts.entry(s.res).or_default();
+                // In order of their starts; most views of a buffer repeat
+                // one already in.
+                let k = all.partition_point(|p| p.0 <= from);
+                if k > 0 && all[k - 1].1 >= to {
+                    return;
+                }
+                all.insert(k, (from, to));
+                // Merged with the one before and those after it reaches.
+                let mut j = k;
+                if j > 0 && all[j - 1].1 >= all[j].0 {
+                    all[j - 1].1 = all[j - 1].1.max(all[j].1);
+                    all.remove(j);
+                    j -= 1;
+                }
+                while j + 1 < all.len() && all[j + 1].0 <= all[j].1 {
+                    all[j].1 = all[j].1.max(all[j + 1].1);
+                    all.remove(j + 1);
+                }
+            }
+            None => {
+                self.parts.remove(&s.res);
+                self.whole.insert(s.res);
             }
         }
-        out
     }
 }
 
@@ -302,8 +543,88 @@ struct CpuBuffer {
     /// read.
     through: Option<(usize, u64)>,
     size: usize,
-    /// What it held at the submission before (zeros before the first).
+    /// What it held when last looked at (zeros before the first).
     kept: Vec<u8>,
+    /// Per page of `kept`: its hash ([`page_hash`]), 0 where not known. A
+    /// look reads the live page once and the kept one only where the
+    /// hashes differ: half the memory traffic where nothing changed.
+    sums: Vec<u64>,
+    /// A bit per page looked at once: there `kept` is what it held, not
+    /// zeros.
+    looked: Vec<u64>,
+    /// Of a mapping the system watches writes to (the title's memory): a
+    /// bit per page that may differ from `kept`. Pages without it are not
+    /// looked at again.
+    dirty: Option<Vec<u64>>,
+}
+
+/// Starts the system's write watch of `len` bytes at `at` over: false if
+/// that memory is not watched (or not by pages from `at`).
+///
+/// # Safety
+/// `at..at + len` is mapped.
+unsafe fn watch_reset(at: *const u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    // SAFETY: the caller's.
+    (at as usize).is_multiple_of(PAGE) && len > 0 && unsafe { ResetWriteWatch(at.cast(), len) } == 0
+}
+
+/// Sets in `dirty` the pages of `len` bytes at `at` written since the
+/// watch was last reset, and resets it: false if it is not watched.
+///
+/// # Safety
+/// As `watch_reset`.
+unsafe fn watch_take(at: *const u8, len: usize, dirty: &mut [u64], found: &mut Vec<usize>) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    found.resize(len.div_ceil(PAGE), 0);
+    let (mut count, mut granularity) = (found.len(), 0u32);
+    // SAFETY: room for an address per page; the caller's range.
+    let read = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            at.cast(),
+            len,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    if read != 0 || granularity as usize != PAGE {
+        return false;
+    }
+    for &page in &found[..count] {
+        let p = (page - at as usize) / PAGE;
+        dirty[p / 64] |= 1 << (p % 64);
+    }
+    true
+}
+
+/// The runs of `from..to` (of a buffer of `size` bytes) to compare: of a
+/// watched one, its pages marked in `dirty`, whole, which are unmarked.
+fn to_compare(
+    dirty: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    size: usize,
+) -> Vec<(usize, usize)> {
+    let Some(dirty) = dirty else {
+        return vec![(from, to)];
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for p in from / PAGE..to.div_ceil(PAGE) {
+        let (word, bit) = (&mut dirty[p / 64], 1u64 << (p % 64));
+        if *word & bit == 0 {
+            continue;
+        }
+        *word &= !bit;
+        let (a, b) = (p * PAGE, ((p + 1) * PAGE).min(size));
+        match runs.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
 }
 
 // SAFETY: the mapping is of a buffer the struct holds.
@@ -322,14 +643,29 @@ struct Capture {
     contents: Vec<Content>,
     buffers: Vec<CpuBuffer>,
     known: HashSet<u32>,
-    /// Resources descriptors name, or named during the frame.
-    viewed: HashSet<u32>,
+    /// What descriptors name, or named during the frame.
+    viewed: Viewed,
+    /// Of `viewed`, what UAV descriptors name: what the card may write.
+    writable: Viewed,
     /// Read-back buffers for the slow ones: the buffer, its mapping, size,
     /// and how much of it is taken.
     blocks: Vec<(ID3D12Resource, usize, u64, u64)>,
     deltas: File,
     delta_at: AtomicU64,
+    /// For each of `submits`: what the card wrote to memory the CPU sees, as
+    /// it stood when the submission's work had run (bytes in `deltas.bin`).
+    card: Vec<Vec<Delta>>,
+    /// Bytes of `deltas.bin` that are the card's.
+    card_bytes: u64,
+    /// Submissions whose work had not run within [`card_wait_ms`]: what
+    /// their card wrote is counted as the CPU's.
+    card_missed: Vec<u32>,
+    /// Of the parts the last submission's look compared, those its work
+    /// may write: buffer (in `buffers`), from, to.
+    parts: Vec<(usize, usize, usize)>,
     lists: Vec<Arc<Vec<u8>>>,
+    /// The kind of queue each of `lists` was first sent to.
+    kinds: Vec<i32>,
     submits: Vec<wire::Submit>,
     presents: Vec<wire::Present>,
     present_file: File,
@@ -337,6 +673,42 @@ struct Capture {
     calls: Vec<(String, u64)>,
     began: Instant,
     took: BTreeMap<&'static str, std::time::Duration>,
+    /// What looking at the CPU's changes cost: bytes copied through the
+    /// card, bytes compared, and the time of each part.
+    looked: Looked,
+    /// Room for the pages a write watch names.
+    found: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Looked {
+    through: u64,
+    compared: u64,
+    /// Of `compared`: of memory without the system's write watch.
+    unwatched: u64,
+    copying: std::time::Duration,
+    comparing: std::time::Duration,
+    times: u32,
+    /// Of `compared` and `comparing`: the looks after a submission, for
+    /// what the card wrote.
+    card_compared: u64,
+    card_comparing: std::time::Duration,
+}
+
+impl Looked {
+    fn line(&self) -> String {
+        format!(
+            "{} looks at what the CPU changed: {} MB copied through the card in {:.1} s, {} MB compared ({} MB without write watch) in {:.1} s ({} MB in {:.1} s after submissions)",
+            self.times,
+            self.through >> 20,
+            self.copying.as_secs_f64(),
+            self.compared >> 20,
+            self.unwatched >> 20,
+            self.comparing.as_secs_f64(),
+            self.card_compared >> 20,
+            self.card_comparing.as_secs_f64()
+        )
+    }
 }
 
 impl Capture {
@@ -363,11 +735,17 @@ impl Capture {
             contents: Vec::new(),
             buffers: Vec::new(),
             known: HashSet::new(),
-            viewed: HashSet::new(),
+            viewed: Viewed::default(),
+            writable: Viewed::default(),
             blocks: Vec::new(),
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
+            card: Vec::new(),
+            card_bytes: 0,
+            card_missed: Vec::new(),
+            parts: Vec::new(),
             lists: Vec::new(),
+            kinds: Vec::new(),
             submits: Vec::new(),
             presents: Vec::new(),
             present_file: File::create(r.folder.join("present.bin"))?,
@@ -375,6 +753,8 @@ impl Capture {
             calls: not_recorded_calls(),
             began: Instant::now(),
             took: BTreeMap::new(),
+            looked: Looked::default(),
+            found: Vec::new(),
         })
     }
 
@@ -485,6 +865,10 @@ impl Capture {
             if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
                 continue;
             }
+            if left_out(res) {
+                r.problem("contents of resources named by VICTORY_RECORD_LEAVE_OUT are not in the capture");
+                continue;
+            }
             if res.is_buffer() {
                 let mut at = 0;
                 while at < res.desc.width {
@@ -536,12 +920,12 @@ impl Capture {
             }
         }
         room(r, pieces.iter().map(|p| p.len).sum())?;
-        // Into batches, one read-back buffer each.
+        // Into batches, one read-back buffer and one copy list each.
         let mut batches: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut at = 0u64;
         for mut p in pieces {
             at = at.next_multiple_of(512);
-            if at + p.len > STAGING {
+            if at > 0 && at + p.len > BATCH {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -612,16 +996,16 @@ impl Capture {
             }
             // Moved in: the writers end when it goes.
             let todo = todo;
+            let mut sent = 0usize;
             for mut pieces in batches {
-                // The title stands still meanwhile, and its own watchdog ends
-                // it after 30 s (foxhound #18: 1.27 GB in 30 s on an
-                // RTX 5060 Ti): given up first, with a note, and it goes on.
+                // A limit asked for (`time_limit`): given up, with a note,
+                // and the title goes on.
                 if let Some(most) = time_limit()
                     && self.began.elapsed() > most
                 {
                     return Err(format!(
-                        "the capture was given up after {:.1} s with {} MB of the card's memory written, before the \
-                         title's own 30-second watchdog would end it (VICTORY_RECORD_LIMIT_S={}; 0: no limit)",
+                        "the capture was given up after {:.1} s with {} MB of the card's memory written \
+                         (VICTORY_RECORD_LIMIT_S={}; unset or 0: no limit)",
                         self.began.elapsed().as_secs_f64(),
                         end.load(Ordering::Relaxed) >> 20,
                         most.as_secs()
@@ -636,10 +1020,25 @@ impl Capture {
                     continue;
                 }
                 let i = freed.recv()?;
-                let value = self
+                // What each copy list reads, written before it is sent: when
+                // a copy hangs the card, the file names what it read.
+                progress(&r.folder, sent, end.load(Ordering::Relaxed), &pieces, &self.states);
+                sent += 1;
+                // The host makes textures not resident (resident when a draw
+                // first reaches them, evicted when idle), and a copy that
+                // reads one hangs the card: resident for the copy. Residency
+                // is counted per call, so the eviction after gives back only
+                // this one and the host's own count stays as it was.
+                let pageables = pageables(&pieces)?;
+                // SAFETY: live resources (held by `r.held`).
+                unsafe { device.MakeResident(&pageables)? };
+                let ran = self
                     .worker
-                    .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))?;
-                self.worker.wait(value)?;
+                    .send(|list| copy_out(&device, list, &self.states, &pieces, &stagings[i].0))
+                    .and_then(|value| self.worker.wait(value));
+                // SAFETY: as above; the copy has run (or the device is gone).
+                let _ = unsafe { device.Evict(&pageables) };
+                ran?;
                 todo.send((i, pieces))?;
             }
             Ok(())
@@ -673,11 +1072,20 @@ impl Capture {
             }
             let object = res.object();
             let size = res.desc.width as usize;
+            let mut dirty = None;
             let (live, through) = if res.seen == Seen::Cached {
                 let mut data = std::ptr::null_mut();
                 // SAFETY: a live buffer in memory the CPU sees.
                 unsafe { object.Map(0, None, Some(&mut data))? };
-                (data.cast::<u8>().cast_const(), None)
+                let live = data.cast::<u8>().cast_const();
+                // Memory the system watches writes to is looked at again
+                // only where it was written; all of it is unknown at first.
+                // Not while the host's copies reset the watch themselves.
+                // SAFETY: the mapping just made, of `size` bytes.
+                if !crate::watch::write_watch() && unsafe { watch_reset(live, size) } {
+                    dirty = Some(vec![u64::MAX; size.div_ceil(PAGE).div_ceil(64)]);
+                }
+                (live, None)
             } else {
                 let room = self.blocks.iter().position(|b| b.3 + size as u64 <= b.2);
                 let i = match room {
@@ -706,14 +1114,19 @@ impl Capture {
                 through,
                 size,
                 kept: vec![0; size],
+                sums: vec![0; size.div_ceil(PAGE)],
+                looked: vec![0; size.div_ceil(PAGE).div_ceil(64)],
+                dirty,
             });
         }
         Ok(())
     }
 
-    /// What changed in the buffers the CPU sees, of what a submission reads
-    /// of them, since they were last looked at (the first time: what is not
-    /// zero).
+    /// What the CPU changed in the buffers it sees, of what a submission
+    /// reads of them, since they were last looked at (the first time: what
+    /// is not zero). Exact to the word once a buffer was looked at: the look
+    /// after each submission ([`Capture::after`]) took what the card wrote,
+    /// so a part of a page the CPU did not change is not brought.
     fn changed(&mut self, r: &Recorder, reads: &Reads) -> Result<Vec<Delta>, Fault> {
         self.new_buffers(r)?;
         {
@@ -726,15 +1139,89 @@ impl Capture {
             .enumerate()
             .flat_map(|(i, b)| {
                 reads
-                    .pages(b.id, b.size, self.viewed.contains(&b.id))
+                    .pages(b.id, b.size, &self.viewed)
                     .into_iter()
                     .map(move |(from, to)| (i, from, to))
             })
             .collect();
+        self.looked.times += 1;
+        let out = self.scan(&parts, false)?;
+        // The look after the submission: only what its work may write
+        // (within what was just compared, so what is kept is up to date).
+        self.parts = self
+            .buffers
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| {
+                reads
+                    .written_pages(b.id, b.size, &self.writable)
+                    .into_iter()
+                    .map(move |(from, to)| (i, from, to))
+            })
+            .collect();
+        // As it goes: a capture the title does not outlive still says.
+        if self.looked.times % 25 == 1 {
+            tracing::info!(
+                "frame recorder: {}; {} MB of changes",
+                self.looked.line(),
+                self.delta_at.load(Ordering::Relaxed) >> 20
+            );
+        }
+        Ok(out)
+    }
+
+    /// After a submission went to `queue`: once its work has run, what the
+    /// card wrote to the parts the look before it compared, kept apart from
+    /// the CPU's (`card.bin`). The title's memory is the card's too (heaps
+    /// opened over it): without this look, the card's results would come
+    /// with the next submission's changes as if the CPU had made them.
+    fn after(&mut self, queue: &ID3D12CommandQueue) -> Result<(), Fault> {
+        if self.card.len() >= self.submits.len() {
+            return Ok(());
+        }
+        let worker = if self.worker.queue.as_raw() == queue.as_raw() {
+            &mut self.worker
+        } else {
+            match self
+                .others
+                .iter_mut()
+                .find(|w| w.queue.as_raw() == queue.as_raw())
+            {
+                Some(w) => w,
+                None => return Ok(()),
+            }
+        };
+        let ran = worker.idle_within(card_wait_ms())?;
+        let parts = std::mem::take(&mut self.parts);
+        let card = if ran {
+            self.scan(&parts, true)?
+        } else {
+            self.card_missed.push(self.submits.len() as u32 - 1);
+            Vec::new()
+        };
+        self.card_bytes += card.iter().map(|d| d.len).sum::<u64>();
+        self.card.resize_with(self.submits.len() - 1, Vec::new);
+        self.card.push(card);
+        Ok(())
+    }
+
+    /// Compares `parts` (buffer in `buffers`, from, to) with what was kept,
+    /// brings what is kept up to date and writes the changed bytes to
+    /// `deltas.bin`. Of the CPU's changes (`card` false) in a buffer looked
+    /// at before: the changed words; else the changed pages. The card's
+    /// writes are not seen by the system's write watch: their look compares
+    /// all of the parts.
+    fn scan(&mut self, parts: &[(usize, usize, usize)], card: bool) -> Result<Vec<Delta>, Fault> {
+        let began = Instant::now();
+        for &(i, from, to) in parts {
+            if self.buffers[i].through.is_some() {
+                self.looked.through += (to - from) as u64;
+            }
+        }
         if parts.iter().any(|p| self.buffers[p.0].through.is_some()) {
             let (buffers, blocks) = (&self.buffers, &self.blocks);
             self.worker.run(|list| {
-                for &(i, from, to) in &parts {
+                for &(i, from, to) in parts {
                     let b = &buffers[i];
                     if let Some((block, at)) = b.through {
                         // SAFETY: an open list and live buffers.
@@ -751,30 +1238,57 @@ impl Capture {
                 }
             })?;
         }
-        let chunks: Vec<(usize, usize, usize)> = parts
-            .iter()
-            .flat_map(|&(i, from, to)| {
-                (from..to)
-                    .step_by(CHUNK)
-                    .map(move |at| (i, at, CHUNK.min(to - at)))
-            })
-            .collect();
+        let copied = Instant::now();
+        self.looked.copying += copied - began;
+        // What the system saw written since the last look (a write after
+        // this is seen by the next).
+        if !card {
+            for b in &mut self.buffers {
+                if let Some(dirty) = &mut b.dirty {
+                    // SAFETY: the buffer's mapping.
+                    if !unsafe { watch_take(b.live, b.size, dirty, &mut self.found) } {
+                        // No longer watched: all of it is compared from now on.
+                        b.dirty = None;
+                    }
+                }
+            }
+        }
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+        for &(i, from, to) in parts {
+            let b = &mut self.buffers[i];
+            let runs = if card {
+                vec![(from, to)]
+            } else {
+                to_compare(b.dirty.as_mut(), from, to, b.size)
+            };
+            for (from, to) in runs {
+                self.looked.compared += (to - from) as u64;
+                if card {
+                    self.looked.card_compared += (to - from) as u64;
+                }
+                if card || b.dirty.is_none() {
+                    self.looked.unwatched += (to - from) as u64;
+                }
+                chunks.extend(
+                    (from..to)
+                        .step_by(CHUNK)
+                        .map(|at| (i, at, CHUNK.min(to - at))),
+                );
+            }
+        }
         // Each chunk is one thread's; threads share what is kept by parts.
-        struct Kept(*mut u8);
+        struct Kept(*mut u8, *mut u64);
         // SAFETY: parts of it are used by one thread each.
         unsafe impl Sync for Kept {}
         let kept: Vec<Kept> = self
             .buffers
             .iter_mut()
-            .map(|b| Kept(b.kept.as_mut_ptr()))
+            .map(|b| Kept(b.kept.as_mut_ptr(), b.sums.as_mut_ptr()))
             .collect();
         let next = AtomicUsize::new(0);
         let out: std::sync::Mutex<Vec<Delta>> = std::sync::Mutex::default();
         let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .clamp(1, 16)
-            .min(chunks.len().max(1));
+        let threads = compare_threads().min(chunks.len().max(1));
         let (buffers, file, end) = (&self.buffers, &self.deltas, &self.delta_at);
         std::thread::scope(|scope| {
             for _ in 0..threads {
@@ -785,11 +1299,18 @@ impl Capture {
                         let Some(&(b, at, len)) = chunks.get(i) else {
                             break;
                         };
+                        // Of the CPU's, the changed words of pages looked at
+                        // before (read here only: marked after the threads).
+                        let exact = (!card).then_some((&buffers[b].looked[..], at / PAGE));
+                        // The sums of the chunk's pages: those of a chunk
+                        // that starts on a page are its own.
+                        let sums = at.is_multiple_of(PAGE).then(|| kept[b].1.wrapping_add(at / PAGE));
                         // SAFETY: a chunk of the buffer's memory (it may
                         // change meanwhile: what is kept is what was read)
-                        // and of what is kept, which no other thread has.
+                        // and of what is kept and its sums, which no other
+                        // thread has.
                         let runs = unsafe {
-                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), len)
+                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), sums, len, exact)
                         };
                         for (from, to) in runs {
                             // SAFETY: as above.
@@ -817,6 +1338,16 @@ impl Capture {
         }
         let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
         out.sort_by_key(|d| (d.res, d.at));
+        for (i, at, len) in chunks {
+            let looked = &mut self.buffers[i].looked;
+            for p in at / PAGE..(at + len).div_ceil(PAGE) {
+                looked[p / 64] |= 1 << (p % 64);
+            }
+        }
+        self.looked.comparing += copied.elapsed();
+        if card {
+            self.looked.card_comparing += copied.elapsed();
+        }
         Ok(out)
     }
 
@@ -824,6 +1355,7 @@ impl Capture {
         &mut self,
         r: &Recorder,
         _queue: &ID3D12CommandQueue,
+        kind: i32,
         lists: &[Option<Arc<Vec<u8>>>],
     ) -> Result<(), Fault> {
         let first = !self.started;
@@ -839,8 +1371,12 @@ impl Capture {
             let heaps: Vec<Arc<Heap>> = read(&r.descriptors).visible().cloned().collect();
             for h in heaps {
                 let runs = runs_of(r, &h.all());
-                self.viewed
-                    .extend(runs.iter().flat_map(|(_, _, s)| [s.res, s.counter]));
+                for (_, _, s) in &runs {
+                    self.viewed.add(s);
+                    if s.kind == slot::UAV {
+                        self.writable.add(s);
+                    }
+                }
                 self.heaps.push((h, runs));
             }
         } else {
@@ -862,7 +1398,10 @@ impl Capture {
                 for i in at..at + n {
                     if seen.insert((heap, i)) {
                         let s = resolved(r, h.get(i));
-                        self.viewed.extend([s.res, s.counter]);
+                        self.viewed.add(&s);
+                        if s.kind == slot::UAV {
+                            self.writable.add(&s);
+                        }
                         views.push((heap, i, s));
                     }
                 }
@@ -890,6 +1429,7 @@ impl Capture {
                     Some(i) => i as u32,
                     None => {
                         self.lists.push(commands.clone());
+                        self.kinds.push(kind);
                         self.lists.len() as u32 - 1
                     }
                 },
@@ -948,6 +1488,7 @@ impl Capture {
         let mut resources: Vec<wire::Resource> = Vec::new();
         {
             let names = lock(&r.names);
+            let castable = lock(&r.castable);
             for res in read(&r.resources).values() {
                 let state = match (res.is_buffer(), res.late) {
                     (true, _) => vec![COMMON],
@@ -964,6 +1505,7 @@ impl Capture {
                     idle: self.idle.contains(&res.id),
                     late: res.late,
                     name: names.get(&res.id).cloned().unwrap_or_default(),
+                    castable: castable.get(&res.id).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -1050,6 +1592,8 @@ impl Capture {
         }
         let (adapter, vendor, device) = gpu::adapter(&self.worker.device);
         let mut notes = r.problems();
+        // Which condition started the recording (`VICTORY_RECORD_WHEN`).
+        notes.splice(0..0, super::when::fired().map(|f| f.line()));
         let bytes: u64 = self
             .contents
             .iter()
@@ -1057,7 +1601,7 @@ impl Capture {
             .map(|c| c.len)
             .sum();
         notes.push(format!(
-            "{} submissions, {} lists, {} resources, {} pipelines; {} MB of the card's memory, {} MB of changes by the CPU; {:.1} s: {}",
+            "{} submissions, {} lists, {} resources, {} pipelines; {} MB of the card's memory, {} MB of changes; {:.1} s: {}",
             self.submits.len(),
             self.lists.len(),
             resources.len(),
@@ -1066,6 +1610,14 @@ impl Capture {
             self.delta_at.load(Ordering::Relaxed) >> 20,
             self.began.elapsed().as_secs_f64(),
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
+        ));
+        notes.push(self.looked.line());
+        let total = self.delta_at.load(Ordering::Relaxed);
+        notes.push(format!(
+            "changes by the CPU and by the card kept apart (card.bin): {} MB the CPU's, to the word; {} MB the card's, by page; {} submissions not waited for",
+            total.saturating_sub(self.card_bytes) >> 20,
+            self.card_bytes >> 20,
+            self.card_missed.len()
         ));
         for n in &notes {
             tracing::info!("frame recorder: {n}");
@@ -1102,8 +1654,9 @@ impl Capture {
             lists: self
                 .lists
                 .iter()
-                .map(|l| wire::List {
-                    kind: D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+                .zip(&self.kinds)
+                .map(|(l, &kind)| wire::List {
+                    kind,
                     commands: wire::Blob(l.to_vec()),
                 })
                 .collect(),
@@ -1111,6 +1664,13 @@ impl Capture {
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
         };
+        let mut card = std::mem::take(&mut self.card);
+        card.resize_with(frame.submits.len(), Vec::new);
+        wire::CardWrites {
+            submits: card,
+            missed: std::mem::take(&mut self.card_missed),
+        }
+        .write(&r.folder.join("card.bin"))?;
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
         tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
@@ -1125,6 +1685,41 @@ struct Piece {
     count: u32,
     len: u64,
     at: u64,
+}
+
+/// The resources `pieces` read, once each, as pageables.
+fn pageables(pieces: &[Piece]) -> Result<Vec<Option<ID3D12Pageable>>, Fault> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in pieces.iter().filter(|p| seen.insert(p.res.id)) {
+        out.push(Some(p.res.object().cast::<ID3D12Pageable>()?));
+    }
+    Ok(out)
+}
+
+/// Writes `contents-progress.txt`: the copy list about to be sent of the
+/// card's memory, one line per piece. Best effort: a capture does not fail
+/// for it.
+fn progress(folder: &std::path::Path, list: usize, written: u64, pieces: &[Piece], states: &States) {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "copy list {list} of the card's memory, sent after {} MB written; its pieces (resource, description, first, count, bytes, how it got its memory, recorded states):\n",
+        written >> 20
+    );
+    for p in pieces {
+        let _ = writeln!(
+            text,
+            "{} {} {} {} {} {:?} {:?}",
+            p.res.id,
+            describe(&p.res),
+            p.first,
+            p.count,
+            p.len,
+            p.res.place,
+            states.get(p.res.id)
+        );
+    }
+    let _ = std::fs::write(folder.join("contents-progress.txt"), text);
 }
 
 /// Records the copies of `pieces` into `to`. Textures are moved to a state
@@ -1324,25 +1919,70 @@ fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
 }
 
 /// Compares `len` bytes at `live` with those at `kept`, page by page, brings
-/// the changed ones in `kept` up to date, and answers their runs.
+/// the changed ones in `kept` up to date, and answers their runs: whole
+/// pages, or the changed 4-byte words of those `exact` marks (a bit per page
+/// of the buffer, and the page `live` is in it; `live` and `kept` are
+/// aligned alike). With `sums` (a hash per whole page of `kept`, from
+/// `live`'s page start, 0 where not known), a whole page whose hash is
+/// unchanged is not compared, and the sums are kept up to date.
 ///
 /// # Safety
-/// Both are `len` bytes; `kept` is the caller's alone.
-unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize, usize)> {
+/// Both are `len` bytes; `kept`, and `sums` for its pages, are the
+/// caller's alone.
+unsafe fn changed_runs(
+    live: *const u8,
+    kept: *mut u8,
+    sums: Option<*mut u64>,
+    len: usize,
+    exact: Option<(&[u64], usize)>,
+) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut add = |from: usize, to: usize| match runs.last_mut() {
+        Some(last) if last.1 == from => last.1 = to,
+        _ => runs.push((from, to)),
+    };
+    // Read once: title threads may write it meanwhile, and what is kept is
+    // what was compared.
+    let mut page = [0u8; PAGE];
     let mut at = 0;
     while at < len {
         let n = PAGE.min(len - at);
         // SAFETY: the caller's.
         unsafe {
-            let same = std::slice::from_raw_parts(live.add(at), n)
-                == std::slice::from_raw_parts(kept.add(at), n);
-            if !same {
-                std::ptr::copy_nonoverlapping(live.add(at), kept.add(at), n);
-                match runs.last_mut() {
-                    Some(last) if last.1 == at => last.1 = at + n,
-                    _ => runs.push((at, at + n)),
+            std::ptr::copy_nonoverlapping(live.add(at), page.as_mut_ptr(), n);
+            // A whole page's hash, when it has a sum to compare with: equal,
+            // the kept page is not read.
+            let sum = sums.filter(|_| n == PAGE).map(|s| s.add(at / PAGE));
+            let hash = sum.map(|_| page_hash(&page));
+            if let (Some(s), Some(h)) = (sum, hash)
+                && *s == h
+            {
+                at += n;
+                continue;
+            }
+            let (now, was) = (&page[..n], std::slice::from_raw_parts_mut(kept.add(at), n));
+            let p = exact.map(|(bits, first)| (bits, first + at / PAGE));
+            match (sum, hash) {
+                (Some(s), Some(h)) => *s = h,
+                // Part of a page: what is kept changes in part, its hash is
+                // no longer known.
+                _ => {
+                    if let Some(s) = sums {
+                        *s.add(at / PAGE) = 0;
+                    }
                 }
+            }
+            if now != was {
+                if p.is_some_and(|(bits, p)| bits[p / 64] & 1 << (p % 64) != 0) {
+                    for (w, (a, b)) in now.chunks(4).zip(was.chunks(4)).enumerate() {
+                        if a != b {
+                            add(at + w * 4, at + w * 4 + a.len());
+                        }
+                    }
+                } else {
+                    add(at, at + n);
+                }
+                was.copy_from_slice(now);
             }
         }
         at += n;
@@ -1350,9 +1990,84 @@ unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize
     runs
 }
 
+/// Threads a look compares with: every logical processor (hashing pages
+/// is work for each; 1 GiB, 1% changed: 41 GB/s with 6 threads of 12, 50
+/// with 12, `compare_speed`).
+fn compare_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16)
+}
+
+/// A page's hash for [`CpuBuffer::sums`]: never 0 (not known). xxh3, not a
+/// linear sum, where changes such as two flipped top bits cancel.
+fn page_hash(page: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(page).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_pages_are_found_by_write_watch() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let len = 70 * PAGE;
+        // SAFETY: a fresh allocation, freed at the end.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!at.is_null());
+        let mut dirty = vec![u64::MAX; 70usize.div_ceil(64)];
+        let mut found = Vec::new();
+        // SAFETY: the allocation above.
+        unsafe {
+            assert!(watch_reset(at, len));
+            assert!(!watch_reset(at.add(1), len - 1), "not by pages");
+            // At first all is unknown: what a part reads is compared once.
+            assert_eq!(
+                to_compare(Some(&mut dirty), 100, 2 * PAGE + 5, len),
+                [(0, 3 * PAGE)]
+            );
+            assert!(to_compare(Some(&mut dirty), 0, 3 * PAGE, len).is_empty());
+            at.add(PAGE + 7).write_volatile(1);
+            at.add(66 * PAGE).write_volatile(2);
+            assert!(watch_take(at, len, &mut dirty, &mut found));
+            assert_eq!(
+                to_compare(Some(&mut dirty), 0, 3 * PAGE, len),
+                [(PAGE, 2 * PAGE)]
+            );
+            // Taken and reset: not seen again until written again.
+            assert!(watch_take(at, len, &mut dirty, &mut found));
+            assert!(to_compare(Some(&mut dirty), 0, 3 * PAGE, len).is_empty());
+            assert_eq!(
+                to_compare(Some(&mut dirty), 60 * PAGE, len, len - 10),
+                [(60 * PAGE, len - 10)],
+                "never compared before; to the end of the buffer"
+            );
+            at.add(66 * PAGE).write_volatile(3);
+            assert!(watch_take(at, len, &mut dirty, &mut found));
+            assert_eq!(
+                to_compare(Some(&mut dirty), 0, len, len),
+                [(3 * PAGE, 60 * PAGE), (66 * PAGE, 67 * PAGE)],
+                "those never compared, and the one written"
+            );
+            let mut plain = vec![0u64; 2];
+            assert!(
+                !watch_take(plain.as_ptr().cast(), PAGE, &mut plain, &mut found),
+                "the heap"
+            );
+            assert_eq!(VirtualFree(at.cast(), 0, MEM_RELEASE), 1);
+        }
+        assert_eq!(to_compare(None, 3, 9, 10), [(3, 9)]);
+    }
 
     #[test]
     fn changes_are_found_by_page() {
@@ -1360,7 +2075,7 @@ mod tests {
         let mut kept = live.clone();
         let find = |live: &[u8], kept: &mut [u8]| {
             // SAFETY: two arrays of one length.
-            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), live.len()) }
+            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), None, live.len(), None) }
         };
         assert!(find(&live, &mut kept).is_empty());
         live[PAGE + 5] = 1;
@@ -1372,6 +2087,171 @@ mod tests {
         );
         assert_eq!(live, kept);
         assert!(find(&live, &mut kept).is_empty());
+    }
+
+    #[test]
+    fn changes_are_found_by_word() {
+        let mut live = vec![0u8; 2 * PAGE + 6];
+        let mut kept = live.clone();
+        let all = [u64::MAX];
+        let mut sums = vec![0u64; live.len().div_ceil(PAGE)];
+        let sums = sums.as_mut_ptr();
+        let find = |live: &[u8], kept: &mut [u8]| {
+            // SAFETY: two arrays of one length, a sum per page.
+            unsafe {
+                changed_runs(
+                    live.as_ptr(),
+                    kept.as_mut_ptr(),
+                    Some(sums),
+                    live.len(),
+                    Some((&all, 0)),
+                )
+            }
+        };
+        live[5] = 1;
+        live[8] = 2;
+        live[PAGE - 1] = 3;
+        live[PAGE] = 4;
+        live[2 * PAGE + 5] = 5;
+        // Words 4..12 run together, the last word of the first page runs
+        // into the first of the second; the tail is a part of a word.
+        assert_eq!(
+            find(&live, &mut kept),
+            [(4, 12), (PAGE - 4, PAGE + 4), (2 * PAGE + 4, 2 * PAGE + 6)]
+        );
+        assert_eq!(live, kept);
+        assert!(find(&live, &mut kept).is_empty());
+        // A page not looked at before is taken whole: what is kept of it is
+        // zeros, not what it held (here only page 1 was looked at).
+        let second = [0b10];
+        live[PAGE + 9] = 6;
+        live[2 * PAGE + 4] = 7;
+        // SAFETY: as above.
+        let runs = unsafe {
+            changed_runs(
+                live.as_ptr(),
+                kept.as_mut_ptr(),
+                Some(sums),
+                live.len(),
+                Some((&second, 0)),
+            )
+        };
+        assert_eq!(runs, [(PAGE + 8, PAGE + 12), (2 * PAGE, 2 * PAGE + 6)]);
+    }
+
+    /// A page's hash spares reading what is kept where nothing changed,
+    /// and a look at part of a page forgets it: what is kept changed there.
+    #[test]
+    fn page_hashes_skip_unchanged_pages_and_part_looks_forget_them() {
+        let mut live = vec![7u8; 3 * PAGE];
+        let mut kept = vec![0u8; 3 * PAGE];
+        let mut sums = vec![0u64; 3];
+        let look = |live: &[u8], kept: &mut [u8], sums: &mut [u64], from: usize, len: usize| {
+            // SAFETY: arrays of one length, a sum per page; `from` on a page.
+            unsafe {
+                changed_runs(
+                    live.as_ptr().add(from),
+                    kept.as_mut_ptr().add(from),
+                    Some(sums.as_mut_ptr().add(from / PAGE)),
+                    len,
+                    None,
+                )
+            }
+        };
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE), [(0, 3 * PAGE)]);
+        assert!(sums.iter().all(|&s| s != 0));
+        // What is kept but unread where the hash matches: a stale kept page
+        // is not seen (the hash stands for it).
+        kept[PAGE + 1] = 9;
+        assert!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE).is_empty());
+        kept[PAGE + 1] = 7;
+        live[2 * PAGE + 3] = 1;
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE), [(2 * PAGE, 3 * PAGE)]);
+        // A look at part of the first page changes what is kept there.
+        live[10] = 3;
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 100), [(0, 100)]);
+        assert_eq!(sums[0], 0, "a part look forgets the page's hash");
+        live[10] = 7;
+        assert_eq!(look(&live, &mut kept, &mut sums, 0, 3 * PAGE), [(0, PAGE)]);
+        assert_eq!(live, kept);
+    }
+
+    /// Compares 1 GiB as the recorder does, with and without page hashes,
+    /// 1% of pages changed between looks (`--ignored --nocapture`).
+    #[test]
+    #[ignore = "a measure, not a check"]
+    fn compare_speed() {
+        let len = 1usize << 30;
+        let threads = compare_threads();
+        let mut live = vec![0u8; len];
+        for (i, b) in live.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(2654435761) >> 13) as u8;
+        }
+        for hashed in [false, true] {
+            let mut kept = live.clone();
+            let mut sums = vec![0u64; len / PAGE];
+            let mut best = f64::MAX;
+            for round in 0..4usize {
+                for p in (round..len / PAGE).step_by(100) {
+                    live[p * PAGE + 8] ^= 1;
+                }
+                struct P(*const u8, *mut u8, *mut u64);
+                // SAFETY: each thread its own chunks.
+                unsafe impl Sync for P {}
+                let ptrs = P(live.as_ptr(), kept.as_mut_ptr(), sums.as_mut_ptr());
+                let next = AtomicUsize::new(0);
+                let began = Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            let ptrs = &ptrs;
+                            loop {
+                                let at = next.fetch_add(1, Ordering::Relaxed) * CHUNK;
+                                if at >= len {
+                                    break;
+                                }
+                                // SAFETY: a chunk of each array, this thread's.
+                                unsafe {
+                                    let sums = hashed.then(|| ptrs.2.add(at / PAGE));
+                                    changed_runs(ptrs.0.add(at), ptrs.1.add(at), sums, CHUNK, None);
+                                }
+                            }
+                        });
+                    }
+                });
+                if round > 0 {
+                    best = best.min(began.elapsed().as_secs_f64());
+                }
+            }
+            println!(
+                "hashed {hashed}: 1 GiB in {:.1} ms, {:.1} GB/s compared ({threads} threads)",
+                best * 1e3,
+                len as f64 / best / 1e9
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_submission_may_write() {
+        let mut reads = Reads::default();
+        reads.note(&[
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 0, va: Va::At { res: 3, offset: 0 } },
+            Cmd::RootView { graphics: false, kind: slot::SRV, param: 1, va: Va::At { res: 4, offset: 0 } },
+            Cmd::CopyBuffer { dst: 9, dst_at: 8192, src: 4, src_at: 0, len: 16 },
+        ]);
+        let none = Viewed::default();
+        let mut writable = Viewed::default();
+        writable.add(&Slot { kind: slot::UAV, res: 5, ..Slot::EMPTY });
+        // No shader runs yet: views are not written, the copy is.
+        assert!(reads.written_pages(3, 100, &none).is_empty(), "a UAV root view, no work");
+        assert!(reads.written_pages(5, 100, &writable).is_empty(), "a UAV descriptor, no work");
+        assert_eq!(reads.written_pages(9, 1 << 20, &none), [(8192, 12288)]);
+        reads.note(&[Cmd::Dispatch { groups: [1, 1, 1] }]);
+        assert_eq!(reads.written_pages(3, 100, &none), [(0, 100)], "a UAV root view");
+        assert!(reads.written_pages(4, 1 << 20, &none).is_empty(), "read only");
+        assert_eq!(reads.pages(4, 1 << 20, &none), [(0, 1 << 20)]);
+        assert_eq!(reads.written_pages(9, 1 << 20, &none), [(8192, 12288)], "a copy's destination");
+        assert_eq!(reads.written_pages(5, 100, &writable), [(0, 100)], "a UAV descriptor");
     }
 
     #[test]
@@ -1415,21 +2295,83 @@ mod tests {
                 va: Va::At { res: 4, offset: 5 },
             },
         ]);
-        assert_eq!(reads.pages(1, 1 << 20, false), [(0, 8192), (16384, 20480)]);
+        let none = Viewed::default();
+        assert_eq!(reads.pages(1, 1 << 20, &none), [(0, 8192), (16384, 20480)]);
         assert_eq!(
-            reads.pages(1, 20_100, false),
+            reads.pages(1, 20_100, &none),
             [(0, 8192), (16384, 20_100)],
             "its end"
         );
-        assert_eq!(reads.pages(2, 1 << 20, false), [(4096, 8192)]);
-        assert_eq!(reads.pages(3, 100, false), [(0, 100)]);
-        assert_eq!(reads.pages(4, 100, false), [(0, 100)]);
+        assert_eq!(reads.pages(2, 1 << 20, &none), [(4096, 8192)]);
+        assert_eq!(reads.pages(3, 100, &none), [(0, 100)]);
+        assert_eq!(reads.pages(4, 100, &none), [(0, 100)]);
+        let mut viewed = Viewed::default();
+        viewed.add(&Slot {
+            kind: slot::SRV,
+            res: 5,
+            ..Slot::EMPTY
+        });
         assert_eq!(
-            reads.pages(5, 100, true),
+            reads.pages(5, 100, &viewed),
             [(0, 100)],
-            "a descriptor names it"
+            "a view without a description names all of it"
         );
-        assert!(reads.pages(5, 100, false).is_empty() && reads.pages(9, 100, false).is_empty());
+        assert!(reads.pages(5, 100, &none).is_empty());
+        assert_eq!(
+            reads.pages(9, 100, &none),
+            [(0, 100)],
+            "a copy's destination: the look after the submission takes what the card wrote"
+        );
+        // A view's range: its pages, with what copies read.
+        let mut cbv = Slot {
+            kind: slot::CBV,
+            described: 1,
+            res: 2,
+            ..Slot::EMPTY
+        };
+        cbv.set_address(65536);
+        cbv.desc[8..12].copy_from_slice(&256u32.to_le_bytes());
+        viewed.add(&cbv);
+        assert_eq!(reads.pages(2, 1 << 20, &viewed), [(4096, 8192), (65536, 69632)]);
+    }
+
+    /// A buffer view's description, as D3D12 lays it out.
+    fn buffer_view(kind: u8, first: u64, n: u32, stride: u32, flags: u32) -> Slot {
+        let mut s = Slot {
+            kind,
+            described: 1,
+            res: 7,
+            ..Slot::EMPTY
+        };
+        let at = if kind == slot::SRV { 16 } else { 8 };
+        s.desc[4..8].copy_from_slice(&1u32.to_le_bytes());
+        s.desc[at..at + 8].copy_from_slice(&first.to_le_bytes());
+        s.desc[at + 8..at + 12].copy_from_slice(&n.to_le_bytes());
+        s.desc[at + 12..at + 16].copy_from_slice(&stride.to_le_bytes());
+        s.desc[32..36].copy_from_slice(&flags.to_le_bytes());
+        s
+    }
+
+    #[test]
+    fn what_buffer_views_name() {
+        assert_eq!(buffer_view(slot::SRV, 10, 4, 0, 1).buffer_bytes(), Some((40, 56)), "raw");
+        assert_eq!(buffer_view(slot::SRV, 2, 3, 12, 0).buffer_bytes(), Some((24, 60)), "structured");
+        assert_eq!(buffer_view(slot::SRV, 1, 1, 0, 0).buffer_bytes(), Some((16, 32)), "typed");
+        assert_eq!(buffer_view(slot::UAV, 4, 2, 8, 0).buffer_bytes(), Some((32, 48)));
+        let mut texture = buffer_view(slot::SRV, 0, 1, 0, 0);
+        texture.desc[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(texture.buffer_bytes(), None, "not a buffer view");
+        let mut viewed = Viewed::default();
+        for (first, n) in [(0, 4), (100, 4), (2, 4), (50, 1), (6, 44)] {
+            viewed.add(&buffer_view(slot::SRV, first, n, 0, 1));
+        }
+        assert_eq!(viewed.parts[&7], [(0, 204), (400, 416)], "merged");
+        viewed.add(&Slot {
+            kind: slot::UAV,
+            res: 7,
+            ..Slot::EMPTY
+        });
+        assert!(viewed.whole.contains(&7) && !viewed.parts.contains_key(&7));
     }
 
     #[test]

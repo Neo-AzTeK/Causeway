@@ -1,7 +1,9 @@
-//! Probe (diagnostics, `VICTORY_PROBE_VRAM_COPIES=1`): host copies of title
-//! buffers in video memory, to test whether shaders reading them from system
-//! memory over the bus is what the GPU's time goes to (`docs/memory.md`,
-//! H6.1; `docs/memory.md`, step 2).
+//! Host copies of title buffers in video memory (`VICTORY_PROBE_VRAM_COPIES`,
+//! default `large`: copies of 16 MiB and more, and copies made for shaders'
+//! writes, `crate::shadow::for_writes`), so shaders do not reach them in
+//! system memory over the bus (`docs/memory.md`, H6.1 and step 2;
+//! `docs/TODO/frame-100ms.md`): the card's stores there cost far more than
+//! its loads.
 //!
 //! A copy made while the budget has room for it ([`crate::vram::room_for_copy`]:
 //! idle textures are lowered first, textures shaders read keep room) gets a
@@ -23,33 +25,72 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Whether the probe is on, and whether past the budget (`force`), read once.
-fn mode() -> (bool, bool) {
-    static ON: OnceLock<(bool, bool)> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
-        Ok("1") => (true, false),
-        Ok("force") => (true, true),
-        _ => (false, false),
+/// Where copies go, read once from `VICTORY_PROBE_VRAM_COPIES`.
+#[derive(Clone, Copy)]
+struct Mode {
+    /// Copies get a buffer in video memory at all.
+    on: bool,
+    /// Past the budget too (`force`).
+    force: bool,
+    /// The least size of a copy placed there.
+    least: u64,
+    /// Copies made for shaders' writes go there whatever their size.
+    written: bool,
+}
+
+/// The default, `large`: copies of 16 MiB and more, and copies made for
+/// shaders' writes, within the budget. A replay of a world frame put the
+/// GPU gain of copies in video memory there, and a run saved ~80-120 ms of
+/// GPU a frame with the large ones (`docs/TODO/frame-100ms.md`); the
+/// buffers the card wrote, on the card in a replay, took the frame from
+/// ~1,375 to ~910 ms. Other small copies make no uploads or bring-backs.
+/// `size` places by size alone, `0` turns it off, `1` places every copy,
+/// `force` every copy past the budget too. Tests take off unless the
+/// variable is set, so a test's copies stay where it put them.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let large = Mode { on: true, force: false, least: 16 << 20, written: true };
+        let off = Mode { on: false, force: false, least: 0, written: false };
+        match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
+            Ok("0") => off,
+            Ok("size") => Mode { written: false, ..large },
+            Ok("1") => Mode { least: 0, ..large },
+            Ok("force") => Mode { on: true, force: true, least: 0, written: true },
+            Err(_) if cfg!(test) => off,
+            _ => large,
+        }
     })
 }
 
-/// Whether the probe is on.
+impl Mode {
+    /// Whether a copy of `size` bytes, made for shaders' writes or not
+    /// (`written`), goes to video memory (the budget apart).
+    fn places(self, size: u64, written: bool) -> bool {
+        self.on && (size >= self.least || (written && self.written))
+    }
+}
+
+/// Whether copies go in video memory.
 pub(crate) fn wanted() -> bool {
-    mode().0
+    mode().on
 }
 
 /// A buffer of `size` bytes in video memory that shaders read and write,
-/// for a copy whose system buffer is as large; none when the probe is off,
-/// the budget has no room for it (unless `force`: past the budget, the
-/// system pages host textures out instead) or the host refuses.
-pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
+/// for a copy whose system buffer is as large; none when placement is off,
+/// the copy is under its least size and not made for shaders' writes
+/// (`written`), the budget has no room for it (unless `force`: past the
+/// budget, the system pages host textures out instead) or the host
+/// refuses.
+pub(crate) fn twin(size: u64, written: bool) -> Option<ID3D12Resource> {
     #[cfg(test)]
-    let (on, force) = if tests::TWIN_HERE.get() { (true, true) } else { mode() };
+    let mode = if tests::TWIN_HERE.get() { Mode { on: true, force: true, least: 0, written: true } } else { mode() };
     #[cfg(not(test))]
-    let (on, force) = mode();
-    if !on {
+    let mode = mode();
+    if !mode.places(size, written) {
         return None;
     }
+    let force = mode.force;
     if !(force || crate::vram::room_for_copy(size)) {
         let mut n = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         n.0 += 1;
@@ -94,11 +135,99 @@ pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
     }
 }
 
+/// Title memory ranges: (start, length).
+type Ranges = std::collections::HashSet<(u64, u64)>;
+
+/// The written list: its file and the ranges in it.
+static LIST: OnceLock<(std::path::PathBuf, Mutex<Ranges>)> = OnceLock::new();
+
+/// Keeps the written list in `file`: the title memory ranges of copies
+/// shaders were seen writing in system memory, one `<start> <length>` line
+/// each (hexadecimal), appended as they are seen (a run killed at any time
+/// keeps what it saw; a line cut short is skipped). A copy made later of a
+/// range in it, in this run or the next, goes to video memory as one made
+/// for shaders' writes ([`remembered`]). The title's addresses repeat from
+/// run to run (the BVH copies of three recordings were at the same ones).
+pub(crate) fn use_written_list(file: std::path::PathBuf) {
+    let ranges = std::fs::read_to_string(&file).map(|t| parse(&t)).unwrap_or_default();
+    if !ranges.is_empty() {
+        let bytes: u64 = ranges.iter().map(|r| r.1).sum();
+        tracing::info!("video-memory copies (probe): {} written copies remembered, {} MB", ranges.len(), bytes >> 20);
+    }
+    let _ = LIST.set((file, Mutex::new(ranges)));
+}
+
+/// The ranges of a written list's text.
+fn parse(text: &str) -> Ranges {
+    text.lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once(' ')?;
+            Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b.trim(), 16).ok()?))
+        })
+        .collect()
+}
+
+/// Whether an earlier look saw shaders write a copy of `[start, start +
+/// len)` in system memory (the written list).
+pub(crate) fn remembered(start: u64, len: u64) -> bool {
+    mode().written
+        && LIST.get().is_some_and(|(_, l)| l.lock().unwrap_or_else(|e| e.into_inner()).contains(&(start, len)))
+}
+
+/// Puts `[start, start + len)` into the written list, once.
+fn remember(start: u64, len: u64) {
+    let Some((file, list)) = LIST.get() else {
+        return;
+    };
+    if !list.lock().unwrap_or_else(|e| e.into_inner()).insert((start, len)) {
+        return;
+    }
+    use std::io::Write;
+    let line = format!("{start:x} {len:x}
+");
+    let wrote = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = wrote {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(error = %e, file = %file.display(), "written copies not kept for later runs"));
+    }
+}
+
 /// Video-memory copies made so far, and their bytes.
 static TWINS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// Copies the budget kept in system memory so far, and their bytes.
 static KEPT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Copies shaders were seen writing, and their bytes: in video memory, in
+/// system memory.
+static WRITTEN: Mutex<[(u64, u64); 2]> = Mutex::new([(0, 0); 2]);
+
+/// Shaders write a copy of `[start, start + len)` (once per copy): in video
+/// memory (`video`) or system memory, where its place was fixed when it was
+/// made. One in system memory goes into the written list
+/// ([`use_written_list`]) for later runs.
+pub(crate) fn written(video: bool, start: u64, len: u64) {
+    if !video {
+        remember(start, len);
+    }
+    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = &mut w[usize::from(!video)];
+    n.0 += 1;
+    n.1 += len;
+    if n.0.is_power_of_two() {
+        tracing::info!(
+            "copies shaders write (probe): {} in video memory ({} MB), {} in system memory ({} MB)",
+            w[0].0,
+            w[0].1 >> 20,
+            w[1].0,
+            w[1].1 >> 20
+        );
+    }
+}
 
 /// One range to bring to video memory: (destination, source, offset, bytes).
 type Range = (ID3D12Resource, ID3D12Resource, u64, u64);
@@ -337,6 +466,32 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::Mode;
+
+    #[test]
+    fn a_written_list_reads_its_whole_lines() {
+        let ranges = super::parse("9680000000 400000
+12 10000
+zz 1
+968c0");
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.contains(&(0x96_8000_0000, 0x40_0000)));
+        assert!(ranges.contains(&(0x12, 0x1_0000)));
+    }
+
+    #[test]
+    fn written_copies_are_placed_whatever_their_size() {
+        let large = Mode { on: true, force: false, least: 16 << 20, written: true };
+        assert!(large.places(4 << 20, true));
+        assert!(!large.places(4 << 20, false));
+        assert!(large.places(16 << 20, false));
+        let size = Mode { written: false, ..large };
+        assert!(!size.places(4 << 20, true));
+        assert!(size.places(32 << 20, true));
+        let off = Mode { on: false, force: false, least: 0, written: false };
+        assert!(!off.places(32 << 20, true));
+    }
+
     thread_local! {
         /// Copies made on this thread get a buffer in video memory, past
         /// the budget (tests only: other tests' threads keep theirs).

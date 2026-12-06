@@ -224,6 +224,11 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::note_memory_on_crash(victory_gpu::trail::note);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    watch_table(
+        image.base(),
+        image.info().size_of_image as usize,
+        &cfg.cache_dir,
+    );
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -268,6 +273,59 @@ fn watch(base: usize, size: usize) {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
+/// Debugging aid: `VICTORY_WATCH_TABLE=<pointer rva>:<count rva>:<stride>`
+/// (hex) saves an array the title keeps in its heap: title+<pointer rva>
+/// holds its address, title+<count rva> its u32 entry count, each entry is
+/// <stride> bytes. Polled every second; when the entries' bytes change it
+/// logs the address and count and writes them to `table-<pointer rva>.bin` in the
+/// cache dir (the last save is the latest state). It reads the title's own
+/// memory without a guard: a table freed between the poll and the copy ends
+/// the run, so use it on arrays that live for the run.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn watch_table(base: usize, size: usize, dir: &Path) {
+    let Ok(spec) = std::env::var("VICTORY_WATCH_TABLE") else {
+        return;
+    };
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let parts: Vec<usize> = spec.split(':').filter_map(hex).collect();
+    let [pointer_rva, count_rva, stride] = parts[..] else {
+        eprintln!("VIctory: VICTORY_WATCH_TABLE wants <pointer rva>:<count rva>:<stride>");
+        return;
+    };
+    if pointer_rva + 8 > size || count_rva + 4 > size || stride == 0 {
+        return;
+    }
+    let file = dir.join(format!("table-{pointer_rva:x}.bin"));
+    std::thread::spawn(move || {
+        let mut seen = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            // SAFETY: eight and four bytes inside the mapped image, checked above.
+            let (at, count) = unsafe {
+                (
+                    ((base + pointer_rva) as *const usize).read_volatile(),
+                    ((base + count_rva) as *const u32).read_volatile() as usize,
+                )
+            };
+            if at == 0 || count == 0 || count > 1 << 16 {
+                continue;
+            }
+            // SAFETY: the title's own array of `count` entries (see above).
+            let bytes =
+                unsafe { std::slice::from_raw_parts(at as *const u8, count * stride) }.to_vec();
+            if seen.as_ref() == Some(&bytes) {
+                continue;
+            }
+            let saved = std::fs::write(&file, &bytes);
+            seen = Some(bytes);
+            eprintln!(
+                "VIctory: table title+{pointer_rva:#x} at {at:#x}, {count} entries of {stride:#x}: saved {} ({saved:?})",
+                file.display()
+            );
         }
     });
 }

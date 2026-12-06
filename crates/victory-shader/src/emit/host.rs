@@ -21,10 +21,19 @@ pub struct Host {
 /// (by the signature's address), so a run that gave no table for it gets a
 /// default one: header only, no buffer views.
 static STRIDE_TABLES: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+static ADDRESS_TABLES: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// The root parameter of `root`'s view-stride table, if it has one.
 fn stride_table_param(root: &ID3D12RootSignature) -> Option<u32> {
     let tables = STRIDE_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    tables.iter().find(|t| t.0 == root.as_raw() as usize).map(|t| t.1)
+}
+
+/// The root parameter of the view-address table (`t1` in
+/// [`super::MEMORY_SPACE`]), if this signature has one.
+#[cfg(any(test, feature = "testbed"))]
+fn address_table_param(root: &ID3D12RootSignature) -> Option<u32> {
+    let tables = ADDRESS_TABLES.lock().unwrap_or_else(|e| e.into_inner());
     tables.iter().find(|t| t.0 == root.as_raw() as usize).map(|t| t.1)
 }
 
@@ -412,6 +421,10 @@ impl Host {
             views.push((u32::from(slot), super::ROOT_CBV_SPACE, 1));
         }
         views.extend_from_slice(extra);
+        let address_param = views
+            .iter()
+            .position(|&(r, s, _)| r == 1 && s == super::MEMORY_SPACE)
+            .map(|i| (params.len() + i) as u32);
         for (register, space, kind) in views {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
@@ -493,6 +506,9 @@ impl Host {
             let mut tables = STRIDE_TABLES.lock().unwrap_or_else(|e| e.into_inner());
             tables.retain(|t| t.0 != key);
             tables.extend(table_param.map(|p| (key, p)));
+            let mut addresses = ADDRESS_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+            addresses.retain(|t| t.0 != key);
+            addresses.extend(address_param.map(|p| (key, p)));
             Ok(root)
         }
     }
@@ -503,6 +519,22 @@ impl Host {
         cs: &HostShader,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let root = self.root_signature_for(&[(cs, D3D12_SHADER_VISIBILITY_ALL)])?;
+        let pso = self.compute_pipeline_with(&root, &cs.dxil)?;
+        Ok((root, pso))
+    }
+
+    /// A mesh program made as compute ([`super::Options::mesh_as_compute`]):
+    /// user data is root parameter 0, its scratch views in
+    /// [`super::MESH_SPACE`] (`u0`, `u1`, `t1`) the last three.
+    pub fn mesh_compute_pipeline(
+        &self,
+        cs: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let space = super::MESH_SPACE;
+        let root = self.root_signature_with(
+            &[(cs, D3D12_SHADER_VISIBILITY_ALL)],
+            &[(0, space, 2), (1, space, 2), (1, space, 1)],
+        )?;
         let pso = self.compute_pipeline_with(&root, &cs.dxil)?;
         Ok((root, pso))
     }
@@ -957,8 +989,10 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         wave64_native: false,
         thread_totals: false,
         store_probe: None,
+        value_probe: None,
         view_marks: false,
         view_reads: false,
+        view_reads_all: false,
     };
     let lowered = super::lower::lower_with(&parts, false)?;
     Ok(HostShader {
@@ -2178,6 +2212,21 @@ impl Host {
                 && !d.roots.iter().any(|(p, _)| *p == param)
             {
                 let b = upload(&empty_stride_table(slots))?;
+                list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                keep.push(b);
+            }
+            // A shader that reads a view's address gets a synthetic one:
+            // heap index i names (0x0BAD0000 | i, 0x2000 | i) as the address
+            // its descriptor's dwords 0 and 1 hold.
+            if let Some(param) = address_table_param(root)
+                && !d.roots.iter().any(|(p, _)| *p == param)
+            {
+                let mut table = Vec::with_capacity(slots.max(1) * 2);
+                for i in 0..slots.max(1) {
+                    table.push(0x0BAD0000 | i as u32);
+                    table.push(0x2000 | i as u32);
+                }
+                let b = upload(&table)?;
                 list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
                 keep.push(b);
             }

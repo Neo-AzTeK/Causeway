@@ -24,11 +24,11 @@
 //! or went (two views per new copy); per list a bitmap of 256 KiB in video
 //! memory and its readback buffer, copied and zeroed by the GPU.
 //!
-//! Where writes to title memory in place are let through
-//! ([`writes_in_place`]), pages of section views the runtime mapped that no
-//! copy holds are named at their place in a buffer over the whole section
-//! ([`crate::inplace::shown`]), as the console's page table names physical
-//! pages ([`shows_sections`]).
+//! Shaders write in-place copies where they are, as the console GPU writes
+//! title memory ([`writes_in_place`]), and pages of section views the
+//! runtime mapped that no copy holds are named at their place in a buffer
+//! over the whole section ([`crate::inplace::shown`]), as the console's
+//! page table names physical pages ([`shows_sections`]).
 //! Memory no copy holds reads 0 and takes no writes (null views,
 //! bounds-checked); shaders mark such pages (or 256 MiB regions with no
 //! block) in the bitmap and [`log_frame`] counts them. A missed page the
@@ -68,6 +68,11 @@ use crate::descriptor::host::{HostHeap, RAW_VIEW_LIMIT};
 use crate::host::HostList;
 use crate::shadow::Shadow;
 
+/// The name of the buffer where shaders mark the title memory pages they
+/// write: work that binds it writes title memory by the title's addresses,
+/// which no view names.
+pub const MARKS_NAME: &str = "title memory written pages";
+
 /// Pages per level-2 block: 4096 pages of 64 KiB, 256 MiB.
 const BLOCK: usize = 4096;
 /// Level-1 entries: 2^40 bytes in 256 MiB blocks.
@@ -99,7 +104,7 @@ const PROBE_AT: usize = ((CAPACITY + 1) * BLOCK / 8).next_multiple_of(256);
 /// Bytes of a bitmap of written and missed pages; with stores probed
 /// ([`store_probe`]), of every one, as root views have no bounds.
 fn mark_bytes() -> u64 {
-    let records = if store_probe_programs().is_empty() && place_probe_programs().is_empty() {
+    let records = if store_probe_programs().is_empty() && place_probe_programs().is_empty() && loop_probe_programs().is_none() {
         0
     } else {
         victory_shader::emit::STORE_PROBE_BYTES
@@ -116,6 +121,26 @@ fn store_probe_programs() -> &'static [String] {
         let named = named.filter(|_| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"));
         named.map_or_else(Vec::new, |s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).collect())
     })
+}
+
+/// The programs of `VICTORY_PROBE_LOOPS=all` or `=<hash>[,<hash>...]`
+/// (diagnostics, with `VICTORY_PROBE_MISSES=1`) whose compute loops are
+/// counted: `Some(vec![])` is every program.
+fn loop_probe_programs() -> Option<&'static [String]> {
+    static PROGRAMS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    PROGRAMS
+        .get_or_init(|| {
+            let named = std::env::var("VICTORY_PROBE_LOOPS").ok().filter(|_| cfg!(feature = "diagnostics"));
+            let named = named.filter(|_| std::env::var("VICTORY_PROBE_MISSES").is_ok_and(|v| v == "1"));
+            named.map(|s| {
+                if s.trim().eq_ignore_ascii_case("all") {
+                    Vec::new()
+                } else {
+                    s.split(',').map(|h| h.trim().to_ascii_lowercase()).collect()
+                }
+            })
+        })
+        .as_deref()
 }
 
 /// The programs of `VICTORY_PROBE_PLACES=<hash>:<place>[:<place>…][,…]`
@@ -148,7 +173,8 @@ fn place_probe_programs() -> &'static [(String, [u32; 4])] {
 /// (`victory_shader::emit::Options::store_probe`).
 pub(crate) fn store_probe(container: &[u8]) -> Option<victory_shader::emit::StoreProbe> {
     let (stores, places) = (store_probe_programs(), place_probe_programs());
-    if stores.is_empty() && places.is_empty() {
+    let loops = loop_probe_programs();
+    if stores.is_empty() && places.is_empty() && loops.is_none() {
         return None;
     }
     let hash = blake3::hash(container).to_hex();
@@ -157,8 +183,9 @@ pub(crate) fn store_probe(container: &[u8]) -> Option<victory_shader::emit::Stor
         at: PROBE_AT as u32,
         stores: stores.iter().any(|p| p == hash),
         places: places.iter().find(|(p, _)| p == hash).map_or([u32::MAX; 4], |p| p.1),
+        loops: loops.is_some_and(|l| l.is_empty() || l.iter().any(|p| p == hash)),
     };
-    (probe.stores || probe.places[0] != u32::MAX).then_some(probe)
+    (probe.stores || probe.places[0] != u32::MAX || probe.loops).then_some(probe)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -254,6 +281,24 @@ pub(crate) mod miss_probe {
         }
     }
 
+    /// `VICTORY_PROBE_LOOPS`: logs when `program` has a lane that went round
+    /// a loop more often than before (`most`, over 255), or lanes stopped by
+    /// a loop's limit for the first time and each time their number doubles.
+    fn loops_noted(program: &str, cut: u32, most: u32) {
+        if cut == 0 && most <= victory_shader::emit::LOOP_PROBE_FROM {
+            return;
+        }
+        static SEEN: Mutex<BTreeMap<String, (u32, u64)>> = Mutex::new(BTreeMap::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let e = seen.entry(program.to_owned()).or_default();
+        let (was_most, was_cut) = *e;
+        e.0 = e.0.max(most);
+        e.1 += u64::from(cut);
+        if most > was_most || (cut > 0 && (was_cut == 0 || e.1 >= was_cut * 2)) {
+            tracing::info!(program, most = e.0, lanes_stopped = e.1, "loops (probe)");
+        }
+    }
+
     /// Logs the far stores `program` recorded in this run and clears them
     /// ([`super::store_probe`]): per run, at most [`FAR_LINES`] lines, one
     /// per different store (its place and the address it is added to).
@@ -269,6 +314,9 @@ pub(crate) mod miss_probe {
         // length was checked), and the run is over.
         let all = unsafe { std::slice::from_raw_parts_mut((bits.data + super::PROBE_AT) as *mut u32, words) };
         let asked = std::mem::take(&mut all[0]) as usize;
+        let cut = std::mem::take(&mut all[victory_shader::emit::LOOP_PROBE_CUT as usize]);
+        let most = std::mem::take(&mut all[victory_shader::emit::LOOP_PROBE_MAX as usize]);
+        loops_noted(program, cut, most);
         let reached: [u32; 4] = std::array::from_fn(|k| std::mem::take(&mut all[1 + k]));
         if asked == 0 {
             return;
@@ -632,6 +680,8 @@ struct Shared {
     /// The copies' generation it names ([`crate::shadow::generation`]).
     generation: u64,
     layout: Arc<Layout>,
+    /// What the last build left ([`Scratch`]).
+    scratch: Scratch,
 }
 
 // SAFETY: `data` is the persistent mapping of `table`, written only under
@@ -765,17 +815,55 @@ pub(crate) fn heap() -> Option<&'static crate::descriptor::host::HostHeap> {
 /// this many bytes of view past the page (none crosses that).
 const PIECE_STEP: u64 = RAW_VIEW_LIMIT / 2;
 
-/// The view pieces of a copy of `len` bytes: (first byte, bytes) each.
+/// The view pieces of a copy of `len` bytes: (first byte, bytes) each;
+/// piece `i` starts at `i` × [`PIECE_STEP`].
 fn pieces(len: u64) -> Vec<(u64, u64)> {
-    let n = if len <= RAW_VIEW_LIMIT { 1 } else { 1 + (len - RAW_VIEW_LIMIT).div_ceil(PIECE_STEP) };
-    (0..n).map(|i| (i * PIECE_STEP, (len - i * PIECE_STEP).min(RAW_VIEW_LIMIT))).collect()
+    (0..piece_count(len)).map(|i| (i * PIECE_STEP, (len - i * PIECE_STEP).min(RAW_VIEW_LIMIT))).collect()
+}
+
+/// How many [`pieces`] a copy of `len` bytes has.
+fn piece_count(len: u64) -> u64 {
+    if len <= RAW_VIEW_LIMIT { 1 } else { 1 + (len - RAW_VIEW_LIMIT).div_ceil(PIECE_STEP) }
 }
 
 /// The piece of a copy of `len` bytes at `start` that page `page` (title
 /// address / 64 KiB) belongs to ([`pieces`]).
 fn piece_of(start: u64, len: u64, page: u64) -> usize {
-    let n = pieces(len).len();
+    let n = piece_count(len) as usize;
     (((page << 16).saturating_sub(start) / PIECE_STEP) as usize).min(n - 1)
+}
+
+/// What the page tables' views take now, logged every 5 s (diagnostics):
+/// the copies and shown sections there are, the view pairs they take
+/// ([`pieces`], the `pairs` of the descriptor usage line), and how much
+/// of that is copies longer than one raw view.
+#[cfg(feature = "diagnostics")]
+fn note_views(copies: &[(u64, u64)], sections: &std::collections::HashMap<usize, Vec<u32>>) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let parts = |(_, len): &(u64, u64)| pieces(len.next_multiple_of(4)).len() as u64;
+    let of: Vec<u64> = copies.iter().map(parts).collect();
+    let (pairs, long, most) = (
+        of.iter().sum::<u64>(),
+        of.iter().filter(|&&p| p > 1).count(),
+        of.iter().max().copied().unwrap_or(0),
+    );
+    let shown: u64 = sections.values().map(|own| own.len() as u64).sum();
+    tracing::info!(
+        "page table views: {} copies in {} view pairs ({long} longer than one view, most {most} pieces, \
+         {:.1} pairs a copy), {} sections in {shown} pairs; {} heap slots",
+        copies.len(),
+        pairs,
+        pairs as f64 / copies.len().max(1) as f64,
+        sections.len(),
+        (pairs + shown) * u64::from(victory_shader::emit::MEMORY_VIEWS)
+    );
 }
 
 /// What page-table entries name the views at heap indices `slots` as: with
@@ -822,6 +910,7 @@ fn table(
 
 /// [`table`], and where each entry naming a section page is: entry →
 /// (section, offset of the page in it).
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 fn table_and_places(
     copies: &[(u64, u64)],
@@ -831,14 +920,53 @@ fn table_and_places(
     shown: &[Seen],
     regions: &[usize],
 ) -> (Vec<u32>, Vec<usize>, Vec<Option<Holder>>, HashMap<usize, (usize, u64)>) {
-    let mut places = HashMap::new();
+    let mut scratch = Scratch::default();
+    let (mut owner, mut places) = (Vec::new(), HashMap::new());
+    let blocks = table_into(copies, missed, pairs, null, shown, regions, &mut scratch, &mut owner, Some(&mut places));
+    (scratch.dwords, blocks, owner, places)
+}
+
+/// What building a page table needs and leaves, kept from one build to the
+/// next ([`Shared::rewrite`]): a world builds one a frame, and memory this
+/// large taken afresh each time is ~20,000 page faults, most of the build.
+#[derive(Default)]
+struct Scratch {
+    level1: Vec<u32>,
+    owner: Vec<Option<(usize, bool)>>,
+    seen: Vec<Option<[u32; 2]>>,
+    /// The table's dwords, as [`table`] gives them.
+    dwords: Vec<u32>,
+}
+
+/// [`table_and_places`] into memory kept from the last build: the dwords
+/// into `scratch.dwords`, what each entry names into `owner` (both cleared
+/// first), and with `places` the section pages' places; returns the blocks.
+#[allow(clippy::too_many_arguments)]
+fn table_into(
+    copies: &[(u64, u64)],
+    missed: &[bool],
+    pairs: &[Vec<u32>],
+    null: u32,
+    shown: &[Seen],
+    regions: &[usize],
+    scratch: &mut Scratch,
+    owner_out: &mut Vec<Option<Holder>>,
+    mut places: Option<&mut HashMap<usize, (usize, u64)>>,
+) -> Vec<usize> {
+    if let Some(p) = places.as_deref_mut() {
+        p.clear();
+    }
     let mut order: Vec<usize> = (0..copies.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(copies[k].1));
-    let mut level1 = vec![0u32; LEVEL1];
+    let Scratch { level1, owner, seen, dwords } = scratch;
+    level1.clear();
+    level1.resize(LEVEL1, 0);
     // Block 0 is the null block (no copy).
     let mut blocks = vec![usize::MAX];
-    let mut owner: Vec<Option<(usize, bool)>> = vec![None; BLOCK];
-    let mut seen: Vec<Option<[u32; 2]>> = vec![None; BLOCK];
+    owner.clear();
+    owner.resize(BLOCK, None);
+    seen.clear();
+    seen.resize(BLOCK, None);
     let mut full = false;
     for &k in &order {
         let (start, len) = copies[k];
@@ -873,7 +1001,6 @@ fn table_and_places(
         if v.len == 0 || v.start % (1 << 16) != 0 || v.offset % (1 << 16) != 0 || v.start + v.len > 1 << 40 {
             continue;
         }
-        let parts = pieces(v.size);
         for page in v.start >> 16..=(v.start + v.len - 1) >> 16 {
             let l1 = (page >> 12) as usize;
             if level1[l1] == 0 {
@@ -895,8 +1022,10 @@ fn table_and_places(
             let at = v.offset + ((page << 16) - v.start);
             let p = piece_of(0, v.size, at >> 16);
             if let Some(&pair) = v.pairs.get(p) {
-                seen[entry] = Some([pair, ((page << 16) as u32).wrapping_sub((at - parts[p].0) as u32)]);
-                places.insert(entry, (v.section, at));
+                seen[entry] = Some([pair, ((page << 16) as u32).wrapping_sub((at - p as u64 * PIECE_STEP) as u32)]);
+                if let Some(places) = places.as_deref_mut() {
+                    places.insert(entry, (v.section, at));
+                }
             }
         }
     }
@@ -912,31 +1041,28 @@ fn table_and_places(
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(CAPACITY, "title memory copies in more 256 MiB regions than a page table has room for: the rest read as missing"));
     }
-    let copy_pieces: Vec<Vec<(u64, u64)>> = copies.iter().map(|&(_, len)| pieces(len)).collect();
-    let mut dwords = level1;
+    dwords.clear();
+    dwords.reserve(level1.len() + 2 * owner.len());
+    dwords.extend_from_slice(level1);
     for (entry, o) in owner.iter().enumerate() {
         let entry = match *o {
             Some((k, _)) => {
                 let (start, len) = copies[k];
                 let page = ((blocks[entry / BLOCK] as u64) << 12) | (entry % BLOCK) as u64;
                 let p = piece_of(start, len, page);
-                let first = copy_pieces[k][p].0;
-                [pairs[k][p], (start + first) as u32]
+                [pairs[k][p], (start + p as u64 * PIECE_STEP) as u32]
             }
             None => seen[entry].unwrap_or([null, 0]),
         };
         dwords.extend(entry);
     }
-    let owner = owner
-        .into_iter()
-        .zip(seen)
-        .map(|(o, v)| match (o, v) {
-            (Some((k, _)), _) => Some(Holder::Copy(k)),
-            (None, Some(_)) => Some(Holder::Shown),
-            (None, None) => None,
-        })
-        .collect();
-    (dwords, blocks, owner, places)
+    owner_out.clear();
+    owner_out.extend(owner.iter().zip(seen.iter()).map(|(o, v)| match (o, v) {
+        (Some((k, _)), _) => Some(Holder::Copy(*k)),
+        (None, Some(_)) => Some(Holder::Shown),
+        (None, None) => None,
+    }));
+    blocks
 }
 
 impl Shared {
@@ -960,6 +1086,7 @@ impl Shared {
             sections: HashMap::new(),
             generation: u64::MAX,
             layout: Arc::default(),
+            scratch: Scratch::default(),
         })
     }
 
@@ -1006,9 +1133,9 @@ impl Shared {
                     own
                 }
             };
-            // In place, the GPU would write title memory itself, where a
-            // list's writes cannot be withheld: they are dropped, and the
-            // list's withheld ([`Missed`]).
+            // In place, the GPU writes title memory itself, where a list's
+            // writes cannot be withheld: unless [`writes_in_place`], they
+            // are dropped, and the list's withheld ([`Missed`]).
             slots.push(entries(&slot, writes_in_place() || !c.is_in_place()));
             named.push(c);
         }
@@ -1035,9 +1162,11 @@ impl Shared {
                 }
             }
         }
-        // As in-place copies: the GPU would write title memory itself.
+        // As in-place copies: the GPU writes title memory itself.
         let sections: HashMap<usize, Vec<u32>> =
             self.sections.iter().map(|(&id, own)| (id, entries(own, writes_in_place()))).collect();
+        #[cfg(feature = "diagnostics")]
+        note_views(&ranges, &sections);
         let seen: Vec<Seen> = shown
             .views
             .iter()
@@ -1047,12 +1176,34 @@ impl Shared {
             })
             .collect();
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
+        // The last layout's memory, where no list holds it any more.
+        let (mut owner, mut places) = match Arc::get_mut(&mut self.layout) {
+            Some(last) => (std::mem::take(&mut last.owner), std::mem::take(&mut last.places)),
+            None => Default::default(),
+        };
+        // Where each section page is: read by the misses probe alone.
+        #[cfg(feature = "diagnostics")]
+        let keep_places = miss_probe::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let keep_places = false;
+        places.clear();
         #[cfg(feature = "diagnostics")]
         let placing = crate::watch::Timed::new(crate::copystat::C::MemPlaceUs);
-        let (dwords, blocks, owner, places) = table_and_places(&ranges, &missed, &slots, self.null, &seen, &regions);
+        let blocks = table_into(
+            &ranges,
+            &missed,
+            &slots,
+            self.null,
+            &seen,
+            &regions,
+            &mut self.scratch,
+            &mut owner,
+            keep_places.then_some(&mut places),
+        );
         #[cfg(feature = "diagnostics")]
         drop(placing);
         SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
+        let dwords = &self.scratch.dwords;
         #[cfg(feature = "diagnostics")]
         let writing = crate::watch::Timed::new(crate::copystat::C::MemTableUs);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
@@ -1100,19 +1251,18 @@ struct Misses {
 static MISSES: Mutex<Misses> =
     Mutex::new(Misses { pages: BTreeSet::new(), new_regions: BTreeSet::new(), regions: BTreeSet::new(), seen: BTreeSet::new() });
 
-/// Whether page tables let shaders write in-place copies
-/// (`VICTORY_PROBE_INPLACE_WRITES=1`, diagnostics). Off: such writes broke
-/// the title (2 of 2 runs read a pointer of -1 within a minute of the
-/// world; none with them dropped), and unlike a host copy's they land at
-/// once, so a list that computed from missed memory cannot be withheld.
+/// Whether page tables let shaders write in-place copies, as the console
+/// GPU writes title memory (`VICTORY_INPLACE_WRITES=0`: no; their UAV is
+/// then null, such writes are dropped and withhold the list's other
+/// writes). Dropped, they left every list that wrote a section page
+/// withheld each frame, its results only in host copies, where a refresh
+/// after a title write to the page put title memory's stale bytes over
+/// them (a copy program read its size from such bytes: problem
+/// `memory-misses`). Unlike a host copy's, these writes land at once, so a
+/// list that computed from missed memory is not withheld ([`withheld_by`]).
 fn writes_in_place() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_PROBE_INPLACE_WRITES").is_ok_and(|v| v == "1"))
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    false
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INPLACE_WRITES").map_or(true, |v| v != "0"))
 }
 
 /// Whether what a list wrote (through its page table and in the ranges it
@@ -1139,7 +1289,7 @@ fn withheld_by(real: bool, in_place: bool, forced: Option<bool>) -> bool {
 }
 
 /// Whether page tables name section pages no copy holds
-/// ([`crate::inplace::shown`]): only with writes there let through
+/// ([`crate::inplace::shown`]): with writes there let through
 /// ([`writes_in_place`]), and in tests. With them dropped, a read of such a
 /// page is the title's bytes but not what GPU work should have written
 /// there, so lists compute from stale data and are withheld all the same
@@ -1384,7 +1534,7 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
     // In video memory, its marks read back after each submission of the
     // list (before the work below), which the list keeps.
     let bitmap = crate::host::host()?.mark_bits(mark_bytes())?;
-    crate::host::name(&bitmap.gpu, || "title memory written pages".into());
+    crate::host::name(&bitmap.gpu, || MARKS_NAME.into());
     let words = bits / 32;
     // SAFETY: a live buffer.
     let dirty = unsafe { bitmap.gpu.GetGPUVirtualAddress() };
@@ -1460,6 +1610,9 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         }
         let withheld = if withheld(missed.real()) { writes.len() as u64 } else { 0 };
         let mut written = 0;
+        if withheld == 0 {
+            crate::shadow::bring_back_pages(writes.iter().map(|&(k, at)| (&*copies[k], at as usize)));
+        }
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
             let n = copies[k].copy_back_page(at as usize);
             tracing::debug!(
@@ -1501,11 +1654,14 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Held by tests whose submissions make page tables name copies, and
-    /// by tests that let an in-place copy go and unmap its view at once: a
-    /// table keeps the copies it names (and their views) until the next
-    /// submission rewrites it, so another test's table may still pin a view
-    /// that test expects to unmap.
+    /// Held by every test whose lists a submission runs, and by tests that
+    /// let an in-place copy go and unmap its view at once: a submission
+    /// rewrites page tables that name every copy there is (a table keeps
+    /// the copies it names, and their views, until the next submission
+    /// rewrites it), makes raised textures resident, clears the views'
+    /// written-pages bitmap and retries held pool releases, so a test
+    /// expecting any of that state to be its own needs the others' lists
+    /// to run before or after it, never beside it.
     pub(crate) fn tables() -> std::sync::MutexGuard<'static, ()> {
         static TABLES: std::sync::Mutex<()> = std::sync::Mutex::new(());
         TABLES.lock().unwrap_or_else(|e| e.into_inner())
@@ -1591,10 +1747,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A page shaders wrote through an in-place copy is dropped (its entry
-    /// says so) and withholds the list's writes; a read of it is no miss.
+    /// A page shaders wrote through an in-place copy lands where it is and
+    /// withholds nothing; with such writes off ([`writes_in_place`]) it is
+    /// dropped (its entry says so) and withholds the list's writes. A read
+    /// of it is no miss.
     #[test]
-    fn writes_in_place_are_dropped_and_withhold() {
+    fn writes_in_place_land_unless_dropped() {
         let _tables = tables();
         use crate::caps::ExistingHeaps;
         use crate::inplace::FORM;
@@ -1619,8 +1777,12 @@ pub(crate) mod tests {
         let entry = BLOCK + 5;
         marks[entry / 32] |= 1 << (entry % 32);
         let m = Missed::of(&marks, &l);
-        assert_eq!(m.dropped, vec![0x12 << 28 | 5 << 16]);
-        assert!(m.real(), "a dropped write withholds the list");
+        if writes_in_place() {
+            assert!(m.dropped.is_empty() && !m.real(), "a write in place withholds nothing");
+        } else {
+            assert_eq!(m.dropped, vec![0x12 << 28 | 5 << 16]);
+            assert!(m.real(), "a dropped write withholds the list");
+        }
         crate::shadow::let_go(at as u64, len as u64);
         drop((l, copy));
         assert!(unmap(at));
@@ -1762,6 +1924,92 @@ pub(crate) mod tests {
         assert!(owner.iter().flatten().all(|&h| h == Holder::Copy(0)));
     }
 
+    /// A world-sized table (copies over many 256 MiB regions, ~128,000
+    /// section pages): its fingerprint, and how long building it takes
+    /// (`--ignored --nocapture` prints it; one rewrite a frame in a world).
+    fn world_table() -> (u64, u64, std::time::Duration) {
+        world_table_into(&mut None)
+    }
+
+    /// [`world_table`] (the table's fingerprint, then its places'), with
+    /// `kept` the memory a rewrite keeps from the last build and no places
+    /// (as a rewrite without the misses probe), the build timed alone.
+    fn world_table_into(kept: &mut Option<(Scratch, Vec<Option<Holder>>)>) -> (u64, u64, std::time::Duration) {
+        use std::hash::{Hash, Hasher};
+        let mut copies = Vec::new();
+        for i in 0..600u64 {
+            copies.push((0x9_0000_0000 + i * 0x41_0000, 0x40_0000));
+        }
+        for i in 0..300u64 {
+            copies.push((0xa_0000_0000 + i * 0x3_0000, 0x1_0000));
+        }
+        for i in 0..100u64 {
+            copies.push((0xb_0000_0000 + i * 0x210_0000, 0x200_0000));
+        }
+        let missed: Vec<bool> = (0..copies.len()).map(|k| k % 7 == 0).collect();
+        let pairs: Vec<Vec<u32>> =
+            copies.iter().enumerate().map(|(k, c)| (0..pieces(c.1).len() as u32).map(|p| 200 + 2 * (k as u32 * 8 + p)).collect()).collect();
+        let section = [20u32, 22, 24, 26, 28, 30, 32, 34];
+        let shown: Vec<Seen> = (0..2000u64)
+            .map(|i| Seen {
+                start: 0x5_0000_0000 + i * 0x50_0000,
+                len: 0x40_0000,
+                offset: (i * 0x40_0000) % (1 << 30),
+                size: 1 << 30,
+                pairs: &section,
+                section: (i % 3) as usize,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let (dwords, blocks, owner, places) = match kept {
+            None => table_and_places(&copies, &missed, &pairs, 4, &shown, &[0x3f]),
+            Some((scratch, owner)) => {
+                let blocks = table_into(&copies, &missed, &pairs, 4, &shown, &[0x3f], scratch, owner, None);
+                (scratch.dwords.clone(), blocks, owner.clone(), HashMap::new())
+            }
+        };
+        let took = started.elapsed();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (dwords, blocks, owner.iter().map(|o| format!("{o:?}")).collect::<Vec<_>>()).hash(&mut h);
+        let mut places: Vec<_> = places.into_iter().collect();
+        places.sort_unstable();
+        let mut p = std::collections::hash_map::DefaultHasher::new();
+        places.hash(&mut p);
+        (h.finish(), p.finish(), took)
+    }
+
+    /// The table and places a world-sized table had before building into
+    /// kept memory.
+    #[test]
+    fn a_world_table_is_what_it_was() {
+        assert_eq!(world_table().0, WORLD_TABLE);
+        assert_eq!(world_table().1, WORLD_PLACES);
+    }
+
+    /// Built again into the memory the last build left, the table is the
+    /// same as built afresh.
+    #[test]
+    fn a_table_built_in_kept_memory_is_the_one_built_afresh() {
+        let mut kept = Some(Default::default());
+        for _ in 0..2 {
+            assert_eq!(world_table_into(&mut kept).0, WORLD_TABLE);
+        }
+    }
+
+    /// [`world_table`]'s fingerprints.
+    const WORLD_TABLE: u64 = 169853891617280510;
+    const WORLD_PLACES: u64 = 5768524871182914192;
+
+    #[test]
+    #[ignore = "a timing: run with --ignored --nocapture"]
+    fn a_world_table_is_built_quickly() {
+        let times: Vec<_> = (0..5).map(|_| world_table().2).collect();
+        println!("world table built afresh in {times:?}");
+        let mut kept = Some(Default::default());
+        let times: Vec<_> = (0..5).map(|_| world_table_into(&mut kept).2).collect();
+        println!("world table built in kept memory in {times:?}");
+    }
+
     /// Pages of section views no copy holds name their place in the
     /// section (through the piece of its buffer holding it), so a first
     /// read is the title's bytes; pages a copy holds stay the copy's; a
@@ -1793,7 +2041,8 @@ pub(crate) mod tests {
         marks[e / 32] |= 1 << (e % 32);
         let m = Missed::of(&marks, &l);
         assert!(m.committed.is_empty() && m.uncommitted.is_empty(), "no miss");
-        assert_eq!(m.dropped, vec![0x6_3ecd_0000], "a write, dropped");
+        let dropped: &[u64] = if writes_in_place() { &[] } else { &[0x6_3ecd_0000] };
+        assert_eq!(m.dropped, dropped, "a write, in place unless dropped");
     }
 
     /// Copies in more regions than a table has room for: the largest are

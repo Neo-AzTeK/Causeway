@@ -187,10 +187,12 @@ fn translate_form(
             min_lod_clamp,
             view_marks: false,
             view_reads: false,
+            view_reads_all: false,
             mesh_compute: false,
             wave64_native,
             thread_totals,
             store_probe: None,
+            value_probe: None,
         };
         // As `emit_with` ends: with the longer proofs, where nothing else did.
         lower::lower_with(&parts, false).or_else(|_| lower::lower_with(&parts, true))

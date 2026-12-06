@@ -416,6 +416,43 @@ fn loaded(at: u64) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// `n` whole pages this test alone owns: a fresh write-watched
+    /// allocation, whose pages no other test's memory shares. The maps
+    /// [`note`] reads key pages by number and outlive the tests whose
+    /// memory they name, so those of a finished test (freed and handed to
+    /// ours) still hold its records: dropped first.
+    fn owned(n: usize) -> usize {
+        let p = crate::watch::tests::pool(n);
+        let pages = p / PAGE..p / PAGE + n;
+        let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(trail) = trail.as_mut() {
+            trail.retain(|page, _| !pages.contains(page));
+        }
+        drop(trail);
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(written) = written.as_mut() {
+            written.retain(|page, _| !pages.contains(page));
+        }
+        p
+    }
+
+    /// [`note`] of an address this test's records name: it gives up while
+    /// another thread holds one of the maps it reads without waiting (a
+    /// crash there would wait forever), so keep asking; the records do not
+    /// go anywhere.
+    fn noted(at: u64) -> String {
+        let start = std::time::Instant::now();
+        loop {
+            match note(at) {
+                Some(n) => return n,
+                None if start.elapsed() < std::time::Duration::from_secs(10) => {
+                    std::thread::yield_now();
+                }
+                None => panic!("no note of {at:#x}: the maps stayed held"),
+            }
+        }
+    }
+
     struct Bytes(Vec<u8>);
 
     impl crate::lazy::Source for Bytes {
@@ -433,17 +470,17 @@ mod tests {
 
     #[test]
     fn a_note_tells_the_steps_and_where_memory_and_load_differ() {
-        let mut memory = vec![0u8; 3 * PAGE];
-        let base = memory.as_ptr() as usize;
-        let page = base.next_multiple_of(PAGE);
+        let page = owned(3);
         let loaded: Vec<u8> = (0..PAGE).map(|i| (i * 7) as u8).collect();
-        let at = page - base;
-        memory[at..at + PAGE].copy_from_slice(&loaded);
-        memory[at + 0x48] ^= 0xff;
+        // SAFETY: our pages from `owned`, filled with the load's bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(loaded.as_ptr(), page as *mut u8, PAGE);
+            (page as *mut u8).add(0x48).write_volatile(loaded[0x48] ^ 0xff);
+        }
         let load = Load::new(Box::new(Bytes(loaded)));
         step(page / PAGE, "left without bytes", Some((&load, 0)));
         step_if_seen(page / PAGE, usize::MAX, "written by the title");
-        let n = note((page + 0x40) as u64).expect("a trail");
+        let n = noted((page + 0x40) as u64);
         assert!(n.contains("left without bytes (load"), "{n}");
         assert!(n.contains("written by the title"), "{n}");
         assert!(n.contains("1 of 64 bytes differ"), "{n}");
@@ -452,49 +489,51 @@ mod tests {
             "{n}"
         );
         assert!(note((page + PAGE) as u64).is_none());
-        drop(memory);
+        crate::watch::tests::free(page);
     }
 
     #[test]
     fn a_write_of_empty_bounds_is_noted() {
-        // Only read: plain host memory will do.
-        let mut mem = vec![0u64; 3 * PAGE / 8];
-        let base = mem.as_ptr() as usize;
-        let page = base.next_multiple_of(PAGE);
-        let at = |offset: usize| (page + offset - base) / 8;
-        mem[at(0x50)] = u64::MAX;
-        mem[at(0x58)] = 0x7f80_0000_ff80_0000;
-        mem[at(PAGE + 0x100)] = 0xfc00_fc00_7c00_7c00;
-        mem[at(PAGE + 0x108)] = u64::MAX;
-        mem[at(PAGE + 0x200)] = u64::MAX;
+        // Only read: fresh committed pages will do.
+        let page = owned(3);
+        let put = |offset: usize, q: u64| {
+            // SAFETY: a quadword of our pages from `owned`.
+            unsafe { ((page + offset) as *mut u64).write_volatile(q) }
+        };
+        put(0x50, u64::MAX);
+        put(0x58, 0x7f80_0000_ff80_0000);
+        put(PAGE + 0x100, 0xfc00_fc00_7c00_7c00);
+        put(PAGE + 0x108, u64::MAX);
+        put(PAGE + 0x200, u64::MAX);
         scan_empty_bounds(page + 8, 2 * PAGE - 64, "test: empty bounds");
-        let n = note((page + 0x50) as u64).expect("a note");
+        let n = noted((page + 0x50) as u64);
         assert!(n.contains("test: empty bounds +0x50..+0x60"), "floats after -1: {n}");
-        let n = note((page + PAGE) as u64).expect("a note");
+        let n = noted((page + PAGE) as u64);
         assert!(n.contains("test: empty bounds +0x108..+0x118"), "halves before -1: {n}");
         assert!(!n.contains("+0x200"), "-1 alone is not one: {n}");
-        drop(mem);
+        crate::watch::tests::free(page);
     }
 
     #[test]
     fn only_empty_bounds_that_appeared_are_noted() {
-        // Only read: plain host memory will do.
-        let mut mem = vec![0u64; 2 * PAGE / 8];
-        let base = mem.as_ptr() as usize;
-        let page = base.next_multiple_of(PAGE);
-        let at = |offset: usize| (page + offset - base) / 8;
-        mem[at(0x40)] = u64::MAX;
-        mem[at(0x48)] = 0x7f80_0000_7f80_0000;
+        // Only read: fresh committed pages will do.
+        let page = owned(2);
+        let put = |offset: usize, q: u64| {
+            // SAFETY: a quadword of our pages from `owned`.
+            unsafe { ((page + offset) as *mut u64).write_volatile(q) }
+        };
+        put(0x40, u64::MAX);
+        put(0x48, 0x7f80_0000_7f80_0000);
         let before = empty_bounds(page, PAGE);
         assert_eq!(before, [page + 0x40]);
-        mem[at(0x300)] = u64::MAX;
-        mem[at(0x308)] = 0xff80_0000_ff80_0000;
+        put(0x300, u64::MAX);
+        put(0x308, 0xff80_0000_ff80_0000);
         let new = scan_new_empty_bounds(page, PAGE, &before, "test: appeared");
         assert_eq!(new, [page + 0x300], "the new one only");
-        let n = note((page + 0x40) as u64).expect("a note");
+        let n = noted((page + 0x40) as u64);
         assert!(n.contains("test: appeared +0x300..+0x310"), "the new one: {n}");
         assert!(!n.contains("+0x40..+0x50"), "not the one there before: {n}");
-        drop(mem);
+        crate::watch::tests::free(page);
     }
 
     #[test]
@@ -530,11 +569,11 @@ mod tests {
             wrote(page + 0x100 * k, 0x10, "written by GPU work", Some((0x7_1230_0000, 0x8_0000)));
         }
         wrote(page + PAGE - 8, 16, "written by the runtime or the kernel", None);
-        let n = note((page + 0x40) as u64).expect("writes");
+        let n = noted((page + 0x40) as u64);
         assert!(!n.contains("+0x0..+0x10 "), "the oldest write went: {n}");
         assert!(n.contains("written by GPU work +0x400..+0x410 from the copy of 0x712300000+0x80000"), "{n}");
         assert!(n.contains("written by the runtime or the kernel +0xfff8..+0x10000"), "{n}");
-        let next = note((page + PAGE) as u64).expect("the write's second page");
+        let next = noted((page + PAGE) as u64);
         assert!(next.contains("+0x0..+0x8"), "{next}");
         assert_eq!(n.matches("ago").count(), WRITES);
     }

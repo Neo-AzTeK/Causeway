@@ -102,6 +102,12 @@ enum Command {
         /// (with `--pipelines`, then the shader pack's pipelines).
         #[arg(long, conflicts_with_all = ["validate", "list"])]
         cache: bool,
+        /// With `--cache --pipelines`: only the pipelines of the pack that
+        /// the cache's early list names (those earlier runs drew or
+        /// dispatched with), and no warm-up of the other containers: what
+        /// the next run would otherwise make in its first minutes.
+        #[arg(long, requires_all = ["cache", "pipelines"])]
+        early: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -137,6 +143,11 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(Box<replay::Replay>),
+    /// Run the one command of a capture made by `victory replay --extract`
+    /// again, on the card or WARP, and compare what it writes with what it
+    /// wrote (diagnostics builds; see docs/replay.md).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    Sim(replay::Sim),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -184,8 +195,9 @@ fn main() -> Result<()> {
             jobs,
             pipelines,
             cache: true,
+            early,
             ..
-        } => translate::warm(paths, jobs, pipelines),
+        } => translate::warm(paths, jobs, pipelines, early),
         Command::Translate {
             paths,
             validate,
@@ -193,6 +205,7 @@ fn main() -> Result<()> {
             list,
             jobs,
             cache: false,
+            early: _,
         } => translate::run(paths, validate, pipelines, list, jobs),
         Command::Run {
             exe,
@@ -212,6 +225,8 @@ fn main() -> Result<()> {
         Command::Textures { jobs } => textures::run(jobs),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        Command::Sim(options) => replay::simulate(options),
         Command::Config => show_config(),
     }
 }
@@ -261,4 +276,20 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early pre-build is a pre-build: without `--cache --pipelines`
+    /// there is nothing for it to limit.
+    #[test]
+    fn early_needs_a_pipeline_warm_up() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["victory", "translate"].iter().chain(args));
+        assert!(parse(&["--cache", "--pipelines", "--early"]).is_ok());
+        assert!(parse(&["--early"]).is_err());
+        assert!(parse(&["--cache", "--early"]).is_err());
+        assert!(parse(&["--pipelines", "--early"]).is_err());
+    }
 }

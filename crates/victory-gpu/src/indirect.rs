@@ -11,6 +11,11 @@
 //! so a list of thousands of garbage records cannot run for seconds
 //! either.
 //!
+//! Emulated mesh pipelines' records are bounded by the pass that converts
+//! them (`crate::mesh::convert`, by the same rules and budget), which reads
+//! them in order anyway: a clamp of its own before it would cost a
+//! dispatch, a pipeline change and two drains a call.
+//!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
 //! groups per dimension and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
@@ -225,7 +230,8 @@ pub(crate) fn done(list: &HostList, buffer: &ID3D12Resource) {
     };
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+/// A barrier between all unordered-access work before it and after it.
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -235,8 +241,55 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Of one clamp dispatch: what it would read or write outside its two
+/// buffers (the shader checks nothing, so any of these hangs or faults the
+/// card). `constants` as dispatched (kind, stride, records, unbounded),
+/// `args` and `budget` the bytes its root views reach (from their address
+/// to their buffer's end).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn outside(constants: &[u32], args: u64, budget: u64) -> Vec<String> {
+    let [stride, records] = [1, 2].map(|i| u64::from(constants.get(i).copied().unwrap_or(0)));
+    let mut bad = Vec::new();
+    if records > 0 {
+        let end = args_reach(constants);
+        if end > args {
+            bad.push(format!(
+                "{records} records {stride} bytes apart reach {end:#x}, past the arguments' end ({args:#x})"
+            ));
+        }
+    }
+    if budget < 4 {
+        bad.push(format!("the budget word is past its buffer's end ({budget:#x} bytes)"));
+    }
+    bad
+}
+
+/// Of one clamp dispatch (`constants` as dispatched): how many bytes from
+/// its arguments view's address it reads and writes.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn args_reach(constants: &[u32]) -> u64 {
+    let [kind, stride, records] = [0, 1, 2].map(|i| u64::from(constants.get(i).copied().unwrap_or(0)));
+    // Draws clamp two words of a record, dispatches three.
+    let words = if kind <= 1 { 2 } else { 3 };
+    match records {
+        0 => 0,
+        _ => ((records - 1) * (stride / 4) + words) * 4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_clamp_past_its_arguments_is_named() {
+        // 10 dispatch records 12 bytes apart: 120 bytes.
+        assert!(super::outside(&[2, 12, 10, 0], 120, 4).is_empty());
+        assert!(super::outside(&[2, 12, 10, 0], 116, 4)[0].contains("past the arguments' end"));
+        // Draws clamp two words: the last record's third and fourth are not touched.
+        assert!(super::outside(&[0, 16, 10, 0], 9 * 16 + 8, 4).is_empty());
+        assert!(super::outside(&[2, 12, 0, 0], 0, 4).is_empty(), "no records, nothing read");
+        assert!(super::outside(&[2, 12, 1, 0], 12, 0)[0].contains("budget"));
+    }
+
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
     fn argument_clamp_builds() {
@@ -294,6 +347,7 @@ mod tests {
     /// let four; of 600 garbage mesh dispatches 16, not 31.
     #[test]
     fn rejected_records_do_not_wrap_the_budget() {
+        let _tables = crate::memory::tests::tables();
         let Some(draws) = clamped(0, &[u32::MAX], 128, 1) else {
             return; // no host GPU here
         };
@@ -306,6 +360,7 @@ mod tests {
     /// one stored as (5, 0, 0) runs five groups, not none.
     #[test]
     fn mesh_records_are_one_dimensional() {
+        let _tables = crate::memory::tests::tables();
         let Some(meshes) = clamped_words(10, &[5, 0, 0, 7, 3, 9], 2, 1) else {
             return; // no host GPU here
         };
@@ -317,6 +372,7 @@ mod tests {
     /// small records that all fit all run.
     #[test]
     fn the_budget_goes_to_the_first_records() {
+        let _tables = crate::memory::tests::tables();
         let Some(draws) = clamped(0, &[3 << 18, 1, 0, 0], 200, 1) else {
             return; // no host GPU here
         };
@@ -331,6 +387,7 @@ mod tests {
     /// ones after it run empty.
     #[test]
     fn a_record_that_does_not_fit_ends_the_budget() {
+        let _tables = crate::memory::tests::tables();
         let mut words = [1 << 24, 3, 0, 0].repeat(3);
         words.extend([3, 1, 0, 0].repeat(6));
         let Some(draws) = clamped(0, &words, 8, 1) else {
@@ -344,6 +401,7 @@ mod tests {
     /// finds it spent, and they all run empty.
     #[test]
     fn a_spent_budget_stays_spent() {
+        let _tables = crate::memory::tests::tables();
         let Some(twice) = clamped(1, &[u32::MAX], 64, 2) else {
             return; // no host GPU here
         };

@@ -528,6 +528,37 @@ fn a_group_of_one_wave64_shares_lds_on_hosts_with_waves_of_32() {
     }
 }
 
+/// `ds_write_b8` with eight lanes racing for each byte of one dword: each
+/// byte ends with one lane's value whole, as on the console.
+#[test]
+fn lds_bytes_lanes_race_for_keep_one_lanes_value() {
+    let body = [
+        0x3602_0083, // v_and_b32 v1, 3, v0
+        0x2C04_0082, // v_lshrrev_b32 v2, 2, v0
+        0x7E06_0281, // v_mov_b32 v3, 1
+        0x3404_0702, // v_lshlrev_b32 v2, v2, v3
+        0xD878_0000,
+        0x0000_0201, // ds_write_b8 v1, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7E22_0280, // v_mov_b32 v17, 0
+        0xD8D8_0000,
+        0x0800_0011, // ds_read_b32 v8, v17
+        0xBF8C_0000, // s_waitcnt 0
+    ];
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader = translate_group(&words, (ResourceType::Srv, 8, 0), true, 32, 1).unwrap();
+    check(&shader);
+    let dummy = [[0.0f32; 4]];
+    for (label, out) in run(&shader, &[View::Texture(1, 1, &dummy), View::RawUav(32)]) {
+        let dword = out[0][0];
+        assert!(out[0].iter().all(|&w| w == dword), "{label}: lanes read {:x?}", out[0]);
+        for (k, byte) in dword.to_le_bytes().into_iter().enumerate() {
+            assert_eq!(byte.count_ones(), 1, "{label}: byte {k} is {byte:#04x}");
+        }
+    }
+}
+
 #[test]
 fn wave64_lanes_that_stay_inside_32_run_on_hosts_with_waves_of_32() {
     // Each lane takes its neighbour's id, within a pair.
@@ -698,6 +729,81 @@ fn a_wave64_16_bit_sum_runs_on_two_waves_of_32() {
                 assert_eq!(got, vec![want; threads as usize], "{threads} threads, hi {hi}");
             }
         }
+    }
+}
+
+/// A wave64 double-precision butterfly sum, the water_shading programs'
+/// whole-wave section: each lane's own double, selected under the saved
+/// mask, summed through dpp8, `row_mirror`, `v_permlanex16_b32` and
+/// `v_add_f64`, the total read back from lanes 32 and 0 and left in `s_mov`
+/// copies. The host sums each lane's double with `waveActiveOp.f64`, one
+/// dword of the result where the console program reads one.
+#[test]
+fn a_wave64_double_sum_runs_on_two_waves_of_32() {
+    let body = [
+        0x343A_0090, // v_lshlrev_b32 v29, 16, v0: the low, per lane
+        0x7E3C_02FF,
+        0x3FF0_0000, // v_mov_b32 v30, lit(0x3ff00000): the pair's high dword
+        0xBE90_25C1, // s_or_saveexec_b64 s[16:17], -1
+        0x7E04_0280,
+        0x7E06_0280, // v_mov_b32 v2, 0; v_mov_b32 v3, 0
+        0x8792_1010, // s_and_b64 s[18:19], s[16:17], s[16:17]
+        0xD501_0002,
+        0x004A_3B02, // v_cndmask_b32 v2, v2, v29, s[18:19]
+        0xD501_0003,
+        0x004A_3D03, // v_cndmask_b32 v3, v3, v30, s[18:19]
+        0x7E08_02E9,
+        0xDE54_C102, // v_mov_b32 v4, v2 dpp8:[1,0,3,2,5,4,7,6]
+        0x7E0A_02E9,
+        0xDE54_C103, // v_mov_b32 v5, v3 dpp8:[1,0,3,2,5,4,7,6]
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0x7E08_02E9,
+        0x9360_1202, // v_mov_b32 v4, v2 dpp8:[2,2,0,0,6,6,4,4]
+        0x7E0A_02E9,
+        0x9360_1203, // v_mov_b32 v5, v3 dpp8:[2,2,0,0,6,6,4,4]
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0x7E08_02E9,
+        0x0009_2402, // v_mov_b32 v4, v2 dpp8:[4,4,4,4,0,0,0,0]
+        0x7E0A_02E9,
+        0x0009_2403, // v_mov_b32 v5, v3 dpp8:[4,4,4,4,0,0,0,0]
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0x7E08_02FA,
+        0xFF09_4002, // v_mov_b32 v4, v2 row_mirror bound_ctrl:1
+        0x7E0A_02FA,
+        0xFF09_4003, // v_mov_b32 v5, v3 row_mirror bound_ctrl:1
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0xD778_0004,
+        0x0201_0102, // v_permlanex16_b32 v4, v2, 0, 0
+        0xD778_0005,
+        0x0201_0103, // v_permlanex16_b32 v5, v3, 0, 0
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0xD760_0012,
+        0x0001_4102, // v_readlane_b32 s18, v2, 32
+        0xD760_0013,
+        0x0001_4103, // v_readlane_b32 s19, v3, 32
+        0xD564_0002,
+        0x0002_0412, // v_add_f64 v[2:3], s[18:19], v[2:3]
+        0xD760_0012,
+        0x0001_0102, // v_readlane_b32 s18, v2, 0
+        0xD760_0013,
+        0x0001_0103, // v_readlane_b32 s19, v3, 0
+        0xBE94_0312, // s_mov_b32 s20, s18
+        0xBE95_0313, // s_mov_b32 s21, s19
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        0x7E10_0214, // v_mov_b32 v8, s20 (the total's low dword)
+    ];
+    // Lane l holds 1.0 + l · 2^-36: the sum is exact in any order.
+    let want = (0..64u32)
+        .map(|l| f64::from_bits(0x3FF0_0000_0000_0000 | u64::from(l) << 16))
+        .sum::<f64>();
+    let want = want.to_bits() as u32;
+    if let Some(got) = on_waves_of_32(&body, 64) {
+        assert_eq!(got, vec![want; 64]);
     }
 }
 
@@ -2316,16 +2422,39 @@ fn a_descriptor_word_no_lane_reads_past_a_whole_wave_section_is_no_data() {
 }
 
 #[test]
-fn a_descriptor_word_read_behind_a_whole_wave_section_stays_refused() {
+fn a_descriptor_word_read_behind_a_whole_wave_section_is_the_views_address() {
+    // The console program reads the buffer's base address as a number,
+    // joins it with a constant and reads it past a whole-wave section:
+    // the host's view addresses name the number, built on the join's
+    // edge (the entry at 0x40 is heap index 2, address 0x0BAD0002).
     let words = a_number_where_a_descriptor_was(true);
-    let why = translate_with(&words, ResourceType::Srv, 4, 0, false)
-        .err()
-        .map(|e| e.to_string());
-    assert!(
-        why.as_deref()
-            .is_some_and(|w| w.contains("a descriptor's address or format read as data")),
-        "{why:?}"
-    );
+    let shader = translate_with(&words, ResourceType::Srv, 4, 0, false).unwrap();
+    check(&shader);
+    let data: Vec<u32> = (0..32).map(|l| 700 + l).collect();
+    for choice in [0u32, 1] {
+        let selector = [choice, 0, 0, 0];
+        let buffer = || View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        };
+        let views = [
+            buffer(),
+            View::RawUav(32),
+            buffer(),
+            buffer(),
+            buffer(),
+            buffer(),
+            View::Cbv(&selector),
+        ];
+        // shortcut: not on WARP, which reads this bound buffer as zeros in
+        // some runs, with or without branches before the load.
+        for (label, out) in run_on(&shader, &views, &[("hardware", false)]) {
+            let want: Vec<u32> = (0..32)
+                .map(|l| if choice == 0 { 0x0BAD0002 + 700 + l } else { 154 })
+                .collect();
+            assert_eq!(out[0][..32], want, "{label}, choice {choice}");
+        }
+    }
 }
 
 /// As [`a_number_where_a_descriptor_was`], then four branches on bits of
@@ -2673,5 +2802,44 @@ fn permlanex16_refuses_what_it_cannot_do() {
     ] {
         let why = refused(bad);
         assert!(why.as_deref().is_some_and(|w| w.contains("permlanex16 operand")), "{why:?}");
+    }
+}
+
+/// A size query of a table entry no instruction uses as a resource (here
+/// dword 1's width bits): the view's kind is the table's, named by an image
+/// use of another entry, and the words come from the queried entry's own
+/// view (7 wide: (7 - 1) << 30), dword 1 holding the entry's address high
+/// (the test host's synthetic 0x2000) under them, as the console descriptor
+/// does.
+#[test]
+fn a_size_query_of_an_unused_entry_takes_the_tables_kind() {
+    let body = [
+        0xF408_0602,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[4:5], 0x0 (no use)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E10_0219, // v_mov_b32 v8, s25 (dword 1: the width's high bits)
+        0xF40C_0302,
+        0xFA00_0040, // s_load_dwordx8 s[12:19], s[4:5], 0x40 (the third entry)
+        0xF408_0203,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0 (the sampler)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    ];
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader = build(&words, ResourceType::Srv, true);
+    let wide = [[0.25f32; 4]; 7];
+    let dummy = [[0.0f32; 4]; 3];
+    let views = [
+        View::Texture(7, 1, &wide),
+        View::RawUav(32),
+        View::Texture(3, 1, &dummy),
+    ];
+    let want: Vec<u32> = vec![6u32 << 30 | 0x2000; 32];
+    for (label, out) in run(&shader, &views) {
+        assert_eq!(out[0], want, "{label}");
     }
 }

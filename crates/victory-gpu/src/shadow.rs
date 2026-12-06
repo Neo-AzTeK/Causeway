@@ -79,6 +79,27 @@ pub(crate) struct Shadow {
     /// on first touch).
     #[cfg(feature = "diagnostics")]
     refreshed: std::sync::atomic::AtomicBool,
+    /// Whether shaders were seen writing it ([`Shadow::written_where`]).
+    #[cfg(feature = "diagnostics")]
+    seen_written: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    /// Copies made on this thread now are made for shaders' writes
+    /// ([`for_writes`]).
+    static WRITE_USE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, in which a copy made is made for shaders to write (an
+/// unordered access view or root UAV of it): where placement allows, such a
+/// copy goes to video memory whatever its size (`crate::vramcopy::twin`).
+/// A copy's place is fixed when it is made, and the card's stores into
+/// system memory cost tens of times its loads (`docs/TODO/frame-100ms.md`).
+pub(crate) fn for_writes<R>(f: impl FnOnce() -> R) -> R {
+    let was = WRITE_USE.replace(true);
+    let r = f();
+    WRITE_USE.set(was);
+    r
 }
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
@@ -436,6 +457,8 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         loose_use::wrote(page);
+        #[cfg(feature = "diagnostics")]
+        self.written_where();
         self.bring_back(from, to - from, Back::Page);
         if let Some(t) = &self.tracked
             && t.changed(page / PAGE)
@@ -498,7 +521,10 @@ impl Shadow {
     /// A copy of `[start, start + len)` in `buffer`, memory that `data`
     /// maps: system memory, or video memory with `upload` (`crate::upload`).
     /// Where `twin` allows, the diagnostics probe moves a copy in system
-    /// memory that shaders use to video memory (`crate::vramcopy`).
+    /// memory that shaders use to video memory (`crate::vramcopy`), whatever
+    /// its size when it is made for shaders' writes ([`for_writes`]) or an
+    /// earlier run saw shaders write a copy of the same range
+    /// (`crate::vramcopy::remembered`).
     /// `missed_pages`: [`Shadow::missed_pages`].
     fn new(
         buffer: ID3D12Resource,
@@ -510,8 +536,10 @@ impl Shadow {
     ) -> Arc<Shadow> {
         let twin = twin && !upload;
         #[cfg(feature = "diagnostics")]
+        let written = WRITE_USE.get() || crate::vramcopy::remembered(start, len);
+        #[cfg(feature = "diagnostics")]
         // SAFETY: a live buffer.
-        let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width)).flatten() {
+        let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width, written)).flatten() {
             Some(video) => (video, Some(buffer)),
             None => (buffer, None),
         };
@@ -543,6 +571,8 @@ impl Shadow {
             fetched: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             refreshed: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            seen_written: Default::default(),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -575,6 +605,8 @@ impl Shadow {
             fetched: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             refreshed: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            seen_written: Default::default(),
         })
     }
 
@@ -658,7 +690,18 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        #[cfg(feature = "diagnostics")]
+        self.written_where();
         list.defer_gpu_write(self, address as usize, len as usize, marked && self.marked());
+    }
+
+    /// Shaders write this copy: counted by where it lies
+    /// (`crate::vramcopy::written`), once per copy.
+    #[cfg(feature = "diagnostics")]
+    fn written_where(&self) {
+        if !self.upload && !self.seen_written.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::vramcopy::written(self.home.is_some(), self.start, self.len);
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -983,12 +1026,16 @@ impl Shadow {
     /// read back beforehand for a copy in video memory
     /// ([`copy_back_marked_pages`]), else read here.
     pub(crate) fn copy_back_marked(self: &Arc<Self>, page: usize, alone: bool, pre: Option<Vec<u8>>) -> usize {
+        #[cfg(feature = "diagnostics")]
+        self.written_where();
         let Some(back) = self.marked_back(page, alone, pre) else {
             return 0;
         };
         if back.written {
             #[cfg(feature = "diagnostics")]
             let _writing_timed = crate::watch::Timed::new(crate::copystat::C::BackWriteUs);
+            #[cfg(feature = "diagnostics")]
+            crate::writer::copy_of(back.from, back.to - back.from, self.start as usize, self.len as usize);
             let _writing = crate::watch::gpu_writing(back.from, back.to - back.from);
             self.put_back(&back);
         }
@@ -1228,6 +1275,8 @@ impl Shadow {
         let mut bytes = vec![0; refreshes.len()];
         for &(i, a, b) in &copies {
             bytes[i] += b - a;
+            #[cfg(feature = "diagnostics")]
+            crate::overlapprobe::touch(crate::overlapprobe::Hit::Refresh, a, b);
         }
         #[cfg(feature = "diagnostics")]
         for (i, &n) in bytes.iter().enumerate() {
@@ -1535,6 +1584,11 @@ unsafe impl Send for Bitmap {}
 // SAFETY: as above.
 unsafe impl Sync for Bitmap {}
 
+/// The name of the buffer where shaders mark the pages they write through
+/// heap views: work that binds it writes through views its data picks,
+/// which no argument names.
+pub const VIEW_MARKS_NAME: &str = "views' written pages";
+
 fn bitmap() -> Option<&'static Bitmap> {
     static BITMAP: std::sync::OnceLock<Option<Bitmap>> = std::sync::OnceLock::new();
     BITMAP
@@ -1542,7 +1596,7 @@ fn bitmap() -> Option<&'static Bitmap> {
             // Written-pages bits, then the read marks of heap slots.
             let bytes = u64::from(victory_shader::emit::VIEW_WRITE_BITS / 8 + victory_shader::emit::VIEW_READ_BITS / 8);
             let bits = host()?.mark_bits(bytes)?;
-            crate::host::name(&bits.gpu, || "views' written pages".into());
+            crate::host::name(&bits.gpu, || VIEW_MARKS_NAME.into());
             // SAFETY: a live buffer.
             let gpu = unsafe { bits.gpu.GetGPUVirtualAddress() };
             Some(Bitmap {
@@ -1730,7 +1784,8 @@ pub(crate) fn copy_back_marked_pages(pages: &[(Arc<Shadow>, usize)]) {
 /// bytes, whether it goes back), as [`Shadow::copy_back`] (where it
 /// compares) and [`Shadow::keep_writes`] (whole) bring them back.
 // shortcut: pages shaders marked through the page table (`crate::memory`)
-// are found by each list's work after the run and come back one by one.
+// are found by each list's work after the run and come back one list and
+// wait per list ([`bring_back_pages`]).
 pub(crate) fn bring_back_due(marked: &[(Arc<Shadow>, usize)], declared: &[(Arc<Shadow>, usize, usize, bool)]) {
     #[cfg(feature = "diagnostics")]
     {
@@ -1751,6 +1806,31 @@ pub(crate) fn bring_back_due(marked: &[(Arc<Shadow>, usize)], declared: &[(Arc<S
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = (marked, declared);
+}
+
+/// Before [`Shadow::copy_back_page`] of each of `pages` (copy, page
+/// address): what of them copies in video memory hold comes back in one
+/// list and one wait, not one per page.
+pub(crate) fn bring_back_pages<'a>(pages: impl Iterator<Item = (&'a Shadow, usize)>) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let due: Vec<(&Shadow, u64, u64)> = pages
+            .filter(|(copy, _)| copy.home.is_some() && copy.in_place.is_none())
+            .flat_map(|(copy, page)| {
+                let (start, end) = (copy.start as usize, (copy.start + copy.len) as usize);
+                let (from, to) = (page.max(start), (page + PAGE).min(end));
+                let due = if from < to { copy.due_back(from, to - from) } else { Vec::new() };
+                due.into_iter().map(move |(o, n)| (copy, o, n))
+            })
+            .collect();
+        let parts: Vec<crate::vramcopy::Part<'_>> = due
+            .iter()
+            .filter_map(|&(copy, o, n)| Some((copy.home.as_ref()?, &copy.buffer, o, n, Back::Page)))
+            .collect();
+        crate::vramcopy::fetch_all(&parts);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    drop(pages);
 }
 
 /// Ranges as (start, length).
@@ -1823,6 +1903,8 @@ pub(crate) fn changed() {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    #[cfg(feature = "diagnostics")]
+    crate::writer::buffer(start as usize, len as usize);
     buffers().insert(
         (start, resource),
         Entry {
@@ -2862,6 +2944,11 @@ pub(crate) mod tests {
     #[test]
     fn refused_view_copy_heaps_and_placements_fall_back_to_buffers() {
         let _placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+        // A submission elsewhere cools freed blocks into `free` and copies
+        // every registered buffer (`copy_every_buffer`): either would hand
+        // the copies below a block, so they run before or after, never
+        // beside this test.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(3);
         register(p, p as u64, 3 * PAGE as u64);
         if host().is_none() {
@@ -2877,7 +2964,11 @@ pub(crate) mod tests {
             let (copy, own) = copy_at(k);
             refuse.store(false, Relaxed);
             blocks().free.extend(free);
-            assert!(own && copy.block.is_none(), "a buffer of its own");
+            assert!(
+                own && copy.block.is_none(),
+                "a buffer of its own: own {own}, a block {}",
+                copy.block.is_some()
+            );
             assert!(NOT_PLACED.load(Relaxed), "the refusal is kept");
             assert_eq!(copy.host_len(), 4000u64.next_multiple_of(256));
             let start = p + 4 + 16 * k as usize;
@@ -3300,10 +3391,18 @@ pub(crate) mod tests {
     /// wrote there reaches title memory through both copy-backs, a declared
     /// range's and a marked page's; bytes they did not write keep the
     /// title's.
+    #[test]
+    fn copies_made_for_writes_say_so_while_they_are_made() {
+        assert!(!WRITE_USE.get());
+        let inner = for_writes(|| (WRITE_USE.get(), for_writes(|| WRITE_USE.get()), WRITE_USE.get()));
+        assert_eq!(inner, (true, true, true));
+        assert!(!WRITE_USE.get(), "taken back after");
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn shader_writes_in_video_memory_reach_title_memory() {
-        video_memory_writes_back(false);
+        video_memory_writes_back(Batch::None);
     }
 
     /// The same, brought back in one list before the copy-backs
@@ -3311,12 +3410,35 @@ pub(crate) mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn shader_writes_in_video_memory_come_back_in_one_list() {
-        video_memory_writes_back(true);
+        video_memory_writes_back(Batch::Due);
+    }
+
+    /// Pages written through the page table, brought back together before
+    /// their copy-backs ([`bring_back_pages`]).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn page_table_writes_in_video_memory_come_back_in_one_list() {
+        video_memory_writes_back(Batch::Pages);
+    }
+
+    /// How [`video_memory_writes_back`] brings the GPU's bytes back.
+    #[cfg(feature = "diagnostics")]
+    enum Batch {
+        /// Each copy-back fetches its own.
+        None,
+        /// [`bring_back_due`] first.
+        Due,
+        /// [`bring_back_pages`] first for the page.
+        Pages,
     }
 
     #[cfg(feature = "diagnostics")]
-    fn video_memory_writes_back(batched: bool) {
+    fn video_memory_writes_back(batch: Batch) {
         use windows::Win32::Graphics::Direct3D12::*;
+        // Its fetches run lists on the host queue, and its copy-back batch
+        // (`crate::vramcopy::begin_back`) is the process's: not one of the
+        // two tests at a time.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(2);
         let len = 2 * PAGE;
         // SAFETY: our pool.
@@ -3370,9 +3492,11 @@ pub(crate) mod tests {
         assert!(crate::vramcopy::fetch(&copy.buffer, &upload, 20, 3));
         assert!(crate::vramcopy::fetch(&copy.buffer, &upload, (PAGE + 7) as u64, 1));
         // The system buffer has not seen them: a copy-back brings them.
-        if batched {
-            crate::vramcopy::begin_back();
-            bring_back_due(&[(copy.clone(), p + PAGE)], &[(copy.clone(), p + 16, 64, true)]);
+        crate::vramcopy::begin_back();
+        match batch {
+            Batch::None => {}
+            Batch::Due => bring_back_due(&[(copy.clone(), p + PAGE)], &[(copy.clone(), p + 16, 64, true)]),
+            Batch::Pages => bring_back_pages([(&*copy, p + PAGE)].into_iter()),
         }
         assert_eq!(copy.copy_back(p + 16, 64), 64, "the declared range");
         copy.copy_back_page(p + PAGE);
@@ -3457,6 +3581,10 @@ pub(crate) mod tests {
     }
 
     fn marked_pages_go_back(upload: bool) {
+        // The bitmap's marks are process-wide, and another test's submission
+        // takes them (and copies their pages back) between the bits being
+        // set here and taken below.
+        let _tables = crate::memory::tests::tables();
         let p = crate::watch::tests::pool(3);
         let len = 3 * PAGE;
         register(p, p as u64, len as u64);
@@ -3496,8 +3624,16 @@ pub(crate) mod tests {
         assert_eq!((read(PAGE + 20), read(PAGE + 40)), (0xbb, 0x11), "both writers' bytes, page 1");
         assert_eq!((read(2 * PAGE + 30), read(2 * PAGE + 50)), (0, 0x22), "page 2 not marked");
         // SAFETY: dwords of the mapped bitmap.
-        let left: u32 = (base / 32..=(base + 1) / 32).map(|w| unsafe { *bits.add(w) }).fold(0, |a, w| a | w);
-        assert_eq!(left, 0, "bits cleared");
+        let left: u32 = [base, base + 1]
+            .into_iter()
+            .map(|n| {
+                // SAFETY: a dword of the mapped bitmap; only this test's
+                // bit of it: another test's copy has marks in the same
+                // dword, set and cleared beside ours.
+                unsafe { *bits.add(n / 32) & (1 << (n % 32)) }
+            })
+            .fold(0, |a, w| a | w);
+        assert_eq!(left, 0, "our bits cleared");
         assert_eq!(copy.copy_back(p, len), 0, "nothing kept to compare");
         unregister(p, p as u64);
     }
@@ -3508,6 +3644,7 @@ pub(crate) mod tests {
     /// the title's write if they were marked first.
     #[test]
     fn a_marked_page_goes_back_beside_an_in_place_write_declared_over_it() {
+        let _tables = crate::memory::tests::tables();
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU");
             return;

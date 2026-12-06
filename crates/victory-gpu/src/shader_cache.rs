@@ -65,20 +65,25 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, [read_marks(), victory_shader::emit::plain_substores()])
+        key(victory_shader::SOURCE_HASH, ENCODING, limit, [read_marks(), victory_shader::emit::plain_substores(), victory_shader::emit::no_lockstep()], victory_shader::emit::exchange_barriers())
     })
 }
 
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
-/// `switches`: read marks, the plain sub-dword store probe.
-fn key(translator: &str, encoding: &[u8], limit: u32, switches: [bool; 2]) -> [u8; 32] {
+/// `switches`: read marks, the plain sub-dword store probe, the no-lockstep
+/// probe.
+fn key(translator: &str, encoding: &[u8], limit: u32, switches: [bool; 3], exchange_barriers: u8) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
     h.update(blake3::hash(encoding).as_bytes());
     h.update(&limit.to_le_bytes());
     h.update(&switches.map(u8::from));
+    // Only a probe's value is hashed: the default keeps the keys it had.
+    if exchange_barriers != 2 {
+        h.update(&[exchange_barriers]);
+    }
     *h.finalize().as_bytes()
 }
 
@@ -157,12 +162,14 @@ pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Re
     let options = victory_shader::emit::Options {
         view_marks: true,
         view_reads: read_marks(),
+        view_reads_all: false,
         min_lod_clamp,
         mesh_as_compute,
         wave64_native,
         thread_totals,
         no_barycentrics: lacks.barycentrics,
         store_probe: crate::memory::store_probe(container),
+        value_probe: None,
     };
     let translate = |c: &[u8]| {
         let shader = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string())?;
@@ -249,7 +256,8 @@ fn cached(
         | u8::from(options.thread_totals) << 5
         // shortcut: not where the records go (`memory::mark_bytes`): a
         // diagnostics build that moves it needs a fresh cache.
-        | u8::from(options.store_probe.is_some()) << 6;
+        | u8::from(options.store_probe.is_some()) << 6
+        | u8::from(options.store_probe.is_some_and(|p| p.loops)) << 7;
     // The places probed are part of the key too, after the container (none:
     // no bytes).
     let places: Vec<u8> = options
@@ -692,21 +700,24 @@ mod tests {
     /// written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let on = [true, false];
-        let k = key("0123456789abcdef", b"encoding", 1 << 20, on);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, on));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, on));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, on));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, on));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [false, false]));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [true, true]));
+        let on = [true, false, false];
+        let k = key("0123456789abcdef", b"encoding", 1 << 20, on, 2);
+        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, on, 2));
+        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, on, 2));
+        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, on, 2));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, on, 2));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [false, false, false], 2));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [true, true, true], 2));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, on, 1));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, on, 0));
         assert_eq!(
             *build(),
             key(
                 victory_shader::SOURCE_HASH,
                 ENCODING,
                 victory_shader::emit::loop_limit(),
-                [read_marks(), victory_shader::emit::plain_substores()]
+                [read_marks(), victory_shader::emit::plain_substores(), victory_shader::emit::no_lockstep()],
+                victory_shader::emit::exchange_barriers()
             )
         );
         // The encoding part is this file as built.

@@ -231,8 +231,61 @@ pub(crate) enum C {
     MarkedMerged,
     MarkedPool,
     OwedAgain,
+    /// The GPU part of waited submissions (`host.rs`'s bracket): recording
+    /// our lists after preparing, from the first execute to the card's
+    /// start; on the card, the title's runs, the run of the upload list
+    /// (with its waits for the copy and compute queues), the copies to
+    /// video memory first and the written-pages read-back last; from the
+    /// card's end to the wake; submissions timed.
+    GpuRecordUs,
+    GpuLaunchUs,
+    GpuCardUs,
+    GpuUploadRunUs,
+    /// Of the upload run, where other queues have work: before it (the
+    /// prelude of the run), and the wait for them (copies, GPU detiling).
+    GpuPreludeUs,
+    GpuSideQueuesUs,
+    /// And from then to the upload list's first command (the card waiting
+    /// before it starts).
+    GpuUploadWaitUs,
+    /// Of the upload list: textures' updates, their moves to the
+    /// shader-readable state (and how many), the rest between, and what
+    /// closing it added.
+    GpuUploadWorkUs,
+    GpuUploadReadableUs,
+    GpuUploadTextures,
+    GpuUploadOtherUs,
+    GpuUploadCloseUs,
+    /// Calls that sent title runs (groups after the upload run).
+    GpuTitleExecutes,
+    GpuToVideoUs,
+    GpuTailUs,
+    GpuWakeUs,
+    /// From the launch to the wake: wall time, and the processor time of
+    /// this process (all its threads) and of the other processes.
+    GpuWindowUs,
+    GpuProcessCpuUs,
+    GpuOthersCpuUs,
+    /// `VICTORY_PROBE_OVERLAP` (`crate::overlapprobe`): submissions
+    /// prepared, their preparing, the wait before it, the preparing before
+    /// the first step over the last submission's writes, the smaller of
+    /// that and the wait, and submissions with such a step; then those
+    /// steps and their bytes by kind.
+    OverlapSubmissions,
+    OverlapPreparedUs,
+    OverlapWaitUs,
+    OverlapFreeUs,
+    OverlapGainUs,
+    OverlapHitSubmissions,
+    OverlapRefreshHits,
+    OverlapRefreshBytes,
+    OverlapCopyHits,
+    OverlapCopyBytes,
+    OverlapSnapshotHits,
+    OverlapSnapshotBytes,
+    GpuBracketed,
 }
-const COUNTERS: usize = C::OwedAgain as usize + 1;
+const COUNTERS: usize = C::GpuBracketed as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -714,6 +767,84 @@ pub(crate) fn log(frames: f64) {
         c[C::HeapRanges as usize],
         mb(c[C::HeapRangeBytes as usize]),
     );
+    if c[C::OverlapSubmissions as usize] > 0.0 {
+        tracing::info!(
+            "overlap probe per frame: {:.1} submissions prepared in {:.1} ms after waiting {:.1} ms for the last; {:.1} ms of it before a step over the last one's writes, {:.1} ms of that within the wait; {:.1} submissions with such steps: refreshes {:.0} ({:.2} MB), copies {:.0} ({:.2} MB), snapshots {:.0} ({:.2} MB)",
+            c[C::OverlapSubmissions as usize],
+            ms(c[C::OverlapPreparedUs as usize]),
+            ms(c[C::OverlapWaitUs as usize]),
+            ms(c[C::OverlapFreeUs as usize]),
+            ms(c[C::OverlapGainUs as usize]),
+            c[C::OverlapHitSubmissions as usize],
+            c[C::OverlapRefreshHits as usize],
+            mb(c[C::OverlapRefreshBytes as usize]),
+            c[C::OverlapCopyHits as usize],
+            mb(c[C::OverlapCopyBytes as usize]),
+            c[C::OverlapSnapshotHits as usize],
+            mb(c[C::OverlapSnapshotBytes as usize]),
+        );
+    }
+    if c[C::GpuBracketed as usize] > 0.0 {
+        tracing::info!(
+            "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms; on the card: title runs {:.1} ms in {:.0} calls, upload run {:.1} ms (before it {:.1} ms, other queues {:.1} ms, to its start {:.1} ms), to video memory {:.1} ms, read-back {:.1} ms; to the wake {:.1} ms ({:.1} submissions)",
+            ms(c[C::GpuRecordUs as usize]),
+            ms(c[C::GpuLaunchUs as usize]),
+            ms(c[C::GpuCardUs as usize]),
+            c[C::GpuTitleExecutes as usize],
+            ms(c[C::GpuUploadRunUs as usize]),
+            ms(c[C::GpuPreludeUs as usize]),
+            ms(c[C::GpuSideQueuesUs as usize]),
+            ms(c[C::GpuUploadWaitUs as usize]),
+            ms(c[C::GpuToVideoUs as usize]),
+            ms(c[C::GpuTailUs as usize]),
+            ms(c[C::GpuWakeUs as usize]),
+            c[C::GpuBracketed as usize],
+        );
+    }
+    if c[C::GpuWindowUs as usize] > 0.0 {
+        let cores = |us: f64| us / c[C::GpuWindowUs as usize];
+        tracing::info!(
+            "CPU while the card works per frame: {:.1} ms from launch to wake; this process {:.1} ms of processor time ({:.2} cores on average), other processes {:.1} ms ({:.2} cores)",
+            ms(c[C::GpuWindowUs as usize]),
+            ms(c[C::GpuProcessCpuUs as usize]),
+            cores(c[C::GpuProcessCpuUs as usize]),
+            ms(c[C::GpuOthersCpuUs as usize]),
+            cores(c[C::GpuOthersCpuUs as usize]),
+        );
+        #[cfg(feature = "diagnostics")]
+        {
+            let kinds = crate::threadcpu::take();
+            let top: Vec<String> = kinds
+                .iter()
+                .take(12)
+                .map(|(kind, us)| format!("{kind} {:.1}", ms(*us as f64 / frames)))
+                .collect();
+            tracing::info!(
+                "CPU while the card works per frame, by thread kind (ms): {}; {} kinds",
+                top.join(", "),
+                kinds.len()
+            );
+            let threads: Vec<String> = crate::threadcpu::take_threads()
+                .iter()
+                .take(8)
+                .map(|(id, us)| format!("{id} {:.1}", ms(*us as f64 / frames)))
+                .collect();
+            tracing::info!(
+                "CPU while the card works per frame, busiest threads (id ms): {}",
+                threads.join(", ")
+            );
+        }
+    }
+    if c[C::GpuUploadTextures as usize] > 0.0 || c[C::GpuUploadCloseUs as usize] > 0.0 {
+        tracing::info!(
+            "upload list on the GPU per frame: texture updates {:.1} ms, {:.0} moves to shader-readable {:.1} ms, between {:.1} ms, closing {:.1} ms",
+            ms(c[C::GpuUploadWorkUs as usize]),
+            c[C::GpuUploadTextures as usize],
+            ms(c[C::GpuUploadReadableUs as usize]),
+            ms(c[C::GpuUploadOtherUs as usize]),
+            ms(c[C::GpuUploadCloseUs as usize]),
+        );
+    }
     if c[C::MergedLists as usize] > 0.0 {
         tracing::info!("merging per frame: {:.0} title lists held back to run with the next", c[C::MergedLists as usize]);
     }

@@ -6,6 +6,14 @@
 //! and after.
 
 use super::edit::{PROBE, SCRATCH};
+
+/// The upload buffer of patched indirect records `--primitives` runs the
+/// pieces of an indirect call's draws from, and the indices a draw
+/// without its own is cut into pieces by.
+const PATCHED: u32 = u32::MAX - 5;
+
+/// DXGI_FORMAT_R32_UINT.
+const R32_UINT: i32 = 42;
 use super::*;
 
 /// What to look at.
@@ -23,19 +31,97 @@ pub struct Pixels {
     pub written: bool,
     /// Indirect draws that are run one by one: list, command.
     pub split: Vec<(u32, u32)>,
+    /// Direct draws run in pieces of some primitives each: list, command,
+    /// primitives a piece.
+    pub primitives: Vec<(u32, u32, u32)>,
+}
+
+/// The most pieces one draw is cut into (`--primitives`).
+const MOST_PIECES: u32 = 1 << 16;
+
+/// A direct draw cut into draws of `per` primitives each (the last may have
+/// fewer), with the first primitive of each. Strips share vertices: each
+/// piece takes those of its primitives, and a triangle strip's pieces start
+/// at even primitives (an odd start would turn the winding, so culling);
+/// an indexed strip with strip cuts (`cut`) is refused, its primitives
+/// being counted from each cut.
+fn pieces(c: &Cmd, topology: i32, per: u32, cut: bool) -> std::result::Result<Vec<(u32, Cmd)>, String> {
+    // D3D_PRIMITIVE_TOPOLOGY: point, line and triangle lists, line and
+    // triangle strips, and patch lists of 1 to 32 control points (33 to 64).
+    // Vertices of a primitive, and how many it shares with the next.
+    let (corners, shared) = match topology {
+        1 => (1, 0),
+        2 => (2, 0),
+        3 => (2, 1),
+        4 => (3, 0),
+        5 => (3, 2),
+        33..=64 => ((topology - 32) as u32, 0),
+        _ => return Err(format!("topology {topology}: adjacency or unknown, not cut")),
+    };
+    let per = per.max(1);
+    if topology == 5 && per % 2 == 1 {
+        return Err(format!("a triangle strip's pieces start at even primitives: give an even count a piece, not {per}"));
+    }
+    if shared > 0 && cut && matches!(c, Cmd::DrawIndexed { .. }) {
+        return Err("an indexed strip with strip cuts: its primitives are counted from each cut, which the indices say".into());
+    }
+    let (count, first) = match c {
+        Cmd::Draw { vertices, first, .. } => (*vertices, *first),
+        Cmd::DrawIndexed { indices, first, .. } => (*indices, *first),
+        _ => return Err("not a direct draw (Draw or DrawIndexed)".into()),
+    };
+    let primitives = match shared {
+        0 => count / corners,
+        _ => count.saturating_sub(shared),
+    };
+    let n = primitives.div_ceil(per);
+    if n > MOST_PIECES {
+        return Err(format!(
+            "{primitives} primitives make {n} pieces of {per}: over {MOST_PIECES}; give more a piece"
+        ));
+    }
+    Ok((0..n)
+        .map(|i| {
+            let (at, take) = (i * per, per.min(primitives - i * per));
+            let (count, start) = match shared {
+                0 => (take * corners, first + at * corners),
+                _ => (take + shared, first + at),
+            };
+            let piece = match c.clone() {
+                Cmd::Draw { instances, first_instance, .. } => {
+                    Cmd::Draw { vertices: count, instances, first: start, first_instance }
+                }
+                Cmd::DrawIndexed { instances, base, first_instance, .. } => {
+                    Cmd::DrawIndexed { indices: count, instances, first: start, base, first_instance }
+                }
+                c => c,
+            };
+            (at, piece)
+        })
+        .collect())
 }
 
 /// Bytes a sample has.
 const ROOM: u64 = 512;
-/// The most samples of one run.
+/// The most samples of one run (their readback buffer: `MOST * ROOM`
+/// bytes). Commands past it are not looked into, and the run says so.
 const MOST: usize = 1 << 20;
+
+/// What a run that took [`MOST`] samples says last: where it stopped, and
+/// the `--lists` that looks on from there to `end`.
+fn cut_short(list: u32, command: usize, end: u32) -> String {
+    format!(
+        "INCOMPLETE: the run took the most texels it takes ({MOST}); commands from {list}:{command} on were not looked into. Look on with --lists {list}..{end}, or with fewer points or textures"
+    )
+}
 
 #[derive(Clone, Debug)]
 struct Sample {
     list: u32,
     command: usize,
-    /// Of a split draw: which one.
-    part: u32,
+    /// Of a split indirect call: which draw; of a draw cut in pieces: the
+    /// first primitive of the piece.
+    part: (u32, u32),
     before: bool,
     spot: Spot,
     pso: u32,
@@ -185,6 +271,52 @@ fn part_of(c: &Cmd, i: u32, stride: u32) -> Cmd {
     }
 }
 
+/// Where the draw arguments of a command signature's records lie, and
+/// whether they are indexed (`D3D12_INDIRECT_ARGUMENT_DESC`s: the type, then
+/// its fields); none for a signature that does not draw.
+fn draw_in(args: &[[u32; 4]]) -> Option<(usize, bool)> {
+    let mut at = 0usize;
+    for a in args {
+        match a[0] {
+            0 => return Some((at, false)),
+            1 => return Some((at, true)),
+            // Vertex and index buffer views.
+            3 | 4 => at += 16,
+            // Root constants: so many values.
+            5 => at += 4 * a[3] as usize,
+            // Root views.
+            6..=8 => at += 8,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The direct draw a record's draw arguments at `at` say.
+fn draw_of(record: &[u8], at: usize, indexed: bool) -> Option<Cmd> {
+    let w = |i: usize| record.get(at + 4 * i..at + 4 * i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    Some(match indexed {
+        false => Cmd::Draw { vertices: w(0)?, instances: w(1)?, first: w(2)?, first_instance: w(3)? },
+        true => Cmd::DrawIndexed { indices: w(0)?, instances: w(1)?, first: w(2)?, base: w(3)? as i32, first_instance: w(4)? },
+    })
+}
+
+/// A record with its draw arguments at `at` made those of `piece`.
+fn patched(record: &[u8], at: usize, piece: &Cmd) -> Vec<u8> {
+    let mut out = record.to_vec();
+    let words: Vec<u32> = match *piece {
+        Cmd::Draw { vertices, instances, first, first_instance } => vec![vertices, instances, first, first_instance],
+        Cmd::DrawIndexed { indices, instances, first, base, first_instance } => {
+            vec![indices, instances, first, base as u32, first_instance]
+        }
+        _ => Vec::new(),
+    };
+    for (i, w) in words.iter().enumerate() {
+        out[at + 4 * i..at + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 fn transition(res: u32, sub: u32, before: u32, after: u32) -> Barrier {
     Barrier::Transition {
         flags: 0,
@@ -257,16 +389,21 @@ impl Player {
     /// Says which commands change the texels under points of the picture.
     pub fn pixel(&mut self, o: &Options, p: &Pixels, say: &mut dyn FnMut(String)) -> Result<()> {
         let picture = self.picture_size().context("no picture was presented")?;
-        self.set_merging(o.merge)?;
+        self.set_merging(self.merges(o))?;
         let mut report = Report::default();
-        let submits = self.edited(o, &mut report, &[]);
-        let counts = self.counts_of(o, p, &submits)?;
+        let submits = self.edited(o, &mut report, &[])?;
+        let (counts, records) = self.counts_of(o, p, &submits)?;
         let mut samples: Vec<Sample> = Vec::new();
-        let made = self.sampled(p, &submits, picture, &counts, &mut samples)?;
+        let mut stopped = None;
+        let made = self.sampled(p, &submits, picture, (&counts, &records), (&mut samples, &mut stopped))?;
         let bytes = self.probed(o, &made, samples.len() as u64 * ROOM)?;
+        let last = (submits.iter().map(Vec::len).sum::<usize>() as u32).saturating_sub(1);
+        let end = p.lists.map_or(last, |(_, b)| b.min(last));
+        let short = stopped.map(|(list, command)| cut_short(list, command, end));
         say(format!(
-            "{} texels taken; picture {}x{}; points {:?}",
+            "{} texels taken{}; picture {}x{}; points {:?}",
             samples.len(),
+            short.as_ref().map_or(String::new(), |_| " (as many as a run takes: INCOMPLETE, see the end)".into()),
             picture.0,
             picture.1,
             p.points
@@ -304,9 +441,16 @@ impl Player {
             }
             if said != Some((s.list, s.command, s.part)) {
                 said = Some((s.list, s.command, s.part));
-                let part = match p.split.contains(&(s.list, s.command as u32)) {
-                    true => format!(" draw {}", s.part),
+                let piece = p.primitives.iter().find(|q| (q.0, q.1) == (s.list, s.command as u32));
+                let (draw, first) = s.part;
+                let draw = match p.split.contains(&(s.list, s.command as u32)) || counts.contains_key(&(s.list, s.command as u32)) {
+                    true => format!(" draw {draw}"),
                     false => String::new(),
+                };
+                let part = match piece {
+                    Some(&(_, _, per)) if per > 1 => format!("{draw} primitives {first}..{}", first + per - 1),
+                    Some(_) => format!("{draw} primitive {first}"),
+                    None => draw,
                 };
                 let of = match s.pso {
                     NONE => String::new(),
@@ -317,12 +461,15 @@ impl Player {
             let was = was.map_or("?".to_owned(), |w| texel_text(t.format, &w));
             say(format!("{spot} {was} -> {now}"));
         }
+        if let Some(short) = short {
+            say(short);
+        }
         Ok(())
     }
 
     /// Runs the frame with commands that copy to [`PROBE`], which is of
     /// `len` bytes; its bytes after that.
-    fn probed(&mut self, o: &Options, submits: &[Vec<Vec<Cmd>>], len: u64) -> Result<Vec<u8>> {
+    pub(super) fn probed(&mut self, o: &Options, submits: &[Vec<Vec<Cmd>>], len: u64) -> Result<Vec<u8>> {
         let (back, data) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_READBACK,
@@ -340,17 +487,32 @@ impl Player {
         Ok(bytes)
     }
 
-    /// How many draws the calls to be split have.
+    /// Whether pipeline `pso` cuts strips at an index (`IBStripCutValue`,
+    /// part 13 of its record).
+    fn strip_cut(&self, pso: u32) -> bool {
+        self.frame.pipelines.iter().find(|p| p.id == pso).is_some_and(|p| {
+            p.parts.iter().any(|part| matches!(part, wire::Part::Plain { kind: 13, data } if data.0.iter().any(|&b| b != 0)))
+        })
+    }
+
+    /// How many draws the calls to be split or cut in pieces have, and the
+    /// records of those cut in pieces (as the frame wrote them).
     fn counts_of(
         &mut self,
         o: &Options,
         p: &Pixels,
         submits: &[Vec<Vec<Cmd>>],
-    ) -> Result<HashMap<(u32, u32), u32>> {
+    ) -> Result<(HashMap<(u32, u32), u32>, HashMap<(u32, u32), Vec<u8>>)> {
         let mut counts = HashMap::new();
-        if p.split.is_empty() {
-            return Ok(counts);
+        let mut records: HashMap<(u32, u32), (u64, u64)> = HashMap::new();
+        if p.split.is_empty() && p.primitives.is_empty() {
+            return Ok((counts, HashMap::new()));
         }
+        let pieces: HashSet<(u32, u32)> = p.primitives.iter().map(|q| (q.0, q.1)).collect();
+        let strides: HashMap<u32, u32> = self.frame.signatures.iter().map(|s| (s.id, s.stride)).collect();
+        // Count words first, then the records.
+        let base = ((p.split.len() + p.primitives.len()) as u64 * 4).next_multiple_of(16);
+        let mut next = base;
         const ARGS: u32 = 0x200;
         let mut made = submits.to_vec();
         let mut asked: Vec<(u32, u32)> = Vec::new();
@@ -359,14 +521,28 @@ impl Player {
             for (n, c) in std::mem::take(cmds).into_iter().enumerate() {
                 let key = (here as u32, n as u32);
                 if let Cmd::Indirect {
+                    signature,
                     most,
+                    args,
+                    at,
                     count,
                     count_at,
-                    ..
                 } = c
-                    && p.split.contains(&key)
+                    && (p.split.contains(&key) || pieces.contains(&key))
                 {
                     counts.insert(key, most);
+                    let len = u64::from(most) * u64::from(strides.get(&signature).copied().unwrap_or(0));
+                    if pieces.contains(&key) && len > 0 {
+                        out.push(Cmd::Barriers {
+                            all: vec![transition(args, ALL, ARGS, COPY_SOURCE)],
+                        });
+                        out.push(Cmd::CopyBuffer { dst: PROBE, dst_at: next, src: args, src_at: at, len });
+                        out.push(Cmd::Barriers {
+                            all: vec![transition(args, ALL, COPY_SOURCE, ARGS)],
+                        });
+                        records.insert(key, (next, len));
+                        next += len.next_multiple_of(16);
+                    }
                     if count != NONE {
                         out.push(Cmd::Barriers {
                             all: vec![transition(count, ALL, ARGS, COPY_SOURCE)],
@@ -388,13 +564,17 @@ impl Player {
             }
             *cmds = out;
         }
-        let bytes = self.probed(o, &made, asked.len() as u64 * 4)?;
+        let bytes = self.probed(o, &made, next)?;
         for (key, n) in asked.iter().zip(bytes.as_chunks::<4>().0.iter()) {
             if let Some(most) = counts.get_mut(key) {
                 *most = (*most).min(u32::from_le_bytes([n[0], n[1], n[2], n[3]]));
             }
         }
-        Ok(counts)
+        let records = records
+            .into_iter()
+            .map(|(k, (at, len))| (k, bytes[at as usize..][..len as usize].to_vec()))
+            .collect();
+        Ok((counts, records))
     }
 
     fn textures(&self, picture: (u32, u32)) -> Textures {
@@ -581,15 +761,19 @@ impl Player {
         }
     }
 
-    /// The frame's lists with copies of texels after commands.
+    /// The frame's lists with copies of texels after commands; `stopped`:
+    /// the first command (list, command) left out because the run had
+    /// taken [`MOST`] samples.
     fn sampled(
         &mut self,
         p: &Pixels,
         submits: &[Vec<Vec<Cmd>>],
         picture: (u32, u32),
-        counts: &HashMap<(u32, u32), u32>,
-        samples: &mut Vec<Sample>,
+        (counts, records): (&HashMap<(u32, u32), u32>, &HashMap<(u32, u32), Vec<u8>>),
+        (samples, stopped): (&mut Vec<Sample>, &mut Option<(u32, usize)>),
     ) -> Result<Vec<Vec<Vec<Cmd>>>> {
+        let signatures: HashMap<u32, &wire::Signature> = self.frame.signatures.iter().map(|s| (s.id, s)).collect();
+        let mut upload: Vec<u8> = Vec::new();
         let strides: HashMap<u32, u32> = self
             .frame
             .signatures
@@ -619,11 +803,17 @@ impl Player {
                 let wanted = p.lists.is_none_or(|(a, b)| (a..=b).contains(&here));
                 let mut out = Vec::with_capacity(cmds.len());
                 let mut pso = NONE;
+                let mut topology = 0;
+                // The list's index buffer, put back after pieces drawn by
+                // indices of ours.
+                let mut indices: Option<Cmd> = None;
                 let mut targets: Vec<Slot> = Vec::new();
                 let mut view: Option<[f32; 4]> = None;
                 for (n, c) in cmds.iter().enumerate() {
                     match c {
                         Cmd::Pipeline { pso: id } => pso = *id,
+                        Cmd::Topology { kind } => topology = *kind,
+                        Cmd::IndexBuffer { .. } => indices = Some(c.clone()),
                         Cmd::Targets { colors, depth } => {
                             targets = colors.iter().chain(depth).copied().collect();
                         }
@@ -636,7 +826,11 @@ impl Player {
                         || matches!(c, Cmd::Indirect { signature, .. } if dispatching.contains(signature));
                     let draws = c.runs_shaders() && !dispatches;
                     let mut spots: Vec<Spot> = Vec::new();
-                    let looked = wanted && c.works() && samples.len() < MOST;
+                    let full = samples.len() >= MOST;
+                    if wanted && c.works() && full && stopped.is_none() {
+                        *stopped = Some((here, n));
+                    }
+                    let looked = wanted && c.works() && !full;
                     for s in targets.iter().filter(|_| looked && draws) {
                         let Some((sub, z, size, format)) = self.seen_by(s) else {
                             continue;
@@ -718,7 +912,7 @@ impl Player {
                         _ => "copy",
                     };
                     let runs = if c.runs_shaders() { pso } else { NONE };
-                    let mut take = |before: bool, part: u32, spots: &[Spot], out: &mut Vec<Cmd>| {
+                    let mut take = |before: bool, part: (u32, u32), spots: &[Spot], out: &mut Vec<Cmd>| {
                         let first = samples.len() as u64;
                         self.take(spots, (first, copied && !before), &states, &t, &mut scratch, out);
                         samples.extend(spots.iter().map(|spot| Sample {
@@ -735,20 +929,75 @@ impl Player {
                     let new: Vec<Spot> =
                         spots.iter().filter(|s| known.insert(**s)).copied().collect();
                     if !new.is_empty() {
-                        take(true, 0, &new, &mut out);
+                        take(true, (0, 0), &new, &mut out);
                     }
+                    let per = p.primitives.iter().find(|q| (q.0, q.1) == (here, n as u32)).map(|q| q.2);
+                    let cut = self.strip_cut(pso);
                     match (counts.get(&(here, n as u32)), c) {
+                        (count, Cmd::Indirect { signature, .. }) if per.is_some() => {
+                            let wrong = |e: String| anyhow!("--primitives {here}:{n}: {e}");
+                            let sig = signatures.get(signature).ok_or_else(|| wrong("its signature is not in the capture".into()))?;
+                            let (at, indexed) = draw_in(&sig.args).ok_or_else(|| wrong("its signature does not draw".into()))?;
+                            let record = records.get(&(here, n as u32)).ok_or_else(|| wrong("its records were not read".into()))?;
+                            let stride = sig.stride as usize;
+                            for i in 0..count.copied().unwrap_or(0) {
+                                let mine = &record[i as usize * stride..][..stride];
+                                let draw = draw_of(mine, at, indexed).ok_or_else(|| wrong(format!("record {i} is short")))?;
+                                let all = pieces(&draw, topology, per.unwrap_or(1), cut).map_err(wrong)?;
+                                if !indexed && all.len() > 1 {
+                                    return Err(wrong(
+                                        "a draw of an indirect call without indices: SV_VertexID does not count the start vertex, so a piece past the first would draw the first primitives again; give it whole (--split names its draws)"
+                                            .into(),
+                                    ));
+                                }
+                                for (first, piece) in all {
+                                    let place = upload.len() as u64;
+                                    upload.extend(patched(mine, at, &piece));
+                                    out.push(Cmd::Indirect { signature: *signature, most: 1, args: PATCHED, at: place, count: NONE, count_at: 0 });
+                                    take(false, (i, first), &spots, &mut out);
+                                }
+                            }
+                        }
+                        _ if per.is_some() => {
+                            let all = pieces(c, topology, per.unwrap_or(1), cut)
+                                .map_err(|e| anyhow!("--primitives {here}:{n}: {e}"))?;
+                            // SV_VertexID does not count the start vertex: a
+                            // draw without indices is drawn by indices of
+                            // ours, each its vertex's number.
+                            let ours = match c {
+                                Cmd::Draw { vertices, first, .. } => {
+                                    let place = upload.len() as u64;
+                                    let n = first + vertices;
+                                    upload.extend((0..n).flat_map(u32::to_le_bytes));
+                                    out.push(Cmd::IndexBuffer { view: Some((Va::At { res: PATCHED, offset: place }, n * 4, R32_UINT)) });
+                                    true
+                                }
+                                _ => false,
+                            };
+                            for (first, piece) in all {
+                                out.push(match piece {
+                                    Cmd::Draw { vertices, instances, first, first_instance } => {
+                                        Cmd::DrawIndexed { indices: vertices, instances, first, base: 0, first_instance }
+                                    }
+                                    other => other,
+                                });
+                                take(false, (0, first), &spots, &mut out);
+                            }
+                            if ours {
+                                out.push(indices.clone().unwrap_or(Cmd::IndexBuffer { view: None }));
+                            }
+                        }
                         (Some(&count), Cmd::Indirect { signature, .. }) => {
                             let stride = strides.get(signature).copied().unwrap_or(0);
                             for i in 0..count {
                                 out.push(part_of(c, i, stride));
-                                take(false, i, &spots, &mut out);
+                                take(false, (i, 0), &spots, &mut out);
                             }
                         }
                         _ => {
                             out.push(c.clone());
                             if !spots.is_empty() {
-                                take(false, 0, &spots, &mut out);
+                                take(false, (0, 0), &spots, &mut out);
                             }
                         }
                     }
@@ -771,6 +1020,12 @@ impl Player {
             )?;
             self.extra.insert(SCRATCH, buffer.0);
         }
+        if !upload.is_empty() {
+            let (buffer, data) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, upload.len() as u64, D3D12_RESOURCE_FLAG_NONE)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::copy_nonoverlapping(upload.as_ptr(), data, upload.len()) };
+            self.extra.insert(PATCHED, buffer);
+        }
         Ok(made)
     }
 }
@@ -778,6 +1033,56 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_cut_short_says_where_to_look_on() {
+        let said = cut_short(118, 42, 301);
+        assert!(said.starts_with("INCOMPLETE"), "{said}");
+        assert!(said.contains("118:42") && said.contains("--lists 118..301"), "{said}");
+    }
+
+    #[test]
+    fn an_indirect_record_gives_its_draw_and_takes_a_piece() {
+        // Two root constants, then an indexed draw.
+        let args = [[5, 1, 0, 2], [1, 0, 0, 0]];
+        assert_eq!(draw_in(&args), Some((8, true)));
+        assert_eq!(draw_in(&[[2, 0, 0, 0]]), None, "a dispatch");
+        let words: Vec<u8> = [7u32, 9, 30, 2, 4, 0xFFFF_FFFF, 6].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let draw = draw_of(&words, 8, true).unwrap();
+        assert_eq!(draw, Cmd::DrawIndexed { indices: 30, instances: 2, first: 4, base: -1, first_instance: 6 });
+        let piece = Cmd::DrawIndexed { indices: 3, instances: 2, first: 10, base: -1, first_instance: 6 };
+        let made = patched(&words, 8, &piece);
+        assert_eq!(made[..8], words[..8], "the constants are kept");
+        assert_eq!(draw_of(&made, 8, true).unwrap(), piece);
+    }
+
+    #[test]
+    fn a_strip_is_cut_into_pieces_that_share_their_vertices() {
+        let strip = Cmd::Draw { vertices: 8, instances: 1, first: 10, first_instance: 0 };
+        // 6 triangles in pieces of 2: vertices 10..14, 12..16, 14..18.
+        let all = pieces(&strip, 5, 2, false).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1], (2, Cmd::Draw { vertices: 4, instances: 1, first: 12, first_instance: 0 }));
+        assert!(pieces(&strip, 5, 1, false).unwrap_err().contains("even"), "an odd start turns the winding");
+        let lines = pieces(&strip, 3, 3, false).unwrap();
+        assert_eq!(lines[2], (6, Cmd::Draw { vertices: 2, instances: 1, first: 16, first_instance: 0 }));
+        let indexed = Cmd::DrawIndexed { indices: 8, instances: 1, first: 0, base: 0, first_instance: 0 };
+        assert!(pieces(&indexed, 5, 2, true).unwrap_err().contains("cut"));
+        assert_eq!(pieces(&indexed, 5, 2, false).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_draw_is_cut_into_pieces_of_its_primitives() {
+        let draw = Cmd::DrawIndexed { indices: 21, instances: 2, first: 6, base: -1, first_instance: 3 };
+        let all = pieces(&draw, 4, 3, false).unwrap();
+        assert_eq!(all.len(), 3, "7 triangles in pieces of 3");
+        assert_eq!(all[0], (0, Cmd::DrawIndexed { indices: 9, instances: 2, first: 6, base: -1, first_instance: 3 }));
+        assert_eq!(all[2], (6, Cmd::DrawIndexed { indices: 3, instances: 2, first: 24, base: -1, first_instance: 3 }));
+        let lines = pieces(&Cmd::Draw { vertices: 4, instances: 1, first: 0, first_instance: 0 }, 2, 1, false).unwrap();
+        assert_eq!(lines[1], (1, Cmd::Draw { vertices: 2, instances: 1, first: 2, first_instance: 0 }));
+        assert!(pieces(&Cmd::Dispatch { groups: [1, 1, 1] }, 4, 1, false).is_err());
+        assert!(pieces(&draw, 12, 1, false).unwrap_err().contains("adjacency"));
+    }
 
     #[test]
     fn points_lie_in_viewports_of_the_pictures_shape() {

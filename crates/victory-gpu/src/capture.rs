@@ -1023,6 +1023,14 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
             .flat_map(|pixel| pixel[..3].iter().copied())
             .max()
             .unwrap_or(0);
+        // `VICTORY_RECORD_WHEN=flat-picture`: the grid's pixels.
+        if crate::replay::when::on() {
+            let pixels: Vec<[u8; 3]> = bytes
+                .chunks(SLOT as usize)
+                .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect();
+            crate::replay::when::picture(&pixels);
+        }
         buffer.Unmap(0, None);
         let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
         if levels.len() == 12 {
