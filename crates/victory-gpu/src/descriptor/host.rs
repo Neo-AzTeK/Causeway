@@ -2667,11 +2667,10 @@ fn buffer_uav(
     }
     let stride = buffer.StructureByteStride;
     let start = address + buffer.FirstElement * element;
-    let (shadow, own) = for_view(
-        start,
-        u64::from(buffer.NumElements) * element,
-        alignment(element, stride),
-    )?;
+    // Made for shaders' writes, where it is made here.
+    let (shadow, own) = crate::shadow::for_writes(|| {
+        for_view(start, u64::from(buffer.NumElements) * element, alignment(element, stride))
+    })?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {

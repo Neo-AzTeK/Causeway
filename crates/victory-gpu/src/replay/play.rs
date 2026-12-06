@@ -322,14 +322,18 @@ impl Report {
 
 /// Whether `--only-buffers` means a buffer: all of `only` match it.
 /// `name=<text in its name>`, `min=<bytes>`, `max=<bytes>`,
-/// `seen=<how the CPU saw it>`, `id=<a>..<b>`; with `!` in front: that does not.
-fn chosen(r: &wire::Resource, only: &[String]) -> bool {
+/// `seen=<how the CPU saw it>`, `id=<a>..<b>`, `written` (the recorded card
+/// wrote it: `written` holds those); with `!` in front: that does not.
+fn chosen(r: &wire::Resource, only: &[String], written: &HashSet<u32>) -> bool {
     only.iter().all(|f| {
         let (no, f) = match f.strip_prefix('!') {
             Some(f) => (true, f),
             None => (false, f.as_str()),
         };
-        let (key, value) = f.split_once('=').unwrap_or(("name", f));
+        let (key, value) = match f {
+            "written" => ("written", ""),
+            f => f.split_once('=').unwrap_or(("name", f)),
+        };
         let number = value.parse().unwrap_or(0u64);
         let is = match key {
             "min" => r.desc.width >= number,
@@ -337,6 +341,7 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
             "seen" => {
                 matches!(&r.place, Place::Committed { props, .. } if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value))
             }
+            "written" => written.contains(&r.id),
             "id" => value.split_once("..").is_some_and(|(a, b)| {
                 (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
             }),
@@ -1162,6 +1167,8 @@ impl Player {
             }
             ids.into_iter().collect()
         };
+        // What the recorded run's card wrote (`card.bin`): `--only-buffers written`.
+        let written: HashSet<u32> = self.card.iter().flat_map(|c| &c.submits).flatten().map(|d| d.res).collect();
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         // The buffers moved, named when few are, so a choice can be narrowed.
@@ -1171,7 +1178,7 @@ impl Player {
                 continue;
             }
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-            let moved = is_buffer && chosen(r, only);
+            let moved = is_buffer && chosen(r, only, &written);
             if moved && let Place::Committed { props, .. } = &r.place {
                 let seen = gpu::seen(props);
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));

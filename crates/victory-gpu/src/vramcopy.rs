@@ -1,7 +1,9 @@
 //! Host copies of title buffers in video memory (`VICTORY_PROBE_VRAM_COPIES`,
-//! default `large`: copies of 16 MiB and more), so shaders do not read them
-//! from system memory over the bus (`docs/memory.md`, H6.1 and step 2;
-//! `docs/TODO/frame-100ms.md`).
+//! default `large`: copies of 16 MiB and more, and copies made for shaders'
+//! writes, `crate::shadow::for_writes`), so shaders do not reach them in
+//! system memory over the bus (`docs/memory.md`, H6.1 and step 2;
+//! `docs/TODO/frame-100ms.md`): the card's stores there cost far more than
+//! its loads.
 //!
 //! A copy made while the budget has room for it ([`crate::vram::room_for_copy`]:
 //! idle textures are lowered first, textures shaders read keep room) gets a
@@ -32,28 +34,41 @@ struct Mode {
     force: bool,
     /// The least size of a copy placed there.
     least: u64,
+    /// Copies made for shaders' writes go there whatever their size.
+    written: bool,
 }
 
-/// The default, `large`: copies of 16 MiB and more alone, within the
-/// budget. A replay of a world frame put the GPU gain of copies in video
-/// memory there, and a run saved ~80-120 ms of GPU a frame with them
-/// (`docs/TODO/frame-100ms.md`); smaller copies make no uploads or
-/// bring-backs. `0` turns it off, `1` places every copy, `force` every copy
-/// past the budget too. Tests take off unless the variable is set, so a
-/// test's copies stay where it put them.
+/// The default, `large`: copies of 16 MiB and more, and copies made for
+/// shaders' writes, within the budget. A replay of a world frame put the
+/// GPU gain of copies in video memory there, and a run saved ~80-120 ms of
+/// GPU a frame with the large ones (`docs/TODO/frame-100ms.md`); the
+/// buffers the card wrote, on the card in a replay, took the frame from
+/// ~1,375 to ~910 ms. Other small copies make no uploads or bring-backs.
+/// `size` places by size alone, `0` turns it off, `1` places every copy,
+/// `force` every copy past the budget too. Tests take off unless the
+/// variable is set, so a test's copies stay where it put them.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let large = Mode { on: true, force: false, least: 16 << 20 };
-        let off = Mode { on: false, force: false, least: 0 };
+        let large = Mode { on: true, force: false, least: 16 << 20, written: true };
+        let off = Mode { on: false, force: false, least: 0, written: false };
         match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
             Ok("0") => off,
+            Ok("size") => Mode { written: false, ..large },
             Ok("1") => Mode { least: 0, ..large },
-            Ok("force") => Mode { on: true, force: true, least: 0 },
+            Ok("force") => Mode { on: true, force: true, least: 0, written: true },
             Err(_) if cfg!(test) => off,
             _ => large,
         }
     })
+}
+
+impl Mode {
+    /// Whether a copy of `size` bytes, made for shaders' writes or not
+    /// (`written`), goes to video memory (the budget apart).
+    fn places(self, size: u64, written: bool) -> bool {
+        self.on && (size >= self.least || (written && self.written))
+    }
 }
 
 /// Whether copies go in video memory.
@@ -62,17 +77,20 @@ pub(crate) fn wanted() -> bool {
 }
 
 /// A buffer of `size` bytes in video memory that shaders read and write,
-/// for a copy whose system buffer is as large; none when placement is off, the copy is under its least size,
-/// the budget has no room for it (unless `force`: past the budget, the
-/// system pages host textures out instead) or the host refuses.
-pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
+/// for a copy whose system buffer is as large; none when placement is off,
+/// the copy is under its least size and not made for shaders' writes
+/// (`written`), the budget has no room for it (unless `force`: past the
+/// budget, the system pages host textures out instead) or the host
+/// refuses.
+pub(crate) fn twin(size: u64, written: bool) -> Option<ID3D12Resource> {
     #[cfg(test)]
-    let Mode { on, force, least } = if tests::TWIN_HERE.get() { Mode { on: true, force: true, least: 0 } } else { mode() };
+    let mode = if tests::TWIN_HERE.get() { Mode { on: true, force: true, least: 0, written: true } } else { mode() };
     #[cfg(not(test))]
-    let Mode { on, force, least } = mode();
-    if !on || size < least {
+    let mode = mode();
+    if !mode.places(size, written) {
         return None;
     }
+    let force = mode.force;
     if !(force || crate::vram::room_for_copy(size)) {
         let mut n = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         n.0 += 1;
@@ -122,6 +140,28 @@ static TWINS: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// Copies the budget kept in system memory so far, and their bytes.
 static KEPT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Copies shaders were seen writing, and their bytes: in video memory, in
+/// system memory.
+static WRITTEN: Mutex<[(u64, u64); 2]> = Mutex::new([(0, 0); 2]);
+
+/// Shaders write a copy of `len` bytes (once per copy): in video memory
+/// (`video`) or system memory, where its place was fixed when it was made.
+pub(crate) fn written(video: bool, len: u64) {
+    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = &mut w[usize::from(!video)];
+    n.0 += 1;
+    n.1 += len;
+    if n.0.is_power_of_two() {
+        tracing::info!(
+            "copies shaders write (probe): {} in video memory ({} MB), {} in system memory ({} MB)",
+            w[0].0,
+            w[0].1 >> 20,
+            w[1].0,
+            w[1].1 >> 20
+        );
+    }
+}
 
 /// One range to bring to video memory: (destination, source, offset, bytes).
 type Range = (ID3D12Resource, ID3D12Resource, u64, u64);
@@ -360,6 +400,21 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::Mode;
+
+    #[test]
+    fn written_copies_are_placed_whatever_their_size() {
+        let large = Mode { on: true, force: false, least: 16 << 20, written: true };
+        assert!(large.places(4 << 20, true));
+        assert!(!large.places(4 << 20, false));
+        assert!(large.places(16 << 20, false));
+        let size = Mode { written: false, ..large };
+        assert!(!size.places(4 << 20, true));
+        assert!(size.places(32 << 20, true));
+        let off = Mode { on: false, force: false, least: 0, written: false };
+        assert!(!off.places(32 << 20, true));
+    }
+
     thread_local! {
         /// Copies made on this thread get a buffer in video memory, past
         /// the budget (tests only: other tests' threads keep theirs).

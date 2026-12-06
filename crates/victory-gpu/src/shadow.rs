@@ -79,6 +79,27 @@ pub(crate) struct Shadow {
     /// on first touch).
     #[cfg(feature = "diagnostics")]
     refreshed: std::sync::atomic::AtomicBool,
+    /// Whether shaders were seen writing it ([`Shadow::written_where`]).
+    #[cfg(feature = "diagnostics")]
+    seen_written: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    /// Copies made on this thread now are made for shaders' writes
+    /// ([`for_writes`]).
+    static WRITE_USE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, in which a copy made is made for shaders to write (an
+/// unordered access view or root UAV of it): where placement allows, such a
+/// copy goes to video memory whatever its size (`crate::vramcopy::twin`).
+/// A copy's place is fixed when it is made, and the card's stores into
+/// system memory cost tens of times its loads (`docs/TODO/frame-100ms.md`).
+pub(crate) fn for_writes<R>(f: impl FnOnce() -> R) -> R {
+    let was = WRITE_USE.replace(true);
+    let r = f();
+    WRITE_USE.set(was);
+    r
 }
 
 /// Snapshot segments (offset, bytes) and the pieces compared.
@@ -436,6 +457,8 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         loose_use::wrote(page);
+        #[cfg(feature = "diagnostics")]
+        self.written_where();
         self.bring_back(from, to - from, Back::Page);
         if let Some(t) = &self.tracked
             && t.changed(page / PAGE)
@@ -498,7 +521,8 @@ impl Shadow {
     /// A copy of `[start, start + len)` in `buffer`, memory that `data`
     /// maps: system memory, or video memory with `upload` (`crate::upload`).
     /// Where `twin` allows, the diagnostics probe moves a copy in system
-    /// memory that shaders use to video memory (`crate::vramcopy`).
+    /// memory that shaders use to video memory (`crate::vramcopy`), whatever
+    /// its size when it is made for shaders' writes ([`for_writes`]).
     /// `missed_pages`: [`Shadow::missed_pages`].
     fn new(
         buffer: ID3D12Resource,
@@ -510,8 +534,10 @@ impl Shadow {
     ) -> Arc<Shadow> {
         let twin = twin && !upload;
         #[cfg(feature = "diagnostics")]
+        let written = WRITE_USE.get();
+        #[cfg(feature = "diagnostics")]
         // SAFETY: a live buffer.
-        let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width)).flatten() {
+        let (buffer, home) = match twin.then(|| crate::vramcopy::twin(unsafe { buffer.GetDesc() }.Width, written)).flatten() {
             Some(video) => (video, Some(buffer)),
             None => (buffer, None),
         };
@@ -543,6 +569,8 @@ impl Shadow {
             fetched: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             refreshed: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            seen_written: Default::default(),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -575,6 +603,8 @@ impl Shadow {
             fetched: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             refreshed: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            seen_written: Default::default(),
         })
     }
 
@@ -658,7 +688,18 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        #[cfg(feature = "diagnostics")]
+        self.written_where();
         list.defer_gpu_write(self, address as usize, len as usize, marked && self.marked());
+    }
+
+    /// Shaders write this copy: counted by where it lies
+    /// (`crate::vramcopy::written`), once per copy.
+    #[cfg(feature = "diagnostics")]
+    fn written_where(&self) {
+        if !self.upload && !self.seen_written.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::vramcopy::written(self.home.is_some(), self.len);
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -1719,7 +1760,8 @@ pub(crate) fn copy_back_marked_pages(pages: &[(Arc<Shadow>, usize)]) {
 /// bytes, whether it goes back), as [`Shadow::copy_back`] (where it
 /// compares) and [`Shadow::keep_writes`] (whole) bring them back.
 // shortcut: pages shaders marked through the page table (`crate::memory`)
-// are found by each list's work after the run and come back one by one.
+// are found by each list's work after the run and come back one list and
+// wait per list ([`bring_back_pages`]).
 pub(crate) fn bring_back_due(marked: &[(Arc<Shadow>, usize)], declared: &[(Arc<Shadow>, usize, usize, bool)]) {
     #[cfg(feature = "diagnostics")]
     {
@@ -1740,6 +1782,31 @@ pub(crate) fn bring_back_due(marked: &[(Arc<Shadow>, usize)], declared: &[(Arc<S
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = (marked, declared);
+}
+
+/// Before [`Shadow::copy_back_page`] of each of `pages` (copy, page
+/// address): what of them copies in video memory hold comes back in one
+/// list and one wait, not one per page.
+pub(crate) fn bring_back_pages<'a>(pages: impl Iterator<Item = (&'a Shadow, usize)>) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let due: Vec<(&Shadow, u64, u64)> = pages
+            .filter(|(copy, _)| copy.home.is_some() && copy.in_place.is_none())
+            .flat_map(|(copy, page)| {
+                let (start, end) = (copy.start as usize, (copy.start + copy.len) as usize);
+                let (from, to) = (page.max(start), (page + PAGE).min(end));
+                let due = if from < to { copy.due_back(from, to - from) } else { Vec::new() };
+                due.into_iter().map(move |(o, n)| (copy, o, n))
+            })
+            .collect();
+        let parts: Vec<crate::vramcopy::Part<'_>> = due
+            .iter()
+            .filter_map(|&(copy, o, n)| Some((copy.home.as_ref()?, &copy.buffer, o, n, Back::Page)))
+            .collect();
+        crate::vramcopy::fetch_all(&parts);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    drop(pages);
 }
 
 /// Ranges as (start, length).
@@ -3141,10 +3208,18 @@ pub(crate) mod tests {
     /// wrote there reaches title memory through both copy-backs, a declared
     /// range's and a marked page's; bytes they did not write keep the
     /// title's.
+    #[test]
+    fn copies_made_for_writes_say_so_while_they_are_made() {
+        assert!(!WRITE_USE.get());
+        let inner = for_writes(|| (WRITE_USE.get(), for_writes(|| WRITE_USE.get()), WRITE_USE.get()));
+        assert_eq!(inner, (true, true, true));
+        assert!(!WRITE_USE.get(), "taken back after");
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn shader_writes_in_video_memory_reach_title_memory() {
-        video_memory_writes_back(false);
+        video_memory_writes_back(Batch::None);
     }
 
     /// The same, brought back in one list before the copy-backs
@@ -3152,11 +3227,30 @@ pub(crate) mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn shader_writes_in_video_memory_come_back_in_one_list() {
-        video_memory_writes_back(true);
+        video_memory_writes_back(Batch::Due);
+    }
+
+    /// Pages written through the page table, brought back together before
+    /// their copy-backs ([`bring_back_pages`]).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn page_table_writes_in_video_memory_come_back_in_one_list() {
+        video_memory_writes_back(Batch::Pages);
+    }
+
+    /// How [`video_memory_writes_back`] brings the GPU's bytes back.
+    #[cfg(feature = "diagnostics")]
+    enum Batch {
+        /// Each copy-back fetches its own.
+        None,
+        /// [`bring_back_due`] first.
+        Due,
+        /// [`bring_back_pages`] first for the page.
+        Pages,
     }
 
     #[cfg(feature = "diagnostics")]
-    fn video_memory_writes_back(batched: bool) {
+    fn video_memory_writes_back(batch: Batch) {
         use windows::Win32::Graphics::Direct3D12::*;
         // Its fetches run lists on the host queue, and its copy-back batch
         // (`crate::vramcopy::begin_back`) is the process's: not one of the
@@ -3215,9 +3309,11 @@ pub(crate) mod tests {
         assert!(crate::vramcopy::fetch(&copy.buffer, &upload, 20, 3));
         assert!(crate::vramcopy::fetch(&copy.buffer, &upload, (PAGE + 7) as u64, 1));
         // The system buffer has not seen them: a copy-back brings them.
-        if batched {
-            crate::vramcopy::begin_back();
-            bring_back_due(&[(copy.clone(), p + PAGE)], &[(copy.clone(), p + 16, 64, true)]);
+        crate::vramcopy::begin_back();
+        match batch {
+            Batch::None => {}
+            Batch::Due => bring_back_due(&[(copy.clone(), p + PAGE)], &[(copy.clone(), p + 16, 64, true)]),
+            Batch::Pages => bring_back_pages([(&*copy, p + PAGE)].into_iter()),
         }
         assert_eq!(copy.copy_back(p + 16, 64), 64, "the declared range");
         copy.copy_back_page(p + PAGE);

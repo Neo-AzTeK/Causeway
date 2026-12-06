@@ -1512,6 +1512,9 @@ pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
         }
         let withheld = if withheld(missed.real()) { writes.len() as u64 } else { 0 };
         let mut written = 0;
+        if withheld == 0 {
+            crate::shadow::bring_back_pages(writes.iter().map(|&(k, at)| (&*copies[k], at as usize)));
+        }
         for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
             let n = copies[k].copy_back_page(at as usize);
             tracing::debug!(

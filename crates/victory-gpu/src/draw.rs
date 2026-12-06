@@ -342,7 +342,11 @@ pub(crate) fn dispatched() -> u64 {
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB,
 /// other views as 1 MiB (both cut at their buffer's end).
 fn root_view(list: &HostList, address: u64, srv: bool, uav: bool) -> Option<u64> {
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = if uav {
+        crate::shadow::for_writes(|| crate::shadow::find(address, 1))?
+    } else {
+        crate::shadow::find(address, 1)?
+    };
     let len = shadow
         .left(address)
         .min(if srv || uav { 1 << 20 } else { 1 << 16 });
@@ -836,6 +840,20 @@ impl State {
             // their addresses go into the page table.
             let mut roots = Vec::new();
             if let Some((param, dwords)) = stage.user_data {
+                // Root UAVs first: a copy an SRV of the same memory shares
+                // is made for shaders' writes.
+                for u in &t.host.user_data {
+                    let uav = t.used.iter().any(|r| {
+                        r.slot == u.slot && r.root == RootType::Descriptor && r.kind == ResourceType::Uav
+                    });
+                    if u.root == RootType::Descriptor
+                        && ((uav && u.dword == 0) || u.dword == victory_shader::emit::ROOT_UAV_VIEW)
+                        && let Some(address) =
+                            self.roots_ref(compute).get(usize::from(u.slot)).and_then(Root::address)
+                    {
+                        crate::shadow::for_writes(|| crate::shadow::find(address, 1));
+                    }
+                }
                 let mut values = vec![0u32; dwords as usize];
                 for u in &t.host.user_data {
                     if u.root == RootType::Descriptor
@@ -881,7 +899,9 @@ impl State {
                     }
                 }
             }
-            for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
+            // UAVs first: a copy views of the same memory share is made for
+            // shaders' writes.
+            for (views, kind) in [(&stage.root_uavs, 2), (&stage.root_cbvs, 0), (&stage.root_srvs, 1)] {
                 for &(slot, param) in views {
                     if kind == 1 && slot == victory_shader::emit::VIEW_STRIDES {
                         // The bound view heap's stride table; without one
@@ -1031,7 +1051,12 @@ impl State {
             once!(slot, "a shader reads a root view the title did not set: dropped");
             return Err("root view not set by the title");
         };
-        let Some(shadow) = crate::shadow::find(address, 1) else {
+        let found = if uav {
+            crate::shadow::for_writes(|| crate::shadow::find(address, 1))
+        } else {
+            crate::shadow::find(address, 1)
+        };
+        let Some(shadow) = found else {
             return Err("root view outside title buffers");
         };
         let Ok(offset) = u32::try_from(shadow.offset(address)) else {
