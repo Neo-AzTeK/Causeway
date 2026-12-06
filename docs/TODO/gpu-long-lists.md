@@ -1,7 +1,7 @@
 # gpu-long-lists
 
 rank: 7  
-status: open
+status: on watch (2026-12-06): the three programs are small with written copies in video memory; no device removal since
 
 **Effect:** emulated mesh draws and the BVH builder run for seconds and trip the
 GPU timeout in about half the world runs.
@@ -50,6 +50,14 @@ window; once, under the probes' memory pressure — 3 pipelines refused
 
 ## Next
 
+- [x] 2026-12-06: with copies shaders write in video memory
+      (`frame-100ms`, the written list), a new world recording at the same
+      shot replays the BVH copy program at ~1.4 ms a frame (from ~240), the
+      loop-free texture-writing indirect at ~10 ms (from 150-215 live) and
+      the builder-shaped one under 1 ms: their cost was the card's stores
+      into copies in system memory. No device removal in the six world
+      runs since. Close after a few more world runs without one; the items
+      below stand only if the slow dispatches come back.
 - [ ] The loop-free texture-writing indirect above: why do a few hundred
       lanes cost 150 ms — count the dispatch's groups off the saved record
       (its words are in the extract), then try the sim with `--warp` and a

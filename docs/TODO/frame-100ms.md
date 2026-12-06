@@ -133,7 +133,21 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       frame (in ~18 waits). The run saw 594 MB more written in system
       memory and grew the list to 1,024 ranges (the gate seed holds it):
       a cache gains over its first runs, within the budget.
-- [ ] Next: the frame's parts again with these copies in place (replay
-      a new recording: 3b90, 3df6, f6e4, the copy program), and whether
-      uploads and bring-backs now cost preparing or copy-back time.
+- [x] The frame's parts again (2026-12-06, a recording of the same shot
+      with the written list): ~490 ms on the card (replay without
+      per-command timestamps, which add ~150 ms; ~1,375 before). The BVH
+      programs and the three of `gpu-long-lists` are a few ms each; what
+      is left is a long tail, about a hundred programs over 1 ms, none
+      over ~30 ms; our own passes (argument clamps, mesh records,
+      detiling) ~10%. Every written buffer on the card on top: no change
+      (placement is used up). No unordered-access barriers: -31 ms;
+      merged barriers: nothing. Uploads and bring-backs: ~26 ms of the
+      card's time, preparing and copy-back within noise in the gate.
+- [ ] Next, by size: (1) preparing (~266 ms live): the copy stats count
+      ~19,000 refreshes copying ~12.5 GB a frame, which `frame-preparing-
+      cost` should explain first; (2) the live GPU part (~727 ms) is
+      ~240 ms over the replay's ~490: not submission round trips (~27 a
+      frame); measure where it goes (`VICTORY_GPU_TIMING=1` against the
+      replay of the same frame); (3) the GPU's long tail: per-program
+      translation cost, judged program by program against `sim`.
 - [ ] Preparing: `frame-preparing-cost`.
