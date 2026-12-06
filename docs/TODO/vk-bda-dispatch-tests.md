@@ -10,3 +10,11 @@ the shader should have written (lane 0 wants 101, lane 1 wants 5). Same result
 before and after the feature-index fix, so the cause is elsewhere: the
 dispatch, the write through the buffer address, or the read-back. The other 7
 `vk::` tests pass.
+
+The kernel log of both runs: a gfxhub page fault reading address 0 (client
+TCP, permission faults 0x3, RW 0), then `ring gfx_0.0.0 timeout` and a ring
+reset, with a PCIe completer abort: the shader dereferences a null buffer
+address. That is af-6's signature (`frame-loop-stall`), reproduced by one
+dispatch with no title: find why the address is 0 at the shader (push
+constants not reaching it, or the emitted load reading the wrong word)
+before the next title run.
