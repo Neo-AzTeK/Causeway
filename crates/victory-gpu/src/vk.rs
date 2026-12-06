@@ -1168,6 +1168,28 @@ impl VkLoader {
     }
 }
 
+/// The instance layers `VICTORY_VK_VALIDATION` asks for: off unless the
+/// switch is on; `1` (or any other value that is not a list) is Khronos
+/// validation, a comma-separated list names exactly those layers. The layers
+/// exist on the machine or `vkCreateInstance` fails and the context falls back
+/// to none (logged), so a wrong name never costs the backend.
+fn validation_layers() -> Vec<std::ffi::CString> {
+    if !crate::switch::on("VICTORY_VK_VALIDATION") {
+        return Vec::new();
+    }
+    let named = std::env::var("VICTORY_VK_VALIDATION").unwrap_or_default();
+    let list = if named == "1" || named.is_empty() {
+        "VK_LAYER_KHRONOS_validation".to_owned()
+    } else {
+        named
+    };
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| std::ffi::CString::new(s).unwrap_or_default())
+        .collect()
+}
+
 /// Probes native Vulkan 1.3+ capabilities on the host GPU for [`Caps::vulkan_native`].
 pub fn probe_vulkan_caps() -> Option<VulkanCaps> {
     let vk = VkLoader::load()?;
@@ -1367,6 +1389,11 @@ pub(crate) struct SwapchainState {
     height: u32,
     format: u32,
     images: Vec<u64>,
+    /// One image view per `images` entry, made at creation and kept for the
+    /// swapchain's life: the composite allocates no view per present, and a
+    /// wedged submission still finds its view alive (none is ever destroyed
+    /// under it).
+    views: Vec<u64>,
     acquire_sem: u64,
     present_sem: u64,
     fence: u64,
@@ -1510,18 +1537,43 @@ impl VkContext {
             api_version: VK_API_VERSION_1_3,
         };
         let swapchain_exts = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+        // `VICTORY_VK_VALIDATION`: Khronos validation (or the named layers)
+        // on the instance the title runs on — the instance the caps probe
+        // makes is short-lived and stays without layers. Without a debug
+        // messenger the layer prints to stdout, which the smoke run's log
+        // keeps beside the tracing one.
+        let layers = validation_layers();
+        let layer_ptrs: Vec<*const std::os::raw::c_char> = layers.iter().map(|l| l.as_ptr()).collect();
+        if !layers.is_empty() {
+            tracing::info!(?layers, "native Vulkan instance layers on (VICTORY_VK_VALIDATION)");
+        }
         let ici = VkInstanceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: 0,
             app_info: &app,
-            layer_count: 0,
-            layers: std::ptr::null(),
+            layer_count: layer_ptrs.len() as u32,
+            layers: layer_ptrs.as_ptr().cast(),
             ext_count: swapchain_exts.len() as u32,
             exts: swapchain_exts.as_ptr().cast(),
         };
         let mut instance = std::ptr::null_mut();
-        let rc = unsafe { (vk.create_instance)(&ici, std::ptr::null(), &mut instance) };
+        let mut rc = unsafe { (vk.create_instance)(&ici, std::ptr::null(), &mut instance) };
+        if rc != VK_SUCCESS && !layers.is_empty() {
+            // A missing layer must not cost the backend: retry without any.
+            tracing::warn!(rc, "VkContext::new: vkCreateInstance failed with layers; retrying without");
+            let bare = VkInstanceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                app_info: &app,
+                layer_count: 0,
+                layers: std::ptr::null(),
+                ext_count: swapchain_exts.len() as u32,
+                exts: swapchain_exts.as_ptr().cast(),
+            };
+            rc = unsafe { (vk.create_instance)(&bare, std::ptr::null(), &mut instance) };
+        }
         if rc != VK_SUCCESS {
             tracing::warn!(rc, "VkContext::new: vkCreateInstance failed");
             return None;
@@ -2385,10 +2437,11 @@ impl VkContext {
             return None;
         };
         let _ = self.transition_image_layout(img, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        if let Some((old_img, old_mem, old_view, _, _, _)) = rts.insert(key, (img, mem, view, width, height, vk_format)) {
-            self.destroy_image_view(old_view);
-            self.destroy_image(old_img);
-            self.free_memory(old_mem);
+        if let Some(old) = rts.insert(key, (img, mem, view, width, height, vk_format)) {
+            // A recorded batch or pending one-shot may still reference the
+            // old target: retire it until the next drain purges (as replaced
+            // sampled images are), instead of destroying it in flight.
+            self.retire_sampled_image(old);
         }
         drop(rts);
         let _ = self.clear_render_target(key, [0.0, 0.0, 0.0, 1.0]);
