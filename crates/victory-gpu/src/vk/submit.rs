@@ -91,7 +91,7 @@ impl VkContext {
             let cmds = [cmd];
             let si = vk::SubmitInfo::default().command_buffers(&cmds);
             let ql = self.queue_lock.lock();
-            self.device.queue_submit(self.queue, &[si], self.oneshot_fence)?;
+            check("one-shot submit", self.device.queue_submit(self.queue, &[si], self.oneshot_fence))?;
             let seq = journal::submitted(None, what);
             journal::set_last_oneshot(seq);
             let t = std::time::Instant::now();
@@ -99,13 +99,13 @@ impl VkContext {
                 Wait::Queued => {}
                 // `vkQueueWaitIdle` needs the queue externally synchronized.
                 Wait::Drain => {
-                    let drained = self.device.queue_wait_idle(self.queue);
+                    let drained = check("one-shot drain", self.device.queue_wait_idle(self.queue));
                     journal::waited("one-shot drain", t, drained.is_ok(), None);
                     drained?
                 }
                 Wait::Fence => {
                     drop(ql);
-                    let waited = self.device.wait_for_fences(&[self.oneshot_fence], true, FENCE_WAIT);
+                    let waited = check("one-shot fence", self.device.wait_for_fences(&[self.oneshot_fence], true, FENCE_WAIT));
                     journal::waited("one-shot fence", t, waited.is_ok(), Some(seq));
                     if let Err(rc) = waited {
                         tracing::warn!(?rc, "native Vulkan one-shot wait failed or timed out after 5s");
@@ -123,13 +123,13 @@ impl VkContext {
         // SAFETY: `oneshot_fence` and `queue` belong to this device.
         unsafe {
             let t = std::time::Instant::now();
-            let waited = self.device.wait_for_fences(&[self.oneshot_fence], true, ONESHOT_WAIT);
+            let waited = check("one-shot re-arm fence", self.device.wait_for_fences(&[self.oneshot_fence], true, ONESHOT_WAIT));
             journal::waited("one-shot re-arm fence", t, waited.is_ok(), Some(journal::last_oneshot()));
             match waited {
                 Ok(()) => true,
                 Err(vk::Result::TIMEOUT) => {
                     let t = std::time::Instant::now();
-                    let drained = self.device.queue_wait_idle(self.queue).is_ok();
+                    let drained = check("one-shot re-arm drain", self.device.queue_wait_idle(self.queue)).is_ok();
                     journal::waited("one-shot re-arm drain", t, drained, None);
                     drained
                 }

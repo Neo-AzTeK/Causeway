@@ -202,7 +202,7 @@ static REMOVAL_SURVIVED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// `VICTORY_SURVIVE_REMOVAL=1`: a device removal after a submission is
 /// logged and the run goes on without the GPU, instead of ending it.
-fn survive_removal() -> bool {
+pub(crate) fn survive_removal() -> bool {
     std::env::var_os("VICTORY_SURVIVE_REMOVAL").is_some_and(|v| v == "1")
 }
 

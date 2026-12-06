@@ -349,7 +349,7 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
             let bsi = vk::BindSparseInfo::default().buffer_binds(&buf_binds);
             // SAFETY: the buffer and every bound memory belong to this
             // device; the queue is used under `queue_lock`.
-            let bound = unsafe { self.ctx.device.queue_bind_sparse(self.ctx.queue, &[bsi], vk::Fence::null()) };
+            let bound = check("sparse buffer bind", unsafe { self.ctx.device.queue_bind_sparse(self.ctx.queue, &[bsi], vk::Fence::null()) });
             if bound.is_ok() {
                 journal::submitted(None, || format!("bind sparse BDA buffer: {} binds", chunk.len()));
             }

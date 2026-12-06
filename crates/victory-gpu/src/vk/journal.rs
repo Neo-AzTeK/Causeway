@@ -11,8 +11,7 @@
 use std::time::Instant;
 
 /// A wait longer than this is logged with the journal, even if it ends well.
-#[cfg(feature = "diagnostics")]
-const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Which batch a draw or dispatch is recorded into.
 #[derive(Clone, Copy)]

@@ -132,14 +132,47 @@ pub fn init(caps: &Caps) -> Option<&'static VkContext> {
 }
 
 /// Whether this run's backend is native Vulkan: its context was made
-/// because [`backend_plan`] chose it.
+/// because [`backend_plan`] chose it. Stays true after the device is lost.
 pub fn active() -> bool {
-    global().is_some()
+    GLOBAL_VK.get().is_some_and(|v| v.is_some())
 }
 
-/// Returns the initialized process-wide native Vulkan context, if any.
+/// Returns the initialized process-wide native Vulkan context, if any;
+/// `None` once the device is lost ([`lost`]), so nothing records or waits
+/// on it again.
 pub fn global() -> Option<&'static VkContext> {
+    if lost() {
+        return None;
+    }
     GLOBAL_VK.get().and_then(|v| v.as_ref())
+}
+
+/// Set once a Vulkan call returned `ERROR_DEVICE_LOST` and the run went on
+/// without the device (`VICTORY_SURVIVE_REMOVAL=1`, as for D3D12).
+static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the Vulkan device was lost and the run goes on without it: draws
+/// and dispatches are refused ("device lost"), the present only settles.
+pub fn lost() -> bool {
+    LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Checks a Vulkan result at `site`: `ERROR_DEVICE_LOST` ends the run
+/// (`host::fail`) unless `VICTORY_SURVIVE_REMOVAL=1`, which logs it once,
+/// with the journal of the last submissions, and turns the backend off.
+/// Returns `rc` unchanged.
+pub(crate) fn check<T>(site: &'static str, rc: Result<T, vk::Result>) -> Result<T, vk::Result> {
+    if matches!(rc, Err(vk::Result::ERROR_DEVICE_LOST)) && !LOST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        journal::waited(site, std::time::Instant::now() - journal::SLOW, false, None);
+        if !crate::host::survive_removal() {
+            crate::host::fail(format_args!("native Vulkan device lost at {site}"));
+        }
+        tracing::error!(
+            site,
+            "native Vulkan device lost; VICTORY_SURVIVE_REMOVAL=1: the run goes on without it (draws and dispatches refused, nothing presented)"
+        );
+    }
+    rc
 }
 
 /// Returns the process-wide `2^40`-byte native Vulkan sparse backend, if any.

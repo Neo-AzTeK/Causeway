@@ -1312,7 +1312,7 @@ impl State {
     /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
     fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> Result<(), &'static str> {
         let Some(vk) = crate::vk::global() else {
-            return Err("no VkContext");
+            return Err(if crate::vk::lost() { "device lost" } else { "no VkContext" });
         };
         if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
             return Err("no sparse BDA backend");
@@ -1936,7 +1936,7 @@ impl State {
             }
         };
         let Some(vk) = crate::vk::global() else {
-            native_reason("no VkContext");
+            native_reason(if crate::vk::lost() { "device lost" } else { "no VkContext" });
             return false;
         };
         let Some(&rt_key) = self.targets.first() else {

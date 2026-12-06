@@ -290,6 +290,7 @@ impl VkContext {
             },
             WAIT_TRY,
         );
+        let acquired = check("present acquire", acquired);
         journal::waited("present acquire", t, acquired.is_ok(), Some(0));
         let image_idx = match acquired {
             Ok((i, _suboptimal)) => i,
@@ -381,7 +382,7 @@ impl VkContext {
             let _ql = self.queue_lock.lock();
             // SAFETY: a closed command buffer; the semaphores and fence are
             // ours. The queue lock is held only across the submit.
-            if unsafe { d.queue_submit(self.queue, &[si], self.oneshot_fence) }.is_err() {
+            if check("present submit", unsafe { d.queue_submit(self.queue, &[si], self.oneshot_fence) }).is_err() {
                 tracing::warn!("the present's submit failed; its acquired image is lost");
                 return false;
             }
@@ -401,6 +402,7 @@ impl VkContext {
         // SAFETY: a plain fence wait; only the timeout varies.
         let t = std::time::Instant::now();
         let fenced = bounded_wait(|timeout| unsafe { d.wait_for_fences(&[self.oneshot_fence], true, timeout) }, WAIT_TRY);
+        let fenced = check("present fence", fenced);
         journal::waited("present fence", t, fenced.is_ok(), Some(seq));
         if fenced.is_err() {
             tracing::warn!("the present's fence timed out; presenting anyway so the acquired image returns");
@@ -414,7 +416,7 @@ impl VkContext {
             let _ql = self.queue_lock.lock();
             // SAFETY: the queue is used under `queue_lock`; the image was
             // acquired above and its semaphore is signaled by the submit.
-            unsafe { self.swapchain_fn.queue_present(self.queue, &pi) }
+            check("queue present", unsafe { self.swapchain_fn.queue_present(self.queue, &pi) })
         };
         journal::submitted(None, || format!("queue present: swapchain image {image_idx}"));
         match presented {

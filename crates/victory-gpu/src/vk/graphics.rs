@@ -94,7 +94,7 @@ impl VkContext {
                 let cmds = [cmd];
                 let si = vk::SubmitInfo::default().command_buffers(&cmds);
                 let _ql = self.queue_lock.lock();
-                let ok = self.device.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok();
+                let ok = check("graphics batch submit", self.device.queue_submit(self.queue, &[si], vk::Fence::null())).is_ok();
                 if ok {
                     journal::submitted(Some(journal::Lane::Graphics), String::new);
                 }
@@ -108,7 +108,7 @@ impl VkContext {
         }
         // SAFETY: the queue handle is ours; the submit above is in flight.
         let t = std::time::Instant::now();
-        let drained = unsafe { self.device.queue_wait_idle(self.queue) }.is_ok();
+        let drained = check("graphics batch drain", unsafe { self.device.queue_wait_idle(self.queue) }).is_ok();
         journal::waited("graphics batch drain", t, drained, None);
         if !drained {
             // Nothing may be purged or reset under a submission that may still

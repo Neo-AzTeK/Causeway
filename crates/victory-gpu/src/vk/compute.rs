@@ -166,12 +166,12 @@ impl VkContext {
                     let cmds = [cmd];
                     let si = vk::SubmitInfo::default().command_buffers(&cmds);
                     let _ql = self.queue_lock.lock();
-                    self.device.queue_submit(self.queue, &[si], self.batch_fence).is_ok()
+                    check("compute batch submit", self.device.queue_submit(self.queue, &[si], self.batch_fence)).is_ok()
                 }
                 && match {
                     let seq = journal::submitted(Some(journal::Lane::Compute), String::new);
                     let t = std::time::Instant::now();
-                    let waited = self.device.wait_for_fences(&[self.batch_fence], true, 5_000_000_000);
+                    let waited = check("compute batch fence", self.device.wait_for_fences(&[self.batch_fence], true, 5_000_000_000));
                     journal::waited("compute batch fence", t, waited.is_ok(), Some(seq));
                     waited
                 } {
@@ -398,14 +398,14 @@ impl VkBatch<'_> {
             let cmds = [cmd];
             let si = vk::SubmitInfo::default().command_buffers(&cmds);
             let _ql = ctx.queue_lock.lock();
-            ctx.device.queue_submit(ctx.queue, &[si], ctx.oneshot_fence).is_ok()
+            check("VkBatch submit", ctx.device.queue_submit(ctx.queue, &[si], ctx.oneshot_fence)).is_ok()
                 && {
                     journal::set_last_oneshot(journal::submitted(None, || "compute batch (VkBatch)".into()));
                     true
                 }
                 && (!drain || {
                     let t = std::time::Instant::now();
-                    let drained = ctx.device.queue_wait_idle(ctx.queue).is_ok();
+                    let drained = check("VkBatch drain", ctx.device.queue_wait_idle(ctx.queue)).is_ok();
                     journal::waited("VkBatch drain", t, drained, None);
                     drained
                 })

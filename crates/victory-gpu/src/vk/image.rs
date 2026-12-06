@@ -168,11 +168,11 @@ impl VkContext {
             // has the sparse-binding capability (picked for it), and is used
             // under `queue_lock`.
             unsafe {
-                match self.device.queue_bind_sparse(self.queue, &[bsi], vk::Fence::null()) {
+                match check("sparse image bind", self.device.queue_bind_sparse(self.queue, &[bsi], vk::Fence::null())) {
                     Ok(()) => {
                         journal::submitted(None, || format!("bind sparse image {} bytes", reqs.size));
                         let t = std::time::Instant::now();
-                        let drained = self.device.queue_wait_idle(self.queue).is_ok();
+                        let drained = check("sparse image bind drain", self.device.queue_wait_idle(self.queue)).is_ok();
                         journal::waited("sparse image bind drain", t, drained, None);
                         drained
                     }
