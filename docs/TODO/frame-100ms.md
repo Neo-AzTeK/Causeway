@@ -28,7 +28,11 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       the code's one-submission-at-a-time users forbid today (`host.rs`).
       Measured and planned in `overlap-submissions` (2026-12-06): ~100 ms a
       frame overlapped up to the first step over the running submission's
-      writes; at most the whole preparing (~240 ms) beyond.
+      writes; at most the whole preparing (~240 ms) beyond. Built
+      (`VICTORY_OVERLAP`, branch `claude/overlap`, with per-submission
+      snapshot state): ~30-65 ms a frame prepared ahead, the frame within
+      noise; most early preparations stop at a step over the running
+      one's own pages.
 - [x] Copies in video memory (`VICTORY_PROBE_VRAM_COPIES=1`, same pairing):
       frame unchanged now (a third off on 2026-11-29); GPU a little lower,
       copy-back and preparing higher. Stays a probe.

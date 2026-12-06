@@ -116,12 +116,29 @@ copy-back that empties `pending`. The probe's ~100 ms needs those per
 submission. Pictures: contact sheets like the ASYNC-only run (not judged
 closer). Not gated.
 
+## Per-submission snapshot state (built, branch `claude/overlap`)
+
+Each submission's preparation starts an epoch (`overlap::epoch`, under
+the host's submission lock); a copy keeps its declared ranges, armed
+pages, snapshot segments and compared pieces by epoch (`Shadow::pending`,
+`Shadow::before`), and a copy-back ends only its own submission's (the
+last one ends everything, as before). A snapshot waits only where the
+running one may write those pages (`overlap::snapshot`). Test:
+`an_early_snapshot_of_the_same_copy_waits_only_over_the_running_submissions_pages`.
+
+One run (`overlap-run4`, 2026-12-06, settings and warm cache as run3):
+prepared ahead ~31-65 ms a frame (run3 ~36-44), snapshot waits still
+~4-6 a frame, now over pages the running one writes (the big shared
+ranges the world's passes declare over and over). `compare` against run3:
+frame 966 against 920 ms, every timing within noise; `detail_pct` 3.0
+against 5.8 flagged, from the white flashes of the cut after the world
+starts (both sheets have them; steady yard frames alike). So the copy-level
+rule was not what held the probe's ~100 ms back: the steps that stop are
+over the running one's own pages.
+
 ## Next
 
-1. Per-submission snapshot state in `Shadow` (segments, pending,
-   compared, armed, keyed by submission), so a snapshot waits only over
-   the running one's pages. Then measure again; gate only if the frame
-   falls past its spread.
+1. Done: per-submission snapshot state (above). No frame gain.
 2. Page-table writers (~3 a frame): their dirty bitmaps name the pages
    only after they run; a page table's copies as their write set would
    stop most refreshes anyway.
