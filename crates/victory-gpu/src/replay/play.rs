@@ -1164,6 +1164,8 @@ impl Player {
         };
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        // The buffers moved, named when few are, so a choice can be narrowed.
+        let mut moved_names: Vec<String> = Vec::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
             if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) || unnamed.contains(&r.id) {
                 continue;
@@ -1174,6 +1176,7 @@ impl Player {
                 let seen = gpu::seen(props);
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
+                moved_names.push(format!("id {} {} bytes {:?}", r.id, r.desc.width, r.name));
             }
             let desc = gpu::to_desc(&r.desc);
             let mut made: Option<ID3D12Resource> = None;
@@ -1303,6 +1306,9 @@ impl Player {
             self.notes.push(format!(
                 "--buffers is of, by how the CPU saw them (buffers, bytes): {moves:?}"
             ));
+            if moved_names.len() <= 16 {
+                self.notes.push(format!("--buffers moved: {}", moved_names.join("; ")));
+            }
         }
         Ok(())
     }

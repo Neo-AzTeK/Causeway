@@ -27,9 +27,20 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 fn mode() -> (bool, bool) {
     static ON: OnceLock<(bool, bool)> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
-        Ok("1") => (true, false),
+        Ok("1" | "large") => (true, false),
         Ok("force") => (true, true),
         _ => (false, false),
+    })
+}
+
+/// The least size of a copy the probe places: with `large`, copies of
+/// 16 MiB and more alone (a replay of a world frame put its GPU gain there,
+/// `docs/TODO/frame-100ms.md`), so smaller copies make no uploads or
+/// bring-backs.
+fn least() -> u64 {
+    static LEAST: OnceLock<u64> = OnceLock::new();
+    *LEAST.get_or_init(|| {
+        if std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() == Ok("large") { 16 << 20 } else { 0 }
     })
 }
 
@@ -47,7 +58,7 @@ pub(crate) fn twin(size: u64) -> Option<ID3D12Resource> {
     let (on, force) = if tests::TWIN_HERE.get() { (true, true) } else { mode() };
     #[cfg(not(test))]
     let (on, force) = mode();
-    if !on {
+    if !on || size < least() {
         return None;
     }
     if !(force || crate::vram::room_for_copy(size)) {
