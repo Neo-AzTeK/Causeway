@@ -1946,6 +1946,14 @@ impl State {
             native_reason("device lost");
             return false;
         }
+        if cfg!(feature = "diagnostics") {
+            // `VICTORY_VK_SKIP_DRAW=<text>`: draws whose pipeline name holds it are dropped.
+            static SKIP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let skip = SKIP.get_or_init(|| std::env::var("VICTORY_VK_SKIP_DRAW").ok().filter(|s| !s.is_empty()));
+            if skip.as_deref().is_some_and(|t| p.name.contains(t)) {
+                return true;
+            }
+        }
         let Some(&rt_key) = self.targets.first() else {
             native_reason("no render target");
             return false;
