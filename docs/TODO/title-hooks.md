@@ -126,3 +126,18 @@ copy-back feed their own modules.
   Next: step 4 needs per-build offsets and prologues from the owner's
   analysis of the build (`victory-game/src/hooks/`), which cannot be taken
   from larp's addresses without checking them against the image.
+- Step 4 (graphics heap writes), first hook only (the cache flush of a heap
+  range -> `announce::written`; the other heap-event hooks need the title's
+  structure layouts and were not ported): installed 1 of 1 (prologue
+  matched), draws fine (intro and loading frames fine). Stable scene,
+  median of the world lines, one run each: hook on 0.3 fps, preparing
+  1977 ms, copying back 1215 ms; off (`VICTORY_OFF=title_hooks`) 0.4 fps,
+  preparing 1200 ms, copying back 559 ms. Run-to-run noise is large (the
+  earlier baseline ran 1.6-2.4 s), but the direction is wrong, and the cause
+  is plausible: the flushed ranges are whole heap spans, so `written` marks
+  pages changed that no title write touched. Kept off unless
+  `VICTORY_TITLE_HOOKS=1`. Step 5 not started (the rule: stop when a step
+  makes things worse). A narrower hook (the title's own dirty ranges, not
+  flushes) or a second run would be the next measure.
+- Full `victory-gpu` lib tests under Wine: 33 fail before and after (the same
+  33); 384 pass before, 388 after (the 4 announce tests).

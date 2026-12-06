@@ -1,7 +1,8 @@
 //! Installs the title's announcements (`victory_gpu::announce`): detours at
 //! the sites `victory_game::hooks` lists for the build, each only if the
 //! image's bytes there are the expected ones. With another build, an
-//! unmatched site, or `VICTORY_OFF=title_hooks`, nothing is patched and
+//! unmatched site, `VICTORY_OFF=title_hooks` or no `VICTORY_TITLE_HOOKS=1`
+//! (hooks are opt-in until one measures better), nothing is patched and
 //! detection does the work.
 
 use victory_game::hooks::{self, Site};
@@ -21,7 +22,10 @@ unsafe extern "C" fn flush_range(regs: *mut Regs) {
 /// title code runs. Returns how many were hooked.
 pub fn install(base: usize, build: Option<&victory_game::KnownBuild>) -> usize {
     let Some(build) = build else { return 0 };
-    if !victory_gpu::announce::enabled() {
+    // Off unless asked for: the heap flush hook measured worse than
+    // detection (docs/TODO/title-hooks.md, step 4).
+    let asked = std::env::var_os("VICTORY_TITLE_HOOKS").is_some_and(|v| v != "0");
+    if !asked || !victory_gpu::announce::enabled() {
         println!("title hooks    off");
         return 0;
     }
