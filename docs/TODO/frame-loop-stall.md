@@ -7,6 +7,12 @@ status: af-6 proved the root — the storm's compute hangs the gfx ring
 title); every CPU-side cascade is now fixed, what remains is the GPU hang
 itself (`gpu-long-dispatch`'s lane)
 
+Vulkan backend (`VICTORY_VULKAN=1`, runs vkr-8 and vkr-10, 2026-12-06):
+the ring also hangs with no compute at all. The journal names the hung job
+as a graphics batch holding the intro's RECTLIST draw
+(`vk-intro-freeze.md`), so "the storm's compute hangs the ring" is not the
+only way it hangs.
+
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
 `victory-pipelines-N` workers. The title's watchdog then ends the run ~30 s

@@ -58,6 +58,33 @@ takes over 2 s. Same settings as vkr-4 (vkr-6 100 s, vkr-7 and vkr-8 150 s):
 - The hang is not every run: 2 of 4 runs with these settings (vkr-4, vkr-8).
   A switch run without a hang says little alone.
 
+Switch runs (same settings, 150 s):
+
+| run | switch | ring timeout | hung submission (journal) |
+|---|---|---|---|
+| vkr-9 | `VICTORY_VK_NO_COMPOSITE` | none (frame 400 at 106 s) | - |
+| vkr-10 | `VICTORY_VK_NO_COMPOSE_BLIT` | yes, 36 s in, after frame 128; ring reset succeeded | #1055, graphics batch of 1 RECTLIST draw `[58d926085fca4999, edc1cad8ffb79bc9]` -> rt `0x6ebbb0d6f0`; an upload queued behind it (kernel: 2 jobs out) |
+| vkr-11 | `VICTORY_VK_NO_COMPOSITE` | none (frame 300 at 90 s) | - |
+
+- Turning off the offscreen-RT blit does not remove the hang (vkr-10; nor did
+  vkr-8 run it).
+- With the composite off, 0 of 2 runs hung; with it on, 3 of 5 (vkr-4, 8,
+  10). Suggestive, not shown: those two runs were also the slowest (frame
+  128 at 34 s and 44 s; the hung runs at 7, 23 and 31 s, but vkr-7 got
+  there at 22 s and did not hang). More runs are needed before blaming the
+  composite, and the composite itself was never the pending work.
+- **Common to both named hangs: the RECTLIST draw `[vertex
+  58d926085fca4999, pixel edc1cad8ffb79bc9]`** is in the pending batch
+  (vkr-8 with 2 `e370f602` draws, vkr-10 alone). Its vertices are
+  expanded on the CPU into a scratch ring at BDA offsets `0x2000..0xF000`
+  (`draw.rs`, `RECT_SCRATCH_NEXT`), and every frame's journal shows two
+  `bind sparse BDA buffer: 1 binds` before the batch: `sparse.rs` submits
+  those binds with no semaphore and no wait ("ordered on the same queue"),
+  which Vulkan does not promise for a later draw that reads the bound
+  memory. Unchecked suspects: that ordering, the scratch ring reused while
+  an earlier batch still reads it, the sampled RT the draw reads.
+- spirv-val: 12 emitted modules in each of vkr-8/10/11, all pass.
+
 Switches (diagnostics builds): `VICTORY_VK_NO_COMPOSE_BLIT` turns off the
 post-draw blit of an offscreen RT into the shown plane (`draw.rs`);
 `VICTORY_VK_NO_COMPOSITE` makes the present only clear the swapchain image,
@@ -65,11 +92,12 @@ no plane drawn (the window stays black).
 
 ## Next
 
-1. ~~Make the hang name its work~~ done (above): a plain graphics batch of
-   the intro's draws. Next: what those draws read when they hang (vertex
-   buffers and textures through BDA/sparse, the sampled RTs, the two sparse
-   binds before each batch), e.g. journal each draw's vertex-buffer ranges
-   and sampled targets, or run `VICTORY_VK_VALIDATION`.
+1. ~~Make the hang name its work~~ done (above): a graphics batch holding
+   the RECTLIST draw. Next: what that draw reads when it hangs. Journal
+   each draw's vertex-buffer ranges, scratch offsets and sampled targets,
+   and what each sparse bind maps; try waiting on the sparse binds (a
+   semaphore into the next submit, or a drain) under a switch and count
+   hangs over several runs; or run `VICTORY_VK_VALIDATION`.
 2. Capture the flash: `VICTORY_CAPTURE_FRAMES` over the intro (every frame
    for ~60 frames around a flash; check `df` first: the laptop's disk is
    nearly full), then `cargo xtask dumps` to find the odd frame and
