@@ -43,12 +43,15 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       cost uploads and bring-backs. `VICTORY_PROBE_VRAM_COPIES=large` puts
       only those on the card: one 300 s run against default, GPU 1,279
       against 1,363 ms, frame 1,733 against 1,768 (within noise), transfers
-      a half and waits a fifth of `=1`'s. A second pair: GPU 1,330 against
-      1,447 ms, frame equal, preparing higher by about what the GPU saved.
-      So the GPU time these buffers cost in system memory turns into
-      upload time on the card; it stays a probe. A gain needs fewer bytes
-      moved: the CPU's changes to them, not whole changed pages (H1.1), or
-      the GPU reading the CPU's pages in place where it reads few.
+      a half and waits a fifth of `=1`'s. A second pair (its `large` side
+      on a busy machine): GPU 1,330 against 1,447 ms, frame equal. The
+      copystat split of preparing is alike in both (~380-400 ms), so the
+      world lines' higher preparing there was the load. The uploads run on
+      the GPU (one list first in each submission), ~77 MB a frame, a few
+      ms over the bus: fewer upload bytes would save little. What it saves
+      is ~80-120 ms of GPU a frame, under the frame's run-to-run spread
+      (~150 ms), so no frame gain is shown yet. Stays a probe until the
+      owner decides on making it the default.
 - [ ] The next programs by GPU time, after the three in `gpu-long-lists`:
       a BVH pass dispatched 50-160 times a frame, a small program
       dispatched ~220 times, then a few at 10-60 ms a frame each.
