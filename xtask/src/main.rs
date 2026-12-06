@@ -2,14 +2,15 @@
 
 mod capability;
 mod comments;
-mod machine;
 mod compare;
 mod dumps;
 mod load;
+mod machine;
 mod policy;
 mod report;
 mod setup;
 mod smoke;
+mod spirv_val;
 mod stacks;
 
 use std::path::{Path, PathBuf};
@@ -58,6 +59,9 @@ enum Cmd {
     /// Where the title's threads were in our code at each stack dump of a run
     /// (`VICTORY_STACKS`), and a tally of the functions they ran or waited in.
     Stacks(stacks::Stacks),
+    /// The Linux `spirv-val` over the native Vulkan emitter's SPIR-V: the
+    /// emitter tests' modules, and with `--run` a smoke run's dumped shaders.
+    SpirvVal(spirv_val::SpirvVal),
 }
 
 fn main() -> Result<()> {
@@ -69,6 +73,7 @@ fn main() -> Result<()> {
         Cmd::Compare(args) => compare::run(&args),
         Cmd::Dumps(args) => dumps::run(&args),
         Cmd::Stacks(args) => stacks::run(&args),
+        Cmd::SpirvVal(args) => spirv_val::run(&root, &args),
         Cmd::Setup { game_dir } => setup::run(&root, game_dir.as_deref()),
     }
 }

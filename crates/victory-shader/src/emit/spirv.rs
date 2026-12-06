@@ -1122,6 +1122,35 @@ fn emit_stage_bda_with_vs(
     stage: SpirvStage,
     vs_inputs: &[crate::native::VsInput],
 ) -> Result<SpirvShader, ShaderError> {
+    emit_checked(program, stage, vs_inputs, true)
+}
+
+/// Emits `program` for `stage`, with the in-process structured-CFG check.
+pub fn emit_checked_stage(
+    program: &Program,
+    stage: SpirvStage,
+    vs_inputs: &[crate::native::VsInput],
+) -> Result<SpirvShader, ShaderError> {
+    emit_checked(program, stage, vs_inputs, true)
+}
+
+/// Emits `program` for `stage` without the in-process structured-CFG check:
+/// for tools that hand the module to `spirv-val` to name what is wrong
+/// (`cargo xtask spirv-val`). Drivers must never get a module from this.
+pub fn emit_unchecked(
+    program: &Program,
+    stage: SpirvStage,
+    vs_inputs: &[crate::native::VsInput],
+) -> Result<SpirvShader, ShaderError> {
+    emit_checked(program, stage, vs_inputs, false)
+}
+
+fn emit_checked(
+    program: &Program,
+    stage: SpirvStage,
+    vs_inputs: &[crate::native::VsInput],
+    check_cfg: bool,
+) -> Result<SpirvShader, ShaderError> {
     if program.blocks.is_empty() {
         return Err(ShaderError::Unsupported { offset: 0, what: "empty program" });
     }
@@ -4807,7 +4836,7 @@ fn emit_stage_bda_with_vs(
 
     push_inst(&mut b.functions, OP_FUNCTION_END, &[]);
 
-    if !validate_emitted_cfg(&b.functions) {
+    if check_cfg && !validate_emitted_cfg(&b.functions) {
         return Err(ShaderError::Unsupported {
             offset: 0,
             what: "unstructured SPIR-V CFG",

@@ -568,72 +568,35 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// Translates a compute shader container directly to SPIR-V 1.5 with
 /// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
 pub fn translate_compute_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
-    let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| p.stage == HwStage::Cs)
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a compute program",
-        })?;
-    let crate::native::StageIo::Cs(cs) = &native.io else {
-        return Err(ShaderError::Unsupported {
-            offset: 0,
-            what: "compute program without StageIo::Cs",
-        });
-    };
-    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    spirv::emit_compute_bda(&p, cs.threads)
+    translate_spirv(container, HwStage::Cs, true)
 }
 
 /// Translates a vertex shader container directly to SPIR-V 1.5 with
 /// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
 pub fn translate_vertex_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
-    let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| p.stage == HwStage::Vs)
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex program",
-        })?;
-    let vs_inputs = match &native.io {
-        crate::native::StageIo::Vs { inputs, .. } => inputs.as_slice(),
-        _ => &[],
-    };
-    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    spirv::emit_vertex_bda_with_inputs(&p, vs_inputs)
+    translate_spirv(container, HwStage::Vs, true)
 }
 
 /// Translates a pixel shader container directly to SPIR-V 1.5 with
 /// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
 pub fn translate_pixel_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
-    let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| p.stage == HwStage::Ps)
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a pixel program",
-        })?;
-    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    spirv::emit_pixel_bda(&p)
+    translate_spirv(container, HwStage::Ps, true)
 }
 
 /// Translates a GFX10 mesh shader container directly to SPIR-V 1.5 (`MeshEXT`).
 pub fn translate_mesh_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    translate_spirv(container, HwStage::Ms, true)
+}
+
+/// Translates the container's `stage` program (compute, vertex, pixel or
+/// mesh) to SPIR-V 1.5. `check_cfg: false` skips the in-process
+/// structured-CFG check ([`spirv::emit_unchecked`]): for tools that hand the
+/// module to `spirv-val`, never for a driver.
+pub fn translate_spirv(
+    container: &[u8],
+    stage: HwStage,
+    check_cfg: bool,
+) -> Result<spirv::SpirvShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -641,21 +604,64 @@ pub fn translate_mesh_spirv(container: &[u8]) -> Result<spirv::SpirvShader, Shad
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let native = crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| p.stage == HwStage::Ms)
+        .find(|p| p.stage == stage)
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a mesh program",
+            what: match stage {
+                HwStage::Cs => "a container without a compute program",
+                HwStage::Vs => "a container without a vertex program",
+                HwStage::Ps => "a container without a pixel program",
+                HwStage::Ms => "a container without a mesh program",
+                _ => "a stage SPIR-V does not emit",
+            },
         })?;
-    let (threads, max_v, max_p) = match &native.io {
-        crate::native::StageIo::Ms(ms) => (
-            u32::from(ms.threads).max(1),
-            u32::from(ms.max_vertices).max(1),
-            u32::from(ms.max_primitives).max(1),
+    let (sstage, vs_inputs) = match (&native.io, stage) {
+        (crate::native::StageIo::Cs(cs), HwStage::Cs) => (
+            spirv::SpirvStage::Compute {
+                local_size: cs.threads,
+            },
+            &[][..],
         ),
-        _ => (64, 64, 64),
+        (_, HwStage::Cs) => {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "compute program without StageIo::Cs",
+            });
+        }
+        (crate::native::StageIo::Vs { inputs, .. }, HwStage::Vs) => {
+            (spirv::SpirvStage::Vertex, inputs.as_slice())
+        }
+        (_, HwStage::Vs) => (spirv::SpirvStage::Vertex, &[][..]),
+        (_, HwStage::Ps) => (spirv::SpirvStage::Pixel, &[][..]),
+        (crate::native::StageIo::Ms(ms), HwStage::Ms) => (
+            spirv::SpirvStage::Mesh {
+                local_size: [u32::from(ms.threads).max(1), 1, 1],
+                max_vertices: u32::from(ms.max_vertices).max(1),
+                max_primitives: u32::from(ms.max_primitives).max(1),
+            },
+            &[][..],
+        ),
+        (_, HwStage::Ms) => (
+            spirv::SpirvStage::Mesh {
+                local_size: [64, 1, 1],
+                max_vertices: 64,
+                max_primitives: 64,
+            },
+            &[][..],
+        ),
+        _ => {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a stage SPIR-V does not emit",
+            });
+        }
     };
     let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    spirv::emit_mesh_bda(&p, [threads, 1, 1], max_v, max_p)
+    if check_cfg {
+        spirv::emit_checked_stage(&p, sstage, vs_inputs)
+    } else {
+        spirv::emit_unchecked(&p, sstage, vs_inputs)
+    }
 }
 
 /// [`translate`] made as `options` say.

@@ -171,11 +171,39 @@ impl Shader {
                     Ok(spv) => Some(spv),
                     Err(e) => {
                         tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "SPIR-V translation unsupported");
+                        #[cfg(feature = "diagnostics")]
+                        self.dump_rejected_spirv(&e);
                         None
                     }
                 }
             })
             .as_ref()
+    }
+
+    /// With `VICTORY_CAPTURE`: a module the emitter's CFG check refused,
+    /// emitted again without it, as `spirv/rejected/<stage>_<hash>.spv`, for
+    /// `cargo xtask spirv-val` to name the rule it breaks. Never run.
+    #[cfg(feature = "diagnostics")]
+    fn dump_rejected_spirv(&self, e: &victory_shader::ShaderError) {
+        let Some(dir) = std::env::var_os("VICTORY_CAPTURE") else {
+            return;
+        };
+        if !e.to_string().contains("unstructured SPIR-V CFG") {
+            return;
+        }
+        let stage = match self.stage {
+            "compute" => victory_shader::HwStage::Cs,
+            "vertex" => victory_shader::HwStage::Vs,
+            "pixel" => victory_shader::HwStage::Ps,
+            "mesh" => victory_shader::HwStage::Ms,
+            _ => return,
+        };
+        let Ok(spv) = victory_shader::emit::translate_spirv(&self.container, stage, false) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir).join("spirv").join("rejected");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{}_{}.spv", self.stage, self.hash)), spv.as_bytes());
     }
 
     /// The translation for dispatches counted in threads

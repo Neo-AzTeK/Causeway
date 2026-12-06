@@ -5,6 +5,14 @@ use victory_shader::emit::spirv::emit_compute_bda;
 use victory_shader::{gfx10, ir};
 
 fn validate_spirv(bytes: &[u8]) {
+    // `cargo xtask spirv-val` collects the modules the tests emit.
+    if let Some(dir) = std::env::var_os("VICTORY_SPIRV_OUT") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let name = std::thread::current().name().unwrap_or("test").replace("::", "-");
+        let n = std::fs::read_dir(&dir).map_or(0, |d| d.count());
+        let _ = std::fs::write(dir.join(format!("{name}-{n}.spv")), bytes);
+    }
     let mut child = Command::new("spirv-val")
         .args(["--target-env", "vulkan1.3", "-"])
         .stdin(Stdio::piped())
