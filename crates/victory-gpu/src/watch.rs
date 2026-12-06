@@ -163,6 +163,12 @@ struct Guards {
     /// A fault there (a guard from before the announcement) is a broken
     /// promise and ends it.
     finals: BTreeSet<usize>,
+    /// Pages in announce-only mode ([`crate::announce::announce_only`]): never
+    /// guarded, never scanned, copied only where the title said it wrote.
+    only: BTreeSet<usize>,
+    /// Per announce-only page, the byte ranges announced written since every
+    /// tracker took the page (a page nobody announced marks whole).
+    announced: BTreeMap<usize, Vec<(usize, usize)>>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -181,6 +187,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     whole: BTreeSet::new(),
     by_fault: false,
     finals: BTreeSet::new(),
+    only: BTreeSet::new(),
+    announced: BTreeMap::new(),
 });
 
 #[cfg(not(feature = "diagnostics"))]
@@ -938,7 +946,7 @@ pub fn title_memory_freed(at: usize) {
     for page in wholes {
         g.whole.remove(&page);
     }
-    forget_finals(&mut g, first, last);
+    forget_pages(&mut g, first, last);
     let held: Vec<usize> = g.holders.range(first..last).map(|(&p, _)| p).collect();
     for page in held {
         g.holders.remove(&page);
@@ -1301,7 +1309,7 @@ impl Tracked {
         drop(looked);
         // Pages the title announced final are copied and not guarded.
         let (finals, all): (Vec<usize>, Vec<usize>) =
-            all.into_iter().partition(|p| g.finals.contains(p));
+            all.into_iter().partition(|p| g.finals.contains(p) || g.only.contains(p));
         let mut taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
         taken.extend(finals);
         // The parts written of each page asked for, read once guarded:
@@ -1313,7 +1321,7 @@ impl Tracked {
             asked_pages.dedup();
             asked_pages
                 .into_iter()
-                .filter(|p| !g.whole.contains(p))
+                .filter(|p| !g.whole.contains(p) && !g.only.contains(p))
                 .filter_map(|p| written_parts(p).map(|m| (p, m)))
                 .collect()
         } else {
@@ -1358,6 +1366,34 @@ impl Tracked {
                 }
             }
         }
+        // Announce-only pages: what was announced of them, and once no
+        // tracker holds them changed any more, nothing is owed.
+        let mut announced: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        if !g.only.is_empty() {
+            for &page in &taken {
+                if !g.only.contains(&page) {
+                    continue;
+                }
+                let clean = g.holders.get(&page).is_none_or(|holders| {
+                    holders.iter().all(|c| {
+                        !c.0.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&page)
+                    })
+                });
+                let ranges = if clean {
+                    g.announced.remove(&page)
+                } else {
+                    g.announced.get(&page).cloned()
+                };
+                // A page changed with nothing announced (a load, a remap):
+                // whole.
+                announced.insert(
+                    page,
+                    ranges.unwrap_or_else(|| vec![(page * PAGE, (page + 1) * PAGE)]),
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         for (_, _, pages, whole) in &asked {
             use crate::copystat::{C, add};
@@ -1371,7 +1407,11 @@ impl Tracked {
             .map(|(from, to, pages, _)| {
                 let mut runs: Vec<(usize, usize)> = Vec::new();
                 for p in pages {
-                    for (a, b) in written_runs(p, parts.get(&p).copied()) {
+                    let page_runs = match announced.get(&p) {
+                        Some(ranges) => ranges.clone(),
+                        None => written_runs(p, parts.get(&p).copied()),
+                    };
+                    for (a, b) in page_runs {
                         let (a, b) = (a.max(from), b.min(to));
                         if a >= b {
                             continue;
@@ -1713,6 +1753,13 @@ fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guar
     for page in filled {
         g.filled.remove(&page);
     }
+    if !g.by_fault && !g.only.is_empty() {
+        let pages: Vec<usize> = g.only.range(first..last).copied().collect();
+        for page in pages {
+            g.announced
+                .insert(page, vec![(page * PAGE, (page + 1) * PAGE)]);
+        }
+    }
     if g.by_fault {
         let broken: Vec<usize> = g.finals.range(first..last).copied().collect();
         for page in broken {
@@ -1936,6 +1983,45 @@ fn forget_finals(g: &mut Guards, first: usize, last: usize) {
     }
 }
 
+/// Pages `[first, last)` are gone: not final, not announce-only.
+fn forget_pages(g: &mut Guards, first: usize, last: usize) {
+    forget_finals(g, first, last);
+    let pages: Vec<usize> = g.only.range(first..last).copied().collect();
+    for page in pages {
+        g.only.remove(&page);
+        g.announced.remove(&page);
+    }
+}
+
+/// Puts `[at, at + len)` in announce-only mode, or takes it out (`on`
+/// false). Pages already guarded are opened.
+pub(crate) fn announce_only(at: usize, len: usize, on: bool) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mut g = guards();
+    if on {
+        for page in first..last {
+            open(&mut g, page);
+        }
+        g.only.extend(first..last);
+        // Whatever is owed now is copied whole once.
+        for page in first..last {
+            g.announced.insert(page, vec![(page * PAGE, (page + 1) * PAGE)]);
+        }
+    } else {
+        let pages: Vec<usize> = g.only.range(first..last).copied().collect();
+        for page in pages {
+            g.only.remove(&page);
+            g.announced.remove(&page);
+        }
+        // Nothing was watching: every copy takes the range again, which
+        // guards it.
+        changed_in(&mut g, first, last, false, true);
+    }
+}
+
 /// The title announced that `[at, at + len)` changed ([`crate::announce`]):
 /// it is no longer final, and trackers of its pages (and of the other
 /// addresses showing them) see a write, with no fault: the guards of its
@@ -1952,6 +2038,29 @@ pub(crate) fn announce_written(at: usize, len: usize) {
     let before = std::mem::replace(&mut g.by_fault, true);
     changed_in(&mut g, first, last, false, true);
     g.by_fault = before;
+    if !g.only.is_empty() {
+        let end = at.saturating_add(len);
+        for page in first..last {
+            if !g.only.contains(&page) {
+                continue;
+            }
+            let (a, b) = (at.max(page * PAGE), end.min((page + 1) * PAGE));
+            let ranges = g.announced.entry(page).or_default();
+            // Whole already: nothing to add.
+            if ranges.first() != Some(&(page * PAGE, (page + 1) * PAGE)) {
+                ranges.push((a, b));
+                ranges.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+                for &(a, b) in ranges.iter() {
+                    match merged.last_mut() {
+                        Some((_, e)) if a <= *e => *e = (*e).max(b),
+                        _ => merged.push((a, b)),
+                    }
+                }
+                *ranges = merged;
+            }
+        }
+    }
 }
 
 /// The title announced that `[at, at + len)` is complete until freed: the
@@ -1972,7 +2081,7 @@ pub(crate) fn announce_released(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    forget_finals(&mut guards(), first, last);
+    forget_pages(&mut guards(), first, last);
 }
 
 /// Pages announced final and not freed since (tests).
@@ -2056,7 +2165,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // address showing the same page shows what it showed before (marking
     // it would also fill it under the lock if a load left it without bytes).
     changed_here(&mut g, first, last, false, true);
-    forget_finals(&mut g, first, last);
+    forget_pages(&mut g, first, last);
     #[cfg(feature = "diagnostics")]
     let marked = started.elapsed();
     // What it showed is not what it shows now: its links go, both ways.

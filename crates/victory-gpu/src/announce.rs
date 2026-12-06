@@ -48,6 +48,25 @@ pub fn released(range: Range<usize>) {
     }
 }
 
+/// Puts `range` (the graphics heap, say) in announce-only mode: no guard,
+/// no write watch and no scan there; what is copied is what [`written`]
+/// said, and a change nothing announced (a load, a remap) copies the whole
+/// page. Only for a title whose announcements cover every CPU write there
+/// (`victory-game`'s hooks install all of them or none). A remap or a free
+/// ends it. Takes the range out again with [`detection`].
+pub fn announce_only(range: Range<usize>) {
+    if enabled() && range.start < range.end {
+        crate::watch::announce_only(range.start, range.end - range.start, true);
+    }
+}
+
+/// Detection handles `range` again (the default).
+pub fn detection(range: Range<usize>) {
+    if range.start < range.end {
+        crate::watch::announce_only(range.start, range.end - range.start, false);
+    }
+}
+
 /// A texture's bytes in `memory` are complete, `levels` mip levels of them:
 /// the textures staged over it are read now, as after a disk load.
 pub fn texture_ready(memory: Range<usize>, levels: u32) {
@@ -155,6 +174,42 @@ mod tests {
         drop(t);
         free(p);
         assert_eq!(crate::watch::final_pages(first, first + 2), 0, "freed");
+    }
+
+    /// In announce-only mode an announced write reaches the copy (its bytes
+    /// only), an unannounced write is neither seen nor guarded, a change
+    /// nothing announced copies whole, and with the mode off detection
+    /// works as before.
+    #[test]
+    fn announce_only_copies_what_was_announced() {
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        let first = p / PAGE;
+        announce_only(p..p + 2 * PAGE);
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, 2 * PAGE)], "the first copy is whole");
+        assert!(!crate::watch::is_guarded(first), "never guarded");
+        assert!(!crate::watch::is_guarded(first + 1));
+        // An unannounced write: not seen.
+        // SAFETY: our pool, unguarded.
+        unsafe { (p as *mut u8).write_volatile(1) };
+        assert!(t.take(p, p + 2 * PAGE).is_empty(), "not scanned");
+        // An announced one: its bytes only.
+        written(p + PAGE + 100..p + PAGE + 164);
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(PAGE + 100, PAGE + 164)]);
+        assert!(t.take(p, p + 2 * PAGE).is_empty(), "taken once");
+        // A kernel write nobody announced: the whole page.
+        drop(crate::watch::kernel_will_write(p + 8, 4));
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        assert!(!crate::watch::is_guarded(first));
+        // Mode off: guards again, faults seen.
+        detection(p..p + 2 * PAGE);
+        let _ = t.take(p, p + 2 * PAGE);
+        assert!(crate::watch::is_guarded(first), "detection guards");
+        // SAFETY: our pool; the handler opens the guard.
+        unsafe { (p as *mut u8).write_volatile(2) };
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        drop(t);
+        free(p);
     }
 
     #[test]
