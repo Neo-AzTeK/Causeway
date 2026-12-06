@@ -209,8 +209,13 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       one lever: every program costs. Ruled out on the whole frame:
       two waves of 32 kept in step for one of 64
       (`VICTORY_PROBE_NO_LOCKSTEP=1`, 58 programs: 474 against 486 ms,
-      within the spread); the sub-dword store probe changes no program
-      of this frame.
+      within the spread); the sub-dword store probe and read marks off
+      (`VICTORY_READ_MARKS=0`) change no program of this frame. Perfect
+      overlap of preparing with the card would give about max(preparing,
+      GPU) + copy-back, ~750-850 ms: the card's own time decides the goal.
+      Why each program is slow needs a profiler with per-dispatch
+      throughputs on Pascal (Nsight Graphics' frame profiler); Nsight
+      Compute (CUDA only) and Systems do not give it here.
 - [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
       each prepared, run and copied back in turn. Copy-back's "title
       writes" ~85 ms; preparing's moves ~97 ms. The title's recording
