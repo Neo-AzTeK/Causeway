@@ -178,8 +178,16 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       this process ~0.6-1.3 cores busy (~1 on most lines), other
       processes ~0.3-0.5. So the CPU's traffic can be up to about one
       copying process's worth, ~60 ms of the ~250 gap if it were all
-      copying; not the whole gap. Next: which of this process's threads
-      run then (title or ours) and what they do, and fewer of the card's
-      reads from system memory (copies it only reads, on the card, cost
-      their uploads).
+      copying; not the whole gap. By thread (two more 240 s runs, ten
+      stack dumps): nearly all of it is the title's threads (~700-950 ms
+      a frame), spread over many: one at ~20% of a core decodes Opus
+      audio in our code, the others are the title's workers recording
+      the next lists through ours (`execute_indirect`, binding, views,
+      shadow lookups, and in diagnostics builds the commands' texts);
+      our own threads a few ms (`dstorage` ~20-45). That is lookups and
+      formatting, not streams of copies, so its traffic is likely well
+      under one copying process's: the CPU explains a part of the gap,
+      likely small. Next: fewer of the card's reads from system memory
+      (copies it only reads, on the card, cost their uploads); what else
+      slows the live card against the replay is not found.
 - [ ] Preparing: `frame-preparing-cost`.

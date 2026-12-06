@@ -97,7 +97,10 @@ detiling before it), the copies to video memory, the written-pages
 read-back, and the wake. Next to it, `CPU while the card works` gives the
 processor time of this process (all its threads) and of other processes
 from the launch to the wake: CPU memory traffic slows the card's reads of
-system memory.
+system memory. The lines after it split this process's part by thread kind
+(a thread's name, or an unnamed one's start as module+offset; the title's
+threads all start at one offset in its image) and name the busiest thread
+ids, which `VICTORY_STACKS` dumps show by id.
 
 Every diagnostics build also logs `evicted N idle host textures no heap slot holds` when lowered textures (`vram`), idle for 10 s and held by no heap slot, leave video memory.
 

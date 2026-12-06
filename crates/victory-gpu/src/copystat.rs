@@ -719,6 +719,15 @@ pub(crate) fn log(frames: f64) {
                 top.join(", "),
                 kinds.len()
             );
+            let threads: Vec<String> = crate::threadcpu::take_threads()
+                .iter()
+                .take(8)
+                .map(|(id, us)| format!("{id} {:.1}", ms(*us as f64 / frames)))
+                .collect();
+            tracing::info!(
+                "CPU while the card works per frame, busiest threads (id ms): {}",
+                threads.join(", ")
+            );
         }
     }
     if c[C::GpuUploadTextures as usize] > 0.0 || c[C::GpuUploadCloseUs as usize] > 0.0 {

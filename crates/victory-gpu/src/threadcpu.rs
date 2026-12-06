@@ -43,6 +43,8 @@ unsafe impl Send for Threads {}
 static THREADS: Mutex<Option<Threads>> = Mutex::new(None);
 /// Processor time by kind, in 100 ns units, since the last [`take`].
 static TOTALS: Mutex<Option<HashMap<Arc<str>, u64>>> = Mutex::new(None);
+/// And by thread id: which of a kind's threads ran (stack dumps name ids).
+static BY_THREAD: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
 
 /// How often the thread list is taken again: threads come and go rarely.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -75,6 +77,8 @@ pub(crate) fn account(before: &Sample, after: &Sample) {
     let then: HashMap<u32, u64> = before.iter().copied().collect();
     let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
     let totals = totals.get_or_insert_with(HashMap::new);
+    let mut by_thread = BY_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let by_thread = by_thread.get_or_insert_with(HashMap::new);
     for &(id, now) in after {
         let (Some(&was), Some((_, _, kind))) =
             (then.get(&id), threads.list.iter().find(|t| t.0 == id))
@@ -82,6 +86,7 @@ pub(crate) fn account(before: &Sample, after: &Sample) {
             continue;
         };
         *totals.entry(kind.clone()).or_default() += now.saturating_sub(was);
+        *by_thread.entry(id).or_default() += now.saturating_sub(was);
     }
 }
 
@@ -230,6 +235,19 @@ fn module_of(address: usize) -> Option<String> {
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
     Some(format!("{name}+{:#x}", address - module as usize))
+}
+
+/// The threads by processor time since the last call, most first: id and
+/// microseconds.
+pub(crate) fn take_threads() -> Vec<(u32, u64)> {
+    let totals = BY_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    let mut v: Vec<_> = totals.into_iter().map(|(k, t)| (k, t / 10)).collect();
+    v.sort_by_key(|&(_, us)| std::cmp::Reverse(us));
+    v
 }
 
 #[cfg(test)]
