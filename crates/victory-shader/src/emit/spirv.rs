@@ -4431,8 +4431,28 @@ fn emit_checked(
                             .unwrap_or(0),
                         _ => 0,
                     };
-                    let v_tex = v_tex.get(tex_slot).copied().unwrap_or_else(|| v_tex.first().copied().unwrap_or(0));
-                    let v_samp = v_samp.get(samp_slot).copied().unwrap_or_else(|| v_samp.first().copied().unwrap_or(0));
+                    // No variable to bind: refuse rather than emit id 0
+                    // (spirv-val: "Id is 0"; a driver may crash on it).
+                    let v_tex = match v_tex.get(tex_slot).or(v_tex.first()) {
+                        Some(&v) => v,
+                        None if name.starts_with("image_store") => 0,
+                        None => {
+                            return Err(ShaderError::Unsupported {
+                                offset: inst.machine.offset,
+                                what: "an image read with no texture binding traced",
+                            });
+                        }
+                    };
+                    let v_samp = match v_samp.get(samp_slot).or(v_samp.first()) {
+                        Some(&v) => v,
+                        None if name.starts_with("image_store") || name.starts_with("image_load") => 0,
+                        None => {
+                            return Err(ShaderError::Unsupported {
+                                offset: inst.machine.offset,
+                                what: "an image sample with no sampler binding traced",
+                            });
+                        }
+                    };
                     let (t_img2d, t_sampler, t_sampled_img, t_storage_img) = (*t_img2d, *t_sampler, *t_sampled_img, *t_storage_img);
                     let v_uav_img = *v_uav_img;
                     let get_addr = |b: &mut SpirvBuilder, idx: usize| -> u32 {
@@ -4836,7 +4856,7 @@ fn emit_checked(
 
     push_inst(&mut b.functions, OP_FUNCTION_END, &[]);
 
-    if check_cfg && !validate_emitted_cfg(&b.functions) {
+    if check_cfg && validate_emitted_cfg(&b.functions).is_err() {
         return Err(ShaderError::Unsupported {
             offset: 0,
             what: "unstructured SPIR-V CFG",
@@ -4851,10 +4871,16 @@ fn emit_checked(
     })
 }
 
+/// The in-process structured-CFG check over a whole module (`words` with
+/// its 5-word header): the first rule it finds broken, with block labels.
+pub fn check_structured_cfg(words: &[u32]) -> Result<(), String> {
+    validate_emitted_cfg(words.get(5..).unwrap_or(&[]))
+}
+
 /// Fast in-process SPIR-V structured-CFG validator that rejects modules whose
 /// selection/loop constructs have unstructured exits before handing them to
 /// Vulkan drivers (which may segfault on invalid CFG).
-fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
+fn validate_emitted_cfg(fn_words: &[u32]) -> Result<(), String> {
     let mut lbl_to_idx: HashMap<u32, usize> = HashMap::new();
     let mut succ_lbls: Vec<Vec<u32>> = Vec::new();
     let mut sel_merge_lbl: Vec<Option<u32>> = Vec::new();
@@ -4868,7 +4894,7 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
         let wc = (w0 >> 16) as usize;
         let op = (w0 & 0xffff) as u16;
         if wc == 0 || i + wc > fn_words.len() {
-            return false;
+            return Err(format!("malformed instruction"));
         }
         let ops = &fn_words[i + 1..i + wc];
         match op {
@@ -4910,14 +4936,14 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
 
     let n = succ_lbls.len();
     if n == 0 {
-        return false;
+        return Err(format!("no blocks"));
     }
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, sl) in succ_lbls.iter().enumerate() {
         for &l in sl {
             let Some(&v) = lbl_to_idx.get(&l) else {
-                return false;
+                return Err(format!("branch to an unknown label"));
             };
             succs[u].push(v);
             preds[v].push(u);
@@ -4989,12 +5015,19 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
         })
         .collect();
 
+    let mut lbl_of = vec![0u32; n];
+    for (&l, &i) in &lbl_to_idx {
+        lbl_of[i] = l;
+    }
     // Check back-edges only target loop headers.
     let loop_hdrs: HashSet<usize> = loops.iter().map(|&(h, _, _)| h).collect();
     for &u in &rpo {
         for &v in &succs[u] {
             if rpo_pos[v] <= rpo_pos[u] && !loop_hdrs.contains(&v) {
-                return false;
+                return Err(format!(
+                    "back-edge %{} -> %{} to a block that is not a loop header",
+                    lbl_of[u], lbl_of[v]
+                ));
             }
         }
     }
@@ -5005,10 +5038,10 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
             continue;
         };
         let Some(&m) = lbl_to_idx.get(&ml) else {
-            return false;
+            return Err(format!("unknown selection merge label"));
         };
         if rpo_pos[m] != usize::MAX && !dominates(&idom, &rpo_pos, h, m) {
-            return false;
+            return Err(format!("selection header does not dominate its merge"));
         }
         // Innermost enclosing loop (if any) gives legal break/continue exits.
         let inner_loop = loops
@@ -5027,6 +5060,14 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
             if rpo_pos[m] != usize::MAX && dominates(&idom, &rpo_pos, m, b) {
                 continue;
             }
+            // The enclosing loop's continue construct (blocks its continue
+            // target dominates, with the back-edge) is the loop's, not this
+            // selection's, even where the selection header dominates it.
+            if let Some((_, _, lc)) = inner_loop
+                && dominates(&idom, &rpo_pos, lc, b)
+            {
+                continue;
+            }
             for &s in &succs[b] {
                 if dominates(&idom, &rpo_pos, h, s) || s == m {
                     continue;
@@ -5036,7 +5077,10 @@ fn validate_emitted_cfg(fn_words: &[u32]) -> bool {
                 {
                     continue;
                 }
-                return false;
+                return Err(format!(
+                    "block %{} exits the selection headed by %{} (merge %{}) to %{}, not a structured exit",
+                    lbl_of[b], lbl_of[h], ml, lbl_of[s]
+                ));
             }
         }
     }
@@ -5051,7 +5095,7 @@ fn check_ssa_dominance(
     lbl_to_idx: &HashMap<u32, usize>,
     idom: &[usize],
     rpo_pos: &[usize],
-) -> bool {
+) -> Result<(), String> {
     // (op, operands, block index, position in function)
     let mut insts: Vec<(u16, &[u32], usize)> = Vec::new();
     let mut def: HashMap<u32, (usize, usize)> = HashMap::new(); // id -> (block, pos)
@@ -5063,7 +5107,7 @@ fn check_ssa_dominance(
         let wc = (w0 >> 16) as usize;
         let op = (w0 & 0xffff) as u16;
         if wc == 0 || i + wc > fn_words.len() {
-            return false;
+            return Err(format!("malformed instruction"));
         }
         let ops = &fn_words[i + 1..i + wc];
         if op == OP_LABEL {
@@ -5101,7 +5145,7 @@ fn check_ssa_dominance(
                 let mut ok = true;
                 for pair in ops[2..].chunks_exact(2) {
                     let Some(&pb) = lbl_to_idx.get(&pair[1]) else {
-                        return false;
+                        return Err(format!("OpPhi parent with unknown label"));
                     };
                     if let Some(&(db, _)) = def.get(&pair[0]) {
                         if rpo_pos[pb] != usize::MAX && !dominates(idom, rpo_pos, db, pb) {
@@ -5133,8 +5177,8 @@ fn check_ssa_dominance(
             _ => true,
         };
         if !ok {
-            return false;
+            return Err(format!("SSA: a use in block {b} not dominated by its definition (op {op})"));
         }
     }
-    true
+    Ok(())
 }

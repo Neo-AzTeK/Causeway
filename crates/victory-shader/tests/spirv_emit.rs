@@ -220,3 +220,72 @@ fn direct_spirv_vertex_and_pixel_validate_with_spirv_val() {
     let ps_spv = emit_pixel_bda(&ps_prog).expect("direct PS SPIR-V");
     validate_spirv(&ps_spv.as_bytes());
 }
+
+/// The shape of the first compute program the title binds under the Vulkan
+/// backend (run vkr-2, frame 120; built from its block graph, not its
+/// bytes): a do-while loop whose body is an `if`, the `if`'s merge block
+/// also the block that branches back. The structurizer gives the loop a
+/// latch block (the continue target); the merge block then heads a
+/// selection, and the latch's back-edge was taken for an exit from that
+/// selection: "unstructured SPIR-V CFG", though `spirv-val` accepts the
+/// module.
+///   0: v_mov_b32 v2, 0                (acc = 0)
+///   loop (dword 1):
+///   1: s_cmp_eq_u32 s6, s7
+///   2: s_cbranch_scc1 +1              (skip the body -> dword 4)
+///   3: v_add_nc_u32 v2, v0, v2        (body: acc += tid)
+///   4: s_sub_u32 s6, s6, 1            (merge of the if, and the latch)
+///   5: s_cmp_gt_u32 s6, 0
+///   6: s_cbranch_scc1 -6              (back to dword 1)
+///   7: v_lshlrev_b32 v1, 2, v0
+///   8: global_store_dword v1, v2, s[0:1]
+///  10: s_endpgm
+#[test]
+fn direct_spirv_loop_whose_if_merge_is_the_latch_validates_with_spirv_val() {
+    let words: &[u32] = &[
+        (0b0111111 << 25) | (2 << 17) | (0x01 << 9) | 128,
+        // SOPC s_cmp_eq_u32 (op 0x06): ssrc0=s6, ssrc1=s7
+        (0b1011_1111_0 << 23) | (0x06 << 16) | (7 << 8) | 6,
+        // SOPP s_cbranch_scc1 (op 0x05): +1 -> dword 4
+        (0b1011_1111_1 << 23) | (0x05 << 16) | 1,
+        (0x25 << 25) | (2 << 17) | (2 << 9) | 256,
+        (0b10 << 30) | (0x01 << 23) | (6 << 16) | (129 << 8) | 6,
+        (0b1011_1111_0 << 23) | (0x08 << 16) | (128 << 8) | 6,
+        // -6 -> dword 1
+        (0b1011_1111_1 << 23) | (0x05 << 16) | 0xfffa,
+        (0x1a << 25) | (1 << 17) | (0 << 9) | 130,
+        (0b110111 << 26) | (0x1c << 18) | (2 << 14),
+        (0 << 16) | (2 << 8) | 1,
+        (0b1011_1111_1 << 23) | (0x01 << 16),
+    ];
+    let mut code = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    for wave64 in [false, true] {
+        let prog = ir::build(&code, wave64, 16).expect("valid SSA IR");
+        let exits: Vec<_> = prog.blocks.iter().map(|b| b.exit).collect();
+        assert_eq!(
+            exits,
+            vec![
+                ir::Exit::Jump(1),
+                ir::Exit::Branch { taken: 3, not_taken: 2 },
+                ir::Exit::Jump(3),
+                ir::Exit::Branch { taken: 1, not_taken: 4 },
+                ir::Exit::End,
+            ],
+            "entry, loop header with the if, body, merge and latch, exit"
+        );
+        // What spirv-val is given whatever the in-process check says.
+        let unchecked = victory_shader::emit::spirv::emit_unchecked(
+            &prog,
+            victory_shader::emit::spirv::SpirvStage::Compute { local_size: [64, 1, 1] },
+            &[],
+        )
+        .expect("unchecked SPIR-V emission");
+        validate_spirv(&unchecked.as_bytes());
+        assert_eq!(victory_shader::emit::spirv::check_structured_cfg(&unchecked.words), Ok(()));
+        let spv = emit_compute_bda(&prog, [64, 1, 1]).expect("direct SPIR-V emission");
+        validate_spirv(&spv.as_bytes());
+    }
+}

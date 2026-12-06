@@ -8,7 +8,8 @@
 //! - `<stage>_<hash>.bin` (containers a run dumped with `VICTORY_DUMP_GFX10=1`):
 //!   translated as `vk/` does; a module the in-process CFG check refuses is
 //!   emitted again without it and validated, so `spirv-val` names the rule
-//!   it breaks. `--out` writes those modules there (outside the repository).
+//!   it breaks. `--out` writes those modules there, and the emitted ones
+//!   `spirv-val` refuses as `*.invalid.spv` (outside the repository).
 //!
 //! One file and `--dis`: also prints the disassembly.
 
@@ -213,7 +214,12 @@ fn check(path: &Path, out_dir: Option<&Path>, t: &mut Tally, dis: bool) {
     match victory_shader::emit::translate_spirv(&bytes, stage, true) {
         Ok(spv) => {
             t.emitted += 1;
-            record("emitted", &spv.as_bytes(), t);
+            let raw = spv.as_bytes();
+            if !record("emitted", &raw, t)
+                && let Some(d) = out_dir
+            {
+                let _ = std::fs::write(d.join(name.replace(".bin", ".invalid.spv")), &raw);
+            }
         }
         Err(e) if e.to_string().contains("unstructured SPIR-V CFG") => {
             t.rejected += 1;
