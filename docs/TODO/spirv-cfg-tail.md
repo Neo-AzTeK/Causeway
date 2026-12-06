@@ -1,6 +1,10 @@
 # SPIR-V shared-epilogue CFG structurization
 
-status: open
+status: shelved (2026-12-06, owner): the native Vulkan backend is set aside;
+work goes to the D3D12 + vkd3d-proton path (see `larp-eval.md`). Reopen if a
+profile shows vkd3d-proton or pipeline compiling taking a large share of the
+frame, if the heap cap or null slots need a direct Vulkan path, or for an APU
+target. Last status: open
 
 ## Remaining work
 

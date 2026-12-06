@@ -1,7 +1,10 @@
 # Native-Vulkan per-op GPU drains and re-uploads (intro 500-1700 ms/frame)
 
-rank: 1 (with vk-intro-present.md milestone 2)
-status: T1-T4 done and verified (vk-sync-4/6); ~4-10x on the intro line
+status: shelved (2026-12-06, owner): the native Vulkan backend is set aside;
+work goes to the D3D12 + vkd3d-proton path (see `larp-eval.md`). Reopen if a
+profile shows vkd3d-proton or pipeline compiling taking a large share of the
+frame, if the heap cap or null slots need a direct Vulkan path, or for an APU
+target. Last status: T1-T4 done and verified (vk-sync-4/6); ~4-10x on the intro line
 
 Baseline run vk-render-36 (VICTORY_DUMP_VK_RTS=1, frames to 300): copystat
 "draws and dispatches 5 in 597-1712 ms" per frame, host meter 1.0-1.5 fps

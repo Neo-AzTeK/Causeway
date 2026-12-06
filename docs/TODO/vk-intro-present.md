@@ -1,7 +1,10 @@
 # Visible intro on the native Vulkan swapchain
 
-rank: 1
-status: milestone 1 done (a7ada67), milestone 2 open
+status: shelved (2026-12-06, owner): the native Vulkan backend is set aside;
+work goes to the D3D12 + vkd3d-proton path (see `larp-eval.md`). Reopen if a
+profile shows vkd3d-proton or pipeline compiling taking a large share of the
+frame, if the heap cap or null slots need a direct Vulkan path, or for an APU
+target. Last status: milestone 1 done (a7ada67), milestone 2 open
 
 Milestone 1: the Bink intro visible on the presented `VkSwapchainKHR`
 (`VICTORY_VULKAN=1`, `VICTORY_UM=1`; before 2026-12-06 `VICTORY_NATIVE_VK=1`,

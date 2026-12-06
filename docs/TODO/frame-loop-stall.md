@@ -1,8 +1,10 @@
 # The frame loop stalls while the pipeline-translation storm runs
 
-rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
-re-check, milestone 2's world)
-status: af-6 proved the root — the storm's compute hangs the gfx ring
+status: shelved (2026-12-06, owner): the native Vulkan backend is set aside;
+work goes to the D3D12 + vkd3d-proton path (see `larp-eval.md`). Reopen if a
+profile shows vkd3d-proton or pipeline compiling taking a large share of the
+frame, if the heap cap or null slots need a direct Vulkan path, or for an APU
+target. Last status: af-6 proved the root — the storm's compute hangs the gfx ring
 (amdgpu: ring timeout, completer abort, driver ring reset; guilty pid the
 title); every CPU-side cascade is now fixed, what remains is the GPU hang
 itself (`gpu-long-dispatch`'s lane)
