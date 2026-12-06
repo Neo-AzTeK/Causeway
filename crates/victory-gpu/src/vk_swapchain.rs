@@ -181,6 +181,9 @@ impl super::VkContext {
                 let destroy_sem: FnDestroySurface = unsafe { std::mem::transmute(gd(self.device, c"vkDestroySemaphore".as_ptr())) };
                 unsafe { destroy_sem(self.device, old.acquire_sem, std::ptr::null()) };
                 unsafe { destroy_sem(self.device, old.present_sem, std::ptr::null()) };
+                for view in old.views {
+                    self.destroy_image_view(view);
+                }
             }
             let mut ci = VkWin32SurfaceCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
@@ -203,7 +206,26 @@ impl super::VkContext {
             unsafe { get_formats(self.phys_dev, surface, &mut nfmt, std::ptr::null_mut()) };
             let mut fmts = vec![VkSurfaceFormatKHR { format: 0, color_space: 0 }; nfmt as usize];
             unsafe { get_formats(self.phys_dev, surface, &mut nfmt, fmts.as_mut_ptr()) };
-            let fmt = fmts.iter().find(|f| f.format == 44 || f.format == 37).map(|f| f.format).unwrap_or(44);
+            // The 8-bit format the surface offers, preferring B8G8R8A8 (44)
+            // over R8G8B8A8 (37). VICTORY_VK_SRGB_SWAPCHAIN takes its sRGB
+            // sibling (50 for 44, 43 for 37) when the surface offers it: the
+            // composite's store then re-encodes the linear values the planes
+            // hold (the fmt43 video is decoded to linear by the sample and by
+            // the compose blit), which is what the console's scanout does with
+            // an 8-bit plane. Off by default until a run shows the picture
+            // right (docs/TODO/vk-intro-present.md).
+            let unorm = fmts.iter().find(|f| f.format == 44 || f.format == 37).map(|f| f.format).unwrap_or(44);
+            let fmt = if crate::switch::on("VICTORY_VK_SRGB_SWAPCHAIN") {
+                let sibling = match unorm { 44 => 50, 37 => 43, _ => 0 };
+                if sibling != 0 && fmts.iter().any(|f| f.format == sibling) {
+                    sibling
+                } else {
+                    tracing::warn!(unorm, sibling, "no sRGB sibling offered for the swapchain format; using the UNORM one");
+                    unorm
+                }
+            } else {
+                unorm
+            };
             type FnGetModes = unsafe extern "system" fn(*mut c_void, u64, *mut u32, *mut u32) -> i32;
             let get_modes: FnGetModes = unsafe { std::mem::transmute(gi(self.instance, c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr())) };
             let mut nmodes = 0u32;
@@ -227,6 +249,16 @@ impl super::VkContext {
             unsafe { get_swap_imgs(self.device, swapchain, &mut nimg, std::ptr::null_mut()) };
             let mut images = vec![0u64; nimg as usize];
             unsafe { get_swap_imgs(self.device, swapchain, &mut nimg, images.as_mut_ptr()) };
+            // One view per swapchain image, kept for the swapchain's life
+            // (destroyed only with it): no view is made or destroyed per
+            // present, and a wedged submission still finds its view alive.
+            let views: Vec<u64> = images
+                .iter()
+                .map(|&img| self.create_image_view_2d(img, fmt).unwrap_or(0))
+                .collect();
+            if views.iter().any(|&v| v == 0) {
+                tracing::warn!(count = views.iter().filter(|&&v| v == 0).count(), "native Vulkan swapchain: some image views failed");
+            }
             let sci2 = VkSemaphoreCreateInfo { s_type: 9, p_next: std::ptr::null(), flags: 0 };
             let mut a = 0u64; let mut p = 0u64;
             unsafe { create_sem(self.device, &sci2, std::ptr::null(), &mut a) };
@@ -238,7 +270,7 @@ impl super::VkContext {
             if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(format = fmt, w, h, image_count = nimg, "native Vulkan swapchain created");
             }
-            *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, acquire_sem: a, present_sem: p, fence, hwnd });
+            *sc = Some(super::SwapchainState { surface, swapchain, width: w, height: h, format: fmt, images, views, acquire_sem: a, present_sem: p, fence, hwnd });
         }
         if sc.as_ref().is_none() { return None; }
         Some((lock, sc))
@@ -427,7 +459,12 @@ impl super::VkContext {
             old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
             image: img, subresource_range: range,
         };
-        let Some(swap_view) = self.create_image_view_2d(swap_image, s.format) else { return false; };
+        // The view kept for this swapchain image since creation; `0` marks a
+        // view that failed to make (warned then), so the frame is dropped.
+        let Some(&swap_view) = s.views.get(image_idx as usize).filter(|&&v| v != 0) else {
+            tracing::warn!(image_idx, "native Vulkan present: no view for the swapchain image");
+            return false;
+        };
         let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
         let cmd = *cmd_guard;
         let bi = super::VkCommandBufferBeginInfo {
@@ -493,14 +530,12 @@ impl super::VkContext {
         // fence are ours.
         if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
         // As above: a fence that never signals drops the frame instead of
-        // hanging it; the swap image view of a wedged frame is leaked, not
-        // destroyed while the submission may still run.
+        // hanging it. The views live with the swapchain, so a wedged frame
+        // leaves nothing to clean up under a running submission.
         // SAFETY: a plain fence wait; only the timeout varies.
         if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
             return false;
         }
-        // The view is only safe to destroy once the submission using it completed.
-        self.destroy_image_view(swap_view);
         let pi = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
             wait_semaphore_count: 1, p_wait_semaphores: &s.present_sem,
