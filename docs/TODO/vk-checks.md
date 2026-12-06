@@ -5,10 +5,16 @@ around it, and what was decided about libraries.
 
 ## Next
 
-- [ ] `spirv-val` over emitted SPIR-V: an xtask step that runs the Linux
-      binary on the emitter test corpus and on a run's dumped shaders, so the
-      structurizer's failures (spirv-cfg-tail.md, the Vulkan backend's first
-      refusal) name the broken rule and instruction.
+- [x] `spirv-val` over emitted SPIR-V: `cargo xtask spirv-val` checks the
+      `spirv_emit` tests' modules, and with `--run <dir>` a run's
+      `frames/spirv/` (with `rejected/`: modules the in-process CFG check
+      refused, emitted unchecked, diagnostics builds) and `frames/gfx10/`
+      (`VICTORY_DUMP_GFX10=1`), translated again by this build. Example
+      `cfg_reason` names the in-process check's rule, or prints a dumped
+      container's block graph.
+- [ ] Run `cargo xtask spirv-val --run` in CI-like checks before Vulkan runs:
+      an emitted module spirv-val refuses must never reach the driver (run
+      vkr-3-dump had 6 before the id-0 fix; 0 now).
 - [ ] Vulkan validation layers in the Wine prefix (`VICTORY_VK_VALIDATION`),
       with synchronization validation for tests and short runs: catches API
       misuse such as the freed descriptor set; does not see BDA reads of

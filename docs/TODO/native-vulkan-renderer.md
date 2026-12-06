@@ -46,6 +46,14 @@ pipeline of native-only pipelines is gone.
       binds (frame 120) has no SPIR-V, "unstructured SPIR-V CFG is not supported" (spirv-cfg-tail.md).
       In af-6 the same dispatches ran through D3D12. Run vkr-1, before
       that fix: access violation in `vkResetDescriptorPool`.
+      Run vkr-3 (CFG check fix, same settings): frame 100's programs now
+      translate (SPIR-V refusals 935 -> 245 lines), but dispatches are still
+      refused (124 of 127; vkr-2 393 of 395) by a silent `return false` in
+      `draw.rs` `try_dispatch_native_vulkan` (no "SPIR-V unsupported" or
+      "unsupported root type" logged). Next: count dispatch refusals by
+      reason, as for draws. vkr-3 reached frame 200 (vkr-2 512); 128 -> 200
+      took 40 s (7 s in vkr-2), cause not measured; no GPU fault in the
+      kernel log (vkr-2 had 8).
 - Default runs no longer touch Vulkan. Run vkr-d3d-1 (same build, no
   switches, 150 s): menu and world reached, no crash or device loss;
   memory plan `ReservedBuffer` (it was `UnifiedNative` whenever the Vulkan
