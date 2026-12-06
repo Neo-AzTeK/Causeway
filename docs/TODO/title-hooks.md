@@ -115,3 +115,14 @@ copy-back feed their own modules.
   the branch point. No A/B: nothing calls it yet. `texture_ready` = `written` +
   `texture::loaded`; `will_read` only records ranges (`take_will_read`),
   no copy-back consumer until step 8.
+- Step 3 (detour mechanism): done, no dependency. larp's needs none either:
+  its entry hook takes the per-build prologue bytes as data (verified before
+  writing) and copies them into the thunk, so no instruction decoder is
+  needed (its `iced-x86` is used elsewhere). `victory-loader/src/detour.rs`:
+  `hook_entry`, `redirect_call`, `after_stub`, `Regs`; 3 tests on code pages
+  of our own test binary pass under Wine (registers and flags kept, original
+  runs after, wrong bytes refused, taken return). Not run on the title; the
+  three `crash` tests failing under Wine fail the same before the change.
+  Next: step 4 needs per-build offsets and prologues from the owner's
+  analysis of the build (`victory-game/src/hooks/`), which cannot be taken
+  from larp's addresses without checking them against the image.
