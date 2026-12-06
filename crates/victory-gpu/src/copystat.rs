@@ -706,6 +706,20 @@ pub(crate) fn log(frames: f64) {
             ms(c[C::GpuOthersCpuUs as usize]),
             cores(c[C::GpuOthersCpuUs as usize]),
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let kinds = crate::threadcpu::take();
+            let top: Vec<String> = kinds
+                .iter()
+                .take(12)
+                .map(|(kind, us)| format!("{kind} {:.1}", ms(*us as f64 / frames)))
+                .collect();
+            tracing::info!(
+                "CPU while the card works per frame, by thread kind (ms): {}; {} kinds",
+                top.join(", "),
+                kinds.len()
+            );
+        }
     }
     if c[C::GpuUploadTextures as usize] > 0.0 || c[C::GpuUploadCloseUs as usize] > 0.0 {
         tracing::info!(

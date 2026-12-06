@@ -2266,6 +2266,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let (recorded, executed, cpu) = (prepared.elapsed(), qpc(), cpu_busy());
+        #[cfg(feature = "diagnostics")]
+        let threads = bracket.is_some().then(crate::threadcpu::sample);
         let sends = order.len();
         for (i, &(group, of)) in order.iter().enumerate() {
             let started = std::time::Instant::now();
@@ -2374,6 +2376,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some((b, _)) = &bracket {
             let (woke, cpu_woke) = (qpc(), cpu_busy());
+            if let Some(threads) = &threads {
+                crate::threadcpu::account(threads, &crate::threadcpu::sample());
+            }
             let kinds = UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some((at, upload, ends)) = b.read(&self.queue, groups.len() + 3, kinds.len()) {
                 use crate::copystat::{C, add};

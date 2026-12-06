@@ -89,6 +89,8 @@ mod switch;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod threadcpu;
 #[cfg(windows)]
 mod tiles;
 #[cfg(all(windows, feature = "diagnostics"))]
