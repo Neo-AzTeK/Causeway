@@ -141,3 +141,26 @@ copy-back feed their own modules.
   flushes) or a second run would be the next measure.
 - Full `victory-gpu` lib tests under Wine: 33 fail before and after (the same
   33); 384 pass before, 388 after (the 4 announce tests).
+- Owner decision 2026-12-06: port larp's whole heap-event group and give the
+  graphics heap an announce-only mode. Done so far: `detour::hook_replace`
+  (replacement detour, RIP-relative prologues, trampoline; `Site` has
+  `rip_relative`) and `announce::announce_only(range)` / `detection(range)`
+  (victory-gpu: never guarded, never scanned, copies exactly the announced
+  bytes; an unannounced change, a load or a remap copies the page whole; a
+  free or a remap ends the mode). Both tested on synthetic memory/code; the
+  victory-gpu Wine failures are the same 33 as before. Not done: the 17
+  title hooks (~1400 lines in larp's `heap_events.rs` reading the title's
+  frame-heap, transient-page, material and draw-record structures, plus the
+  `HeapEvents` table in `larp-game/src/hooks.rs`), the heap's extent
+  (larp's feed takes it from its title-buffer setup, not from the hooks),
+  and the A/B. Plan for whoever continues: (1) port the table and handlers
+  into `victory-game/src/hooks/heap.rs` and `apps/victory/src/title_hooks.rs`
+  as `hook_replace` detours, all or none; (2) with detection still on,
+  count heap pages marked by a fault that no announcement covered since
+  their last take (the coverage check; near zero outside the card-only
+  ranges, else stop and report which group misses); (3) then switch the heap
+  to announce-only and A/B twice each side, with a pixel diff of a late
+  world frame. Announcements in announce-only mode should use a lock of
+  their own, not the guard lock, which showed ~400 ms unattributed in the
+  step 4 on-run.
+
