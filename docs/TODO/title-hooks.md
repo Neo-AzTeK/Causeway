@@ -223,3 +223,8 @@ copy-back feed their own modules.
     4.3 GB of swap in use with ~9.6 GB free (see the owner's notes on hidden
     memory after runs). Needs a reboot, then: one run for the unnamed ranges,
     then one with `VICTORY_WRITER_RANGE` on the top range.
+  - After the owner's reboot (2026-12-07): one run, hooks on, ended after 1460
+    frames with "no host D3D12 device; command lists will not run
+    (0x80070057)" and the title suspended by itself (window closed): no world,
+    no coverage line. Stopped as briefed; the GPU/driver state needs a look
+    before the two runs can be made.
