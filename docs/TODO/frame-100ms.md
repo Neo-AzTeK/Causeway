@@ -34,7 +34,7 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       three quarters, indirect dispatches an eighth. The BVH copy program
       and a BVH pass lead (~0.16 and ~0.12 s), then a long tail; our own
       passes (argument clamps, mesh records) ~4%.
-- [ ] Placement: on the same replay, the title's six buffers of 16 MB and
+- [x] Placement: on the same replay, the title's six buffers of 16 MB and
       more (~370 MB; the replay names what `--buffers` moves) in video
       memory take the frame ~13% down (alternated twice against the
       unchanged frame; one at a time or in pairs the replay's spread
@@ -43,9 +43,12 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       cost uploads and bring-backs. `VICTORY_PROBE_VRAM_COPIES=large` puts
       only those on the card: one 300 s run against default, GPU 1,279
       against 1,363 ms, frame 1,733 against 1,768 (within noise), transfers
-      a half and waits a fifth of `=1`'s. Next: a second run each side; if
-      the frame gain holds, make it the default; then cut what is left of
-      the transfer (changed pages only, one wait per frame).
+      a half and waits a fifth of `=1`'s. A second pair: GPU 1,330 against
+      1,447 ms, frame equal, preparing higher by about what the GPU saved.
+      So the GPU time these buffers cost in system memory turns into
+      upload time on the card; it stays a probe. A gain needs fewer bytes
+      moved: the CPU's changes to them, not whole changed pages (H1.1), or
+      the GPU reading the CPU's pages in place where it reads few.
 - [ ] The next programs by GPU time, after the three in `gpu-long-lists`:
       a BVH pass dispatched 50-160 times a frame, a small program
       dispatched ~220 times, then a few at 10-60 ms a frame each.
