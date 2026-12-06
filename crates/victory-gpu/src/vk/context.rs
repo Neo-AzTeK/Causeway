@@ -305,11 +305,6 @@ impl VkContext {
         })
     }
 
-    /// Whether the native Vulkan graphics path is enabled by the planner.
-    pub fn graphics_enabled(&self) -> bool {
-        !crate::caps::graphics_disabled()
-    }
-
     /// `maxPerStageDescriptorSampledImages`, or 0 when unknown.
     pub fn graphics_max_per_stage_sampled_images(&self) -> u32 {
         self.caps.max_per_stage_descriptor_sampled_images

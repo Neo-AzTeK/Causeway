@@ -461,7 +461,7 @@ extern "system" fn present(
             vk.dump_render_targets_to_ppm(dir);
         }
     }
-    if frame.is_power_of_two() || (crate::caps::native_graphics_active() && frame % 100 == 0) {
+    if frame.is_power_of_two() || (crate::vk::active() && frame % 100 == 0) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
@@ -513,9 +513,7 @@ extern "system" fn present(
             })
             .collect();
         if let Some(&(top, _, top_state)) = shown.last() {
-            if let Some(vk) = crate::vk::global()
-                && std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("1"))
-            {
+            if let Some(vk) = crate::vk::global() {
                 static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
                 static WORLD_LOGS: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
@@ -547,7 +545,7 @@ extern "system" fn present(
                     let rkey = r as usize;
                     static LAST_GEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
                         std::sync::OnceLock::new();
-                    let native = crate::caps::native_graphics_active();
+                    let native = crate::vk::active();
                     let dump_pending = !native && ((36..=42).contains(&frame)
                         || (frame >= 39 && frame < 60)
                         || (frame >= 45 && frame < 60)
@@ -677,7 +675,7 @@ extern "system" fn present(
                         if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                             tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
                         }
-                        if lit > 0 && !crate::caps::native_graphics_active() {
+                        if lit > 0 && !crate::vk::active() {
                             let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                             if active_log || LIT_LOGS.load(Ordering::Relaxed) < 6 {
                                 tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan plane upload");
@@ -697,7 +695,7 @@ extern "system" fn present(
                             if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
                                 tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
                             }
-                            if lit > 0 && !crate::caps::native_graphics_active() {
+                            if lit > 0 && !crate::vk::active() {
                                 let uploaded = host.upload_rgba_to_texture(texture, state, w, h, &rgba);
                                 if active_log {
                                     tracing::info!(frame, plane = r as usize, uploaded, "native Vulkan compute plane upload");
@@ -715,7 +713,7 @@ extern "system" fn present(
             // native graphics is active, bypassing the D3D12 upload/present and
             // the frame_drawn<=15 skip (which caused black frames).
             let native_presented = match crate::vk::global() {
-                Some(vk) if crate::caps::native_graphics_active() => {
+                Some(vk) if crate::vk::active() => {
                     crate::host::ensure_title_hwnd(3840, 2160);
                     let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
                     // Composite every shown plane, bottom first, into the
@@ -780,7 +778,7 @@ extern "system" fn present(
             // When native graphics is active, never fall back to the D3D12
             // swapchain (avoids the dual-swapchain HWND collision); the native
             // present already ran (or the plane was not ready yet).
-            let result = if crate::caps::native_graphics_active() {
+            let result = if crate::vk::active() {
                 // Preserve host.present's GPU-settle side effect (prevents the
                 // title's null-write crash) without creating the D3D12 swapchain.
                 host.settle();

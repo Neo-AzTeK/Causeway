@@ -4,7 +4,8 @@ rank: 1
 status: milestone 1 done (a7ada67), milestone 2 open
 
 Milestone 1: the Bink intro visible on the presented `VkSwapchainKHR`
-(`VICTORY_NATIVE_VK=1`, `_GRAPHICS=1`, `_COMPUTE=1`, `VICTORY_UM=1`), then
+(`VICTORY_VULKAN=1`, `VICTORY_UM=1`; before 2026-12-06 `VICTORY_NATIVE_VK=1`,
+`_GRAPHICS=1`, `_COMPUTE=1`), then
 milestone 2: the 3D world at frame 1082+.
 
 ## Done (verified in `vk-render-14`)

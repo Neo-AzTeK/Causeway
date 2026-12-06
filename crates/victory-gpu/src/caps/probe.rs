@@ -82,6 +82,7 @@ impl Caps {
             non_local_budget,
             os_memory,
             vulkan_native: None,
+            vulkan_requested: crate::switch::on("VICTORY_VULKAN"),
             native_swizzle: options.map(|o| o.StandardSwizzle64KBSupported.as_bool()),
             existing_heaps: existing_heaps(device),
             unified_memory: None,

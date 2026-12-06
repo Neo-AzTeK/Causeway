@@ -10,7 +10,7 @@ Not a ranked problem.
       `Caps::formats` have no caller.
 - [ ] Nothing replaces the `Host`'s `Caps` after a device loss.
 
-## Native Vulkan path (`vk.rs`, behind `VICTORY_NATIVE_VK*`)
+## Native Vulkan path (`vk/`, behind `VICTORY_VULKAN=1`)
 
 The VK path has its own probe (`VulkanCaps`, `probe_on_instance`) that cleanly
 refuses devices below Vulkan 1.3 or without `bufferDeviceAddress` (dynamic

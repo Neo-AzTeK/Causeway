@@ -1319,9 +1319,6 @@ impl State {
     /// Attempts to run a `Caps`-eligible compute dispatch directly on native
     /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
     fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> bool {
-        if crate::caps::compute_disabled() {
-            return false;
-        }
         let Some(vk) = crate::vk::global() else {
             return false;
         };
@@ -1771,7 +1768,7 @@ impl State {
         seen.len() as u32
     }
 
-    /// `VICTORY_NATIVE_VK_GRAPHICS=1` is active.
+    /// the backend is native Vulkan.
     fn try_prepare_native_vulkan_graphics(
         &self,
         p: &HostPipeline,
@@ -1780,10 +1777,6 @@ impl State {
     ) -> Option<(ash::vk::PipelineLayout, ash::vk::Pipeline)> {
         let vk = crate::vk::global()?;
         if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
-            return None;
-        }
-        // Planner's graphics switch (backend + `VICTORY_NATIVE_VK_GRAPHICS=0`).
-        if !vk.graphics_enabled() {
             return None;
         }
         if p.compute || p.stages.len() != 2 {
@@ -1932,8 +1925,8 @@ impl State {
         *t = Some(std::time::Instant::now());
     }
 
-    /// Executes a graphics draw natively via `execute_graphics_pass_full`
-    /// on sparse 2D color/depth `VkImageView`s when `VICTORY_NATIVE_VK_GRAPHICS=1`.
+    /// Executes a graphics draw natively via `execute_graphics_pass`
+    /// on sparse 2D color/depth `VkImageView`s.
     fn try_execute_native_vulkan_graphics(
         &self,
         p: &HostPipeline,
@@ -1962,20 +1955,13 @@ impl State {
             native_reason("no render target");
             return false;
         };
-        // Fall back to D3D12 when the graphics path is disabled or the draw
-        // needs more sampled images than the device exposes per stage or per
-        // descriptor set (0 = unknown, do not block).
+        // Refuse a draw that needs more sampled images than the device
+        // exposes per stage or per descriptor set (0 = unknown, do not block).
         let max_per_stage = vk.graphics_max_per_stage_sampled_images();
         let max_per_set = vk.graphics_max_descriptor_set_sampled_images();
         let req = self.required_sampled_images();
-        if !vk.graphics_enabled()
-            || (max_per_stage != 0 && req > max_per_stage)
-            || (max_per_set != 0 && req > max_per_set)
-        {
-            native_reason(&format!(
-                "SRV limit: enabled={} req={req} per_stage={max_per_stage} per_set={max_per_set}",
-                vk.graphics_enabled()
-            ));
+        if (max_per_stage != 0 && req > max_per_stage) || (max_per_set != 0 && req > max_per_set) {
+            native_reason(&format!("SRV limit: req={req} per_stage={max_per_stage} per_set={max_per_set}"));
             return false;
         }
         // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6

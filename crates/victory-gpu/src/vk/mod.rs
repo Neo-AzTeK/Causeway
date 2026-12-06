@@ -111,12 +111,9 @@ static GLOBAL_VK: OnceLock<Option<VkContext>> = OnceLock::new();
 static GLOBAL_SPARSE: OnceLock<Option<VkSparseBackend<'static>>> = OnceLock::new();
 
 /// Initializes the process-wide native Vulkan context when `caps` plans
-/// [`BackendKind::VulkanNative`] (unless `VICTORY_NATIVE_VK=0`).
+/// [`BackendKind::VulkanNative`].
 pub fn init(caps: &Caps) -> Option<&'static VkContext> {
     if backend_plan(caps) != BackendKind::VulkanNative {
-        return None;
-    }
-    if std::env::var_os("VICTORY_NATIVE_VK").as_deref() == Some(std::ffi::OsStr::new("0")) {
         return None;
     }
     let ctx = GLOBAL_VK
@@ -130,6 +127,12 @@ pub fn init(caps: &Caps) -> Option<&'static VkContext> {
         .as_ref()?;
     GLOBAL_SPARSE.get_or_init(|| VkSparseBackend::new(ctx, caps));
     Some(ctx)
+}
+
+/// Whether this run's backend is native Vulkan: its context was made
+/// because [`backend_plan`] chose it.
+pub fn active() -> bool {
+    global().is_some()
 }
 
 /// Returns the initialized process-wide native Vulkan context, if any.

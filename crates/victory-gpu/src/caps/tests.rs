@@ -655,8 +655,10 @@ fn memory_backend_and_texture_storage_follow_caps_tiers() {
             max_descriptor_set_sampled_images: 32,
             max_per_stage_descriptor_storage_images: 16,
         }),
+        vulkan_requested: true,
         ..Caps::unknown()
     };
+    assert_eq!(backend_plan(&Caps { vulkan_requested: false, ..vk.clone() }), BackendKind::D3D12);
     let plan_vk = memory_backend(&vk);
     assert_eq!(backend_plan(&vk), BackendKind::VulkanNative);
     assert_eq!(plan_vk.tier, MemoryBackendTier::UnifiedNative);
@@ -671,6 +673,7 @@ fn memory_backend_and_texture_storage_follow_caps_tiers() {
             sparse_residency_image_2d: false,
             ..Default::default()
         }),
+        vulkan_requested: true,
         ..Caps::unknown()
     };
     assert_eq!(backend_plan(&vk_partial), BackendKind::D3D12);

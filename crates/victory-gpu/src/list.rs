@@ -1065,7 +1065,7 @@ extern "system" fn clear_rtv(
         // copy goes stale, as it already does at the first native draw into
         // the target. With rectangles both run, as before.
         let native_clear = || {
-            if crate::caps::native_graphics_active()
+            if crate::vk::active()
                 && let Some(vk) = crate::vk::global()
                 && vk.has_render_target(record.resource as usize)
             {
@@ -1138,7 +1138,7 @@ extern "system" fn clear_dsv(
         // the view and `ClearDepthStencilView`; the D3D12 copy goes stale, as
         // it already does at the first native draw into the target.
         let native_clear = || {
-            if crate::caps::native_graphics_active()
+            if crate::vk::active()
                 && let Some(vk) = crate::vk::global()
                 && flags & 1 != 0
                 && vk.has_depth_target(record.resource as usize)

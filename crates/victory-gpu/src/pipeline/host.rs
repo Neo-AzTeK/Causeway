@@ -477,7 +477,7 @@ impl HostPipeline {
         // native-only pipeline in milliseconds and DO NOT queue an eager
         // D3D12/DXIL (vkd3d-proton) compilation that would stall the world
         // transition. D3D12 build runs lazily only if a draw falls back.
-        if !crate::caps::graphics_disabled() && g.is_some() {
+        if crate::vk::active() && g.is_some() {
             if let Some(native) = Self::build_native(shaders, g) {
                 return Some(native);
             }
@@ -485,7 +485,7 @@ impl HostPipeline {
         // Native Vulkan compute: a single compute stage that translates to
         // SPIR-V needs no D3D12 PSO (try_dispatch_native_vulkan uses the
         // shader's SPIR-V directly); skip the eager vkd3d-proton compile.
-        if !crate::caps::compute_disabled() && g.is_none() && shaders.len() == 1 {
+        if crate::vk::active() && g.is_none() && shaders.len() == 1 {
             let cs = &shaders[0];
             if cs.stage == "compute" && cs.spirv().is_some() && cs.translated().is_some() {
                 return Some(HostPipeline {
@@ -543,11 +543,7 @@ impl HostPipeline {
     /// null because the native path never uses them. `None` unless native
     /// Vulkan graphics is enabled and both graphics stages have SPIR-V.
     fn build_native(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        // The native Vulkan graphics path must not be turned off; the runtime
-        // gate (`vk.graphics_enabled()`) and SRV-limit checks run in draw.rs.
-        if crate::caps::graphics_disabled() {
-            return None;
-        }
+        // The SRV-limit checks run in draw.rs.
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let vs = find("vertex")?;
         let ps = find("pixel")?;

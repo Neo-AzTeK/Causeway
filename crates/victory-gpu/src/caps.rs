@@ -230,6 +230,9 @@ pub struct Caps {
     pub os_memory: OsMemoryCaps,
     /// Native host Vulkan capabilities (Phase 3), `None` when absent.
     pub vulkan_native: Option<VulkanCaps>,
+    /// The run asked for the native Vulkan backend (`VICTORY_VULKAN=1`). Not
+    /// a device fact: kept here so [`backend_plan`] stays a function of `Caps`.
+    pub vulkan_requested: bool,
     /// Whether the hardware/driver can sample console 64 KiB tiled textures
     /// in place without detiling.
     pub native_swizzle: Option<bool>,
@@ -249,20 +252,6 @@ pub struct Caps {
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// `VICTORY_NATIVE_VK_GRAPHICS=0`, read once. The native Vulkan graphics path
-/// is off when this is set; callers fall back to D3D12.
-pub fn graphics_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("VICTORY_NATIVE_VK_GRAPHICS").as_deref() == Some(std::ffi::OsStr::new("0")))
-}
-
-/// `VICTORY_NATIVE_VK_COMPUTE=0`, read once. The native Vulkan compute path is
-/// off when this is set; callers fall back to D3D12.
-pub fn compute_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("VICTORY_NATIVE_VK_COMPUTE").as_deref() == Some(std::ffi::OsStr::new("0")))
-}
 
 impl Caps {
     /// Nothing known: every query failed. The planners' most conservative
@@ -389,7 +378,3 @@ impl Workaround {
 /// its evidence (`docs/gpus.md`).
 pub static WORKAROUNDS: &[Workaround] = &[];
 
-/// Whether native Vulkan graphics is the active backend (env-gated).
-pub fn native_graphics_active() -> bool {
-    std::env::var("VICTORY_NATIVE_VK_GRAPHICS").ok().as_deref() == Some("1")
-}

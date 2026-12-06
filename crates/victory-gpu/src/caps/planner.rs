@@ -328,12 +328,21 @@ pub enum BackendKind {
     VulkanNative,
 }
 
-/// Picks the native Vulkan backend only when the probed Vulkan capabilities
-/// cover 64-bit buffer device addresses and sparse buffers/2D images.
+/// The native Vulkan backend when the run asked for it and the probed
+/// Vulkan device covers what it needs (64-bit buffer device addresses,
+/// sparse buffers and 2D images, `shaderInt64`, dynamic rendering); D3D12
+/// otherwise. One backend serves the whole run: what the Vulkan backend
+/// cannot serve it refuses and counts, it never hands to D3D12.
 pub fn backend_plan(caps: &Caps) -> BackendKind {
-    if caps.vulkan_native.is_some_and(|v| {
-        v.buffer_device_address && v.sparse_residency_buffer && v.sparse_residency_image_2d
-    }) {
+    if caps.vulkan_requested
+        && caps.vulkan_native.is_some_and(|v| {
+            v.buffer_device_address
+                && v.sparse_residency_buffer
+                && v.sparse_residency_image_2d
+                && v.shader_int64
+                && v.dynamic_rendering
+        })
+    {
         BackendKind::VulkanNative
     } else {
         BackendKind::D3D12
@@ -414,8 +423,7 @@ pub fn texture_storage_plan(caps: &Caps) -> TextureStoragePlan {
 /// What the native Vulkan graphics path may bind, derived purely from [`Caps`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphicsBindPlan {
-    /// Native Vulkan graphics is usable at all (backend + dynamic rendering,
-    /// which Vulkan 1.3 guarantees, and not disabled by `VICTORY_NATIVE_VK_GRAPHICS=0`).
+    /// The native Vulkan backend draws ([`backend_plan`] is `VulkanNative`).
     pub enabled: bool,
     /// How many sampled images one shader stage may read (`maxPerStageDescriptorSampledImages`).
     pub max_per_stage_sampled_images: u32,
@@ -425,13 +433,11 @@ pub struct GraphicsBindPlan {
 
 /// Selects the native Vulkan graphics path and its SRV limits from [`Caps`].
 ///
-/// `enabled` is the planner's graphics switch: the backend must be
-/// [`BackendKind::VulkanNative`] and graphics must not be turned off with
-/// `VICTORY_NATIVE_VK_GRAPHICS=0`. The SRV counts come from the probed
+/// `enabled` follows [`backend_plan`]. The SRV counts come from the probed
 /// `VulkanCaps` limits; `0` means unknown, which callers treat as "no
-/// multi-SRV" and fall back to D3D12.
+/// multi-SRV" and refuse the draw.
 pub fn graphics_bind_plan(caps: &Caps) -> GraphicsBindPlan {
-    let enabled = backend_plan(caps) == BackendKind::VulkanNative && !crate::caps::graphics_disabled();
+    let enabled = backend_plan(caps) == BackendKind::VulkanNative;
     let v = caps.vulkan_native;
     GraphicsBindPlan {
         enabled,

@@ -83,6 +83,7 @@ fn base(name: &str, vendor_id: u32, wave: (u32, u32), tiers: (u8, u8, u8)) -> Ca
         non_local_budget: None,
         os_memory: Default::default(),
         vulkan_native: None,
+        vulkan_requested: false,
         native_swizzle: None,
         existing_heaps: ExistingHeaps::None,
         unified_memory: None,
