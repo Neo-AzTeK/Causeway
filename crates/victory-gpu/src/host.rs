@@ -1257,16 +1257,17 @@ fn stamp_chunk(device: &ID3D12Device) -> Option<(ID3D12QueryHeap, ID3D12Resource
     Some((heap?, back?))
 }
 
-/// Diagnostics: a submission's lists between two GPU timestamps, so the
-/// wall time from the end of preparing to the wake after the wait splits
-/// into recording our lists, the wait for the card to start, the card's
-/// run and the wake (`copystat`'s "on the GPU per frame" line). Only for
-/// waited submissions that time no single list: both lists are reset
-/// each time, which needs the last submission done.
+/// Diagnostics: a stamp list before each group of a submission's lists and
+/// after the last, so the wall time from the end of preparing to the wake
+/// after the wait splits into recording our lists, the wait for the card to
+/// start, each group's run on the card and the wake (`copystat`'s "on the
+/// GPU per frame" line). Only for waited submissions that time no single
+/// list: the lists are reset each time, which needs the last submission
+/// done.
 #[cfg(feature = "diagnostics")]
 struct Bracket {
-    open: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
-    close: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    /// Stamp list `k` writes slot `k`; made as submissions need more.
+    lists: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
 }
@@ -1284,20 +1285,8 @@ impl Bracket {
         static MADE: OnceLock<Option<Bracket>> = OnceLock::new();
         MADE.get_or_init(|| {
             let (heap, back) = stamp_chunk(device)?;
-            // SAFETY: plain object creation.
-            let make = || unsafe {
-                let allocator: ID3D12CommandAllocator =
-                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                    .ok()?;
-                list.Close().ok()?;
-                name(&list, || "gpu bracket".into());
-                Some((allocator, list))
-            };
             Some(Bracket {
-                open: make()?,
-                close: make()?,
+                lists: Mutex::new(Vec::new()),
                 heap,
                 back,
             })
@@ -1305,47 +1294,62 @@ impl Bracket {
         .as_ref()
     }
 
-    /// The opening and closing lists, recorded afresh.
-    fn record(&self) -> Option<[ID3D12CommandList; 2]> {
-        let stamp = |(allocator, list): &(ID3D12CommandAllocator, ID3D12GraphicsCommandList),
-                     slot: u32|
-         -> Option<ID3D12CommandList> {
-            // SAFETY: the last submission is done (waited), so neither list
-            // runs; our heap and read-back buffer.
+    /// `n` stamp lists, recorded afresh; the last resolves them all.
+    fn record(&self, device: &ID3D12Device, n: usize) -> Option<Vec<ID3D12CommandList>> {
+        if n > STAMPS as usize {
+            return None;
+        }
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        while lists.len() < n {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                list.Close().ok()?;
+                name(&list, || "gpu bracket".into());
+                (allocator, list)
+            };
+            lists.push(made);
+        }
+        let mut out = Vec::with_capacity(n);
+        for (k, (allocator, list)) in lists[..n].iter().enumerate() {
+            // SAFETY: the last submission is done (waited), so no stamp list
+            // runs; our heap and read-back buffer, slot `k` in it.
             unsafe {
                 allocator.Reset().ok()?;
                 list.Reset(allocator, None).ok()?;
-                list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot);
-                if slot == 1 {
-                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
+                list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, k as u32);
+                if k + 1 == n {
+                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, &self.back, 0);
                 }
                 list.Close().ok()?;
             }
-            list.cast().ok()
-        };
-        Some([stamp(&self.open, 0)?, stamp(&self.close, 1)?])
+            out.push(list.cast().ok()?);
+        }
+        Some(out)
     }
 
-    /// The two stamps as QPC counts, after the closing list ran.
-    fn read(&self, queue: &ID3D12CommandQueue) -> Option<[i64; 2]> {
+    /// The `n` stamps as QPC counts, after the last stamp list ran.
+    fn read(&self, queue: &ID3D12CommandQueue, n: usize) -> Option<Vec<i64>> {
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: 16 };
+        let range = D3D12_RANGE { Begin: 0, End: n * 8 };
         let (mut gpu, mut cpu) = (0u64, 0u64);
         let mut qpc_frequency = 0i64;
-        // SAFETY: the closing list resolved two stamps here and ran; plain
-        // queries.
-        let stamps = unsafe {
+        // SAFETY: the last stamp list resolved `n` stamps here and ran;
+        // plain queries.
+        let (stamps, frequency) = unsafe {
             self.back.Map(0, Some(&range), Some(&mut data)).ok()?;
-            let s = std::slice::from_raw_parts(data.cast::<u64>(), 2);
-            let s = [s[0], s[1]];
+            let s = std::slice::from_raw_parts(data.cast::<u64>(), n).to_vec();
             self.back.Unmap(0, None);
             queue.GetClockCalibration(&mut gpu, &mut cpu).ok()?;
             windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_frequency);
             (s, queue.GetTimestampFrequency().ok()? as f64)
         };
-        let (stamps, frequency) = stamps;
         let at = |t: u64| cpu as i64 - ((gpu as f64 - t as f64) / frequency * qpc_frequency as f64) as i64;
-        Some([at(stamps[0]), at(stamps[1])])
+        Some(stamps.into_iter().map(at).collect())
     }
 }
 
@@ -2126,28 +2130,35 @@ impl Host {
         // And the GPU way's detiling on our compute queue, after them.
         let detiles = uploads.as_ref().and_then(|u| u.detiles());
         let queued = copies.is_some() || detiles.is_some();
-        // Waited submissions timing no single list: between two stamps.
+        // Waited submissions timing no single list: a stamp before each
+        // group and after the last. `order` is the groups as sent, each
+        // with its index in `groups` (none for a stamp).
         #[cfg(feature = "diagnostics")]
         let bracket = (!leave && !each)
             .then(|| Bracket::get(&self.device))
             .flatten()
-            .and_then(|b| Some((b, b.record()?)));
+            .and_then(|b| Some((b, b.record(&self.device, groups.len() + 1)?)));
         #[cfg(feature = "diagnostics")]
-        let (opening, closing) = match &bracket {
-            Some((_, [o, c])) => ([Some(o.clone())], [Some(c.clone())]),
-            None => ([None], [None]),
-        };
+        let stamps: Vec<[Option<ID3D12CommandList>; 1]> = bracket
+            .iter()
+            .flat_map(|(_, l)| l.iter().map(|l| [Some(l.clone())]))
+            .collect();
+        #[allow(unused_mut)]
+        let mut order: Vec<(&[Option<ID3D12CommandList>], Option<usize>)> =
+            groups.iter().enumerate().map(|(i, g)| (*g, Some(i))).collect();
         #[cfg(feature = "diagnostics")]
-        let lead = if bracket.is_some() {
-            groups.insert(0, &opening);
-            groups.push(&closing);
-            lead + 1
-        } else {
-            lead
-        };
+        if !stamps.is_empty() {
+            order = groups
+                .iter()
+                .enumerate()
+                .flat_map(|(i, g)| [(&stamps[i][..], None), (*g, Some(i))])
+                .chain([(&stamps[groups.len()][..], None)])
+                .collect();
+        }
         #[cfg(feature = "diagnostics")]
         let (recorded, executed) = (prepared.elapsed(), qpc());
-        for (i, group) in groups.iter().enumerate() {
+        let sends = order.len();
+        for (i, &(group, of)) in order.iter().enumerate() {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::SUBMITTED, *submitted, 0);
@@ -2167,7 +2178,7 @@ impl Host {
                     }
                     None => crate::ledger::probe(|| self.queue.ExecuteCommandLists(group)),
                 }
-                if leaving && i + 1 == groups.len() {
+                if leaving && i + 1 == sends {
                     *submitted += 1;
                     let left = self.queue.Signal(&self.fence, *submitted).and_then(|()| {
                         self.fence.SetEventOnCompletion(*submitted, self.left_event)
@@ -2178,7 +2189,7 @@ impl Host {
                         tracing::warn!(error = %e, "host submission not waited for");
                         leaving = false;
                     }
-                } else if each || i + 1 == groups.len() {
+                } else if each || i + 1 == sends {
                     *submitted += 1;
                     let waited = self
                         .queue
@@ -2195,7 +2206,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
-            let run = run_of_group(i, lead, runs.len());
+            let run = of.and_then(|g| run_of_group(g, lead, runs.len()));
             #[cfg(feature = "diagnostics")]
             if let Some(r) = run.filter(|_| each) {
                 // SAFETY: a plain query.
@@ -2243,13 +2254,24 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some((b, _)) = &bracket {
             let woke = qpc();
-            if let Some([open, close]) = b.read(&self.queue) {
+            if let Some(at) = b.read(&self.queue, groups.len() + 1) {
                 use crate::copystat::{C, add};
                 add(C::GpuRecordUs, recorded.as_micros() as u64);
-                add(C::GpuLaunchUs, qpc_us(executed, open));
-                add(C::GpuCardUs, qpc_us(open, close));
-                add(C::GpuWakeUs, qpc_us(close, woke));
+                add(C::GpuLaunchUs, qpc_us(executed, at[0]));
+                add(C::GpuWakeUs, qpc_us(at[groups.len()], woke));
                 add(C::GpuBracketed, 1);
+                for (g, group) in groups.iter().enumerate() {
+                    let kind = if g < lead {
+                        C::GpuToVideoUs
+                    } else if std::ptr::eq(group.as_ptr(), lists.as_ptr()) {
+                        C::GpuUploadRunUs
+                    } else if run_of_group(g, lead, runs.len()).is_some() {
+                        C::GpuCardUs
+                    } else {
+                        C::GpuTailUs
+                    };
+                    add(kind, qpc_us(at[g], at[g + 1]));
+                }
             }
         }
         // A listed frame's draws, dumped once it is complete.

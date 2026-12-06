@@ -214,10 +214,16 @@ pub(crate) enum C {
     OwedAgain,
     /// The GPU part of waited submissions (`host.rs`'s bracket): recording
     /// our lists after preparing, from the first execute to the card's
-    /// start, the card's run, from its end to the wake; submissions timed.
+    /// start; on the card, the title's runs, the run of the upload list
+    /// (with its waits for the copy and compute queues), the copies to
+    /// video memory first and the written-pages read-back last; from the
+    /// card's end to the wake; submissions timed.
     GpuRecordUs,
     GpuLaunchUs,
     GpuCardUs,
+    GpuUploadRunUs,
+    GpuToVideoUs,
+    GpuTailUs,
     GpuWakeUs,
     GpuBracketed,
 }
@@ -653,10 +659,13 @@ pub(crate) fn log(frames: f64) {
     );
     if c[C::GpuBracketed as usize] > 0.0 {
         tracing::info!(
-            "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms, on the card {:.1} ms, to the wake {:.1} ms ({:.1} submissions)",
+            "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms; on the card: title runs {:.1} ms, upload run {:.1} ms, to video memory {:.1} ms, read-back {:.1} ms; to the wake {:.1} ms ({:.1} submissions)",
             ms(c[C::GpuRecordUs as usize]),
             ms(c[C::GpuLaunchUs as usize]),
             ms(c[C::GpuCardUs as usize]),
+            ms(c[C::GpuUploadRunUs as usize]),
+            ms(c[C::GpuToVideoUs as usize]),
+            ms(c[C::GpuTailUs as usize]),
             ms(c[C::GpuWakeUs as usize]),
             c[C::GpuBracketed as usize],
         );
