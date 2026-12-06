@@ -356,11 +356,17 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
                     }
                 }
                 let uploading = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Other);
                 let changed =
                     crate::texture::upload_changed(list, detiles.as_mut(), r as This, texture);
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Work);
                 SPLIT[2].fetch_add(uploading.elapsed().as_micros() as u64, Relaxed);
                 if changed {
                     crate::list::ensure_state(list, r as This, SHADER_RESOURCE);
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::stamp_upload(&list.list, crate::host::UploadPart::Readable);
                     recorded = true;
                     #[cfg(feature = "diagnostics")]
                     UPLOADED.fetch_add(1, Relaxed);
@@ -398,13 +404,19 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
             if refreshed.load(Relaxed) {
                 #[cfg(test)]
                 tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + 1);
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Other);
                 let queued = copies
                     .as_mut()
                     .is_some_and(|c| crate::texture::record_copy(c, list, *r, texture, staging));
                 if !queued {
                     crate::texture::record_upload(list, *r, texture, staging);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Work);
                 crate::list::ensure_state(list, *r, SHADER_RESOURCE);
+                #[cfg(feature = "diagnostics")]
+                crate::host::stamp_upload(&list.list, crate::host::UploadPart::Readable);
                 recorded = true;
                 #[cfg(feature = "diagnostics")]
                 UPLOADED.fetch_add(1, Relaxed);
@@ -426,6 +438,8 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
         tests::SPREAD_RECORDED.set(tests::SPREAD_RECORDED.get() + _copies);
     }
     drop(held);
+    #[cfg(feature = "diagnostics")]
+    crate::host::stamp_upload(&list.list, crate::host::UploadPart::Other);
     list.close();
     // Dropped (given back) if it has nothing to copy.
     let copies = copies.filter(|c| c.count() > 0).filter(|_| recorded);

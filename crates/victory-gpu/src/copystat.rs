@@ -229,6 +229,14 @@ pub(crate) enum C {
     /// And from then to the upload list's first command (the card waiting
     /// before it starts).
     GpuUploadWaitUs,
+    /// Of the upload list: textures' updates, their moves to the
+    /// shader-readable state (and how many), the rest between, and what
+    /// closing it added.
+    GpuUploadWorkUs,
+    GpuUploadReadableUs,
+    GpuUploadTextures,
+    GpuUploadOtherUs,
+    GpuUploadCloseUs,
     GpuToVideoUs,
     GpuTailUs,
     GpuWakeUs,
@@ -678,6 +686,16 @@ pub(crate) fn log(frames: f64) {
             ms(c[C::GpuTailUs as usize]),
             ms(c[C::GpuWakeUs as usize]),
             c[C::GpuBracketed as usize],
+        );
+    }
+    if c[C::GpuUploadTextures as usize] > 0.0 || c[C::GpuUploadCloseUs as usize] > 0.0 {
+        tracing::info!(
+            "upload list on the GPU per frame: texture updates {:.1} ms, {:.0} moves to shader-readable {:.1} ms, between {:.1} ms, closing {:.1} ms",
+            ms(c[C::GpuUploadWorkUs as usize]),
+            c[C::GpuUploadTextures as usize],
+            ms(c[C::GpuUploadReadableUs as usize]),
+            ms(c[C::GpuUploadOtherUs as usize]),
+            ms(c[C::GpuUploadCloseUs as usize]),
         );
     }
     if c[C::MergedLists as usize] > 0.0 {

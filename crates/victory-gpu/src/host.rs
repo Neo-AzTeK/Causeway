@@ -1297,7 +1297,7 @@ impl Bracket {
     /// `n` stamp lists, recorded afresh; list `last`, the last sent,
     /// resolves them all.
     fn record(&self, device: &ID3D12Device, n: usize, last: usize) -> Option<Vec<ID3D12CommandList>> {
-        if n >= UPLOAD_SLOT as usize {
+        if n >= UPLOAD_PARTS as usize {
             return None;
         }
         let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
@@ -1325,8 +1325,9 @@ impl Bracket {
                 list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, k as u32);
                 if k == last {
                     list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, &self.back, 0);
-                    let at = u64::from(UPLOAD_SLOT) * 8;
-                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_SLOT, 1, &self.back, at);
+                    let at = u64::from(UPLOAD_PARTS) * 8;
+                    let parts = STAMPS - UPLOAD_PARTS;
+                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_PARTS, parts, &self.back, at);
                 }
                 list.Close().ok()?;
             }
@@ -1335,9 +1336,9 @@ impl Bracket {
         Some(out)
     }
 
-    /// The `n` stamps and the upload list's as QPC counts, after the last
-    /// stamp list ran.
-    fn read(&self, queue: &ID3D12CommandQueue, n: usize) -> Option<(Vec<i64>, i64)> {
+    /// The `n` stamps, the upload list's first and its `parts` part ends
+    /// as QPC counts, after the last stamp list ran.
+    fn read(&self, queue: &ID3D12CommandQueue, n: usize, parts: usize) -> Option<(Vec<i64>, i64, Vec<i64>)> {
         let mut data = std::ptr::null_mut();
         let range = D3D12_RANGE {
             Begin: 0,
@@ -1350,14 +1351,19 @@ impl Bracket {
         let (stamps, frequency) = unsafe {
             self.back.Map(0, Some(&range), Some(&mut data)).ok()?;
             let all = std::slice::from_raw_parts(data.cast::<u64>(), STAMPS as usize);
-            let s = (all[..n].to_vec(), all[UPLOAD_SLOT as usize]);
+            let first = UPLOAD_PARTS as usize;
+            let s = (all[..n].to_vec(), all[UPLOAD_SLOT as usize], all[first..first + parts].to_vec());
             self.back.Unmap(0, None);
             queue.GetClockCalibration(&mut gpu, &mut cpu).ok()?;
             windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_frequency);
             (s, queue.GetTimestampFrequency().ok()? as f64)
         };
         let at = |t: u64| cpu as i64 - ((gpu as f64 - t as f64) / frequency * qpc_frequency as f64) as i64;
-        Some((stamps.0.into_iter().map(at).collect(), at(stamps.1)))
+        Some((
+            stamps.0.into_iter().map(at).collect(),
+            at(stamps.1),
+            stamps.2.into_iter().map(at).collect(),
+        ))
     }
 }
 
@@ -1365,10 +1371,48 @@ impl Bracket {
 #[cfg(feature = "diagnostics")]
 const UPLOAD_SLOT: u32 = STAMPS - 1;
 
+/// The bracket's slots for stamps inside the upload list
+/// ([`stamp_upload`]), up to [`UPLOAD_SLOT`].
+#[cfg(feature = "diagnostics")]
+const UPLOAD_PARTS: u32 = 3072;
+
+/// What the upload list ran up to a stamp ([`stamp_upload`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+pub(crate) enum UploadPart {
+    /// Neither below (looks, earlier barriers).
+    Other,
+    /// A texture's update: its copies, or the barriers around the compute
+    /// queue's detiling.
+    Work,
+    /// Its move to the shader-readable state.
+    Readable,
+}
+
+/// The kinds of the parts stamped in the upload list since its start.
+#[cfg(feature = "diagnostics")]
+static UPLOAD_PARTS_SEEN: Mutex<Vec<UploadPart>> = Mutex::new(Vec::new());
+
+/// Diagnostics: stamps the upload list where a part of kind `part` ends.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_upload(list: &ID3D12GraphicsCommandList, part: UploadPart) {
+    let mut seen = UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if UPLOAD_PARTS as usize + seen.len() >= UPLOAD_SLOT as usize {
+        return;
+    }
+    if let Some(b) = host().and_then(|h| Bracket::get(&h.device)) {
+        let slot = UPLOAD_PARTS + seen.len() as u32;
+        // SAFETY: an open list; our heap, the slot in it.
+        unsafe { list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot) };
+        seen.push(part);
+    }
+}
+
 /// Diagnostics: stamps the start of the upload list (`bindless::uploads`),
 /// so the bracket tells the card waiting before it from its commands.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stamp_upload_start(list: &ID3D12GraphicsCommandList) {
+    UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(b) = host().and_then(|h| Bracket::get(&h.device)) {
         // SAFETY: an open list; our heap, the slot in it.
         unsafe { list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_SLOT) };
@@ -2287,7 +2331,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some((b, _)) = &bracket {
             let woke = qpc();
-            if let Some((at, upload)) = b.read(&self.queue, groups.len() + 3) {
+            let kinds = UPLOAD_PARTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((at, upload, ends)) = b.read(&self.queue, groups.len() + 3, kinds.len()) {
                 use crate::copystat::{C, add};
                 add(C::GpuRecordUs, recorded.as_micros() as u64);
                 add(C::GpuLaunchUs, qpc_us(executed, at[0]));
@@ -2312,6 +2357,22 @@ impl Host {
                         add(C::GpuSideQueuesUs, qpc_us(a, b));
                         add(C::GpuUploadWaitUs, qpc_us(b, upload));
                         add(kind, qpc_us(upload, next));
+                        // The upload list's parts, each to its stamp; the
+                        // last stamp to its end is closing it.
+                        let mut from = upload;
+                        for (part, &end) in kinds.iter().zip(&ends) {
+                            let c = match part {
+                                UploadPart::Other => C::GpuUploadOtherUs,
+                                UploadPart::Work => C::GpuUploadWorkUs,
+                                UploadPart::Readable => C::GpuUploadReadableUs,
+                            };
+                            add(c, qpc_us(from, end));
+                            if matches!(part, UploadPart::Readable) {
+                                add(C::GpuUploadTextures, 1);
+                            }
+                            from = end;
+                        }
+                        add(C::GpuUploadCloseUs, qpc_us(from, next));
                     } else {
                         add(kind, qpc_us(first, next));
                     }
