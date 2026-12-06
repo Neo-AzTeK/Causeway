@@ -158,6 +158,9 @@ impl VkContext {
     /// Allocates device-local memory and binds it to a sparse 2D image via
     /// `vkQueueBindSparse`.
     pub fn bind_sparse_image_2d(&self, image: vk::Image, reqs: &vk::MemoryRequirements) -> Option<vk::DeviceMemory> {
+        if lost() {
+            return None;
+        }
         let memory = self.alloc_device_local(reqs)?;
         let binds = [vk::SparseMemoryBind::default().size(reqs.size).memory(memory)];
         let img_binds = [vk::SparseImageOpaqueMemoryBindInfo::default().image(image).binds(&binds)];

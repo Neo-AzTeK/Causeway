@@ -67,6 +67,9 @@ impl VkContext {
         uav_readbacks: &[(u64, usize)],
         images: &[DispatchImage],
     ) -> Result<(), &'static str> {
+        if lost() {
+            return Err("device lost");
+        }
         let push_dwords = push_constants.len() as u32;
         let Some(compiled) = self.cached_compute_pipeline(key, spirv_words, push_dwords, required_subgroup_size)
         else {
@@ -149,6 +152,9 @@ impl VkContext {
     /// Submits any pending batched compute dispatches in a single `vkQueueSubmit`
     /// and syncs recorded UAV ranges back to title memory.
     pub fn flush_compute_batch(&self, sparse: Option<&VkSparseBackend<'_>>) -> bool {
+        if lost() {
+            return false;
+        }
         let mut batch = self.pending_batch.lock();
         let cmd_guard = self.compute_cmd.lock();
         let cmd = *cmd_guard;
@@ -387,6 +393,9 @@ impl VkBatch<'_> {
     /// empty: the fence was reset by `begin_batch` and must signal again,
     /// or the next one-shot waits out its bound.
     fn submit(&mut self, drain: bool) -> bool {
+        if lost() {
+            return false;
+        }
         self.ended = true;
         let ctx = self.ctx;
         let cmd = *self.cmd_guard;

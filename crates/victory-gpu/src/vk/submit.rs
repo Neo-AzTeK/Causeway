@@ -76,6 +76,9 @@ impl VkContext {
         wait: Wait,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), vk::Result> {
+        if lost() {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
         let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         if !self.rearm_oneshot() {

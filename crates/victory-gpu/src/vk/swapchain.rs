@@ -260,7 +260,7 @@ impl VkContext {
     /// resources, bottom first; those without a native render target are
     /// skipped.
     pub fn present_render_targets(&self, hwnd: *mut c_void, keys: &[usize]) -> bool {
-        if hwnd.is_null() || keys.is_empty() {
+        if lost() || hwnd.is_null() || keys.is_empty() {
             return false;
         }
         // The planes' images and views, bottom first.

@@ -76,6 +76,9 @@ impl VkContext {
 
     /// Submits and waits on all batched native Vulkan graphics draws.
     pub fn flush_graphics_batch(&self) -> bool {
+        if lost() {
+            return false;
+        }
         let mut pending = self.pending_graphics.lock();
         if !*pending {
             return true;
@@ -182,6 +185,9 @@ impl VkContext {
 
     /// Records one draw into the pending graphics batch, begun if none is.
     pub fn execute_graphics_pass(&self, pass: &GraphicsPass<'_>) -> bool {
+        if lost() {
+            return false;
+        }
         let mut pending = self.pending_graphics.lock();
         let cmd_guard = self.graphics_cmd.lock();
         let cmd = *cmd_guard;

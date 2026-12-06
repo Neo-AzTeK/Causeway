@@ -336,6 +336,11 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
 
     fn flush_mappings(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if lost() {
+            // Nothing binds on a lost device; the tiles stay unmapped.
+            s.pending.clear();
+            return;
+        }
         if s.pending.is_empty() {
             return;
         }

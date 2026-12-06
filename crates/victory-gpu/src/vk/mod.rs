@@ -132,18 +132,15 @@ pub fn init(caps: &Caps) -> Option<&'static VkContext> {
 }
 
 /// Whether this run's backend is native Vulkan: its context was made
-/// because [`backend_plan`] chose it. Stays true after the device is lost.
+/// because [`backend_plan`] chose it.
 pub fn active() -> bool {
-    GLOBAL_VK.get().is_some_and(|v| v.is_some())
+    global().is_some()
 }
 
-/// Returns the initialized process-wide native Vulkan context, if any;
-/// `None` once the device is lost ([`lost`]), so nothing records or waits
-/// on it again.
+/// Returns the initialized process-wide native Vulkan context, if any. It
+/// stays after the device is lost ([`lost`]): its entry points then refuse
+/// work themselves, so nothing falls back to D3D12.
 pub fn global() -> Option<&'static VkContext> {
-    if lost() {
-        return None;
-    }
     GLOBAL_VK.get().and_then(|v| v.as_ref())
 }
 
@@ -151,8 +148,9 @@ pub fn global() -> Option<&'static VkContext> {
 /// without the device (`VICTORY_SURVIVE_REMOVAL=1`, as for D3D12).
 static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the Vulkan device was lost and the run goes on without it: draws
-/// and dispatches are refused ("device lost"), the present only settles.
+/// Whether the Vulkan device was lost and the run goes on without it: every
+/// submit, wait, bind and present of [`VkContext`] returns at once, and
+/// draws and dispatches are refused ("device lost").
 pub fn lost() -> bool {
     LOST.load(std::sync::atomic::Ordering::Relaxed)
 }
