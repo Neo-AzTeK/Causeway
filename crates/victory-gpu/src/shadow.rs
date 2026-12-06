@@ -1905,8 +1905,6 @@ pub(crate) fn changed() {
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     #[cfg(feature = "diagnostics")]
     crate::writer::buffer(start as usize, len as usize);
-    #[cfg(feature = "diagnostics")]
-    crate::watch::heap_buffer(start as usize, (start + len) as usize);
     buffers().insert(
         (start, resource),
         Entry {
@@ -1914,6 +1912,19 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    crate::announce::buffer_registered(start as usize, (start + len) as usize);
+}
+
+/// The registered title buffer holding `address`: the lowest-starting, and
+/// of those the largest, as `[start, end)`.
+pub(crate) fn outermost_buffer_at(address: usize) -> Option<(usize, usize)> {
+    let address = address as u64;
+    buffers()
+        .range(..=(address, usize::MAX))
+        .filter(|(_, e)| e.end > address)
+        .map(|(k, e)| (k.0, e.end))
+        .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
+        .map(|(a, b)| (a as usize, b as usize))
 }
 
 /// Every title buffer with no copy yet gets one, before page tables are

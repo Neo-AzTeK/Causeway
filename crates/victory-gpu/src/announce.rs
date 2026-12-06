@@ -70,63 +70,78 @@ pub fn detection(range: Range<usize>) {
 /// The ranges only the GPU writes, and the named ranges.
 type Layout = (Vec<Range<usize>>, Vec<(Range<usize>, &'static str)>);
 
-/// The reservations the title made where we chose, with the XMem flags it
-/// passed: what a title's own code is known to name its memory by.
-static RESERVATIONS: Mutex<Vec<(Range<usize>, u64)>> = Mutex::new(Vec::new());
-
-/// What to do with the reservations made with one set of XMem flags, from
-/// [`claim`] on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Claim {
-    /// Detection stays; in a diagnostics build the announcements are checked
-    /// against the faults that mark the same pages (`watch` coverage).
-    Coverage,
-    /// The memory is in announce-only mode ([`announce_only`]).
-    AnnounceOnly,
+/// The title buffer the announcements feed, and the address that names it.
+struct Fed {
+    at: usize,
+    /// The buffer as registered now (`[start, end)`), if one holds `at`.
+    buffer: Option<(usize, usize)>,
 }
 
-static CLAIM: Mutex<Option<(u64, Claim)>> = Mutex::new(None);
+static FED: Mutex<Option<Fed>> = Mutex::new(None);
 
-/// From now on the reservations made with `flags` are treated as `claim`
-/// says (those already made too). One claim: the title's graphics heap.
-pub fn claim(flags: u64, claim: Claim) {
-    *CLAIM.lock().unwrap_or_else(|e| e.into_inner()) = Some((flags, claim));
-    for range in reservations(flags) {
-        claimed(range, claim);
+/// Whether the fed buffer goes in announce-only mode: a switch of its own
+/// (`VICTORY_ANNOUNCE_ONLY=1`) while the announcements are measured; with it
+/// off the buffer is only named, for the coverage check of a diagnostics
+/// build.
+fn only_mode() -> bool {
+    enabled() && crate::switch::on("VICTORY_ANNOUNCE_ONLY")
+}
+
+/// The title's announcements cover the registered title buffer holding
+/// `address` (the lowest-starting, and of those the largest, as the title's
+/// own heap is: one resource over everything in it): it is fed by them from
+/// the moment it is registered, and in announce-only mode where the switch
+/// says ([`only_mode`]); every other buffer stays on detection. The address
+/// is anything inside that buffer the caller knows; the buffer may be
+/// registered before or after this call.
+pub fn announce_only_buffer_at(address: usize) {
+    let buffer = crate::shadow::outermost_buffer_at(address);
+    *FED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Fed { at: address, buffer: None });
+    if let Some((start, end)) = buffer {
+        feed(address, start, end);
     }
 }
 
-fn claimed(range: Range<usize>, claim: Claim) {
-    println!(
-        "title hooks    heap reservation {:#x}..{:#x} ({:?})",
-        range.start, range.end, claim
-    );
-    match claim {
-        Claim::AnnounceOnly => announce_only(range),
-        #[cfg(feature = "diagnostics")]
-        Claim::Coverage => crate::watch::cover_heap(range.start, range.end - range.start),
-        #[cfg(not(feature = "diagnostics"))]
-        Claim::Coverage => {}
+/// A title buffer `[start, end)` was registered: it becomes the fed one if
+/// it holds the address and is lower or larger than the one before.
+pub(crate) fn buffer_registered(start: usize, end: usize) {
+    let at = match &*FED.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(f) if (start..end).contains(&f.at) => f.at,
+        _ => return,
+    };
+    feed(at, start, end);
+}
+
+fn feed(at: usize, start: usize, end: usize) {
+    let old = {
+        let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(f) = fed.as_mut().filter(|f| f.at == at) else { return };
+        if let Some((s, e)) = f.buffer
+            && (s < start || (s == start && e >= end))
+        {
+            return;
+        }
+        f.buffer.replace((start, end))
+    };
+    println!("title hooks    fed buffer {start:#x}..{end:#x}");
+    #[cfg(feature = "diagnostics")]
+    crate::watch::cover_buffer(start, end);
+    if only_mode() {
+        if let Some((s, e)) = old {
+            detection(s..e);
+        }
+        announce_only(start..end);
     }
 }
 
-/// The title reserved `range` with XMem `flags`.
-pub fn reserved(range: Range<usize>, flags: u64) {
-    #[cfg(all(windows, feature = "diagnostics"))]
+/// Diagnostics: a title reservation `range` was made (watched if it holds
+/// the range `VICTORY_WRITER_RANGE` asks for).
+#[cfg(feature = "diagnostics")]
+pub fn reservation_made(range: Range<usize>) {
+    #[cfg(windows)]
     crate::writer::reserved(range.start, range.end);
-    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((range.clone(), flags));
-    let claim = *CLAIM.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((f, claim)) = claim
-        && f == flags
-    {
-        claimed(range, claim);
-    }
-}
-
-/// The reservations made with these XMem flags, in the order made.
-pub fn reservations(flags: u64) -> Vec<Range<usize>> {
-    let all = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    all.iter().filter(|(_, f)| *f == flags).map(|(r, _)| r.clone()).collect()
+    #[cfg(not(windows))]
+    let _ = range;
 }
 
 /// What the title says about the layout of its memory, for the reports
@@ -203,13 +218,28 @@ mod tests {
     use super::*;
     use crate::watch::{PAGE, tests::{free, pool}, track};
 
+    /// The fed buffer is the lowest-starting, largest registered one holding
+    /// the address, whether it is registered before the call or after.
     #[test]
-    fn reservations_are_found_by_their_flags() {
-        reserved(0x1000..0x3000, 0x5A5A);
-        reserved(0x8000..0x9000, 0x5A5B);
-        reserved(0x4000..0x5000, 0x5A5A);
-        assert_eq!(reservations(0x5A5A), [0x1000..0x3000, 0x4000..0x5000]);
-        assert!(reservations(0x5A5C).is_empty());
+    fn the_fed_buffer_is_the_outermost_one_holding_the_address() {
+        use crate::shadow::{register, unregister};
+        let p = pool(4);
+        let fed = || FED.lock().unwrap().as_ref().and_then(|f| f.buffer);
+        register(0xA1, p as u64 + PAGE as u64, PAGE as u64);
+        register(0xA2, p as u64, 2 * PAGE as u64);
+        announce_only_buffer_at(p + PAGE + 8);
+        assert_eq!(fed(), Some((p, p + 2 * PAGE)), "the lower of two holding it");
+        // A buffer registered later, lower and larger, takes over; one that
+        // does not hold the address, or is smaller, does not.
+        register(0xA3, p as u64 + 3 * PAGE as u64, PAGE as u64);
+        register(0xA4, p as u64, PAGE as u64);
+        assert_eq!(fed(), Some((p, p + 2 * PAGE)));
+        register(0xA5, p as u64, 4 * PAGE as u64);
+        assert_eq!(fed(), Some((p, p + 4 * PAGE)));
+        for r in 0xA1..=0xA5 {
+            unregister(r, if r == 0xA1 { p as u64 + PAGE as u64 } else if r == 0xA3 { p as u64 + 3 * PAGE as u64 } else { p as u64 });
+        }
+        free(p);
     }
 
     fn bytes(p: usize, r: Vec<(usize, usize)>) -> Vec<(usize, usize)> {

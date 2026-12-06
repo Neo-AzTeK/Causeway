@@ -49,9 +49,6 @@ pub const VIEW_LISTS_FINISH: usize = 16;
 /// How many sites there are.
 pub const COUNT: usize = 17;
 
-/// The XMem flags of the reservations that make up the graphics heap.
-pub const GRAPHICS_HEAP_FLAGS: u64 = 0x27;
-
 const fn site(name: &'static str, rva: usize, prologue: &'static [u8]) -> Site {
     Site {
         name,

@@ -1861,7 +1861,7 @@ fn mark_holders(g: &mut Guards, first: usize, last: usize, save: bool) {
 }
 
 /// The coverage check of the announcements (diagnostics, with the
-/// graphics heap claimed as [`crate::announce::Claim::Coverage`] and
+/// announced buffer ([`crate::announce::announce_only_buffer_at`]) with
 /// detection still on): for the heap's pages, whether what a title write
 /// marked by a fault was announced too. A page counts at its take, which is
 /// when announce-only mode would copy it: its written parts (the write
@@ -1887,13 +1887,6 @@ struct Cover {
     /// (its first page) and 1 MiB of offset into it: pages, bytes, and the
     /// lowest and highest offset (in KiB) of a page missed there.
     other: BTreeMap<(usize, usize), (u64, u64, usize, usize)>,
-    /// The heap's own title buffer (page range): the lowest-starting, largest
-    /// registered title buffer lying in the heap, which is the range a feed
-    /// of announcements covers. Missed pages inside it and outside it, in
-    /// all and of those in no named region.
-    buffer: Option<(usize, usize)>,
-    missed_in: [u64; 2],
-    other_in: [u64; 2],
 }
 
 /// What the check counted in a frame (or in the run).
@@ -1994,9 +1987,6 @@ impl Cover {
             total: Tally::EMPTY,
             frames: 0,
             other: BTreeMap::new(),
-            buffer: None,
-            missed_in: [0; 2],
-            other_in: [0; 2],
         }
     }
 
@@ -2079,11 +2069,6 @@ impl Cover {
             self.frame.missed_bytes += bytes as u64;
             let r = self.frame.regions.entry(crate::announce::name_of(page * PAGE)).or_default();
             (r.1, r.2) = (r.1 + 1, r.2 + bytes as u64);
-            let inside = self.buffer.is_some_and(|(a, b)| (a..b).contains(&page)) as usize;
-            self.missed_in[inside] += 1;
-            if crate::announce::name_of(page * PAGE) == "other" {
-                self.other_in[inside] += 1;
-            }
             if crate::announce::name_of(page * PAGE) == "other"
                 && let Some(&(first, _)) = self.heap.iter().find(|&&(a, b)| (a..b).contains(&page))
             {
@@ -2105,15 +2090,9 @@ impl Cover {
         if self.frames.is_multiple_of(300) {
             tracing::info!("heap coverage, {} frames in all: {}", self.frames, self.total.line());
             self.log_other();
-            tracing::info!(
-                "heap coverage, heap buffer {}: missed pages outside it {}, inside it {}; of those in no named region \
-                 outside {}, inside {}",
-                self.buffer.map_or("none".to_string(), |(a, b)| format!("{:#x}+{:#x}", a * PAGE, (b - a) * PAGE)),
-                self.missed_in[0],
-                self.missed_in[1],
-                self.other_in[0],
-                self.other_in[1],
-            );
+            if let Some(&(a, b)) = self.heap.first() {
+                tracing::info!("heap coverage, heap buffer {:#x}+{:#x}", a * PAGE, (b - a) * PAGE);
+            }
         }
     }
 }
@@ -2154,26 +2133,14 @@ impl Tally {
     };
 }
 
-/// A title buffer `[start, end)` was registered: the heap's own buffer is
-/// the lowest-starting, largest one in the heap (diagnostics).
+/// `[start, end)` is the title buffer the announcements feed
+/// ([`crate::announce::announce_only_buffer_at`]), under the coverage check
+/// (replacing an earlier one).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn heap_buffer(start: usize, end: usize) {
-    let mut g = guards();
-    let c = &mut g.cover;
-    let (a, b) = (start / PAGE, end.div_ceil(PAGE));
-    if a >= b || !c.in_heap(a) || !c.in_heap(b - 1) {
-        return;
-    }
-    if c.buffer.is_none_or(|(x, y)| a < x || (a == x && b > y)) {
-        c.buffer = Some((a, b));
-        tracing::info!("heap coverage: heap buffer {start:#x}+{:#x}", end - start);
-    }
-}
-
-/// `[at, at + len)` is the title's graphics heap, under the coverage check.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn cover_heap(at: usize, len: usize) {
-    guards().cover.heap.push((at / PAGE, (at + len).div_ceil(PAGE)));
+pub(crate) fn cover_buffer(start: usize, end: usize) {
+    let range = (start / PAGE, end.div_ceil(PAGE));
+    tracing::info!("heap coverage: heap buffer {start:#x}+{:#x}", end - start);
+    guards().cover.heap = vec![range];
 }
 
 /// At each presented frame (diagnostics): counts the tracked pages written

@@ -99,6 +99,9 @@ fn tell(ranges: Vec<Range<usize>>) {
 const FLIPS_PER_LINE: u64 = 300;
 static FLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the announced buffer has been named to `victory_gpu::announce`.
+static FED: AtomicBool = AtomicBool::new(false);
+
 /// In place of the cache write-back of `[address, address + len)`.
 extern "system" fn flush_range(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
@@ -116,6 +119,15 @@ extern "system" fn frame_flip() -> u64 {
     if let Some(e) = live() {
         let flip = e.flip(&Raw);
         tell(flip.written);
+        // Once the title has made its pool, the buffer around it is the one
+        // the announcements feed.
+        if !FED.load(Ordering::Relaxed) {
+            let at = e.heap_address(&Raw);
+            if at != 0 {
+                FED.store(true, Ordering::Relaxed);
+                announce::announce_only_buffer_at(at);
+            }
+        }
         announce::card_only(flip.card_only);
         announce::name_ranges(flip.named);
         #[cfg(feature = "diagnostics")]
