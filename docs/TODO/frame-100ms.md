@@ -249,6 +249,16 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       Frame Debugger on `replay <extract> --loops 100000 --present`
       (environment `NSIGHT_SUGGEST_GRAPHICS_CAPTURE=0`), Linked Programs,
       filter `pipeline <pso>`.
+      Argument clamps: on wrec-41 leaving out their 4,675 dispatches
+      (`--compare --skip-shader "argument clamp"`, barriers kept) takes
+      the card from 486 to 461 ms (median of 5). 3,535 of them were
+      emulated mesh calls, whose records the mesh converter now bounds and
+      charges itself (merged 2026-12-06, gate `gate-mcf`, DRED off: frame
+      902 against 916 ms, GPU 568 against 563, within noise; no
+      regression). The other ~1,140 (indirect dispatches and draws) still
+      clamp one call at a time: each indirect dispatch here follows a
+      dispatch of the title's (its record pass), so they cannot be joined
+      in a list as recorded.
 - [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
       each prepared, run and copied back in turn. Copy-back's "title
       writes" ~85 ms; preparing's moves ~97 ms. The title's recording
