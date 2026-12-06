@@ -186,12 +186,6 @@ impl VkContext {
         batch.recording = false;
         batch.dispatches = 0;
         batch.uavs.clear();
-        // SAFETY: the batch completed (or never ran), so no set from the
-        // pool is in use by it.
-        let _ = unsafe {
-            self.device.reset_descriptor_pool(self.default_desc_pool, vk::DescriptorPoolResetFlags::empty())
-        };
-        *self.current_desc_set.lock() = self.default_desc_set;
         ok
     }
 

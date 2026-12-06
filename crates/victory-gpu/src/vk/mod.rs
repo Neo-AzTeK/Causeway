@@ -200,7 +200,6 @@ pub struct VkContext {
     oneshot_fence: vk::Fence,
     default_set_layout: vk::DescriptorSetLayout,
     default_desc_pool: vk::DescriptorPool,
-    default_desc_set: vk::DescriptorSet,
     /// The descriptor set bound for the current draw/dispatch in the batch;
     /// a fresh one is allocated per draw from `default_desc_pool` so per-draw
     /// image writes do not clobber each other.

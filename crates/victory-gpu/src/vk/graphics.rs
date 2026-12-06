@@ -111,13 +111,49 @@ impl VkContext {
         }
         // The wait above drained the queue: replaced sampled images may go now.
         self.purge_retired_images();
-        // Reset the descriptor pool for the next batch and reuse set 0.
-        // SAFETY: drained, so no submission uses a set from the pool.
-        let _ = unsafe {
-            self.device.reset_descriptor_pool(self.default_desc_pool, vk::DescriptorPoolResetFlags::empty())
-        };
-        *self.current_desc_set.lock() = self.default_desc_set;
+        self.reset_desc_pool_if_idle();
         true
+    }
+
+    /// Frees every descriptor set of the pool for reuse, when nothing can
+    /// still use one: no graphics or compute batch is recording (they bind
+    /// the current set), and the last one-shot (the present's sets) has
+    /// completed. Else the pool keeps its sets until a later flush. The
+    /// reset frees the current set too, so a new one takes its place.
+    fn reset_desc_pool_if_idle(&self) {
+        // Order: pending_graphics, pending_batch, reusable_cmd,
+        // current_desc_set, as the batches and the present take them.
+        let pending = self.pending_graphics.lock();
+        let batch = self.pending_batch.lock();
+        if *pending || batch.recording {
+            return;
+        }
+        let _cmd = self.reusable_cmd.lock();
+        if !self.wait_oneshot_signaled() {
+            return;
+        }
+        let mut current = self.current_desc_set.lock();
+        let layouts = [self.default_set_layout];
+        let dsai = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.default_desc_pool)
+            .set_layouts(&layouts);
+        // SAFETY: no recorded or pending command buffer holds a set from
+        // the pool (checked above, under the locks that record them).
+        let fresh = unsafe {
+            self.device.reset_descriptor_pool(self.default_desc_pool, vk::DescriptorPoolResetFlags::empty()).is_ok()
+        }
+        .then(|| {
+            // SAFETY: the pool and layout belong to this device.
+            unsafe { self.device.allocate_descriptor_sets(&dsai) }.ok().map(|s| s[0])
+        })
+        .flatten();
+        match fresh {
+            Some(set) => *current = set,
+            None => {
+                *current = vk::DescriptorSet::null();
+                tracing::warn!("native Vulkan: no descriptor set after the pool reset");
+            }
+        }
     }
 
     /// Allocates a fresh descriptor set from the shared pool for the current

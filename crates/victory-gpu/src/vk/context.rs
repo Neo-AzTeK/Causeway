@@ -172,7 +172,6 @@ impl VkContext {
                     oneshot_fence,
                     default_set_layout: m.set_layout,
                     default_desc_pool: m.desc_pool,
-                    default_desc_set: m.default_desc_set,
                     current_desc_set: crate::vklock::NativeMutex::new(m.default_desc_set),
                     default_sampler: m.sampler,
                     reusable_cmd: crate::vklock::NativeMutex::new(cmds[0]),
