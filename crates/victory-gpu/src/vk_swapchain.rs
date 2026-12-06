@@ -152,8 +152,8 @@ impl super::VkContext {
         src_w: u32,
         src_h: u32,
     ) -> Option<(
-        std::sync::MutexGuard<'_, ()>,
-        std::sync::MutexGuard<'_, Option<super::SwapchainState>>,
+        crate::vklock::NativeGuard<'_, ()>,
+        crate::vklock::NativeGuard<'_, Option<super::SwapchainState>>,
     )> {
         let vk = &self.vk;
         let gi = vk.get_instance_proc_addr;
@@ -166,9 +166,9 @@ impl super::VkContext {
         let destroy_swap: FnDestroySwap = unsafe { std::mem::transmute(gd(self.device, c"vkDestroySwapchainKHR".as_ptr())) };
         let get_swap_imgs: FnGetSwapImgs = unsafe { std::mem::transmute(gd(self.device, c"vkGetSwapchainImagesKHR".as_ptr())) };
         let create_sem: FnCreateSem = unsafe { std::mem::transmute(gd(self.device, c"vkCreateSemaphore".as_ptr())) };
-        let lock = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.queue_lock.lock();
 
-        let mut sc = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sc = self.swapchain.lock();
         let need_recreate = match sc.as_ref() {
             None => true,
             Some(s) => s.hwnd != hwnd,
@@ -279,7 +279,7 @@ impl super::VkContext {
     pub fn present_render_target(&self, hwnd: *mut c_void, rt_key: usize) -> bool {
         if hwnd.is_null() { return false; }
         let (src_image, _, _, _, src_w, src_h) = {
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let rts = self.render_targets.lock();
             match rts.get(&rt_key) { Some(&t) => t, None => return false }
         };
         let vk = &self.vk;
@@ -324,7 +324,7 @@ impl super::VkContext {
             old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
             image: img, subresource_range: range,
         };
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         let begin = vk.begin_cmd_buf;
         let end = vk.end_cmd_buf;
@@ -382,7 +382,7 @@ impl super::VkContext {
         if hwnd.is_null() || keys.is_empty() { return false; }
         // The planes' images and views, bottom first.
         let planes: Vec<(u64, u64)> = {
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let rts = self.render_targets.lock();
             keys.iter()
                 .filter_map(|&k| rts.get(&k).map(|&(img, _, view, _, _, _)| (img, view)))
                 .collect()
@@ -404,7 +404,11 @@ impl super::VkContext {
         // Fullscreen-blit pipelines for the swapchain's format, compiled once:
         // one opaque for the bottom plane, one alpha-blending for the rest.
         struct BlitPso { fmt: u32, layout: u64, opaque: u64, blend: u64 }
-        static BLIT_PSO: std::sync::Mutex<Option<BlitPso>> = std::sync::Mutex::new(None);
+        // A critical-section lock like the context's (`VICTORY_LOCKS=cs`):
+        // the present thread parks here when a wakeup is lost, and a static
+        // cannot take `NativeMutex::new`, so it goes through a `OnceLock`.
+        static BLIT_PSO: std::sync::OnceLock<crate::vklock::NativeMutex<Option<BlitPso>>> =
+            std::sync::OnceLock::new();
         static BLIT_VERT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
         static BLIT_FRAG: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
         let (vs, ps) = (
@@ -412,7 +416,7 @@ impl super::VkContext {
             BLIT_FRAG.get_or_init(build_blit_frag),
         );
         let (layout, pso_opaque, pso_blend) = {
-            let mut g = BLIT_PSO.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = BLIT_PSO.get_or_init(|| crate::vklock::NativeMutex::new(None)).lock();
             if g.as_ref().is_none_or(|b| b.fmt != s.format) {
                 let opaque = self.compile_graphics_pipeline_full_ex(
                     vs, ps, 0, s.format, 0, 0, 0, 3, &[], &[],
@@ -465,7 +469,7 @@ impl super::VkContext {
             tracing::warn!(image_idx, "native Vulkan present: no view for the swapchain image");
             return false;
         };
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         let bi = super::VkCommandBufferBeginInfo {
             s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null(),

@@ -2,8 +2,8 @@
 
 rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
 re-check, milestone 2's world)
-status: the waiters rotate locks and no lock sticks while watched — lost
-wakes, not a held lock; runtime lock-watcher next
+status: af-3 pinned one waiter (flush_graphics_batch's lock) for 50+ s;
+VICTORY_LOCKS=cs takes the context's locks off WaitOnAddress — A/B next
 
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
@@ -83,18 +83,43 @@ dump, and the instrumented lock never sticks: the signature of waits whose
 wakes are lost, not of a held lock. GE-Proton11-16's stale-alert fix does
 not cover this variant (bug 50448's family is broader).
 
+## A stall pinned in one place (af-3, VICTORY_STACKS=25..75, this series)
+
+Run af-3 (native VK, TIMING, bounded presents) stalled at frame 11 and its
+six stack dumps agree with each other, unlike the rotating waiters of
+wd-pool-1/2:
+
+- The draw thread waits on a lock inside `flush_graphics_batch` every
+  dump that saw it (5 of 6), reached from `copy_render_target` (the
+  composing draw's rescue blit) — the same position for 50+ s, the shape
+  of one lost wakeup, not of rotation.
+- The present thread sits in `bounded_wait` all six dumps: 179
+  "a present wait timed out" lines and acquire failures — the acquire
+  starves because the queue never drains behind the wedged draw thread
+  (bounded presents drop the frames instead of hanging, as built).
+
+## VICTORY_LOCKS=cs: the locks off the WaitOnAddress path (step 2, done)
+
+`vklock.rs`'s `NativeMutex` now wraps the Vulkan context's every lock
+(the 18 `VkContext` fields and the present's `BLIT_PSO`; `queue.rs`'s
+statics and detile's POOL stay std — the POOL never stuck while watched).
+Default waits stay `std::sync::Mutex`; `VICTORY_LOCKS=cs` takes them on
+Win32 critical sections instead (`RtlpWaitForCriticalSection` waits on a
+server semaphore, off the suspected `WaitOnAddress` path). The mode is
+read once per process, so a run never mixes the two. shortcut: a critical
+section is recursive, so a path locking twice on one thread would now
+proceed where the std side would deadlock; no such path exists (the std
+side would hang every run at once). Unverified: the A/B run with it.
+
 ## Next
 
-1. A generic lock watcher over the `vk.rs` mutexes the waiters hit
-   (`sampled_images`/`retired_images`, `render_targets`, `reusable_cmd`,
-   `pending_graphics`, `graphics_cmd`, `queue_lock`, the swapchain guards):
-   the POOL probe's pattern — holder named at take, watcher logs "waited
-   with no holder" — applied to all of them at once. That turns the dump
-   evidence into a runtime log line naming the lock.
-2. If the runtime log confirms no-holder waits: take those locks off the
-   `WaitOnAddress` path — Wine's critical sections wait on a server
-   semaphore (`RtlpWaitForCriticalSection`), a different mechanism — behind
-   a switch (`VICTORY_LOCKS=cs`), and A/B a run with it.
+1. ~~A generic lock watcher~~ (superseded: the locks are switchable off the
+   suspect path now; a run under `VICTORY_LOCKS=cs` that does not stall is
+   the experiment, and the af-3 stacks already pinned the wait in one place).
+2. ~~take those locks off the `WaitOnAddress` path~~ done behind
+   `VICTORY_LOCKS=cs`; **A/B it**: same recipe as af-2/af-3, plus
+   `--env VICTORY_LOCKS=cs`. If the storm passes without the stall, the
+   lost-wakeup class is settled and the switch can become the default.
 3. Keep the `--wine` comparisons available: GE vs system on the same
    prefix recipe is one variable, and the vkd3d-proton stack stays
    identical (the prefix overrides d3d12/dxgi native).

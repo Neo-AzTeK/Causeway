@@ -103,6 +103,8 @@ mod upload;
 pub mod vmm;
 pub mod reserved_va;
 #[cfg(windows)]
+mod vklock;
+#[cfg(windows)]
 pub mod vk;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod vram;

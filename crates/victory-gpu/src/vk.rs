@@ -1423,40 +1423,40 @@ pub struct VkContext {
     /// The descriptor set bound for the current draw/dispatch in the batch;
     /// a fresh one is allocated per draw from `default_desc_pool` so per-draw
     /// image writes do not clobber each other.
-    current_desc_set: Mutex<u64>,
+    current_desc_set: crate::vklock::NativeMutex<u64>,
     default_sampler: u64,
-    reusable_cmd: Mutex<*mut c_void>,
-    graphics_cmd: Mutex<*mut c_void>,
-    compute_cmd: Mutex<*mut c_void>,
-    queue_lock: Mutex<()>,
-    pending_graphics: Mutex<bool>,
-    pending_batch: Mutex<PendingBatch>,
+    reusable_cmd: crate::vklock::NativeMutex<*mut c_void>,
+    graphics_cmd: crate::vklock::NativeMutex<*mut c_void>,
+    compute_cmd: crate::vklock::NativeMutex<*mut c_void>,
+    queue_lock: crate::vklock::NativeMutex<()>,
+    pending_graphics: crate::vklock::NativeMutex<bool>,
+    pending_batch: crate::vklock::NativeMutex<PendingBatch>,
     /// Per-render-target dirty generation, bumped on every clear/graphics/compute
     /// write, so `present()` can skip the 4K readback on unchanged planes.
-    rt_dirty: Mutex<HashMap<usize, u64>>,
+    rt_dirty: crate::vklock::NativeMutex<HashMap<usize, u64>>,
     /// Persistent HOST_CACHED readback staging buffer (buffer, memory, mapped
     /// ptr, capacity, coherent) reused across `readback_render_target` calls so
     /// the 33 MB 4K readback is a cached memcpy, not a fresh WC alloc each frame.
-    readback_staging: Mutex<Option<(u64, u64, *mut c_void, u64, bool)>>,
+    readback_staging: crate::vklock::NativeMutex<Option<(u64, u64, *mut c_void, u64, bool)>>,
     /// Native Vulkan swapchain (Stage 2), created lazily on first present.
-    swapchain: Mutex<Option<SwapchainState>>,
-    pipeline_cache: Mutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
-    graphics_cache: Mutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
-    render_targets: Mutex<HashMap<usize, NativeImage>>,
-    depth_targets: Mutex<HashMap<usize, NativeImage>>,
+    swapchain: crate::vklock::NativeMutex<Option<SwapchainState>>,
+    pipeline_cache: crate::vklock::NativeMutex<HashMap<([u8; 32], Option<u32>, u32), CachedComputePipeline>>,
+    graphics_cache: crate::vklock::NativeMutex<HashMap<([u8; 32], [u8; 32], u32, u32, u32, u64), (u64, u64)>>,
+    render_targets: crate::vklock::NativeMutex<HashMap<usize, NativeImage>>,
+    depth_targets: crate::vklock::NativeMutex<HashMap<usize, NativeImage>>,
     /// Cached sampled images: (image, memory, view, width, height, vk_format).
-    sampled_images: Mutex<HashMap<usize, NativeImage>>,
+    sampled_images: crate::vklock::NativeMutex<HashMap<usize, NativeImage>>,
     /// Replaced/invalidated sampled images (image, memory, view) waiting for a
     /// queue drain before destruction, so in-flight batches still referencing
     /// their views are not invalidated. Purged after every wait in
     /// `flush_graphics_batch`/`readback_render_target` and at `Drop`.
-    retired_images: Mutex<Vec<(u64, u64, u64)>>,
+    retired_images: crate::vklock::NativeMutex<Vec<(u64, u64, u64)>>,
     /// Round-robin host-visible upload staging buffers, each with its own
     /// fence: a buffer->image copy is submitted queue-ordered without draining
     /// the queue, and a slot is rewritten by the host only after its fence
     /// signals (waited in `acquire_upload_staging`).
-    upload_staging: Mutex<UploadStaging>,
-    descriptor_heap_buf: Mutex<Option<VkBdaBuffer>>,
+    upload_staging: crate::vklock::NativeMutex<UploadStaging>,
+    descriptor_heap_buf: crate::vklock::NativeMutex<Option<VkBdaBuffer>>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub caps: VulkanCaps,
 }
@@ -1953,25 +1953,25 @@ impl VkContext {
             default_set_layout,
             default_desc_pool,
             default_desc_set,
-            current_desc_set: Mutex::new(default_desc_set),
+            current_desc_set: crate::vklock::NativeMutex::new(default_desc_set),
             default_sampler,
-            reusable_cmd: Mutex::new(reusable_cmd),
-            graphics_cmd: Mutex::new(graphics_cmd),
-            compute_cmd: Mutex::new(compute_cmd),
-            queue_lock: Mutex::new(()),
-            pending_graphics: Mutex::new(false),
-            pending_batch: Mutex::new(PendingBatch::default()),
-            rt_dirty: Mutex::new(HashMap::new()),
-            readback_staging: Mutex::new(None),
-            swapchain: Mutex::new(None),
-            pipeline_cache: Mutex::new(HashMap::new()),
-            graphics_cache: Mutex::new(HashMap::new()),
-            render_targets: Mutex::new(HashMap::new()),
-            depth_targets: Mutex::new(HashMap::new()),
-            sampled_images: Mutex::new(HashMap::new()),
-            retired_images: Mutex::new(Vec::new()),
-            upload_staging: Mutex::new(UploadStaging::default()),
-            descriptor_heap_buf: Mutex::new(None),
+            reusable_cmd: crate::vklock::NativeMutex::new(reusable_cmd),
+            graphics_cmd: crate::vklock::NativeMutex::new(graphics_cmd),
+            compute_cmd: crate::vklock::NativeMutex::new(compute_cmd),
+            queue_lock: crate::vklock::NativeMutex::new(()),
+            pending_graphics: crate::vklock::NativeMutex::new(false),
+            pending_batch: crate::vklock::NativeMutex::new(PendingBatch::default()),
+            rt_dirty: crate::vklock::NativeMutex::new(HashMap::new()),
+            readback_staging: crate::vklock::NativeMutex::new(None),
+            swapchain: crate::vklock::NativeMutex::new(None),
+            pipeline_cache: crate::vklock::NativeMutex::new(HashMap::new()),
+            graphics_cache: crate::vklock::NativeMutex::new(HashMap::new()),
+            render_targets: crate::vklock::NativeMutex::new(HashMap::new()),
+            depth_targets: crate::vklock::NativeMutex::new(HashMap::new()),
+            sampled_images: crate::vklock::NativeMutex::new(HashMap::new()),
+            retired_images: crate::vklock::NativeMutex::new(Vec::new()),
+            upload_staging: crate::vklock::NativeMutex::new(UploadStaging::default()),
+            descriptor_heap_buf: crate::vklock::NativeMutex::new(None),
             mem_props,
             caps,
         })
@@ -2011,7 +2011,7 @@ impl VkContext {
     /// staging buffer of at least `size` bytes, creating it on first use. The
     /// mapped pointer is cached so readbacks avoid per-frame alloc/map/unmap.
     fn readback_staging_ptr(&self, size: u64) -> Option<*mut c_void> {
-        let mut slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.readback_staging.lock();
         if let Some((_, _, ptr, cap, _)) = slot.as_ref()
             && *cap >= size
         {
@@ -2334,7 +2334,7 @@ impl VkContext {
             signal_sems: std::ptr::null(),
         };
         let ok = unsafe {
-            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ql = self.queue_lock.lock();
             let rc = (self.vk.queue_bind_sparse)(self.queue, 1, &bsi, 0);
             if rc != VK_SUCCESS {
                 tracing::warn!(
@@ -2411,7 +2411,7 @@ impl VkContext {
         if width == 0 || height == 0 {
             return None;
         }
-        let mut rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rts = self.render_targets.lock();
         if let Some(&(_, _, view, w, h, fmt)) = rts.get(&key)
             && w == width
             && h == height
@@ -2450,26 +2450,26 @@ impl VkContext {
 
     /// The Vulkan format of an existing native render target.
     pub fn render_target_fmt(&self, key: usize) -> Option<u32> {
-        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        let rts = self.render_targets.lock();
         rts.get(&key).map(|&(_, _, _, _, _, fmt)| fmt)
     }
 
     /// The size of an existing native render target.
     pub fn render_target_dims(&self, key: usize) -> Option<(u32, u32)> {
-        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        let rts = self.render_targets.lock();
         rts.get(&key).map(|&(_, _, _, w, h, _)| (w, h))
     }
 
     /// Returns the `VkImageView` for an existing native Vulkan render target.
     pub fn render_target_view(&self, key: usize) -> Option<u64> {
-        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        let rts = self.render_targets.lock();
         rts.get(&key).map(|&(_, _, view, _, _, _)| view)
     }
 
     /// Returns the `VkImage` behind an existing native Vulkan render target, so
     /// a compute dispatch can transition its layout around a UAV/SRV bind.
     pub fn render_target_image(&self, key: usize) -> Option<u64> {
-        let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+        let rts = self.render_targets.lock();
         rts.get(&key).map(|&(img, _, _, _, _, _)| img)
     }
 
@@ -2479,7 +2479,7 @@ impl VkContext {
     /// world textures streamed at the loading->world transition are not stale.
     pub fn invalidate_sampled_image(&self, key: usize) {
         let removed = {
-            let mut cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.sampled_images.lock();
             cache.remove(&key)
         };
         if let Some(old) = removed {
@@ -2492,7 +2492,7 @@ impl VkContext {
     /// Bumps the dirty generation of a render target (a clear/draw/compute wrote
     /// it), so `present()` knows to read it back.
     pub fn mark_render_target_dirty(&self, key: usize) {
-        let mut d = self.rt_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = self.rt_dirty.lock();
         *d.entry(key).or_insert(0) += 1;
     }
 
@@ -2503,7 +2503,7 @@ impl VkContext {
 
     /// The current dirty generation of a render target (`0` if never written).
     pub fn render_target_generation(&self, key: usize) -> u64 {
-        let d = self.rt_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let d = self.rt_dirty.lock();
         d.get(&key).copied().unwrap_or(0)
     }
 
@@ -2526,13 +2526,13 @@ impl VkContext {
     pub fn clear_render_target(&self, key: usize, color: [f32; 4]) -> bool {
         let _ = self.flush_graphics_batch();
         let Some((view, width, height)) = ({
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let rts = self.render_targets.lock();
             rts.get(&key).map(|&(_, _, view, w, h, _)| (view, w, h))
         }) else {
             return false;
         };
         self.mark_render_target_dirty(key);
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         // Re-arm the one-shot fence so `reusable_cmd` is not re-recorded while
         // the previous one-shot submit is pending.
@@ -2576,7 +2576,7 @@ impl VkContext {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
-            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ql = self.queue_lock.lock();
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -2707,7 +2707,6 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let cached = self
             .sampled_images
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .copied();
         if !force
@@ -2753,7 +2752,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), byte_len);
         }
         let uploaded = {
-            let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+            let cmd_guard = self.reusable_cmd.lock();
             let cmd = *cmd_guard;
             // Re-arm the one-shot fence so `reusable_cmd` is not re-recorded
             // while the previous one-shot submit is still pending.
@@ -2863,7 +2862,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                             signal_sem_count: 0,
                             signal_sems: std::ptr::null(),
                         };
-                        let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ql = self.queue_lock.lock();
                         // Queue-ordered with every later submit (draws sample
                         // the view from the same queue), so no drain: this
                         // submit signals `oneshot_fence`, which the next
@@ -2884,7 +2883,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             return None;
         }
         if !reusable {
-            let mut cache = self.sampled_images.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.sampled_images.lock();
             if let Some(old) = cache.insert(key, (img, mem, view, width, height, vk_format)) {
                 self.retire_sampled_image(old);
             }
@@ -2894,17 +2893,11 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
 
     /// Returns true if a native Vulkan render target has been created for `key`.
     pub fn has_render_target(&self, key: usize) -> bool {
-        self.render_targets
-            .lock()
-            .map(|rts| rts.contains_key(&key))
-            .unwrap_or(false)
+        self.render_targets.lock().contains_key(&key)
     }
 
     pub fn has_depth_target(&self, key: usize) -> bool {
-        self.depth_targets
-            .lock()
-            .map(|dts| dts.contains_key(&key))
-            .unwrap_or(false)
+        self.depth_targets.lock().contains_key(&key)
     }
 
     /// Clears a native Vulkan depth target to `depth` (1.0 = far) via
@@ -2912,14 +2905,14 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     pub fn clear_depth_target(&self, key: usize, depth: f32) -> bool {
         let _ = self.flush_graphics_batch();
         let (image, width, height) = {
-            let dts = self.depth_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let dts = self.depth_targets.lock();
             match dts.get(&key) {
                 Some(&(img, _, _, w, h, _)) => (img, w, h),
                 None => return false,
             }
         };
         let _ = (width, height);
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         // Re-arm the one-shot fence so `reusable_cmd` is not re-recorded while
         // the previous one-shot submit is pending.
@@ -3001,7 +2994,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
-            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ql = self.queue_lock.lock();
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -3019,7 +3012,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     }
 
     fn transition_image_layout(&self, image: u64, aspect_mask: u32, old_layout: u32, new_layout: u32) -> bool {
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         // Re-arm the one-shot fence so `reusable_cmd` is not re-recorded while
         // the previous one-shot submit is pending.
@@ -3067,7 +3060,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
-            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ql = self.queue_lock.lock();
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -3091,12 +3084,12 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// (a 4 KB cap is smaller than one row of a 1080p/4K target).
     pub fn dump_render_targets(&self) {
         let keys: Vec<usize> = {
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let rts = self.render_targets.lock();
             rts.keys().copied().collect()
         };
         for key in keys {
             let (w, h, fmt) = {
-                let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+                let rts = self.render_targets.lock();
                 rts.get(&key).map(|&(_, _, _, w, h, fmt)| (w, h, fmt)).unwrap_or((0, 0, 0))
             };
             match self.readback_render_target(key) {
@@ -3115,13 +3108,13 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// Read back every render target, log stats, and write PPMs to `dir`.
     pub fn dump_render_targets_to_ppm(&self, dir: &str) {
         let keys: Vec<usize> = {
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let rts = self.render_targets.lock();
             rts.keys().copied().collect()
         };
         let _ = std::fs::create_dir_all(dir);
         for (idx, key) in keys.iter().enumerate() {
             let (w, h, fmt) = {
-                let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+                let rts = self.render_targets.lock();
                 rts.get(key).map(|&(_, _, _, w, h, fmt)| (w, h, fmt)).unwrap_or((0, 0, 0))
             };
             match self.readback_render_target(*key) {
@@ -3152,11 +3145,11 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let src_img = self.render_target_image(src_key);
         let Some(src_img) = src_img else { return false };
         let _ = self.flush_graphics_batch();
-        if !self.render_targets.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dst_key) {
+        if !self.render_targets.lock().contains_key(&dst_key) {
             self.get_or_create_render_target(dst_key, dst_w, dst_h, dst_fmt);
         }
         let Some(dst_img) = self.render_target_image(dst_key) else { return false };
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         if !self.rearm_oneshot() {
             return false;
@@ -3167,9 +3160,9 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             old_layout: old, new_layout: new, src_queue_family_index: u32::MAX, dst_queue_family_index: u32::MAX,
             image: img, subresource_range: range,
         };
-        let (sw, sh) = self.render_targets.lock().unwrap_or_else(|e| e.into_inner()).get(&src_key).map(|&(_,_,_,w,h,_)| (w,h)).unwrap_or((dst_w, dst_h));
+        let (sw, sh) = self.render_targets.lock().get(&src_key).map(|&(_,_,_,w,h,_)| (w,h)).unwrap_or((dst_w, dst_h));
         let bi = VkCommandBufferBeginInfo { s_type: 42, p_next: std::ptr::null(), flags: 1, inheritance_info: std::ptr::null() };
-        let ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ql = self.queue_lock.lock();
         unsafe {
             let _ = (self.vk.begin_cmd_buf)(cmd, &bi);
             (self.vk.cmd_pipeline_barrier)(cmd, 0x400, 0x1000, 0, 0, std::ptr::null(), 0, std::ptr::null(), 2, [b(2,6,src_img,0x100,0x800), b(2,7,dst_img,0x100,0x1000)].as_ptr());
@@ -3194,7 +3187,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let mut step = "flush_graphics";
         let _ = self.flush_graphics_batch();
         let (image, width, height, vk_format) = {
-            let rts = self.render_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let rts = self.render_targets.lock();
             let &(img, _, _, w, h, fmt) = match rts.get(&key) {
                 Some(v) => v,
                 None => {
@@ -3225,7 +3218,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         step = "alloc";
         // Persistent HOST_CACHED staging buffer (cached memcpy, not WC alloc).
         let (staging_buffer, staging_ptr, staging_mem, staging_coherent) = {
-            let slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = self.readback_staging.lock();
             match slot.as_ref() {
                 Some((buf, mem, ptr, cap, coh)) if *cap >= byte_len as u64 => (*buf, *ptr, *mem, *coh),
                 _ => (0, std::ptr::null_mut(), 0, true),
@@ -3236,7 +3229,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         } else {
             match self.readback_staging_ptr(byte_len as u64) {
                 Some(ptr) => {
-                    let slot = self.readback_staging.lock().unwrap_or_else(|e| e.into_inner());
+                    let slot = self.readback_staging.lock();
                     let (buf, mem, coh) = slot
                         .as_ref()
                         .map(|&(b, m, _, _, c)| (b, m, c))
@@ -3252,7 +3245,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let mut rcs: [i32; 6] = [0; 6];
         let rearmed = self.rearm_oneshot();
         let ok = {
-            let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+            let cmd_guard = self.reusable_cmd.lock();
             let cmd = *cmd_guard;
             if !rearmed {
                 false
@@ -3364,7 +3357,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                             signal_sem_count: 0,
                             signal_sems: std::ptr::null(),
                         };
-                        let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ql = self.queue_lock.lock();
                         // This submit signals `oneshot_fence` (the command
                         // buffer's pending state); the wait below is what the
                         // CPU readback of the staging buffer actually needs.
@@ -3421,7 +3414,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         if width == 0 || height == 0 {
             return None;
         }
-        let mut dts = self.depth_targets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dts = self.depth_targets.lock();
         if let Some(&(_, _, view, w, h, fmt)) = dts.get(&key)
             && w == width
             && h == height
@@ -3454,7 +3447,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         if !self.caps.descriptor_buffer {
             return None;
         }
-        let mut guard = self.descriptor_heap_buf.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.descriptor_heap_buf.lock();
         if let Some(buf) = guard.as_ref()
             && buf.size >= size
         {
@@ -3486,7 +3479,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let write = VkWriteDescriptorSet {
             s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             p_next: std::ptr::null(),
-            dst_set: *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()),
+            dst_set: *self.current_desc_set.lock(),
             dst_binding: binding,
             dst_array_element: 0,
             descriptor_count: 1,
@@ -3555,18 +3548,18 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
 
     /// Submits and waits on all batched native Vulkan graphics draws.
     pub fn flush_graphics_batch(&self) -> bool {
-        let mut pending = self.pending_graphics.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_graphics.lock();
         if !*pending {
             return true;
         }
-        let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.graphics_cmd.lock();
         let cmd = *cmd_guard;
         *pending = false;
         unsafe {
             if (self.vk.end_cmd_buf)(cmd) != VK_SUCCESS {
                 return false;
             }
-            let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ql = self.queue_lock.lock();
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -3585,7 +3578,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         self.purge_retired_images();
         // Reset the descriptor pool for the next batch and reuse set 0.
         unsafe { (self.vk.reset_descriptor_pool)(self.device, self.default_desc_pool, 0) };
-        *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()) = self.default_desc_set;
+        *self.current_desc_set.lock() = self.default_desc_set;
         true
     }
 
@@ -3602,7 +3595,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let mut set = self.default_desc_set;
         let rc = unsafe { (self.vk.alloc_descriptor_sets)(self.device, &dsai, &mut set) };
         if rc == VK_SUCCESS {
-            *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()) = set;
+            *self.current_desc_set.lock() = set;
         }
         set
     }
@@ -3623,8 +3616,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         vertex_buffers: &[(u32, u64, u64)],
         sampled_rt_images: &[u64],
     ) -> bool {
-        let mut pending = self.pending_graphics.lock().unwrap_or_else(|e| e.into_inner());
-        let cmd_guard = self.graphics_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_graphics.lock();
+        let cmd_guard = self.graphics_cmd.lock();
         let cmd = *cmd_guard;
         unsafe {
             if !*pending {
@@ -3686,7 +3679,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             }
             (self.vk.cmd_begin_rendering)(cmd, &ri);
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-            let cur_set = *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_set = *self.current_desc_set.lock();
             (self.vk.cmd_bind_descriptor_sets)(
                 cmd,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -4172,7 +4165,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let vi_hash = h.finish();
         let key = (vs_key, ps_key, color_format, depth_format, topology, vi_hash);
         {
-            let cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self.graphics_cache.lock();
             if let Some(&entry) = cache.get(&key) {
                 return Some(entry);
             }
@@ -4199,7 +4192,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             blend_op_alpha,
             write_mask,
         )?;
-        let mut cache = self.graphics_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.graphics_cache.lock();
         cache.insert(key, compiled);
         Some(compiled)
     }
@@ -4246,7 +4239,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let push_dwords = push_constants.len() as u32;
         let cache_key = (key, required_subgroup_size, push_dwords);
         let compiled = {
-            let mut cache = self.pipeline_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.pipeline_cache.lock();
             if let Some(&entry) = cache.get(&cache_key) {
                 entry
             } else {
@@ -4267,8 +4260,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 self.update_descriptor_set_image(n_samp + binding, 0, 0, self.default_sampler(), 0); // SAMPLER
             }
         }
-        let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
-        let cmd_guard = self.compute_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = self.pending_batch.lock();
+        let cmd_guard = self.compute_cmd.lock();
         let cmd = *cmd_guard;
         unsafe {
             if !batch.recording {
@@ -4323,7 +4316,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             }
             (self.vk.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compiled.pipeline);
             if !images.is_empty() {
-                let cur_set = *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_set = *self.current_desc_set.lock();
                 (self.vk.cmd_bind_descriptor_sets)(
                     cmd,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4388,8 +4381,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// Submits any pending batched compute dispatches in a single `vkQueueSubmit`
     /// and syncs recorded UAV ranges back to title memory.
     pub fn flush_compute_batch(&self, sparse: Option<&VkSparseBackend<'_>>) -> bool {
-        let mut batch = self.pending_batch.lock().unwrap_or_else(|e| e.into_inner());
-        let cmd_guard = self.compute_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = self.pending_batch.lock();
+        let cmd_guard = self.compute_cmd.lock();
         let cmd = *cmd_guard;
         if !batch.recording || batch.dispatches == 0 {
             batch.recording = false;
@@ -4400,7 +4393,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let ok = unsafe {
             let mut good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
             if good {
-                let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ql = self.queue_lock.lock();
                 let si = VkSubmitInfo {
                     s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     p_next: std::ptr::null(),
@@ -4442,7 +4435,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         batch.dispatches = 0;
         batch.uavs.clear();
         unsafe { (self.vk.reset_descriptor_pool)(self.device, self.default_desc_pool, 0) };
-        *self.current_desc_set.lock().unwrap_or_else(|e| e.into_inner()) = self.default_desc_set;
+        *self.current_desc_set.lock() = self.default_desc_set;
         ok
     }
 
@@ -4596,7 +4589,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     fn acquire_upload_staging(&self, size: u64) -> Option<(u64, *mut c_void)> {
         const SLOT_COUNT: usize = 4;
         const INITIAL: u64 = 1 << 20;
-        let mut st = self.upload_staging.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.upload_staging.lock();
         while st.slots.len() < SLOT_COUNT {
             let buf = self.alloc_host_bda_buffer(INITIAL)?;
             let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -4648,7 +4641,6 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     fn retire_sampled_image(&self, old: NativeImage) {
         self.retired_images
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .push((old.0, old.1, old.2));
     }
 
@@ -4658,11 +4650,11 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// `reusable_cmd` so an upload that read the cache entry before it was
     /// retired finishes its submit before the image is destroyed.
     fn purge_retired_images(&self) {
-        let retired = std::mem::take(&mut *self.retired_images.lock().unwrap_or_else(|e| e.into_inner()));
+        let retired = std::mem::take(&mut *self.retired_images.lock());
         if retired.is_empty() {
             return;
         }
-        let _guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.reusable_cmd.lock();
         for (img, mem, view) in retired {
             self.destroy_image_view(view);
             self.destroy_image(img);
@@ -4749,7 +4741,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
         let push_dwords = push_constants.len() as u32;
         let cache_key = (key, required_subgroup_size, push_dwords);
         let compiled = {
-            let mut cache = self.pipeline_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.pipeline_cache.lock();
             if let Some(&entry) = cache.get(&cache_key) {
                 entry
             } else {
@@ -4760,7 +4752,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 entry
             }
         };
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         let rearmed = self.rearm_oneshot();
         unsafe {
@@ -4787,7 +4779,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
             }
             if good {
-                let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ql = self.queue_lock.lock();
                 let si = VkSubmitInfo {
                     s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     p_next: std::ptr::null(),
@@ -4881,7 +4873,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
     /// Begins a batched native Vulkan command buffer for recording multiple
     /// compute dispatches in a single `vkQueueSubmit`.
     pub fn begin_batch(&self) -> Option<VkBatch<'_>> {
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         let rearmed = self.rearm_oneshot();
         let bi = VkCommandBufferBeginInfo {
@@ -4968,7 +4960,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
             }
             return false;
         }
-        let cmd_guard = self.reusable_cmd.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd_guard = self.reusable_cmd.lock();
         let cmd = *cmd_guard;
         let rearmed = self.rearm_oneshot();
         let ran = unsafe {
@@ -4995,7 +4987,7 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
                 good = (self.vk.end_cmd_buf)(cmd) == VK_SUCCESS;
             }
             if good {
-                let _ql = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ql = self.queue_lock.lock();
                 let si = VkSubmitInfo {
                     s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     p_next: std::ptr::null(),
@@ -5034,7 +5026,8 @@ fn vk_format_bytes_per_pixel(vk_format: u32) -> Option<usize> {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.pipeline_cache.lock() {
+        {
+            let mut cache = self.pipeline_cache.lock();
             for (_, entry) in cache.drain() {
                 unsafe {
                     (self.vk.destroy_pipeline)(self.device, entry.pipeline, std::ptr::null());
@@ -5042,7 +5035,8 @@ impl Drop for VkContext {
                 }
             }
         }
-        if let Ok(mut gcache) = self.graphics_cache.lock() {
+        {
+            let mut gcache = self.graphics_cache.lock();
             for (_, (layout, pso)) in gcache.drain() {
                 unsafe {
                     (self.vk.destroy_pipeline)(self.device, pso, std::ptr::null());
@@ -5050,35 +5044,40 @@ impl Drop for VkContext {
                 }
             }
         }
-        if let Ok(mut rts) = self.render_targets.lock() {
+        {
+            let mut rts = self.render_targets.lock();
             for (_, (img, mem, view, _, _, _)) in rts.drain() {
                 self.destroy_image_view(view);
                 self.destroy_image(img);
                 self.free_memory(mem);
             }
         }
-        if let Ok(mut dts) = self.depth_targets.lock() {
+        {
+            let mut dts = self.depth_targets.lock();
             for (_, (img, mem, view, _, _, _)) in dts.drain() {
                 self.destroy_image_view(view);
                 self.destroy_image(img);
                 self.free_memory(mem);
             }
         }
-        if let Ok(mut imgs) = self.sampled_images.lock() {
+        {
+            let mut imgs = self.sampled_images.lock();
             for (_, (img, mem, view, _, _, _)) in imgs.drain() {
                 self.destroy_image_view(view);
                 self.destroy_image(img);
                 self.free_memory(mem);
             }
         }
-        if let Ok(mut retired) = self.retired_images.lock() {
+        {
+            let mut retired = self.retired_images.lock();
             for (img, mem, view) in retired.drain(..) {
                 self.destroy_image_view(view);
                 self.destroy_image(img);
                 self.free_memory(mem);
             }
         }
-        if let Ok(mut st) = self.upload_staging.lock() {
+        {
+            let mut st = self.upload_staging.lock();
             for slot in st.slots.drain(..) {
                 // SAFETY: the slot's memory is mapped.
                 unsafe {
@@ -5087,10 +5086,11 @@ impl Drop for VkContext {
                 self.free_buffer(slot.buf);
             }
         }
-        if let Ok(mut dbuf) = self.descriptor_heap_buf.lock()
-            && let Some(buf) = dbuf.take()
         {
-            self.free_buffer(buf);
+            let mut dbuf = self.descriptor_heap_buf.lock();
+            if let Some(buf) = dbuf.take() {
+                self.free_buffer(buf);
+            }
         }
         unsafe {
             if self.default_sampler != 0 {
@@ -5113,7 +5113,7 @@ impl Drop for VkContext {
 /// into a single `vkQueueSubmit`.
 pub struct VkBatch<'a> {
     ctx: &'a VkContext,
-    cmd_guard: std::sync::MutexGuard<'a, *mut c_void>,
+    cmd_guard: crate::vklock::NativeGuard<'a, *mut c_void>,
     dispatches: usize,
 }
 
@@ -5129,7 +5129,7 @@ impl VkBatch<'_> {
         let push_dwords = push_constants.len() as u32;
         let cache_key = (key, required_subgroup_size, push_dwords);
         let compiled = {
-            let mut cache = self.ctx.pipeline_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.ctx.pipeline_cache.lock();
             if let Some(&entry) = cache.get(&cache_key) {
                 entry
             } else {
@@ -5168,7 +5168,7 @@ impl VkBatch<'_> {
             if self.dispatches == 0 {
                 return true;
             }
-            let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ql = self.ctx.queue_lock.lock();
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: std::ptr::null(),
@@ -5535,7 +5535,7 @@ impl GpuMemoryBackend for VkSparseBackend<'_> {
         // Bind in bounded batches: a single vkQueueBindSparse with thousands of
         // binds can fail (rc=-4) at the world transition, leaving the BDA buffer
         // unmapped and the title writing to a null pointer. Chunk to 256.
-        let _ql = self.ctx.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ql = self.ctx.queue_lock.lock();
         for chunk in binds.chunks(256) {
             let buf_bind = VkSparseBufferMemoryBindInfo {
                 buffer: self.buffer,
