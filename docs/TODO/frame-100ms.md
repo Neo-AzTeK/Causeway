@@ -146,6 +146,17 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       copy in video memory instead of the in-place view (remembered as the
       written list is), brought back before copy-back. Worth ~45-60 ms of
       the card's ~600 ms in the replay.
+      Built (`claude/overlap`, 848e55ad): in-place copies come first in a
+      page table, so a host copy holding a page whole takes it (the copy
+      views of the buffer use). Two world runs (2026-12-06, ASYNC and
+      OVERLAP on, DRED off, warm cache of `overlap-run4`): the first
+      learned 603 new written ranges (1.36 GB; the title's addresses
+      differed from the list's, so only 153 copies shaders wrote sat in
+      video memory against 512: GPU 866 against 611 ms); the second, with
+      them learned, 512 in video memory again: GPU 537 [529..616] against
+      611 [601..692], frame 980 against 966 ms, copy-back 87 against 71,
+      all within noise; no crash, hang or removal. Pages copied back by
+      page tables ~45 a frame either way. Not gated.
       Also measured, dropped again: page marks loaded before their atomic
       (3b90 25.1 -> 25.3 ms), as before. Retranslating with containers
       copied from wrec-35 makes caa7 303 ms and 2891 86 ms against
