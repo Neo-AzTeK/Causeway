@@ -292,7 +292,13 @@ impl super::VkContext {
             if h == 0 { return false; }
             h as *mut c_void
         } else { hwnd };
-        let (lock, mut sc) = match self.swapchain_ready(hwnd, src_w, src_h) {
+        // The queue lock comes from `swapchain_ready` and would be held across
+        // the acquire and fence waits below — waits that can spin for seconds
+        // behind a slow submission. `flush_graphics_batch` and the one-shot
+        // submits need that lock to submit, so a present parking on it wedges
+        // every draw (af-2..af-5's stall): it is dropped here and taken only
+        // around this present's own submit.
+        let (_, mut sc) = match self.swapchain_ready(hwnd, src_w, src_h) {
             Some(x) => x,
             None => return false,
         };
@@ -353,13 +359,24 @@ impl super::VkContext {
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
         // SAFETY: a closed command buffer; the swapchain's semaphore and
-        // fence are ours.
-        if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
-        // A fence that never signals must not hang the frame loop either;
-        // the wedged submission is left in flight and the frame dropped.
+        // fence are ours. The queue lock is held only across the submit.
+        {
+            let _ql = self.queue_lock.lock();
+            if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 {
+                tracing::warn!("the present's submit failed; its acquired image is lost");
+                return false;
+            }
+        }
+        // A fence that never signals must not hang the frame loop either —
+        // but dropping the frame here would leak the acquired FIFO image, and
+        // after image_count leaks no image is ever free again (af-2..af-5's
+        // stall: the acquire then times out forever while the present holds
+        // its locks). So the image goes back: the present waits the composite
+        // submission's semaphore, and whatever the wedged frame left in the
+        // image shows late instead of starving the swapchain.
         // SAFETY: a plain fence wait; only the timeout varies.
         if bounded_wait(|timeout| unsafe { wait(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
-            return false;
+            tracing::warn!("the present's fence timed out; presenting anyway so the acquired image returns");
         }
         let pi = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
@@ -367,7 +384,6 @@ impl super::VkContext {
             swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
         };
         let pr = unsafe { queue_present(self.queue, &pi) };
-        drop(lock);
         if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
         true
     }
@@ -396,7 +412,10 @@ impl super::VkContext {
             if h == 0 { return false; }
             h as *mut c_void
         } else { hwnd };
-        let (lock, mut sc) = match self.swapchain_ready(hwnd, 3840, 2160) {
+        // As the single-plane present: the queue lock is not held across the
+        // acquire and fence waits (a present parking on it wedges every
+        // draw's flush), only around this present's own submit.
+        let (_, mut sc) = match self.swapchain_ready(hwnd, 3840, 2160) {
             Some(x) => x,
             None => return false,
         };
@@ -531,14 +550,23 @@ impl super::VkContext {
             command_buffer_count: 1, command_buffers: &cmd, signal_sem_count: 1, signal_sems: &s.present_sem,
         };
         // SAFETY: a closed command buffer; the swapchain's semaphore and
-        // fence are ours.
-        if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 { return false; }
-        // As above: a fence that never signals drops the frame instead of
-        // hanging it. The views live with the swapchain, so a wedged frame
-        // leaves nothing to clean up under a running submission.
+        // fence are ours. The queue lock is held only across the submit.
+        {
+            let _ql = self.queue_lock.lock();
+            if unsafe { submit(self.queue, 1, &si, s.fence) } != 0 {
+                tracing::warn!("the present's submit failed; its acquired image is lost");
+                return false;
+            }
+        }
+        // As above: a fence that times out must not drop the frame — the
+        // acquired FIFO image would be leaked, and after image_count leaks
+        // the acquire starves forever (af-2..af-5's stall). The present goes
+        // through and waits the composite submission's semaphore; the views
+        // live with the swapchain, so a late frame leaves nothing to clean up
+        // under a running submission.
         // SAFETY: a plain fence wait; only the timeout varies.
         if bounded_wait(|timeout| unsafe { (vk.wait_for_fences)(self.device, 1, &s.fence, 1, timeout) }, WAIT_TRY) == super::VK_TIMEOUT {
-            return false;
+            tracing::warn!("the present's fence timed out; presenting anyway so the acquired image returns");
         }
         let pi = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, p_next: std::ptr::null(),
@@ -546,7 +574,6 @@ impl super::VkContext {
             swapchain_count: 1, p_swapchains: &s.swapchain, p_image_indices: &image_idx, p_results: std::ptr::null_mut(),
         };
         let pr = unsafe { queue_present(self.queue, &pi) };
-        drop(lock);
         if pr != 0 && pr != VK_SUBOPTIMAL_KHR { tracing::warn!(rc = pr, "vkQueuePresentKHR failed"); return false; }
         true
     }

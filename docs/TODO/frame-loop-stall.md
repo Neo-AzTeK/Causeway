@@ -2,8 +2,10 @@
 
 rank: 1 (blocks every native-path measurement: skip-empty A/B, T5's 250/275
 re-check, milestone 2's world)
-status: af-3 pinned one waiter (flush_graphics_batch's lock) for 50+ s;
-VICTORY_LOCKS=cs takes the context's locks off WaitOnAddress — A/B next
+status: af-5 named the chain — the present held queue_lock across its
+bounded waits (flush wedges on it) and each fence-timeout drop leaked a
+FIFO image (the acquire then starves forever); both fixed, confirming
+run next
 
 Every run's frame lines (copystat "draws and dispatches", presents) stop
 mid-storm while the ~2200-pipeline translation continues on the
@@ -109,21 +111,67 @@ server semaphore, off the suspected `WaitOnAddress` path). The mode is
 read once per process, so a run never mixes the two. shortcut: a critical
 section is recursive, so a path locking twice on one thread would now
 proceed where the std side would deadlock; no such path exists (the std
-side would hang every run at once). Unverified: the A/B run with it.
+side would hang every run at once).
+
+## The A/B falsified the lost-wakeup mechanism (af-4, VICTORY_LOCKS=cs)
+
+Run af-4 (same recipe as af-3, plus `VICTORY_LOCKS=cs`) stalled all the
+same: frames stopped at 256, quiet ~110 s, the watchdog's null-write
+crash. The stacks moved, not cleared: at 25 s two threads wait on
+`watch::fill_unlocked`'s std lock (a lock this series never touched);
+from 35 s the draw thread parks in a `NativeMutex` CS wait inside
+`get_or_upload_sampled_image_fmt_ex` and the present thread inside
+`present_render_targets`; **zero** present-wait timeouts (af-3 had 179)
+and no GPUVM fault or device removal in the log. A CS wait wedging the
+same way a WaitOnAddress wait did means the mechanism was never the
+cause: some thread holds the lock and never returns.
+
+Where the holder is: `xtask stacks` tallies only threads whose stacks
+carry our code's frames. A thread parked inside winevulkan — most
+plausibly `vkQueueWaitIdle`, which has no timeout and is called by
+`flush_graphics_batch` (holding `graphics_cmd` across the drain: the
+`cmd_guard` lives to the function's end) and by
+`wait_oneshot_signaled`'s drain fallback (holding `upload_staging`) —
+has no such frames, so it is invisible to the tally and to the
+"no thread holds the mutex" reading the earlier dumps rested on. The
+wedge to chase is a submission the queue never completes (the
+`gpu-long-dispatch` / `gpu-timing-stamps` lane), with every lock wait
+downstream of the drain a symptom; the rotating waiters and the
+"no holder" were the tool's blind spot, not a lost wake.
 
 ## Next
 
-1. ~~A generic lock watcher~~ (superseded: the locks are switchable off the
-   suspect path now; a run under `VICTORY_LOCKS=cs` that does not stall is
-   the experiment, and the af-3 stacks already pinned the wait in one place).
-2. ~~take those locks off the `WaitOnAddress` path~~ done behind
-   `VICTORY_LOCKS=cs`; **A/B it**: same recipe as af-2/af-3, plus
-   `--env VICTORY_LOCKS=cs`. If the storm passes without the stall, the
-   lost-wakeup class is settled and the switch can become the default.
-3. Keep the `--wine` comparisons available: GE vs system on the same
+1. **The chain af-5 named, both links fixed (run to confirm)**: the present
+   thread held `queue_lock` (handed out by `swapchain_ready`) across its
+   acquire and fence bounded waits — waits that spin for seconds behind a
+   slow submission — and `flush_graphics_batch` needs that lock to submit,
+   so every draw wedged behind a parking present (af-2..af-5's "waits lock
+   in flush"); and each fence-timeout drop leaked the acquired FIFO image,
+   so after image_count drops the acquire starves forever (af-3's 179
+   timeouts) and the present parks permanently. Both presents now drop the
+   lock at entry (taking it only around their own submit) and present
+   through a fence timeout so the image returns. A run that keeps
+   presenting through the storm confirms the chain; one that still stalls
+   now parks where `xtask stacks` can name it.
+2. Teach `xtask stacks` to list the threads it drops today (those inside
+   winevulkan/wineserver frames): the run's dumps then name the holder
+   sitting in `vkQueueWaitIdle` or `vkWaitForFences`, not just the
+   waiters. af-3/af-4's logs already answer for the waiters.
+3. Done (4d4a10e): no lock held across an unbounded drain —
+   `flush_graphics_batch` and `acquire_upload_staging` submit (or wait)
+   with their guards dropped. The one-shot sites keep `reusable_cmd`
+   across `rearm_oneshot` on purpose: that hold is load-bearing (releasing
+   it first would let a second thread rearm past an unsignaled fence and
+   record over a pending command buffer).
+4. If a run still stalls with the present's locks released: the root is a
+   submission the queue never completes — `gpu-timing-stamps`' device
+   timestamps around the storm, `gpu-long-dispatch`'s suspects first, and
+   the watchdog's storm-adjacent compute (`6d7fe7745ab9c6d8` of
+   vk-render-14's GPUVM fault among them).
+5. Keep the `--wine` comparisons available: GE vs system on the same
    prefix recipe is one variable, and the vkd3d-proton stack stays
    identical (the prefix overrides d3d12/dxgi native).
-4. Note: wd-on-1's GPU hang (amdgpu MODE1 reset) was a separate hardware
+6. Note: wd-on-1's GPU hang (amdgpu MODE1 reset) was a separate hardware
    flake, and that run had also started 27 s after the victory-gpu Wine
    test run faulted the GPU (texture-cache page faults, kernel log) — do
    not judge a smoke run that follows a test run.
