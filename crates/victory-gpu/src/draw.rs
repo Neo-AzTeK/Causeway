@@ -759,7 +759,6 @@ impl State {
                 return false;
             };
             list.keep(table);
-            list.note_view_writes();
             // SAFETY: an open list; the table lives while the list holds it,
             // the bitmap for good.
             unsafe {
@@ -778,6 +777,11 @@ impl State {
         // to date at submission (`crate::bindless`).
         if p.stages.iter().any(|s| s.translated().host.heap) {
             let writes = p.stages.iter().any(|s| s.translated().host.heap_writes);
+            // Writes through views taken from the heap declare no range
+            // (`crate::overlap`); those through tables and root views do.
+            if writes {
+                list.note_view_writes();
+            }
             if let Some(host) = (self.heaps[0] != 0)
                 .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
                 .flatten()
