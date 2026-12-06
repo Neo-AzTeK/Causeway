@@ -17,6 +17,8 @@
 //! `host`.
 
 #[cfg(windows)]
+pub mod announce;
+#[cfg(windows)]
 mod bindless;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod budget;

@@ -158,6 +158,11 @@ struct Guards {
     whole: BTreeSet<usize>,
     /// Set by the fault handler while it marks a title write.
     by_fault: bool,
+    /// Pages the title announced as final until freed
+    /// ([`crate::announce`]): a take copies them and does not guard them.
+    /// A fault there (a guard from before the announcement) is a broken
+    /// promise and ends it.
+    finals: BTreeSet<usize>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -175,6 +180,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     copied: BTreeSet::new(),
     whole: BTreeSet::new(),
     by_fault: false,
+    finals: BTreeSet::new(),
 });
 
 #[cfg(not(feature = "diagnostics"))]
@@ -932,6 +938,7 @@ pub fn title_memory_freed(at: usize) {
     for page in wholes {
         g.whole.remove(&page);
     }
+    forget_finals(&mut g, first, last);
     let held: Vec<usize> = g.holders.range(first..last).map(|(&p, _)| p).collect();
     for page in held {
         g.holders.remove(&page);
@@ -1292,7 +1299,11 @@ impl Tracked {
         guard_aliases(&mut g, &others);
         #[cfg(feature = "diagnostics")]
         drop(looked);
-        let taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
+        // Pages the title announced final are copied and not guarded.
+        let (finals, all): (Vec<usize>, Vec<usize>) =
+            all.into_iter().partition(|p| g.finals.contains(p));
+        let mut taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
+        taken.extend(finals);
         // The parts written of each page asked for, read once guarded:
         // nothing writes a guarded page without the lock we hold.
         let parts: BTreeMap<usize, u16> = if write_watch() {
@@ -1702,6 +1713,12 @@ fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guar
     for page in filled {
         g.filled.remove(&page);
     }
+    if g.by_fault {
+        let broken: Vec<usize> = g.finals.range(first..last).copied().collect();
+        for page in broken {
+            g.finals.remove(&page);
+        }
+    }
     let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
     if open_guarded {
         for &page in &guarded {
@@ -1911,6 +1928,65 @@ fn writing(at: usize, len: usize) -> Writing {
     }
 }
 
+/// Pages `[first, last)` are no longer final.
+fn forget_finals(g: &mut Guards, first: usize, last: usize) {
+    let pages: Vec<usize> = g.finals.range(first..last).copied().collect();
+    for page in pages {
+        g.finals.remove(&page);
+    }
+}
+
+/// The title announced that `[at, at + len)` changed ([`crate::announce`]):
+/// it is no longer final, and trackers of its pages (and of the other
+/// addresses showing them) see a write, with no fault: the guards of its
+/// pages open here. With the write watch, only the parts the title wrote
+/// are copied, as for a faulting write.
+pub(crate) fn announce_written(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let mut g = guards();
+    forget_finals(&mut g, first, last);
+    // The write is the title's, as if its fault had marked it.
+    let before = std::mem::replace(&mut g.by_fault, true);
+    changed_in(&mut g, first, last, false, true);
+    g.by_fault = before;
+}
+
+/// The title announced that `[at, at + len)` is complete until freed: the
+/// next take of its changed pages copies them and leaves them unguarded.
+/// Pages already guarded stay so (a write there faults, ends the promise
+/// and is copied as ever).
+pub(crate) fn announce_final(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    guards().finals.extend(first..last);
+}
+
+/// The title announced that `[at, at + len)` is gone.
+pub(crate) fn announce_released(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    forget_finals(&mut guards(), first, last);
+}
+
+/// Pages announced final and not freed since (tests).
+#[cfg(test)]
+pub(crate) fn final_pages(first: usize, last: usize) -> usize {
+    guards().finals.range(first..last).count()
+}
+
+/// Whether page `page` (a page number) is guarded (tests).
+#[cfg(test)]
+pub(crate) fn is_guarded(page: usize) -> bool {
+    guards().protected.contains(&page)
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write. Called before an unmap.
 pub fn title_memory_remapped(at: usize, len: usize) {
@@ -1980,6 +2056,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // address showing the same page shows what it showed before (marking
     // it would also fill it under the lock if a load left it without bytes).
     changed_here(&mut g, first, last, false, true);
+    forget_finals(&mut g, first, last);
     #[cfg(feature = "diagnostics")]
     let marked = started.elapsed();
     // What it showed is not what it shows now: its links go, both ways.

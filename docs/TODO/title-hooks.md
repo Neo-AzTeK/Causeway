@@ -96,4 +96,22 @@ copy-back feed their own modules.
 
 ## Found
 
-(numbers per step go here)
+- Step 1 (generic finals, no hooks): dropped, no run made. From the last
+  stable-scene log on the commit before this branch (copystat lines): a page taken and not written
+  costs one atomic count check per frame, no fault, no protect, so not
+  guarding it again saves nothing; on a page that is not final it would lose
+  the only thing noticing the next write (and the header of `watch.rs` admits
+  memory freed and reallocated under a tracker is not seen). The preparing
+  time sits elsewhere: steps ~0.6-0.9 s, last batch ~0.4-0.7 s, heap texture
+  uploads ~0.4-0.5 s, heaps synced ~0.13-0.16 s of ~1.7-2.4 s; copy-back
+  title writes ~0.55 s; 1326 guard faults, 1385-1630 pages "not guarded"
+  (plain memory, copied whole), 5800 watches. Finality only pays where the
+  title announces it, so it comes with step 5.
+- Step 2 (`announce`): done, `victory-gpu/src/announce.rs` + `watch.rs`
+  (`Guards::finals`; a take copies final pages and does not guard them; a
+  fault, `written`, `released`, a free or a remap ends finality). 4 new
+  tests pass under Wine; clippy clean (default and `diagnostics`). The two
+  `watch` tests failing under Wine (plain-memory guards) fail the same on
+  the branch point. No A/B: nothing calls it yet. `texture_ready` = `written` +
+  `texture::loaded`; `will_read` only records ranges (`take_will_read`),
+  no copy-back consumer until step 8.

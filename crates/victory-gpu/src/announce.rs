@@ -1,0 +1,170 @@
+//! What a title (or the code hooking it) may tell us about its memory, by
+//! meaning and not by the title's functions. Every call is a hint: with none
+//! made (another title, an unknown build, `VICTORY_OFF=title_hooks`) the
+//! detection in [`crate::watch`] finds the same changes, slower, so a missed
+//! hint costs time and nothing else. A wrong hint degrades where it can: a
+//! write that faults on a page announced final ends the promise.
+//!
+//! The calls are free functions taking address ranges; they hold no state of
+//! their own beyond [`will_read`]'s list, and they do nothing while the
+//! switch is off.
+//!
+//! shortcut: a range announced final that nothing guarded when it was
+//! announced stays unguarded after its next copy, so a title write there
+//! goes unseen unless announced ([`written`]); the title's promise is
+//! trusted there.
+
+use std::ops::Range;
+use std::sync::Mutex;
+
+/// Whether announcements are used (`VICTORY_OFF=title_hooks` ignores them,
+/// to compare on one build).
+pub fn enabled() -> bool {
+    crate::switch::kept("title_hooks")
+}
+
+/// The bytes of `range` changed (or are about to): marked changed in every
+/// copy holding them, with no fault needed. The title wrote them, so with
+/// the write watch only the parts it wrote are copied.
+pub fn written(range: Range<usize>) {
+    if enabled() && range.start < range.end {
+        crate::watch::announce_written(range.start, range.end - range.start);
+    }
+}
+
+/// `range` is complete and no longer changes until freed or mapped again:
+/// the next copy of it is its last, and it is not guarded again.
+pub fn final_until_freed(range: Range<usize>) {
+    if enabled() && range.start < range.end {
+        crate::watch::announce_final(range.start, range.end - range.start);
+    }
+}
+
+/// The memory of `range` is gone (as [`crate::title_memory_freed`], for part
+/// of an allocation): nothing there is final any more.
+pub fn released(range: Range<usize>) {
+    if enabled() && range.start < range.end {
+        crate::watch::announce_released(range.start, range.end - range.start);
+    }
+}
+
+/// A texture's bytes in `memory` are complete, `levels` mip levels of them:
+/// the textures staged over it are read now, as after a disk load.
+pub fn texture_ready(memory: Range<usize>, levels: u32) {
+    if !enabled() || memory.start >= memory.end || levels == 0 {
+        return;
+    }
+    crate::watch::announce_written(memory.start, memory.end - memory.start);
+    crate::texture::loaded(memory.start, memory.end - memory.start);
+}
+
+/// Ranges the CPU is about to read results of the GPU in.
+static WILL_READ: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
+
+/// The CPU is about to read `range`, where GPU work wrote: it should be
+/// copied back now. Kept for the copy-back ([`take_will_read`]); with no
+/// consumer it is dropped by the next take.
+pub fn will_read(range: Range<usize>) {
+    if enabled() && range.start < range.end {
+        WILL_READ
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(range);
+    }
+}
+
+/// The ranges announced by [`will_read`] since the last call, sorted and
+/// merged.
+pub fn take_will_read() -> Vec<Range<usize>> {
+    let mut all = std::mem::take(&mut *WILL_READ.lock().unwrap_or_else(|e| e.into_inner()));
+    all.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(all.len());
+    for r in all {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch::{PAGE, tests::{free, pool}, track};
+
+    fn bytes(p: usize, r: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        r.into_iter().map(|(a, b)| (a - p, b - p)).collect()
+    }
+
+    /// An announced write is copied without a fault: its page was guarded,
+    /// is open after the announcement, and the write after it marks nothing
+    /// by a fault.
+    #[test]
+    fn an_announced_write_is_copied_without_a_fault() {
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, 2 * PAGE)]);
+        assert!(crate::watch::is_guarded(p / PAGE));
+        written(p + 8..p + 16);
+        assert!(!crate::watch::is_guarded(p / PAGE), "open: no fault needed");
+        assert!(crate::watch::is_guarded(p / PAGE + 1), "other pages stay");
+        // SAFETY: our pool, open since the announcement.
+        unsafe { ((p + 8) as *mut u8).write_volatile(7) };
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        drop(t);
+        free(p);
+    }
+
+    /// A final range is copied once and not guarded again; a page guarded
+    /// before the announcement stays so, and a write there ends the promise.
+    #[test]
+    fn a_final_range_is_not_guarded_again() {
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        let first = p / PAGE;
+        final_until_freed(p + PAGE..p + 2 * PAGE);
+        assert_eq!(crate::watch::final_pages(first, first + 2), 1);
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, 2 * PAGE)]);
+        assert!(crate::watch::is_guarded(first));
+        assert!(!crate::watch::is_guarded(first + 1), "final: not guarded");
+        assert!(bytes(p, t.take(p, p + 2 * PAGE)).is_empty(), "copied once");
+        // A guarded page announced final, then written: the fault ends it.
+        final_until_freed(p..p + PAGE);
+        // SAFETY: our pool; the fault handler opens the guard.
+        unsafe { (p as *mut u8).write_volatile(1) };
+        assert_eq!(crate::watch::final_pages(first, first + 1), 0);
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        assert!(crate::watch::is_guarded(first), "guarded again as ever");
+        drop(t);
+        free(p);
+    }
+
+    /// `released` and a free drop finality, so the next tenant is guarded.
+    #[test]
+    fn released_drops_a_final_range() {
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        let first = p / PAGE;
+        final_until_freed(p..p + 2 * PAGE);
+        released(p..p + PAGE);
+        assert_eq!(crate::watch::final_pages(first, first + 2), 1);
+        let _ = t.take(p, p + 2 * PAGE);
+        assert!(crate::watch::is_guarded(first), "released: guarded");
+        assert!(!crate::watch::is_guarded(first + 1), "still final");
+        drop(t);
+        free(p);
+        assert_eq!(crate::watch::final_pages(first, first + 2), 0, "freed");
+    }
+
+    #[test]
+    fn will_read_ranges_merge() {
+        will_read(30..40);
+        will_read(10..20);
+        will_read(15..25);
+        will_read(5..5);
+        let got = take_will_read();
+        assert!(got.contains(&(10..25)) && got.contains(&(30..40)), "{got:?}");
+        assert!(take_will_read().is_empty());
+    }
+}
