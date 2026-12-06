@@ -26,6 +26,9 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       since the next submission is still prepared only once the last is
       done. Overlap needs H7.1 itself: preparing while the GPU runs, which
       the code's one-submission-at-a-time users forbid today (`host.rs`).
+      Measured and planned in `overlap-submissions` (2026-12-06): ~100 ms a
+      frame overlapped up to the first step over the running submission's
+      writes; at most the whole preparing (~240 ms) beyond.
 - [x] Copies in video memory (`VICTORY_PROBE_VRAM_COPIES=1`, same pairing):
       frame unchanged now (a third off on 2026-11-29); GPU a little lower,
       copy-back and preparing higher. Stays a probe.

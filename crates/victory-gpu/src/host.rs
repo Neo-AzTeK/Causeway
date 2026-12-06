@@ -1936,8 +1936,12 @@ impl Host {
         if !crate::pause::holding() {
             tests::PREPARED_UNHELD.store(true, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
         self.wait_landed();
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::overlapprobe::begin(started - waiting);
         #[cfg(feature = "diagnostics")]
         let faults = crate::copystat::page_faults();
         #[cfg(feature = "diagnostics")]
@@ -2215,6 +2219,8 @@ impl Host {
             crate::copystat::C::PrepareUs,
             started.elapsed().as_micros() as u64,
         );
+        #[cfg(feature = "diagnostics")]
+        crate::overlapprobe::prepared();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(
             crate::copystat::C::FaultsPrep,
@@ -2742,6 +2748,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::vramcopy::begin_back();
         let marked = crate::shadow::take_marks(&withheld);
+        #[cfg(feature = "diagnostics")]
+        crate::overlapprobe::written(
+            back.iter()
+                .map(|(_, a, n, _)| (*a, a + n))
+                .chain(marked.iter().map(|(_, page)| (*page, page + crate::watch::PAGE)))
+                .chain(written_in_place.iter().map(|&(a, n)| (a as usize, (a + n) as usize))),
+        );
         // `VICTORY_WRITER`: the pipelines of a submission that marked a
         // watched buffer's pages.
         #[cfg(feature = "diagnostics")]
@@ -3880,6 +3893,12 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::overlapprobe::{Hit, touch};
+                        touch(Hit::Copy, dst, dst + len);
+                        touch(Hit::Copy, src, src + len);
+                    }
                     batch.title_written();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     len
@@ -3890,6 +3909,8 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::overlapprobe::touch(crate::overlapprobe::Hit::Copy, src, src + len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     len
                 }
@@ -3920,6 +3941,8 @@ impl HostList {
                     if !marked {
                         batch.flush();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::overlapprobe::touch(crate::overlapprobe::Hit::Snapshot, *address, address + len);
                     shadow.writing(*address, *len, *marked);
                     continue;
                 }

@@ -58,6 +58,8 @@ pub mod memclass;
 mod memory;
 mod mesh;
 pub mod object;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod overlapprobe;
 pub mod pause;
 pub mod pipeline;
 #[cfg_attr(not(windows), allow(dead_code))]

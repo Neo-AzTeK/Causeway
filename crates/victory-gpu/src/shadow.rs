@@ -1275,6 +1275,8 @@ impl Shadow {
         let mut bytes = vec![0; refreshes.len()];
         for &(i, a, b) in &copies {
             bytes[i] += b - a;
+            #[cfg(feature = "diagnostics")]
+            crate::overlapprobe::touch(crate::overlapprobe::Hit::Refresh, a, b);
         }
         // Long copies in pieces, so the pool shares them.
         const PIECE: usize = 256 << 10;

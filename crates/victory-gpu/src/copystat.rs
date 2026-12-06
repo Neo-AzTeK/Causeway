@@ -247,6 +247,23 @@ pub(crate) enum C {
     GpuWindowUs,
     GpuProcessCpuUs,
     GpuOthersCpuUs,
+    /// `VICTORY_PROBE_OVERLAP` (`crate::overlapprobe`): submissions
+    /// prepared, their preparing, the wait before it, the preparing before
+    /// the first step over the last submission's writes, the smaller of
+    /// that and the wait, and submissions with such a step; then those
+    /// steps and their bytes by kind.
+    OverlapSubmissions,
+    OverlapPreparedUs,
+    OverlapWaitUs,
+    OverlapFreeUs,
+    OverlapGainUs,
+    OverlapHitSubmissions,
+    OverlapRefreshHits,
+    OverlapRefreshBytes,
+    OverlapCopyHits,
+    OverlapCopyBytes,
+    OverlapSnapshotHits,
+    OverlapSnapshotBytes,
     GpuBracketed,
 }
 const COUNTERS: usize = C::GpuBracketed as usize + 1;
@@ -679,6 +696,23 @@ pub(crate) fn log(frames: f64) {
         c[C::HeapRanges as usize],
         mb(c[C::HeapRangeBytes as usize]),
     );
+    if c[C::OverlapSubmissions as usize] > 0.0 {
+        tracing::info!(
+            "overlap probe per frame: {:.1} submissions prepared in {:.1} ms after waiting {:.1} ms for the last; {:.1} ms of it before a step over the last one's writes, {:.1} ms of that within the wait; {:.1} submissions with such steps: refreshes {:.0} ({:.2} MB), copies {:.0} ({:.2} MB), snapshots {:.0} ({:.2} MB)",
+            c[C::OverlapSubmissions as usize],
+            ms(c[C::OverlapPreparedUs as usize]),
+            ms(c[C::OverlapWaitUs as usize]),
+            ms(c[C::OverlapFreeUs as usize]),
+            ms(c[C::OverlapGainUs as usize]),
+            c[C::OverlapHitSubmissions as usize],
+            c[C::OverlapRefreshHits as usize],
+            mb(c[C::OverlapRefreshBytes as usize]),
+            c[C::OverlapCopyHits as usize],
+            mb(c[C::OverlapCopyBytes as usize]),
+            c[C::OverlapSnapshotHits as usize],
+            mb(c[C::OverlapSnapshotBytes as usize]),
+        );
+    }
     if c[C::GpuBracketed as usize] > 0.0 {
         tracing::info!(
             "on the GPU per frame: recording {:.1} ms, to the card's start {:.1} ms; on the card: title runs {:.1} ms in {:.0} calls, upload run {:.1} ms (before it {:.1} ms, other queues {:.1} ms, to its start {:.1} ms), to video memory {:.1} ms, read-back {:.1} ms; to the wake {:.1} ms ({:.1} submissions)",
