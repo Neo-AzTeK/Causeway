@@ -163,12 +163,41 @@ struct Guards {
     /// A fault there (a guard from before the announcement) is a broken
     /// promise and ends it.
     finals: BTreeSet<usize>,
-    /// Pages in announce-only mode ([`crate::announce::announce_only`]): never
-    /// guarded, never scanned, copied only where the title said it wrote.
-    only: BTreeSet<usize>,
+    /// Set while an announcement marks pages, which sets `by_fault` too:
+    /// those are not faults (the coverage check counts only real ones).
+    announcing: bool,
+    /// The coverage check of the announcements (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    cover: Cover,
+}
+
+/// Pages in announce-only mode ([`crate::announce::announce_only`]): never
+/// guarded, never scanned, copied only where the title said it wrote. Under
+/// a lock of their own, so that the title's threads announcing there never
+/// wait for the guard lock (which takes and faults hold). Lock order: the
+/// guard lock, then this one; an announcement takes this one alone.
+struct Only {
+    pages: BTreeSet<usize>,
     /// Per announce-only page, the byte ranges announced written since every
     /// tracker took the page (a page nobody announced marks whole).
     announced: BTreeMap<usize, Vec<(usize, usize)>>,
+    /// Pages announced and not yet marked changed in the trackers holding
+    /// them: [`settle_announced`] does it, ahead of anything that reads the
+    /// trackers.
+    pending: BTreeSet<usize>,
+}
+
+static ONLY: Mutex<Only> = Mutex::new(Only {
+    pages: BTreeSet::new(),
+    announced: BTreeMap::new(),
+    pending: BTreeSet::new(),
+});
+
+/// How many pages [`Only::pending`] holds, for a look with no lock.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+fn only() -> std::sync::MutexGuard<'static, Only> {
+    ONLY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -187,8 +216,9 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     whole: BTreeSet::new(),
     by_fault: false,
     finals: BTreeSet::new(),
-    only: BTreeSet::new(),
-    announced: BTreeMap::new(),
+    announcing: false,
+    #[cfg(feature = "diagnostics")]
+    cover: Cover::new(),
 });
 
 #[cfg(not(feature = "diagnostics"))]
@@ -1262,6 +1292,7 @@ impl Tracked {
     /// with no changed page never take the guard lock. The same pages are
     /// taken and guarded as by the takes one by one.
     pub(crate) fn take_many(requests: &[(&Tracked, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+        settle_announced();
         // Per request: its range cut to the tracker, its changed pages, and
         // those wholly inside the range.
         let mut asked: Vec<(usize, usize, Vec<usize>, Vec<usize>)> =
@@ -1307,11 +1338,31 @@ impl Tracked {
         guard_aliases(&mut g, &others);
         #[cfg(feature = "diagnostics")]
         drop(looked);
+        // Which of the pages asked for are announce-only (one look at the
+        // set, under its lock).
+        let in_only: BTreeSet<usize> = {
+            let o = only();
+            if o.pages.is_empty() {
+                BTreeSet::new()
+            } else {
+                asked
+                    .iter()
+                    .flat_map(|a| a.2.iter().chain(&a.3))
+                    .chain(&all)
+                    .filter(|p| o.pages.contains(p))
+                    .copied()
+                    .collect()
+            }
+        };
         // Pages the title announced final are copied and not guarded.
+        #[cfg(feature = "diagnostics")]
+        let whole_asked = all.clone();
         let (finals, all): (Vec<usize>, Vec<usize>) =
-            all.into_iter().partition(|p| g.finals.contains(p) || g.only.contains(p));
+            all.into_iter().partition(|p| g.finals.contains(p) || in_only.contains(p));
         let mut taken: BTreeSet<usize> = protect(&mut g, &all).into_iter().collect();
         taken.extend(finals);
+        #[cfg(feature = "diagnostics")]
+        g.cover.at_take(&taken, &whole_asked);
         // The parts written of each page asked for, read once guarded:
         // nothing writes a guarded page without the lock we hold.
         let parts: BTreeMap<usize, u16> = if write_watch() {
@@ -1321,7 +1372,7 @@ impl Tracked {
             asked_pages.dedup();
             asked_pages
                 .into_iter()
-                .filter(|p| !g.whole.contains(p) && !g.only.contains(p))
+                .filter(|p| !g.whole.contains(p) && !in_only.contains(p))
                 .filter_map(|p| written_parts(p).map(|m| (p, m)))
                 .collect()
         } else {
@@ -1369,9 +1420,10 @@ impl Tracked {
         // Announce-only pages: what was announced of them, and once no
         // tracker holds them changed any more, nothing is owed.
         let mut announced: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-        if !g.only.is_empty() {
+        if !in_only.is_empty() {
+            let mut o = only();
             for &page in &taken {
-                if !g.only.contains(&page) {
+                if !in_only.contains(&page) {
                     continue;
                 }
                 let clean = g.holders.get(&page).is_none_or(|holders| {
@@ -1382,9 +1434,9 @@ impl Tracked {
                     })
                 });
                 let ranges = if clean {
-                    g.announced.remove(&page)
+                    o.announced.remove(&page)
                 } else {
-                    g.announced.get(&page).cloned()
+                    o.announced.get(&page).cloned()
                 };
                 // A page changed with nothing announced (a load, a remap):
                 // whole.
@@ -1429,6 +1481,7 @@ impl Tracked {
 
     /// Whether page `page` (a page number) changed since it was taken.
     pub(crate) fn changed(&self, page: usize) -> bool {
+        settle_announced();
         self.changed
             .0
             .lock()
@@ -1470,6 +1523,7 @@ impl Tracked {
     /// Whether [`Tracked::take`] of `[from, to)` would return anything.
     pub(crate) fn any_changed(&self, from: usize, to: usize) -> bool {
         let (from, to) = (from.max(self.start), to.min(self.end));
+        settle_announced();
         from < to
             && self.changed.2.load(Ordering::Acquire) != 0
             && self
@@ -1753,12 +1807,19 @@ fn changed_here(g: &mut Guards, first: usize, last: usize, save: bool, open_guar
     for page in filled {
         g.filled.remove(&page);
     }
-    if !g.by_fault && !g.only.is_empty() {
-        let pages: Vec<usize> = g.only.range(first..last).copied().collect();
-        for page in pages {
-            g.announced
-                .insert(page, vec![(page * PAGE, (page + 1) * PAGE)]);
+    if !g.by_fault {
+        let mut o = only();
+        if !o.pages.is_empty() {
+            let pages: Vec<usize> = o.pages.range(first..last).copied().collect();
+            for page in pages {
+                o.announced
+                    .insert(page, vec![(page * PAGE, (page + 1) * PAGE)]);
+            }
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if g.by_fault && !g.announcing {
+        g.cover.faulted(first, last);
     }
     if g.by_fault {
         let broken: Vec<usize> = g.finals.range(first..last).copied().collect();
@@ -1799,6 +1860,245 @@ fn mark_holders(g: &mut Guards, first: usize, last: usize, save: bool) {
     }
 }
 
+/// The coverage check of the announcements (diagnostics, with the
+/// graphics heap claimed as [`crate::announce::Claim::Coverage`] and
+/// detection still on): for the heap's pages, whether what a title write
+/// marked by a fault was announced too. A page counts at its take, which is
+/// when announce-only mode would copy it: its written parts (the write
+/// watch's, else the whole page) minus the byte ranges announced since its
+/// last take are what no announcement carried. What is still owed when the
+/// frame ends is a miss; what an announcement carried after the take is
+/// late only.
+#[cfg(feature = "diagnostics")]
+struct Cover {
+    /// The heap's reservations, as page ranges.
+    heap: Vec<(usize, usize)>,
+    /// Heap pages marked by a fault since their last take.
+    faulted: BTreeSet<usize>,
+    /// Per heap page the byte ranges announced since its last take.
+    told: BTreeMap<usize, Vec<(usize, usize)>>,
+    /// Per heap page the byte ranges taken with no announcement over them,
+    /// until one comes.
+    owed: BTreeMap<usize, Vec<(usize, usize)>>,
+    frame: Tally,
+    total: Tally,
+    frames: u64,
+}
+
+/// What the check counted in a frame (or in the run).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Tally {
+    /// Heap pages marked by a fault and taken, and of them those with every
+    /// written part announced, and those not at the take (with their bytes).
+    faulted: u64,
+    covered: u64,
+    uncovered: u64,
+    uncovered_bytes: u64,
+    /// Faults in the ranges only the GPU writes (nothing is owed there).
+    card_only: u64,
+    /// Heap pages taken whole with no guard on them: detection has no fault
+    /// to show for them.
+    unguarded: u64,
+    /// Still unannounced at the end of the frame: pages and bytes.
+    missed: u64,
+    missed_bytes: u64,
+    /// By the region's name: pages not covered at the take, pages and bytes
+    /// missed.
+    regions: BTreeMap<&'static str, (u64, u64, u64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Tally {
+    fn add(&mut self, o: &Tally) {
+        self.faulted += o.faulted;
+        self.covered += o.covered;
+        self.uncovered += o.uncovered;
+        self.uncovered_bytes += o.uncovered_bytes;
+        self.card_only += o.card_only;
+        self.unguarded += o.unguarded;
+        self.missed += o.missed;
+        self.missed_bytes += o.missed_bytes;
+        for (name, r) in &o.regions {
+            let t = self.regions.entry(*name).or_default();
+            (t.0, t.1, t.2) = (t.0 + r.0, t.1 + r.1, t.2 + r.2);
+        }
+    }
+
+    fn line(&self) -> String {
+        let regions: Vec<String> = self
+            .regions
+            .iter()
+            .map(|(n, r)| format!("{n}: {} at take, {} missed ({} KiB)", r.0, r.1, r.2 / 1024))
+            .collect();
+        format!(
+            "{} pages marked by a fault ({} fully announced, {} not at the take: {} KiB); {} heap pages \
+             taken unguarded; {} faults in card-only ranges; unannounced at the frame's end: {} pages, {} KiB [{}]",
+            self.faulted,
+            self.covered,
+            self.uncovered,
+            self.uncovered_bytes / 1024,
+            self.unguarded,
+            self.card_only,
+            self.missed,
+            self.missed_bytes / 1024,
+            regions.join("; "),
+        )
+    }
+}
+
+/// `ranges` (sorted, merged) without `taken` (the same).
+#[cfg(feature = "diagnostics")]
+fn without_ranges(ranges: Vec<(usize, usize)>, taken: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (mut a, b) in ranges {
+        for &(ta, tb) in taken {
+            if tb <= a || ta >= b {
+                continue;
+            }
+            if ta > a {
+                out.push((a, ta));
+            }
+            a = a.max(tb);
+            if a >= b {
+                break;
+            }
+        }
+        if a < b {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+impl Cover {
+    const fn new() -> Self {
+        Cover {
+            heap: Vec::new(),
+            faulted: BTreeSet::new(),
+            told: BTreeMap::new(),
+            owed: BTreeMap::new(),
+            frame: Tally::EMPTY,
+            total: Tally::EMPTY,
+            frames: 0,
+        }
+    }
+
+    fn in_heap(&self, page: usize) -> bool {
+        self.heap.iter().any(|&(a, b)| (a..b).contains(&page))
+    }
+
+    /// Pages `[first, last)` were marked by a title write fault.
+    fn faulted(&mut self, first: usize, last: usize) {
+        for page in first..last {
+            if self.in_heap(page) {
+                self.faulted.insert(page);
+            }
+        }
+    }
+
+    /// `[at, end)` was announced.
+    fn told(&mut self, at: usize, end: usize) {
+        if self.heap.is_empty() {
+            return;
+        }
+        for page in at / PAGE..end.div_ceil(PAGE) {
+            if !self.in_heap(page) {
+                continue;
+            }
+            let (a, b) = (at.max(page * PAGE), end.min((page + 1) * PAGE));
+            add_range(self.told.entry(page).or_default(), a, b);
+            if let Some(owed) = self.owed.get_mut(&page) {
+                *owed = without_ranges(std::mem::take(owed), &[(a, b)]);
+                if owed.is_empty() {
+                    self.owed.remove(&page);
+                }
+            }
+        }
+    }
+
+    /// A take gave `taken` (pages) to copy; `whole` are the pages asked for
+    /// whole, of which those not in `taken` are not guarded.
+    fn at_take(&mut self, taken: &BTreeSet<usize>, whole: &[usize]) {
+        if self.heap.is_empty() {
+            return;
+        }
+        let unguarded = whole.iter().filter(|p| !taken.contains(p) && self.in_heap(**p)).count();
+        self.frame.unguarded += unguarded as u64;
+        for &page in taken {
+            if !self.in_heap(page) {
+                continue;
+            }
+            let was_faulted = self.faulted.remove(&page);
+            let told = self.told.remove(&page).unwrap_or_default();
+            if !was_faulted {
+                continue;
+            }
+            if crate::announce::is_card_only(page * PAGE) {
+                self.frame.card_only += 1;
+                continue;
+            }
+            let mask = if write_watch() { written_parts(page) } else { None };
+            let owed = without_ranges(written_runs(page, mask), &told);
+            self.frame.faulted += 1;
+            if owed.is_empty() {
+                self.frame.covered += 1;
+                continue;
+            }
+            self.frame.uncovered += 1;
+            self.frame.uncovered_bytes += owed.iter().map(|(a, b)| (b - a) as u64).sum::<u64>();
+            self.frame.regions.entry(crate::announce::name_of(page * PAGE)).or_default().0 += 1;
+            self.owed.insert(page, owed);
+        }
+    }
+
+    /// The frame ended: what is still owed is missed. The line of the frame.
+    fn frame_done(&mut self) {
+        if self.heap.is_empty() {
+            return;
+        }
+        for (&page, owed) in &self.owed {
+            let bytes: usize = owed.iter().map(|(a, b)| b - a).sum();
+            self.frame.missed += 1;
+            self.frame.missed_bytes += bytes as u64;
+            let r = self.frame.regions.entry(crate::announce::name_of(page * PAGE)).or_default();
+            (r.1, r.2) = (r.1 + 1, r.2 + bytes as u64);
+        }
+        self.owed.clear();
+        self.frames += 1;
+        let frame = std::mem::take(&mut self.frame);
+        if frame.faulted + frame.unguarded + frame.card_only + frame.missed > 0 {
+            tracing::info!("heap coverage, frame {}: {}", self.frames, frame.line());
+        }
+        self.total.add(&frame);
+        if self.frames.is_multiple_of(300) {
+            tracing::info!("heap coverage, {} frames in all: {}", self.frames, self.total.line());
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Tally {
+    const EMPTY: Tally = Tally {
+        faulted: 0,
+        covered: 0,
+        uncovered: 0,
+        uncovered_bytes: 0,
+        card_only: 0,
+        unguarded: 0,
+        missed: 0,
+        missed_bytes: 0,
+        regions: BTreeMap::new(),
+    };
+}
+
+/// `[at, at + len)` is the title's graphics heap, under the coverage check.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cover_heap(at: usize, len: usize) {
+    guards().cover.heap.push((at / PAGE, (at + len).div_ceil(PAGE)));
+}
+
 /// At each presented frame (diagnostics): counts the tracked pages written
 /// in it, and those written the frame before too.
 #[cfg(feature = "diagnostics")]
@@ -1815,6 +2115,7 @@ pub(crate) fn frame_done() {
     g.written_before = written;
     let copied = std::mem::take(&mut g.copied);
     crate::copystat::add(crate::copystat::C::DistinctTakenPages, copied.len() as u64);
+    g.cover.frame_done();
 }
 
 /// A write into title memory the guards do not see, under way: its pages
@@ -1986,11 +2287,7 @@ fn forget_finals(g: &mut Guards, first: usize, last: usize) {
 /// Pages `[first, last)` are gone: not final, not announce-only.
 fn forget_pages(g: &mut Guards, first: usize, last: usize) {
     forget_finals(g, first, last);
-    let pages: Vec<usize> = g.only.range(first..last).copied().collect();
-    for page in pages {
-        g.only.remove(&page);
-        g.announced.remove(&page);
-    }
+    forget_only(first, last);
 }
 
 /// Puts `[at, at + len)` in announce-only mode, or takes it out (`on`
@@ -2005,62 +2302,128 @@ pub(crate) fn announce_only(at: usize, len: usize, on: bool) {
         for page in first..last {
             open(&mut g, page);
         }
-        g.only.extend(first..last);
+        let mut o = only();
+        o.pages.extend(first..last);
         // Whatever is owed now is copied whole once.
         for page in first..last {
-            g.announced.insert(page, vec![(page * PAGE, (page + 1) * PAGE)]);
+            o.announced.insert(page, vec![(page * PAGE, (page + 1) * PAGE)]);
         }
     } else {
-        let pages: Vec<usize> = g.only.range(first..last).copied().collect();
-        for page in pages {
-            g.only.remove(&page);
-            g.announced.remove(&page);
-        }
+        forget_only(first, last);
         // Nothing was watching: every copy takes the range again, which
         // guards it.
         changed_in(&mut g, first, last, false, true);
     }
 }
 
+/// Pages `[first, last)` leave announce-only mode.
+fn forget_only(first: usize, last: usize) {
+    let mut o = only();
+    let pages: Vec<usize> = o.pages.range(first..last).copied().collect();
+    for page in pages {
+        o.pages.remove(&page);
+        o.announced.remove(&page);
+    }
+    o.pending.retain(|p| !(first..last).contains(p));
+    PENDING.store(o.pending.len(), Ordering::Release);
+}
+
+/// Adds `[a, b)` to the sorted, merged byte ranges of a page.
+fn add_range(ranges: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    ranges.push((a, b));
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(a, b) in ranges.iter() {
+        match merged.last_mut() {
+            Some((_, e)) if a <= *e => *e = (*e).max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *ranges = merged;
+}
+
 /// The title announced that `[at, at + len)` changed ([`crate::announce`]):
 /// it is no longer final, and trackers of its pages (and of the other
 /// addresses showing them) see a write, with no fault: the guards of its
 /// pages open here. With the write watch, only the parts the title wrote
-/// are copied, as for a faulting write.
+/// are copied, as for a faulting write. The announce-only pages of it are
+/// recorded under their own lock and marked in the trackers by the next
+/// look at them ([`settle_announced`]); the guard lock is taken only for
+/// the rest.
 pub(crate) fn announce_written(at: usize, len: usize) {
     if len == 0 {
         return;
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    let mut g = guards();
-    forget_finals(&mut g, first, last);
-    // The write is the title's, as if its fault had marked it.
-    let before = std::mem::replace(&mut g.by_fault, true);
-    changed_in(&mut g, first, last, false, true);
-    g.by_fault = before;
-    if !g.only.is_empty() {
-        let end = at.saturating_add(len);
-        for page in first..last {
-            if !g.only.contains(&page) {
-                continue;
-            }
-            let (a, b) = (at.max(page * PAGE), end.min((page + 1) * PAGE));
-            let ranges = g.announced.entry(page).or_default();
-            // Whole already: nothing to add.
-            if ranges.first() != Some(&(page * PAGE, (page + 1) * PAGE)) {
-                ranges.push((a, b));
-                ranges.sort_unstable();
-                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-                for &(a, b) in ranges.iter() {
-                    match merged.last_mut() {
-                        Some((_, e)) if a <= *e => *e = (*e).max(b),
-                        _ => merged.push((a, b)),
+    let end = at.saturating_add(len);
+    // The runs of pages that are not announce-only.
+    let mut rest: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut o = only();
+        if o.pages.is_empty() {
+            rest.push((first, last));
+        } else {
+            for page in first..last {
+                if !o.pages.contains(&page) {
+                    match rest.last_mut() {
+                        Some((_, e)) if *e == page => *e += 1,
+                        _ => rest.push((page, page + 1)),
                     }
+                    continue;
                 }
-                *ranges = merged;
+                let (a, b) = (at.max(page * PAGE), end.min((page + 1) * PAGE));
+                let ranges = o.announced.entry(page).or_default();
+                // Whole already: nothing to add.
+                if ranges.first() != Some(&(page * PAGE, (page + 1) * PAGE)) {
+                    add_range(ranges, a, b);
+                }
+                o.pending.insert(page);
             }
+            PENDING.store(o.pending.len(), Ordering::Release);
         }
     }
+    if rest.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for (first, last) in rest {
+        forget_finals(&mut g, first, last);
+        // The write is the title's, as if its fault had marked it.
+        let before = std::mem::replace(&mut g.by_fault, true);
+        g.announcing = true;
+        changed_in(&mut g, first, last, false, true);
+        g.announcing = false;
+        g.by_fault = before;
+    }
+    #[cfg(feature = "diagnostics")]
+    g.cover.told(at, end);
+}
+
+/// Marks changed, in the trackers holding them, the announce-only pages
+/// announced since the last time: ahead of anything that reads the trackers'
+/// changed pages. With none pending, one load.
+fn settle_announced() {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = guards();
+    let pending = {
+        let mut o = only();
+        PENDING.store(0, Ordering::Release);
+        std::mem::take(&mut o.pending)
+    };
+    let before = std::mem::replace(&mut g.by_fault, true);
+    g.announcing = true;
+    let mut pages = pending.into_iter().peekable();
+    while let Some(first) = pages.next() {
+        let mut last = first + 1;
+        while pages.next_if_eq(&last).is_some() {
+            last += 1;
+        }
+        changed_in(&mut g, first, last, false, true);
+    }
+    g.announcing = false;
+    g.by_fault = before;
 }
 
 /// The title announced that `[at, at + len)` is complete until freed: the
@@ -2082,6 +2445,12 @@ pub(crate) fn announce_released(at: usize, len: usize) {
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     forget_pages(&mut guards(), first, last);
+}
+
+/// Holds the guard lock until dropped (tests).
+#[cfg(test)]
+pub(crate) fn hold_guard_lock() -> impl Sized {
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Pages announced final and not freed since (tests).

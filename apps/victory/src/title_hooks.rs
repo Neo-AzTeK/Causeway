@@ -62,6 +62,9 @@ pub fn install(base: usize, build: Option<&victory_game::KnownBuild>) -> usize {
     }
     heap::all_in();
     println!("title hooks    {done} of {} hooked", sites.len());
+    // The heap's reservations: detection stays on them, and a diagnostics
+    // build checks what the announcements cover of what faults mark.
+    victory_gpu::announce::claim(hooks::heap::GRAPHICS_HEAP_FLAGS, victory_gpu::announce::Claim::Coverage);
     done
 }
 

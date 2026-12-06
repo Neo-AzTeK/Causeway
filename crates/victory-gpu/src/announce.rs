@@ -74,9 +74,51 @@ type Layout = (Vec<Range<usize>>, Vec<(Range<usize>, &'static str)>);
 /// passed: what a title's own code is known to name its memory by.
 static RESERVATIONS: Mutex<Vec<(Range<usize>, u64)>> = Mutex::new(Vec::new());
 
+/// What to do with the reservations made with one set of XMem flags, from
+/// [`claim`] on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Detection stays; in a diagnostics build the announcements are checked
+    /// against the faults that mark the same pages (`watch` coverage).
+    Coverage,
+    /// The memory is in announce-only mode ([`announce_only`]).
+    AnnounceOnly,
+}
+
+static CLAIM: Mutex<Option<(u64, Claim)>> = Mutex::new(None);
+
+/// From now on the reservations made with `flags` are treated as `claim`
+/// says (those already made too). One claim: the title's graphics heap.
+pub fn claim(flags: u64, claim: Claim) {
+    *CLAIM.lock().unwrap_or_else(|e| e.into_inner()) = Some((flags, claim));
+    for range in reservations(flags) {
+        claimed(range, claim);
+    }
+}
+
+fn claimed(range: Range<usize>, claim: Claim) {
+    println!(
+        "title hooks    heap reservation {:#x}..{:#x} ({:?})",
+        range.start, range.end, claim
+    );
+    match claim {
+        Claim::AnnounceOnly => announce_only(range),
+        #[cfg(feature = "diagnostics")]
+        Claim::Coverage => crate::watch::cover_heap(range.start, range.end - range.start),
+        #[cfg(not(feature = "diagnostics"))]
+        Claim::Coverage => {}
+    }
+}
+
 /// The title reserved `range` with XMem `flags`.
 pub fn reserved(range: Range<usize>, flags: u64) {
-    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((range, flags));
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((range.clone(), flags));
+    let claim = *CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((f, claim)) = claim
+        && f == flags
+    {
+        claimed(range, claim);
+    }
 }
 
 /// The reservations made with these XMem flags, in the order made.
@@ -264,6 +306,31 @@ mod tests {
         // SAFETY: our pool; the handler opens the guard.
         unsafe { (p as *mut u8).write_volatile(2) };
         assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(0, PAGE)]);
+        drop(t);
+        free(p);
+    }
+
+    /// Announcing announce-only pages does not wait for the guard lock, and
+    /// the taker still sees them.
+    #[test]
+    fn an_announce_only_announcement_does_not_take_the_guard_lock() {
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        announce_only(p..p + 2 * PAGE);
+        let _ = t.take(p, p + 2 * PAGE);
+        let held = crate::watch::hold_guard_lock();
+        let (done, heard) = std::sync::mpsc::channel();
+        let addr = p;
+        let announcer = std::thread::spawn(move || {
+            written(addr + 10..addr + 20);
+            done.send(()).ok();
+        });
+        let finished = heard.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        announcer.join().expect("joined");
+        assert!(finished.is_ok(), "waited for the guard lock");
+        assert_eq!(bytes(p, t.take(p, p + 2 * PAGE)), [(10, 20)]);
+        detection(p..p + 2 * PAGE);
         drop(t);
         free(p);
     }
