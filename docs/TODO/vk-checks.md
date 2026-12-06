@@ -15,6 +15,16 @@ around it, and what was decided about libraries.
 - [ ] Run `cargo xtask spirv-val --run` in CI-like checks before Vulkan runs:
       an emitted module spirv-val refuses must never reach the driver (run
       vkr-3-dump had 6 before the id-0 fix; 0 now).
+- [ ] (tried 2026-12-06, no way found yet) Under Wine the layer never ran: the
+      host loader finds the Linux layer (`VK_LAYER_PATH` with the flatpak
+      SDK's `libVkLayer_khronos_validation.so` + json, `vulkaninfo` lists
+      it), but with `VK_INSTANCE_LAYERS`, `VK_LAYER_PATH` and a settings
+      file logging to a file, 3 runs wrote no log, and a layer named by the
+      title fails: Wine logs "Loading explicit layers is not supported" and
+      `vkCreateInstance` returns `ERROR_LAYER_NOT_PRESENT` (we retry without).
+      Ideas: a Windows layer registered as implicit in the prefix registry
+      (not tried), or running the same Vulkan calls natively on Linux
+      (a replay, `docs/replay.md`).
 - [ ] Vulkan validation layers in the Wine prefix (`VICTORY_VK_VALIDATION`),
       with synchronization validation for tests and short runs: catches API
       misuse such as the freed descriptor set; does not see BDA reads of
