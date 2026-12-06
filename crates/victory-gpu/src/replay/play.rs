@@ -218,6 +218,10 @@ impl Options {
     }
 }
 
+/// Upper bounds (microseconds) of [`Report::spread`]'s bands: which part of
+/// the card's time is many short commands, which a few long ones.
+const SPREAD: [f64; 7] = [5.0, 10.0, 20.0, 50.0, 200.0, 1000.0, f64::INFINITY];
+
 /// How a run went.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -233,6 +237,9 @@ pub struct Report {
     pub categories: Vec<(String, f64, u32)>,
     /// With detailed timing: ms, count and name of the costliest pipelines.
     pub shaders: Vec<(f64, u32, String)>,
+    /// With detailed timing, of the last loop: commands by their own time
+    /// ([`SPREAD`] bounds), as ms and count in each.
+    pub spread: Vec<(f64, u32)>,
     /// Against the presented picture: dB (infinite: the same), and whether
     /// its bytes are the same.
     pub picture: Option<(f64, bool)>,
@@ -281,6 +288,14 @@ impl Report {
             let _ = writeln!(t, "  by kind of command, ms (commands):");
             for (name, ms, n) in &self.categories {
                 let _ = writeln!(t, "    {ms:8.2}  {n:6}  {name}");
+            }
+        }
+        if !self.spread.is_empty() {
+            let _ = writeln!(t, "  commands by their own time, ms (commands):");
+            let mut low = 0.0;
+            for (&high, &(ms, n)) in SPREAD.iter().zip(&self.spread) {
+                let _ = writeln!(t, "    {low:>6} to {high:<6} us: {ms:8.2}  {n:6}");
+                low = high;
             }
         }
         if !self.shaders.is_empty() {
@@ -4314,6 +4329,21 @@ impl Player {
                     }
                 }
             }
+            // The last loop's commands by their own time, barriers left out.
+            let mut spread = vec![(0.0, 0u32); SPREAD.len()];
+            for l in built.steps.iter().flat_map(|(_, l)| l) {
+                let mut before = stamps[l.first as usize];
+                for &(at, kind, _) in &l.stamps {
+                    let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
+                    before = before.max(stamps[at]);
+                    if kind == "barriers" {
+                        continue;
+                    }
+                    let band = SPREAD.iter().position(|&h| ms * 1e3 < h).unwrap_or(SPREAD.len() - 1);
+                    spread[band] = (spread[band].0 + ms, spread[band].1 + 1);
+                }
+            }
+            report.spread = spread;
             for (k, (ms, n)) in of_kind {
                 let all = kinds.entry(k).or_default();
                 all.0.push(ms);

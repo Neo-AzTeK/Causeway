@@ -374,6 +374,19 @@ pub fn plain_substores() -> bool {
     })
 }
 
+/// With the `diagnostics` feature, `VICTORY_PROBE_NO_LOCKSTEP=1`: the
+/// barriers that keep two host waves of 32 in step for one console wave of
+/// 64 (`lockstep`) are left out. Wrong where the halves exchange values: it
+/// measures what keeping them in step costs. Part of the translation, so
+/// the shader cache keys on it.
+pub fn no_lockstep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && std::env::var("VICTORY_PROBE_NO_LOCKSTEP").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {

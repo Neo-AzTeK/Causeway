@@ -4357,7 +4357,7 @@ impl<'a> Lower<'a> {
     /// The barrier before instruction `i` of block `b`, if the console's
     /// waves do without one there.
     fn lockstep_barrier(&mut self, b: usize, i: usize) {
-        if self.lockstep.contains(&(b, i)) {
+        if self.lockstep.contains(&(b, i)) && !super::no_lockstep() {
             let mode = self.s.m.i32(1 | 8);
             let void = self.s.t.void;
             self.s

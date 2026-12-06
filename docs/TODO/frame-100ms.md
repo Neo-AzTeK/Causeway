@@ -202,4 +202,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       figures here, taken with it on, overstate the GPU part by ~150-
       250 ms: timing runs for this goal pass `--env VICTORY_D3D12_DRED=0`.
       Left against the replay's ~430 busy: ~50-100 ms.
+- [ ] Where the card's ~430 ms go (2026-12-06, wrec-41, `--timing
+      detailed`, ~17,000 commands and ~39,000 barriers): by their own
+      time, under 20 us ~21,000 commands ~115 ms, 20-200 us ~5,600
+      ~266 ms, over 200 us ~310 ~200 ms; the costliest program 28 ms. No
+      one lever: every program costs. Ruled out on the whole frame:
+      two waves of 32 kept in step for one of 64
+      (`VICTORY_PROBE_NO_LOCKSTEP=1`, 58 programs: 474 against 486 ms,
+      within the spread); the sub-dword store probe changes no program
+      of this frame.
+- [ ] The frame's serial path, DRED off: ~28 waited submissions a frame,
+      each prepared, run and copied back in turn. Copy-back's "title
+      writes" ~85 ms; preparing's moves ~97 ms. The title's recording
+      threads spend ~1.3 s of CPU a frame in our layer (binding tables
+      ~930 ms, indirect calls ~880 ms) beside the GPU, not on that path.
 - [ ] Preparing: `frame-preparing-cost`.

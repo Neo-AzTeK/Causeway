@@ -65,15 +65,16 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, [read_marks(), victory_shader::emit::plain_substores()])
+        key(victory_shader::SOURCE_HASH, ENCODING, limit, [read_marks(), victory_shader::emit::plain_substores(), victory_shader::emit::no_lockstep()])
     })
 }
 
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
-/// `switches`: read marks, the plain sub-dword store probe.
-fn key(translator: &str, encoding: &[u8], limit: u32, switches: [bool; 2]) -> [u8; 32] {
+/// `switches`: read marks, the plain sub-dword store probe, the no-lockstep
+/// probe.
+fn key(translator: &str, encoding: &[u8], limit: u32, switches: [bool; 3]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
     h.update(blake3::hash(encoding).as_bytes());
@@ -695,21 +696,21 @@ mod tests {
     /// written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let on = [true, false];
+        let on = [true, false, false];
         let k = key("0123456789abcdef", b"encoding", 1 << 20, on);
         assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, on));
         assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, on));
         assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, on));
         assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, on));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [false, false]));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [true, true]));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [false, false, false]));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, [true, true, true]));
         assert_eq!(
             *build(),
             key(
                 victory_shader::SOURCE_HASH,
                 ENCODING,
                 victory_shader::emit::loop_limit(),
-                [read_marks(), victory_shader::emit::plain_substores()]
+                [read_marks(), victory_shader::emit::plain_substores(), victory_shader::emit::no_lockstep()]
             )
         );
         // The encoding part is this file as built.

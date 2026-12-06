@@ -209,7 +209,8 @@ capture. Each loop puts back what the one before changed and sends the frame
 without waiting between submissions. Reported, from timestamps on the card:
 the frame (first list's start to last list's end), each submission, copies
 that stand for what the CPU wrote between submissions (not the title's cost),
-and gaps. With `--timing detailed`, each command: sums by kind and the
+and gaps. With `--timing detailed`, each command: sums by kind, the
+commands by their own time in bands (many short ones or a few long), and the
 costliest pipelines with the names the runtime logs and their DXIL hashes
 (blake3). A command's time is from the end of the one before to its own end:
 draws overlap, so it is a share of the list, not a cost alone; the extra
