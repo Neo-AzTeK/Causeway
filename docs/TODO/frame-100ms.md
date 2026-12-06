@@ -110,8 +110,22 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       ~1,375 -> 1,183 ms. These copies are made before shaders write
       them and are 4 MiB, so `large` (16 MiB and more, decided when a
       copy is made, never moved: `vramcopy.rs`) leaves them in system
-      memory. Next lever: copies the card writes in video memory, which
-      needs a copy to move there once shaders are seen writing it (page
-      marks), or the written ones known when they are made. Then judge
-      3b90, 3df6 and f6e4 again with those copies in place.
+      memory. Every buffer the recorded card wrote (228, 550 MB;
+      `--only-buffers written`) on the card: frame ~1,375 -> 908 ms, the
+      ceiling of this lever.
+- [ ] Copies made for shaders' writes (root UAVs, unordered views) go to
+      video memory whatever their size (2026-12-06, the default;
+      `VICTORY_PROBE_VRAM_COPIES=size` for the size rule alone), and
+      page-table writes there come back in one list per list. Merge gate
+      against main: GPU 994 against 1,138 ms (improvement), frame 1,367
+      against 1,566 (within noise). It catches a part: by the run's end
+      shaders had written 119 copies in video memory (569 MB) and 512 in
+      system memory (1,056 MB), made first for a read, whose place is
+      then fixed (`copies shaders write (probe)` lines). Next: those, by
+      moving a copy once it is seen written (its address is in views,
+      recorded lists and the page table, so a move keeps the address:
+      reserved buffers whose tiles are remapped, or rewrite every holder),
+      or by knowing at creation (a list of written windows kept with the
+      cache from earlier runs, if the title's addresses repeat). Then
+      judge 3b90, 3df6 and f6e4 again.
 - [ ] Preparing: `frame-preparing-cost`.
