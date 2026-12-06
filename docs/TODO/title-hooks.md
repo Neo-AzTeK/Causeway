@@ -164,3 +164,34 @@ copy-back feed their own modules.
   their own, not the guard lock, which showed ~400 ms unattributed in the
   step 4 on-run.
 
+- Heap-event port (2026-12-06, branch `title-hooks`), steps 1-3 of the plan
+  done, step 4 (announce-only, A/B) NOT done: stopped at the coverage check.
+  - Commits: the 17 hooks (`hooks/heap.rs` table and layouts,
+    `apps/victory/src/title_hooks/heap.rs` handlers, from larp-amd a02f916
+    `apps/larp/src/heap_events.rs`); announce-only announcements under their
+    own lock (`watch::ONLY`) with the coverage check (one commit, the hunks
+    in `watch.rs` interleave); XMem reservations recorded wherever the title
+    places them. Install is all or none (verified on the stable build: 17 of
+    17 hooked), opt-in by `VICTORY_TITLE_HOOKS=1`.
+  - Heap extent: larp takes it from the XMem reservations with flags 0x27
+    (`regions::with_flags`), not from the hooks. Ours: `XMemVirtualAlloc`
+    calls `announce::reserved(range, flags)`; `announce::claim(flags, ..)`
+    applies to those ranges (`Coverage` now, `AnnounceOnly` for step 4).
+  - Not ported on purpose: `without_unheld` (a view-finish list rewrite, a
+    hang workaround, not an announcement), `reflex::frame_built()` in the
+    flip hook, the diagnostics-only `hit_record` hook.
+  - Coverage run (diagnostics build, detection on, stable scene, 300 s, world
+    reached, no crash/hang; 0.3 fps, preparing 2066 ms, copying back 893 ms,
+    median of 17 lines): 900 frames in all, 3146 heap pages marked by a
+    fault, 1132 fully announced, 2014 not announced at the take, 1376 still
+    unannounced at the frame's end (44% of the faulted pages, ~1.5 pages =
+    ~96 KiB per frame). 0 pages taken unguarded, 0 faults in card-only
+    ranges. The misses: "other" (heap pages in no named region) 1339 of the
+    1376, ~85 MB; the frame heaps' buffers ~35 pages (frame heap 1 buffers
+    0/1 most). The transient pool and the write-back pool: 0 missed.
+    Announce-only would leave those pages stale, so the heap stays on
+    detection. Next: name the "other" pages (which reservation, which
+    offsets) and find the title writer (`VICTORY_WRITER`), then hook or
+    exempt it; only then step 4.
+  - Wine tests: victory 22, victory-game 21 pass; victory-gpu announce+watch
+    27 pass, the same 2 plain-memory failures as the baseline.
