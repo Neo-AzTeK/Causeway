@@ -85,6 +85,25 @@ Switch runs (same settings, 150 s):
   an earlier batch still reads it, the sampled RT the draw reads.
 - spirv-val: 12 emitted modules in each of vkr-8/10/11, all pass.
 
+## A lost device no longer stops the run (vkr-12, 2026-12-06)
+
+Before: after the ring reset the title kept running, but every frame spent
+~2 s in bounded acquire/fence retries on the dead device (vkr-10: frame
+lines stop at 128, scripted keys still pressed at 144 s). Now each queue
+submit, wait, bind and present goes through `vk::check`: the first
+`ERROR_DEVICE_LOST` ends the run unless `VICTORY_SURVIVE_REMOVAL=1` (smoke
+sets it), which logs it with the journal and sets `vk::lost()`. From then
+on every `VkContext` entry point returns at once and draws and dispatches
+are refused "device lost"; the context stays, so nothing falls back to
+D3D12 (the owner's direction: the Vulkan path is to drop D3D12).
+
+- vkr-12 (first form, which hid the context instead): ring timeout at
+  ~frame 250, caught at "present submit"; the run went on to **frame
+  1700** (vkr-10 stopped at 128), all draws and dispatches refused "device
+  lost". The hung job, named a third time: **the RECTLIST draw
+  `[58d926085fca4999, edc1cad8ffb79bc9]` alone** (#1539), an upload behind it.
+- The RECTLIST draw is now in all 3 named hangs (vkr-8, 10, 12).
+
 Switches (diagnostics builds): `VICTORY_VK_NO_COMPOSE_BLIT` turns off the
 post-draw blit of an offscreen RT into the shown plane (`draw.rs`);
 `VICTORY_VK_NO_COMPOSITE` makes the present only clear the swapchain image,
