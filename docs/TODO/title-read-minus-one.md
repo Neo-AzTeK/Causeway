@@ -176,3 +176,18 @@ stops.
       address. Lead: a copy-back over a page the title wrote through
       another address since the copy took it puts the copy's stale bytes
       back. Next: watch-7 with `VICTORY_PROBE_STALE_BACK` counts it.
+- [ ] watch-7, watch-8, map-3 (no stop). No copy-back beside code in
+      watch-7/8, so the stale write-back probe had nothing to catch (it
+      kept bytes only for pages shown elsewhere when taken). map-3: the
+      page-mapping copies take pool pages from the title's linear view
+      (0x9b6000000, 3.9 GiB), not from 16 GiB below; the CPU addresses
+      16 GiB below tiled-heap pages are the title's own mappings, made at
+      the same moment. watch-6's byte watch caught the stop's cause 26 s
+      before: copy-back from the page-table copy of title buffer
+      0x70e400000+0x400000 put 22 bytes of floats at 0x70e76e500 and zeros
+      over 0x70e76e518..: the object at 0x30e76e510 (same physical page),
+      whose bytes title memory held and the copy did not (the copy older
+      than the object). An in-place copy was open over that page too, and
+      a host copy of a buffer takes such pages from in-place ones in the
+      page table (`memory::table_into`). Next: the probe now keeps block
+      hashes of every page a copy takes (watch-9).

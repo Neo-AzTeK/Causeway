@@ -516,7 +516,7 @@ impl Shadow {
         // The copy holds the page as title memory now has it.
         #[cfg(feature = "diagnostics")]
         if from == page && to == page + PAGE {
-            stale_back::took(id, host.to_vec());
+            stale_back::took(id, host);
         }
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
@@ -1418,8 +1418,8 @@ impl Shadow {
         bytes
     }
 
-    /// `VICTORY_PROBE_STALE_BACK`: the copy's bytes `[from, to)` as it now
-    /// holds them, kept for pages shown at another address too.
+    /// `VICTORY_PROBE_STALE_BACK`: the copy's whole pages in `[from, to)` as
+    /// it now holds them.
     #[cfg(feature = "diagnostics")]
     fn stale_took(&self, from: usize, to: usize) {
         let start = self.start as usize;
@@ -1432,7 +1432,7 @@ impl Shadow {
             }
             let mut bytes = vec![0u8; PAGE];
             if self.host_read(page - start, &mut bytes) {
-                stale_back::took(id, bytes);
+                stale_back::took(id, &bytes);
             }
         }
     }
@@ -1783,35 +1783,43 @@ pub(crate) fn take_reads() -> Vec<u32> {
 // shortcut: marks do not tell lists apart: a page that a withheld list and
 // another both wrote through views goes back unless the withheld list
 // declared it.
-/// `VICTORY_PROBE_STALE_BACK=1` (diagnostics): for pages of host copies
-/// that title memory shows at another address too, the bytes each copy
-/// last took or put back, so that a copy-back through the page table can
-/// tell the dwords shaders changed (the copy's bytes differ from those)
-/// from the dwords only title memory changed since (the copy's are as it
-/// took them): a copy-back writing the latter undoes title writes it did
-/// not see. Kept for the [`KEPT`] pages taken last.
+/// `VICTORY_PROBE_STALE_BACK=1` (diagnostics): for every whole page a host
+/// copy takes or puts back, a hash of each 64-byte block as the copy then
+/// holds it, so that a copy-back through the page table can tell the blocks
+/// shaders changed (the copy's block hashes otherwise) from those only title
+/// memory changed since (the copy's block is as it took it): a copy-back
+/// writing the latter undoes title writes it did not see. Kept for the
+/// [`KEPT`] pages taken last (8 KiB each).
 #[cfg(feature = "diagnostics")]
 mod stale_back {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use super::PAGE;
 
-    const KEPT: usize = 1024;
+    const KEPT: usize = 8192;
+    const BLOCK: usize = 64;
 
     type Id = (usize, usize);
 
-    /// Pages a copy-back put stale dwords on.
+    /// Pages a copy-back put stale blocks on.
     static PAGES: AtomicU64 = AtomicU64::new(0);
 
-    static TAKEN: Mutex<Option<HashMap<Id, Vec<u8>>>> = Mutex::new(None);
+    static TAKEN: Mutex<Option<HashMap<Id, Vec<u64>>>> = Mutex::new(None);
     /// The kept pages, the one taken longest ago first.
-    static ORDER: Mutex<std::collections::VecDeque<Id>> = Mutex::new(std::collections::VecDeque::new());
+    static ORDER: Mutex<VecDeque<Id>> = Mutex::new(VecDeque::new());
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| crate::switch::on("VICTORY_PROBE_STALE_BACK"))
+    }
+
+    fn hash(b: &[u8]) -> u64 {
+        b.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, w| {
+            let w = u64::from_le_bytes(w.try_into().unwrap_or_default());
+            (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(29)
+        })
     }
 
     pub(super) fn forget(id: Id) {
@@ -1820,39 +1828,32 @@ mod stale_back {
         }
     }
 
-    /// Copy `id.0` holds page `id.1` as `bytes`; kept only for a page shown
-    /// at another address.
-    pub(super) fn took(id: Id, bytes: Vec<u8>) {
-        if !on() {
+    /// Copy `id.0` holds page `id.1` as `bytes`.
+    pub(super) fn took(id: Id, bytes: &[u8]) {
+        if !on() || bytes.len() < PAGE {
             return;
         }
-        let shown_elsewhere = crate::watch::try_shown_elsewhere(id.1).is_some_and(|o| !o.is_empty());
+        let hashes: Vec<u64> = bytes[..PAGE].chunks(BLOCK).map(hash).collect();
         let mut m = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         let m = m.get_or_insert_with(HashMap::new);
-        if !shown_elsewhere {
-            m.remove(&id);
-            return;
-        }
-        // Full: the page taken longest ago goes.
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= KEPT && !m.contains_key(&id) {
-            while let Some(old) = order.pop_front() {
-                if m.remove(&old).is_some() {
-                    break;
-                }
+        if m.insert(id, hashes).is_none() {
+            order.push_back(id);
+            // Full: the page taken longest ago goes.
+            while m.len() > KEPT
+                && let Some(old) = order.pop_front()
+            {
+                m.remove(&old);
             }
         }
-        order.retain(|&o| o != id);
-        order.push_back(id);
-        m.insert(id, bytes);
     }
 
-    /// Before copy-back puts `host` over `title` at `page`: the dwords it
-    /// would put that shaders did not change but title memory did since the
-    /// copy took the page.
+    /// Before copy-back puts `host` over `title` at `page`: the 64-byte
+    /// blocks it would change that shaders did not change but title memory
+    /// did since the copy took the page.
     pub(super) fn check(id: Id, page: usize, title: &[u8], host: &[u8], copy: (u64, u64)) {
-        static LINES: AtomicU64 = AtomicU64::new(0);
         static CHECKED: AtomicU64 = AtomicU64::new(0);
+        static LINES: AtomicU64 = AtomicU64::new(0);
         let m = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(taken) = m.as_ref().and_then(|m| m.get(&id)) else { return };
         let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1860,15 +1861,15 @@ mod stale_back {
             tracing::info!(checked, stale_pages = PAGES.load(Ordering::Relaxed), "stale write-backs (probe): copy-backs checked");
         }
         let (mut stale, mut gpu, mut first) = (0usize, 0usize, None);
-        let n = PAGE.min(title.len()).min(host.len()).min(taken.len());
-        for k in (0..n / 4 * 4).step_by(4) {
-            let (t, h, s) = (&title[k..k + 4], &host[k..k + 4], &taken[k..k + 4]);
+        let n = PAGE.min(title.len()).min(host.len()) / BLOCK;
+        for (k, &was) in taken.iter().enumerate().take(n) {
+            let (t, h) = (&title[k * BLOCK..(k + 1) * BLOCK], &host[k * BLOCK..(k + 1) * BLOCK]);
             if t == h {
                 continue;
             }
-            if h == s {
+            if hash(h) == was {
                 stale += 1;
-                first.get_or_insert(k);
+                first.get_or_insert(k * BLOCK + t.iter().zip(h).position(|(a, b)| a != b).unwrap_or(0));
             } else {
                 gpu += 1;
             }
@@ -1878,17 +1879,17 @@ mod stale_back {
         }
         let pages = PAGES.fetch_add(1, Ordering::Relaxed) + 1;
         if LINES.fetch_add(1, Ordering::Relaxed) < 64 || pages.is_power_of_two() {
-            let k = first.unwrap_or(0);
+            let k = first.unwrap_or(0) & !3;
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
             tracing::warn!(
                 page = format_args!("{page:#x}"),
-                stale,
-                gpu,
+                stale_blocks = stale,
+                gpu_blocks = gpu,
                 pages,
-                first = format_args!("+{k:#x}: title {} copy {}", hex(&title[k..k + 4]), hex(&host[k..k + 4])),
+                first = format_args!("+{k:#x}: title {} copy {}", hex(&title[k..k + 8]), hex(&host[k..k + 8])),
                 elsewhere = ?crate::watch::try_shown_elsewhere(page).unwrap_or_default().iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
                 copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
-                "copy-back puts stale dwords over title writes it did not see (probe)"
+                "copy-back puts stale blocks over title writes it did not see (probe)"
             );
         }
     }
