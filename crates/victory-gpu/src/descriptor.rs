@@ -617,7 +617,7 @@ impl View {
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_locked();
     let (view, current) = views.list.get(i as usize)?;
     (*current == generation).then(|| view.clone())
 }
@@ -629,9 +629,19 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_locked();
     let (view, current) = views.list.get(i as usize)?;
     (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+}
+
+/// The view list, locked; the wait is counted (diagnostics).
+fn views_locked() -> std::sync::MutexGuard<'static, Views> {
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_VIEWS_WAIT, asked.elapsed().as_nanos() as u64);
+    views
 }
 
 /// A description of `N` words, if the title passes one.

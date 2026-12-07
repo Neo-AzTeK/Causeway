@@ -3011,6 +3011,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _part = crate::copystat::rec(crate::copystat::Rec::Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        #[cfg(feature = "diagnostics")]
+        let slots_part = crate::copystat::rec(crate::copystat::Rec::TablesSlots);
         let roots = self.roots_ref(compute);
         // Group table slots once instead of scanning `used` and locking `HEAPS`
         // three times per draw.
@@ -3058,15 +3060,21 @@ impl State {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        drop(slots_part);
         for u in used.iter().filter(tables) {
             let is_fresh = slots[..slot_count].iter().any(|s| s.0 == u.slot && s.3);
             if !is_fresh {
+                #[cfg(feature = "diagnostics")]
+                let _entry = crate::copystat::rec(crate::copystat::Rec::TablesEntries);
                 self.table_entry(list, u, compute);
             }
         }
         if !has_fresh {
             return Vec::new();
         }
+        #[cfg(feature = "diagnostics")]
+        let _fresh_part = crate::copystat::rec(crate::copystat::Rec::TablesFresh);
         let mut fresh: Vec<u8> = slots[..slot_count]
             .iter()
             .filter(|s| s.3)

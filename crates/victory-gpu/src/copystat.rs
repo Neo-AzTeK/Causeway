@@ -378,9 +378,17 @@ pub(crate) enum Rec {
     IndirectRefresh,
     /// In `State::execute_indirect`: the records' clamp (`indirect::bound`).
     IndirectClamp,
+    /// In `State::tables`: grouping the slots and reading tables the host
+    /// heap covers (`read_through_table`).
+    TablesSlots,
+    /// In `State::tables`: each entry of a table the host heap covers
+    /// (`table_entry`: its view mirrored, made readable).
+    TablesEntries,
+    /// In `State::tables`: tables made afresh in dynamic slots.
+    TablesFresh,
 }
 
-const RECS: usize = 9;
+const RECS: usize = 12;
 
 /// Per [`Rec`]: count, nanoseconds.
 static REC: [[AtomicU64; 2]; RECS] = [const { [const { AtomicU64::new(0) }; 2] }; RECS];
@@ -423,7 +431,22 @@ pub(crate) const PART_KEEP: usize = 2;
 pub(crate) const PART_FOR_VIEW: usize = 3;
 pub(crate) const PART_EXACT_N: usize = 4;
 pub(crate) const PART_EXACT: usize = 5;
-static PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Waiting for the view list's lock (`descriptor::VIEWS`), nanoseconds.
+pub(crate) const PART_VIEWS_WAIT: usize = 6;
+/// Waiting for a host heap's made-slot lock (`HostHeap::made`), nanoseconds.
+pub(crate) const PART_MADE_WAIT: usize = 7;
+/// Table reads of slots ready from the record they hold, without the
+/// made-slot lock (`HostHeap::ready`): a count.
+pub(crate) const PART_READY: usize = 8;
+/// Reads that took the made-slot lock, by what they found: made from the
+/// record already, made now, a table's slot past the host's, no view.
+pub(crate) const PART_SLOW_DONE: usize = 9;
+pub(crate) const PART_SLOW_MADE: usize = 10;
+pub(crate) const PART_SLOW_PAST: usize = 11;
+pub(crate) const PART_SLOW_NONE: usize = 12;
+/// The made-slot lock held while making a slot, nanoseconds.
+pub(crate) const PART_MADE_HELD: usize = 13;
+static PARTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 pub(crate) fn part(i: usize, n: u64) {
     PARTS[i].fetch_add(n, Relaxed);
@@ -944,17 +967,23 @@ pub(crate) fn log(frames: f64) {
         draws[1] / 1e6,
         draws[2] / 1e6
     );
-    let [pipe, bind, tables, readable, heap, probes, indirect, refresh, clamp] =
+    let [pipe, bind, tables, readable, heap, probes, indirect, refresh, clamp, t_slots, t_entries, t_fresh] =
         REC.each_ref().map(|r| r.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
     tracing::info!(
         "  recording parts per frame (all title threads): pipeline lookup {:.0} in {:.1} ms, bind {:.0} in {:.1} ms \
-         (tables {:.1} ms, heap textures {:.1} ms), making textures readable {:.0} in {:.1} ms, \
+         (tables {:.1} ms: slots {:.1}, entries {:.0} in {:.1}, fresh {:.0} in {:.1}; heap textures {:.1} ms), \
+         making textures readable {:.0} in {:.1} ms, \
          probes and notes {:.1} ms; indirect calls {:.0} in {:.1} ms (records refreshed {:.1} ms, clamped {:.1} ms)",
         pipe[0],
         pipe[1] / 1e6,
         bind[0],
         bind[1] / 1e6,
         tables[1] / 1e6,
+        t_slots[1] / 1e6,
+        t_entries[0],
+        t_entries[1] / 1e6,
+        t_fresh[0],
+        t_fresh[1] / 1e6,
         heap[1] / 1e6,
         readable[0],
         readable[1] / 1e6,
@@ -964,14 +993,18 @@ pub(crate) fn log(frames: f64) {
         refresh[1] / 1e6,
         clamp[1] / 1e6
     );
-    let [mk, viewed, keep, for_view, exact_n, exact] = [0, 1, 2, 3, 4, 5].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
+    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms",
+        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms; waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
         mk / 1e6,
         viewed / 1e6,
         keep / 1e6,
         for_view / 1e6,
-        exact / 1e6
+        exact / 1e6,
+        views_wait / 1e6,
+        made_wait / 1e6,
+        held / 1e6
     );
     let held: Vec<String> = crate::watch::held_times()
         .iter()

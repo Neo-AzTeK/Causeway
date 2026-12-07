@@ -6,6 +6,7 @@
 //! reads it through a table and finds the slot changed.
 
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -45,6 +46,18 @@ pub(crate) struct HostHeap {
     retired: Mutex<Vec<(u64, u32)>>,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Made>,
+    /// Per title slot, the record key it was made from, once made in full
+    /// and not left for draws (`Made::postponed`), or noted past the host's
+    /// slots; [`EMPTY`] where no record is and nothing is left to undo; 0
+    /// otherwise. A table read
+    /// of a slot ready with the record the title holds there takes no lock
+    /// ([`HostHeap::mirror`]): the draw names the slot, whose descriptor the
+    /// card reads when the list runs, so the read is as if it had taken
+    /// `made` before a writer that holds it now. Set only under `made`.
+    ready: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per title slot, the frame (plus one; 0: never) a draw last read it
+    /// through a table, wrapping.
+    tabled: Box<[std::sync::atomic::AtomicU32]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -152,9 +165,6 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 struct Made {
     keys: Vec<u64>,
     postponed: Vec<bool>,
-    /// Per title slot, the frame (plus one; 0: never) a draw last read it
-    /// through a table, wrapping.
-    tabled: Vec<u32>,
     /// The postponed slots, waiting to be made for shaders that pick
     /// textures by index ([`HostHeap::serve_textures`]).
     queue: std::collections::BTreeMap<u32, Waiting>,
@@ -184,6 +194,10 @@ struct Made {
     making: Vec<((u32, u64, bool), HostCopy)>,
     making_slots: std::collections::HashSet<u32>,
 }
+
+/// [`HostHeap::ready`] for a slot holding no record with its key forgotten
+/// and no pool slot: generation 0, which no record has.
+const EMPTY: u64 = 1;
 
 /// Frames without a read (read marks or a table) after which a slot made
 /// with a placed texture's view may be given back when video memory is
@@ -589,7 +603,6 @@ impl HostHeap {
             made: Mutex::new(Made {
                 keys: vec![0; title_count as usize],
                 postponed: vec![false; title_count as usize],
-                tabled: vec![0; title_count as usize],
                 queue: std::collections::BTreeMap::new(),
                 writes: 0,
                 served: 0,
@@ -600,6 +613,8 @@ impl HostHeap {
                 making: Vec::new(),
                 making_slots: Default::default(),
             }),
+            ready: (0..title_count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            tabled: (0..title_count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             kept: Mutex::new(vec![None; total as usize]),
             let_go_seen: std::sync::atomic::AtomicU64::new(0),
             by_reads: std::sync::atomic::AtomicBool::new(crate::shader_cache::read_marks()),
@@ -1161,17 +1176,40 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         if tabled {
-            made.tabled[index as usize] = (frame as u32).wrapping_add(1).max(1);
+            self.tabled[index as usize].store((frame as u32).wrapping_add(1).max(1), Relaxed);
         }
+        // Made from this record in full already, or nothing there with
+        // nothing left to undo: no lock ([`HostHeap::ready`]).
+        let ready = self.ready[index as usize].load(Acquire);
+        if ready == EMPTY && tag != VIEW_TAG {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::part(crate::copystat::PART_READY, 1);
+            return None;
+        }
+        if tag == VIEW_TAG
+            && ready == key
+            && let Some(view) = view_at(i, generation)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::part(crate::copystat::PART_READY, 1);
+            return Some(view);
+        }
+        #[cfg(feature = "diagnostics")]
+        let asked = std::time::Instant::now();
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::part(crate::copystat::PART_MADE_WAIT, asked.elapsed().as_nanos() as u64);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::part(crate::copystat::PART_SLOW_NONE, 1);
             if made.keys[index as usize] != 0 {
                 made.keys[index as usize] = 0;
+                self.ready[index as usize].store(0, Relaxed);
                 if made.postponed[index as usize] {
                     made.queue.remove(&index);
                 }
@@ -1182,23 +1220,36 @@ impl HostHeap {
                 }
             }
             self.unmap(index);
+            if tag != VIEW_TAG {
+                self.ready[index as usize].store(EMPTY, Release);
+            }
             return None;
         };
         // Made from this record already; one left for draws (postponed)
         // is made now if a draw needs it.
         let done = made.keys[index as usize] == key && !(for_draw && made.postponed[index as usize]);
-        if !done && index >= self.count && lately(made.tabled[index as usize], frame) {
+        if !done && index >= self.count && lately(self.tabled[index as usize].load(Relaxed), frame) {
             // A table's slot past the host's ([`HostHeap::tabled`]): no pool
             // slot; its record is noted (not made), so a sync finding it
             // unchanged leaves it.
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::part(crate::copystat::PART_SLOW_PAST, 1);
+            self.ready[index as usize].store(0, Relaxed);
             made.keys[index as usize] = key;
             if std::mem::take(&mut made.postponed[index as usize]) {
                 made.queue.remove(&index);
             }
             self.unmap(index);
+            // Read again with this record, it is made already (`done`).
+            self.ready[index as usize].store(key, Release);
             return Some(view);
         }
+        #[cfg(feature = "diagnostics")]
+        let held = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::part(if done { crate::copystat::PART_SLOW_DONE } else { crate::copystat::PART_SLOW_MADE }, 1);
         if !done {
+            self.ready[index as usize].store(0, Relaxed);
             // The slot's view and its bindless entry ask for one copy.
             let _found = Found::new();
             let Some(slot) = self.slot_of(index, true) else {
@@ -1230,7 +1281,7 @@ impl HostHeap {
             let later = !for_draw && is_placed_texture(&view);
             made.keys[index as usize] = key;
             if later {
-                let lately = lately(made.tabled[index as usize], frame);
+                let lately = lately(self.tabled[index as usize].load(Relaxed), frame);
                 made.writes += 1;
                 let waiting = Waiting {
                     due: if lately { frame + TABLED_GRACE } else { frame },
@@ -1292,6 +1343,13 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             crate::copystat::made(making.1, making.0.elapsed().as_micros() as u64);
         }
+        if made.keys[index as usize] == key && !made.postponed[index as usize] {
+            self.ready[index as usize].store(key, Release);
+        }
+        #[cfg(feature = "diagnostics")]
+        if !done {
+            crate::copystat::part(crate::copystat::PART_MADE_HELD, held.elapsed().as_nanos() as u64);
+        }
         Some(view)
     }
 
@@ -1331,6 +1389,7 @@ impl HostHeap {
             if live {
                 // The same record: made again only with its key forgotten.
                 self.made.lock().unwrap_or_else(|e| e.into_inner()).keys[index as usize] = 0;
+                self.ready[index as usize].store(0, Relaxed);
                 self.make_slot(index, at, false, false);
             } else {
                 // The host resource goes with the view (`keep`), before a
@@ -1342,6 +1401,7 @@ impl HostHeap {
                     self.make_slot(index, at, false, false);
                 } else if let Some(slot) = self.slot_of(index, false) {
                     self.made.lock().unwrap_or_else(|e| e.into_inner()).keys[index as usize] = 0;
+                    self.ready[index as usize].store(0, Relaxed);
                     self.make_null(slot);
                     self.note_address(slot, None);
                     self.unmap(index);
@@ -1750,7 +1810,7 @@ impl HostHeap {
                 placed.insert(r);
             }
             let read = made.read_at.get(i).is_some_and(|&s| s != 0 && now.wrapping_sub(s) <= UNREAD_FRAMES);
-            let tabled = made.tabled.get(i).is_some_and(|&s| lately(s, frame));
+            let tabled = self.tabled.get(i).is_some_and(|s| lately(s.load(Relaxed), frame));
             let c = if read { 0 } else if tabled { 1 } else { 2 };
             let e = class.entry(r).or_insert(c);
             *e = (*e).min(c);
@@ -1794,7 +1854,7 @@ impl HostHeap {
         let picked: Vec<(u32, u64)> = made
             .textures_made
             .iter()
-            .filter(|&(&i, _)| !made.postponed[i as usize] && old(made.read_at[i as usize]) && made.tabled[i as usize] == 0)
+            .filter(|&(&i, _)| !made.postponed[i as usize] && old(made.read_at[i as usize]) && self.tabled[i as usize].load(Relaxed) == 0)
             .take(GIVEN_BACK_PER_FRAME)
             .map(|(&i, &h)| (i, h))
             .collect();
@@ -1811,6 +1871,7 @@ impl HostHeap {
                 continue;
             };
             made.postponed[index as usize] = true;
+            self.ready[index as usize].store(0, Relaxed);
             made.writes += 1;
             let write = made.writes;
             made.queue.insert(index, Waiting { due: u64::MAX, write, handle, read: false });
@@ -1948,9 +2009,8 @@ impl HostHeap {
             return;
         }
         let stamp = (crate::frame::current() as u32).wrapping_add(1).max(1);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         for index in first..to {
-            made.tabled[index as usize] = stamp;
+            self.tabled[index as usize].store(stamp, Relaxed);
         }
     }
 
@@ -1969,9 +2029,9 @@ impl HostHeap {
             return;
         }
         let stamp = (crate::frame::current() as u32).wrapping_add(1).max(1);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let _made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         for index in from..to {
-            made.tabled[index as usize] = stamp;
+            self.tabled[index as usize].store(stamp, Relaxed);
             self.unmap(index);
         }
     }
@@ -3348,7 +3408,7 @@ mod tests {
                 m.textures_made.insert(i, handle(i));
             }
             // Slot 2 read by a table long ago.
-            m.tabled[2] = (frame as u32).wrapping_sub(UNREAD_FRAMES * 4);
+            heap.tabled[2].store((frame as u32).wrapping_sub(UNREAD_FRAMES * 4), Relaxed);
             m.read_at[3] = (frame as u32).wrapping_sub(UNREAD_FRAMES / 2);
         }
         heap.give_back_unread(frame);
@@ -3390,7 +3450,7 @@ mod tests {
         assert_eq!(made() - before, 1, "tried by the queue");
         assert!(postponed(1), "not made: it waits again");
         assert_eq!(heap.made.lock().unwrap().queue[&1].due, frame + RETRY_FRAMES);
-        assert_eq!(heap.made.lock().unwrap().tabled[1], 0, "the queue is not a table read");
+        assert_eq!(heap.tabled[1].load(Relaxed), 0, "the queue is not a table read");
 
         // Once a frame: a slot written after the frame's pass waits.
         place(handle(2), 4);
@@ -3746,6 +3806,45 @@ mod tests {
     /// dynamic range with the pool's room, no pair slots.
     fn capped() -> Option<HostHeap> {
         HostHeap::with_limit(false, 140_000, Some(MIN_DYNAMIC + REMAP_SLOTS + LIST_SLOTS + NULL_VIEWS + 4))
+    }
+
+    /// A slot made in full from a record is ready with that record's key
+    /// (table reads then take no lock); a new record there, or none, is
+    /// never answered from the old one.
+    #[test]
+    fn a_slot_is_ready_only_with_the_record_it_was_made_from() {
+        let Some(heap) = HostHeap::with_limit(false, 16, None) else {
+            return; // no host GPU
+        };
+        let mut slots = vec![[0u32; 8]; 4];
+        let handle = |slots: &mut [[u32; 8]], i: usize| slots[i].as_mut_ptr() as u64;
+        let key = |slots: &[[u32; 8]], i: usize| u64::from(slots[i][2]) << 32 | u64::from(slots[i][1]);
+        let memory = crate::watch::tests::owned_window(1024);
+        let at = (memory as u64).next_multiple_of(32);
+        let (mut resource, mut desc) = ([0u32; 14], [0u32; 16]);
+        (resource[0], resource[4]) = (1, 16 * 32);
+        (desc[1], desc[2]) = (1, 0x1688);
+        (desc[4], desc[6], desc[7]) = (1, 4, 32);
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        super::super::record(handle(&mut slots, 2), View::Placed(false, resource, desc));
+        let first = heap.mirror(2, handle(&mut slots, 2), true).expect("a view");
+        assert_eq!(heap.ready[2].load(Relaxed), key(&slots, 2), "ready once made");
+        assert!(heap.mirror(2, handle(&mut slots, 2), true).is_some_and(|v| v == first), "read again: the same view");
+        // The title writes another view there: made from it, ready with it.
+        (desc[4], desc[6]) = (2, 8);
+        super::super::record(handle(&mut slots, 2), View::Placed(false, resource, desc));
+        let second = heap.mirror(2, handle(&mut slots, 2), true).expect("a view");
+        assert!(second != first, "the new record's view");
+        assert_eq!(heap.ready[2].load(Relaxed), key(&slots, 2), "ready with the new record");
+        // No view there any more: nothing read; read again, nothing to undo.
+        slots[2] = [0; 8];
+        assert!(heap.mirror(2, handle(&mut slots, 2), true).is_none());
+        assert_eq!(heap.ready[2].load(Relaxed), EMPTY);
+        assert!(heap.mirror(2, handle(&mut slots, 2), true).is_none());
+        // A view written there again is made, not taken for the empty slot.
+        super::super::record(handle(&mut slots, 2), View::Placed(false, resource, desc));
+        assert!(heap.mirror(2, handle(&mut slots, 2), true).is_some());
+        assert_eq!(heap.ready[2].load(Relaxed), key(&slots, 2));
     }
 
     /// A capped heap's host-copy view pairs, held for a copy's life, come
