@@ -44,6 +44,10 @@ walkdir = "2.5.1"
 # Reference pictures for `xtask refcmp` are JPEG frames of game video (MIT/Apache/Zlib, pure Rust).
 zune-jpeg = "0.4"
 tempfile = "3.27.0"
+# Vulkan bindings generated from the registry, for the native Vulkan backend
+# (MIT OR Apache-2.0): spec-exact struct layouts replace hand-written ones,
+# whose wrong feature offsets once enabled the wrong features.
+ash = { version = "0.38.0", default-features = false, features = ["std", "debug"] }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 

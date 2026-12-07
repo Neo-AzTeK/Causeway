@@ -256,6 +256,7 @@
 //! these types and the binding scheme: say so when changing them.
 
 mod bitcode;
+pub mod spirv;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 mod container;
@@ -708,6 +709,105 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
 }
 
+/// Translates a compute shader container directly to SPIR-V 1.5 with
+/// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
+pub fn translate_compute_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    translate_spirv(container, HwStage::Cs, true)
+}
+
+/// Translates a vertex shader container directly to SPIR-V 1.5 with
+/// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
+pub fn translate_vertex_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    translate_spirv(container, HwStage::Vs, true)
+}
+
+/// Translates a pixel shader container directly to SPIR-V 1.5 with
+/// `PhysicalStorageBuffer64` for native Vulkan execution, bypassing DXIL.
+pub fn translate_pixel_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    translate_spirv(container, HwStage::Ps, true)
+}
+
+/// Translates a GFX10 mesh shader container directly to SPIR-V 1.5 (`MeshEXT`).
+pub fn translate_mesh_spirv(container: &[u8]) -> Result<spirv::SpirvShader, ShaderError> {
+    translate_spirv(container, HwStage::Ms, true)
+}
+
+/// Translates the container's `stage` program (compute, vertex, pixel or
+/// mesh) to SPIR-V 1.5. `check_cfg: false` skips the in-process
+/// structured-CFG check ([`spirv::emit_unchecked`]): for tools that hand the
+/// module to `spirv-val`, never for a driver.
+pub fn translate_spirv(
+    container: &[u8],
+    stage: HwStage,
+    check_cfg: bool,
+) -> Result<spirv::SpirvShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| p.stage == stage)
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: match stage {
+                HwStage::Cs => "a container without a compute program",
+                HwStage::Vs => "a container without a vertex program",
+                HwStage::Ps => "a container without a pixel program",
+                HwStage::Ms => "a container without a mesh program",
+                _ => "a stage SPIR-V does not emit",
+            },
+        })?;
+    let (sstage, vs_inputs) = match (&native.io, stage) {
+        (crate::native::StageIo::Cs(cs), HwStage::Cs) => (
+            spirv::SpirvStage::Compute {
+                local_size: cs.threads,
+            },
+            &[][..],
+        ),
+        (_, HwStage::Cs) => {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "compute program without StageIo::Cs",
+            });
+        }
+        (crate::native::StageIo::Vs { inputs, .. }, HwStage::Vs) => {
+            (spirv::SpirvStage::Vertex, inputs.as_slice())
+        }
+        (_, HwStage::Vs) => (spirv::SpirvStage::Vertex, &[][..]),
+        (_, HwStage::Ps) => (spirv::SpirvStage::Pixel, &[][..]),
+        (crate::native::StageIo::Ms(ms), HwStage::Ms) => (
+            spirv::SpirvStage::Mesh {
+                local_size: [ms.threads.max(1), 1, 1],
+                max_vertices: ms.max_vertices.max(1),
+                max_primitives: ms.max_primitives.max(1),
+            },
+            &[][..],
+        ),
+        (_, HwStage::Ms) => (
+            spirv::SpirvStage::Mesh {
+                local_size: [64, 1, 1],
+                max_vertices: 64,
+                max_primitives: 64,
+            },
+            &[][..],
+        ),
+        _ => {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a stage SPIR-V does not emit",
+            });
+        }
+    };
+    let (p, _st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    if check_cfg {
+        spirv::emit_checked_stage(&p, sstage, vs_inputs)
+    } else {
+        spirv::emit_unchecked(&p, sstage, vs_inputs)
+    }
+}
+
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
@@ -1101,6 +1201,23 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// The input semantics of a shader container: (semantic name, semantic
+/// index, signature row) of the arbitrary (non-system-value) elements, in
+/// signature order. The row is the `Location` the SPIR-V generator assigns
+/// that semantic (one `Location` per row), so a `D3D12_INPUT_ELEMENT_DESC`
+/// of the same name and index binds there.
+pub fn vs_input_semantics(container: &[u8]) -> Result<Vec<(String, u32, u32)>, ShaderError> {
+    let c = Container::parse(container)?;
+    let Some(part) = c.part(FourCC::ISG1) else {
+        return Ok(Vec::new());
+    };
+    Ok(signature(part.data)?
+        .into_iter()
+        .filter(|e| e.kind == 0)
+        .filter_map(|e| e.row.map(|row| (e.name, e.index, row)))
+        .collect())
 }
 
 #[cfg(test)]

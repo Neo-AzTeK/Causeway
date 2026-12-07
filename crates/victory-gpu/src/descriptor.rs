@@ -150,6 +150,52 @@ fn mirror(handle: u64) {
     }
 }
 
+#[cfg(windows)]
+static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+type PageHashMap = std::collections::HashMap<usize, (u64, [u64; 16])>;
+
+#[cfg(windows)]
+static PAGE_HASHES: std::sync::LazyLock<std::sync::Mutex<PageHashMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+fn hash_4k_chunks(bytes: &[u8]) -> [u64; 16] {
+    let mut hashes = [0u64; 16];
+    for (i, chunk) in bytes.chunks(4096).take(16).enumerate() {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let (words, rem) = chunk.as_chunks::<8>();
+        for word in words {
+            let v = u64::from_ne_bytes(*word);
+            h = (h ^ v).wrapping_mul(0x100000001b3);
+        }
+        for &b in rem {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        hashes[i] = h;
+    }
+    hashes
+}
+
+#[cfg(windows)]
+fn changed_subranges(base: usize, len: usize, prev: Option<&[u64; 16]>, cur: &[u64; 16]) -> Vec<(usize, usize)> {
+    let n = len.div_ceil(4096).min(16);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for i in 0..n {
+        if prev.is_some_and(|p| p[i] == cur[i]) {
+            continue;
+        }
+        let from = base + i * 4096;
+        let to = (from + 4096).min(base + len);
+        match out.last_mut() {
+            Some((_, last_to)) if *last_to == from => *last_to = to,
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
 /// Mirrors what the title wrote into its shader-visible heaps without a
 /// call: the title copies descriptors (our records) into its heap
 /// as bytes, so only a change of its memory shows them. Each slot of a page
@@ -159,6 +205,8 @@ fn mirror(handle: u64) {
 /// heap at indices in their data, where a slot never mirrored reads nothing.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    let mut page_buf = [0u8; 65536];
+    let forget_gen = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
     // Held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
@@ -183,22 +231,111 @@ pub(crate) fn sync_heaps() {
         let Some(written) = &heap.written else {
             continue;
         };
-        for (from, to) in written.take(start as usize, usize::MAX) {
+        #[cfg(feature = "diagnostics")]
+        let taking = std::time::Instant::now();
+        let taken = written.take(start as usize, usize::MAX);
+        #[cfg(feature = "diagnostics")]
+        let mut tally = SyncTally { syncs: 1, take_us: taking.elapsed().as_micros() as u64, ..Default::default() };
+        #[cfg(feature = "diagnostics")]
+        let syncing = std::time::Instant::now();
+        for (from, to) in taken {
             // By page: one with nothing mapped (the title unmaps heap pages
             // too) holds no records.
             let page_size = crate::watch::PAGE;
             for page in (from & !(page_size - 1)..to).step_by(page_size) {
                 let (page, end) = (page.max(from), (page + page_size).min(to));
-                if !crate::host::read_into(page as *const u8, &mut [0u8; 4]) {
+                let len = end - page;
+                #[cfg(feature = "diagnostics")]
+                {
+                    tally.pages += 1;
+                    tally.pool += u64::from(crate::um::holds(page));
+                }
+                if !crate::host::read_into(page as *const u8, &mut page_buf[..len]) {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        tally.unmapped += 1;
+                    }
                     continue;
                 }
-                let (first, last) = ((page as u64 - start) / step, (end as u64 - start).div_ceil(step));
-                let last = last.min(u64::from(heap.desc.count));
-                if first < last {
-                    host.sync(first as u32, last as u32, |index| start + u64::from(index) * step);
+                let subranges = if page == (page & !(page_size - 1)) && len == page_size {
+                    let cur = hash_4k_chunks(&page_buf[..len]);
+                    let mut cache = PAGE_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = cache.get(&page).filter(|(g, _)| *g == forget_gen).map(|(_, h)| h);
+                    let ranges = changed_subranges(page, len, prev, &cur);
+                    if cache.len() >= 16384 && !cache.contains_key(&page) {
+                        cache.clear();
+                    }
+                    cache.insert(page, (forget_gen, cur));
+                    ranges
+                } else {
+                    vec![(page, end)]
+                };
+                for (sub_from, sub_to) in subranges {
+                    let (first, last) = ((sub_from as u64 - start) / step, (sub_to as u64 - start).div_ceil(step));
+                    let last = last.min(u64::from(heap.desc.count));
+                    if first < last {
+                        host.sync(first as u32, last as u32, |index| start + u64::from(index) * step);
+                    }
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            tally.sync_us = syncing.elapsed().as_micros() as u64;
+            let mut tallies = SYNC_TALLY.lock().unwrap_or_else(|e| e.into_inner());
+            let t = tallies.entry((start, heap.desc.count)).or_default();
+            t.syncs += tally.syncs;
+            t.take_us += tally.take_us;
+            t.sync_us += tally.sync_us;
+            t.pages += tally.pages;
+            t.pool += tally.pool;
+            t.unmapped += tally.unmapped;
+        }
+    }
+}
+
+/// Diagnostics: per shader-visible heap, over a frame-rate window, what
+/// [`sync_heaps`] did: syncs, time taking the written pages and making
+/// their slots, pages taken (of them in the card driver's pools, and with
+/// nothing mapped).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[derive(Default, Clone, Copy)]
+struct SyncTally {
+    syncs: u64,
+    take_us: u64,
+    sync_us: u64,
+    pages: u64,
+    pool: u64,
+    unmapped: u64,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static SYNC_TALLY: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), SyncTally>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Diagnostics: logs and clears [`SYNC_TALLY`], per frame over `frames`.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn log_syncs(frames: f64) {
+    let tallies = std::mem::take(&mut *SYNC_TALLY.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut lines: Vec<((u64, u32), SyncTally)> = tallies.into_iter().filter(|(_, t)| t.pages > 0).collect();
+    lines.sort_by_key(|(_, t)| std::cmp::Reverse(t.take_us + t.sync_us));
+    let text: Vec<String> = lines
+        .iter()
+        .take(6)
+        .map(|((start, count), t)| {
+            format!(
+                "{start:#x} ({count} slots): {:.0} syncs, {:.0} pages ({:.0} in pools, {:.0} unmapped), taking {:.1} ms, slots {:.1} ms",
+                t.syncs as f64 / frames,
+                t.pages as f64 / frames,
+                t.pool as f64 / frames,
+                t.unmapped as f64 / frames,
+                t.take_us as f64 / 1e3 / frames,
+                t.sync_us as f64 / 1e3 / frames
+            )
+        })
+        .collect();
+    if !text.is_empty() {
+        tracing::info!("heap syncs per frame, by heap: {}", text.join("; "));
     }
 }
 
@@ -450,6 +587,8 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        #[cfg(windows)]
+        FORGET_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);

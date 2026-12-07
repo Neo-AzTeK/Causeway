@@ -141,6 +141,25 @@ pub(crate) enum C {
     LastFlushUs,
     ResidentUs,
     MarksUs,
+    /// Preparing, untimed before: the journal entry, conversion lists
+    /// recorded, in-place pages filled and lent.
+    JournalUs,
+    ConvertUs,
+    LendUs,
+    /// Of title-memory steps (`memory::prepare`): every buffer copied for
+    /// shown sections, missed ranges covered, page tables rewritten (calls,
+    /// time), copies added to the batch (copies, time).
+    MemEagerUs,
+    MemCoverUs,
+    MemRewrites,
+    MemRewriteUs,
+    MemAdded,
+    MemAddUs,
+    /// Of page-table rewrites: placing (`table_and_places`), copying the
+    /// table into its buffer (time, dwords).
+    MemPlaceUs,
+    MemTableUs,
+    MemTableDwords,
     PrepareUs,
     /// Title heap slots synced (their page written), and of all mirrored
     /// slots those made again.
@@ -463,15 +482,16 @@ pub(crate) fn working_set_probe() -> bool {
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
-pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+/// A refresh of the host copy of `[src, src + len)` (memory type `kind`)
+/// copied `bytes` in `us`.
+pub(crate) fn range(src: usize, len: usize, bytes: u64, us: u64, kind: u32) {
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
         .or_insert((0, 0, 0, kind));
     e.0 += 1;
-    e.1 += len as u64;
+    e.1 += bytes;
     e.2 += us;
 }
 
@@ -535,6 +555,18 @@ fn hard_faults() -> u64 {
 }
 
 pub(crate) fn page_faults() -> u64 {
+    // Wine leaves the count 0, and the query costs ~36 us there: with two
+    // a `watch::Timed`, tens of thousands a frame, the timing inflated the
+    // preparing it measured. Asked once; never again if the process has
+    // no faults to report.
+    static COUNTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*COUNTED.get_or_init(|| query_page_faults() != 0) {
+        return 0;
+    }
+    query_page_faults()
+}
+
+fn query_page_faults() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -694,6 +726,45 @@ pub(crate) fn log(frames: f64) {
         },
         ms(c[C::LazyReadUs as usize]),
     );
+    {
+        // The parts of preparing that do not overlap, and what is left of
+        // the whole: steps, then the work around them in `Host::submit`.
+        let parts = [
+            ("steps", [C::StepRefreshUs, C::StepCopyUs, C::StepWorkUs, C::StepGpuWriteUs, C::StepTextureUs, C::StepHeapUs, C::StepMemoryUs].iter().map(|&k| c[k as usize]).sum::<f64>()),
+            ("last batch", c[C::LastFlushUs as usize]),
+            ("heaps synced", c[C::SyncHeapsUs as usize]),
+            ("heap texture uploads", c[C::UploadsUs as usize]),
+            ("conversion lists", c[C::ConvertUs as usize]),
+            ("in-place lending", c[C::LendUs as usize]),
+            ("preludes", c[C::PreludeUs as usize]),
+            ("textures touched", c[C::TouchUs as usize]),
+            ("residency", c[C::ResidentUs as usize]),
+            ("mark reads", c[C::MarksUs as usize]),
+            ("journal", c[C::JournalUs as usize]),
+        ];
+        crate::descriptor::log_syncs(frames);
+        tracing::info!(
+            "title-memory steps per frame: every buffer {:.1} ms, missed covered {:.1} ms, {:.0} page-table rewrites in {:.1} ms (placing {:.1} ms, table written {:.1} ms, {:.0} dwords), {:.0} copies added in {:.1} ms",
+            ms(c[C::MemEagerUs as usize]),
+            ms(c[C::MemCoverUs as usize]),
+            c[C::MemRewrites as usize],
+            ms(c[C::MemRewriteUs as usize]),
+            ms(c[C::MemPlaceUs as usize]),
+            ms(c[C::MemTableUs as usize]),
+            c[C::MemTableDwords as usize],
+            c[C::MemAdded as usize],
+            ms(c[C::MemAddUs as usize]),
+        );
+        let all = c[C::PrepareUs as usize];
+        let named: f64 = parts.iter().map(|(_, v)| v).sum();
+        let list: Vec<String> = parts.iter().map(|(n, v)| format!("{n} {:.1}", ms(*v))).collect();
+        tracing::info!(
+            "preparing per frame, adding up: {:.1} ms = {}, unattributed {:.1}",
+            ms(all),
+            list.join(", "),
+            ms(all - named)
+        );
+    }
     tracing::info!(
         "change checks per frame: {:.0} pages given to copy, {:.0} distinct in their frame; stay changed: {:.0} covered in part, {:.0} not guarded, {:.2} written by the title during a copy-back's put",
         c[C::TakenPages as usize],
@@ -939,6 +1010,41 @@ pub(crate) fn log(frames: f64) {
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
+    // Every refreshed copy's bytes by the allocation its start lies in
+    // (pools by their shown run): which allocations the refreshes come
+    // from, not only the largest copies.
+    {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut by: HashMap<(usize, bool), (u64, u64)> = HashMap::new();
+        let mut all = 0u64;
+        for &((src, _), (n, bytes, _, _)) in &ranges {
+            all += bytes;
+            let pool = crate::um::holds(src);
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+            let e = by.entry((info.AllocationBase as usize, pool)).or_default();
+            e.0 += n;
+            e.1 += bytes;
+        }
+        let mut by: Vec<_> = by.into_iter().collect();
+        by.sort_by_key(|&(_, (_, bytes))| std::cmp::Reverse(bytes));
+        let top: Vec<String> = by
+            .iter()
+            .take(8)
+            .map(|((base, pool), (n, bytes))| {
+                format!("{base:#x}{} {:.1} MB in {:.0}", if *pool { " (pool)" } else { "" }, *bytes as f64 / 1e6 / frames, *n as f64 / frames)
+            })
+            .collect();
+        let pooled: u64 = by.iter().filter(|((_, p), _)| *p).map(|(_, (_, b))| b).sum();
+        tracing::info!(
+            "  refreshed per frame by allocation: {:.1} MB in all, {:.1} MB of pool memory; {}",
+            all as f64 / 1e6 / frames,
+            pooled as f64 / 1e6 / frames,
+            top.join(", ")
+        );
+    }
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
@@ -947,7 +1053,8 @@ pub(crate) fn log(frames: f64) {
         unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
         let kind = info.Type;
         tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            "  refreshed copy of {src:#x}+{len:#x} (memory {kind:#x}, driver pool {}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            crate::um::holds(src),
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames

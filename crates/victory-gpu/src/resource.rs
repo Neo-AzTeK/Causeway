@@ -227,6 +227,36 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
+/// Safely detiles mip 0 of a 2D title texture into linear bytes for Vulkan SRV
+/// upload, returning `(width, height, vk_format, linear_bytes)`.
+#[cfg(windows)]
+pub(crate) fn detile_mip0(resource: This) -> Option<(u32, u32, ash::vk::Format, Vec<u8>)> {
+    let (ptr, desc) = texture_memory(resource)?;
+    let (vk_fmt, block_dim, block_bytes) = crate::vk::dxgi_to_vk_format(pc_format(desc.format))?;
+    let tex = texture_layout(&desc)?;
+    let plane = tex.planes.first()?;
+    let tiled_len = usize::try_from(plane.layout.size).ok()?;
+    if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
+        return None;
+    }
+    let (tw, th) = (desc.width as u32, desc.height);
+    let blocks_x = tw.div_ceil(block_dim) as usize;
+    let blocks_y = th.div_ceil(block_dim) as usize;
+    let row_pitch = blocks_x.saturating_mul(block_bytes as usize);
+    let lin_len = row_pitch.saturating_mul(blocks_y);
+    if lin_len == 0 {
+        return None;
+    }
+    let mut linear = vec![0u8; lin_len];
+    // SAFETY: `committed(ptr, tiled_len)` verified readable memory.
+    let tiled = unsafe { std::slice::from_raw_parts(ptr, tiled_len) };
+    plane
+        .layout
+        .detile(tiled, 0, 0, &mut linear, row_pitch, lin_len)
+        .ok()?;
+    Some((tw, th, vk_fmt, linear))
+}
+
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -866,9 +896,9 @@ pub(crate) struct HostTexture {
     /// for a texture made at once (twins).
     plan: Option<(Plan, Vec<u32>)>,
     pub(crate) state: std::sync::atomic::AtomicU32,
-    /// A host copy or resolve wrote it: its contents are the host's, not
-    /// title memory's (`crate::texture`).
-    pub(crate) host_written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The subresources host copies and resolves wrote: their contents are
+    /// the host's, not title memory's (`crate::texture::HostWritten`).
+    pub(crate) host_written: std::sync::Arc<crate::texture::HostWritten>,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
     /// A depth texture's writable twin (`crate::twin`), made with its first
@@ -1430,7 +1460,7 @@ struct Live {
 struct Reserved {
     texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     tiles: std::sync::Arc<crate::tiles::Tiles>,
-    host_written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    host_written: std::sync::Arc<crate::texture::HostWritten>,
     used: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1522,57 +1552,68 @@ fn lower_idle(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     ) else {
         return;
     };
-    if decision.free == 0 {
-        return;
+    let pressure = crate::vram::pressure();
+    if decision.free > 0 {
+        let now = now_ms();
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        // Textures at the lowest priority already are not lowered again.
+        let candidates: Vec<(usize, u64, u64)> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == NORMAL)
+            .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
+            .collect();
+        let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
+            .into_iter()
+            .map(|i| &live[i])
+            .collect();
+        let lowered = lower(device, &picked);
+        if lowered > 0 {
+            // Often (each texture that goes idle again): the budget line names
+            // what is being lowered.
+            tracing::debug!(
+                "lowered {} idle host textures ({:.0} MB) to the lowest residency priority",
+                picked.len(),
+                lowered as f64 / 1e6
+            );
+        }
+        // Lowering frees nothing until the process goes over its budget: of
+        // those lowered already, the ones no heap slot holds and no list
+        // reached for long are evicted ([`evict`]).
+        let idle_ms = decision.idle_ms.max(crate::vram::EVICT_IDLE_MS);
+        let candidates: Vec<(usize, u64, u64)> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| residency::lowest(l.residency.load(std::sync::atomic::Ordering::Acquire)))
+            .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
+            .collect();
+        let decision = crate::vram::Decision {
+            idle_ms,
+            ..decision
+        };
+        let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
+            .into_iter()
+            .map(|i| &live[i])
+            .collect();
+        let evicted = evict(device, &picked, now);
+        if evicted.0 > 0 {
+            tracing::info!(
+                "evicted {} idle host textures no heap slot holds ({:.0} MB)",
+                evicted.0,
+                evicted.1 as f64 / 1e6
+            );
+        }
+        drop(live);
     }
-    let now = now_ms();
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    // Textures at the lowest priority already are not lowered again.
-    let candidates: Vec<(usize, u64, u64)> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.residency.load(std::sync::atomic::Ordering::Acquire) == NORMAL)
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
-        .collect();
-    let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
-        .into_iter()
-        .map(|i| &live[i])
-        .collect();
-    let lowered = lower(device, &picked);
-    if lowered > 0 {
-        // Often (each texture that goes idle again): the budget line names
-        // what is being lowered.
-        tracing::debug!(
-            "lowered {} idle host textures ({:.0} MB) to the lowest residency priority",
-            picked.len(),
-            lowered as f64 / 1e6
-        );
-    }
-    // Lowering frees nothing until the process goes over its budget: of
-    // those lowered already, the ones no heap slot holds and no list
-    // reached for long are evicted ([`evict`]).
-    let idle_ms = decision.idle_ms.max(crate::vram::EVICT_IDLE_MS);
-    let candidates: Vec<(usize, u64, u64)> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| residency::lowest(l.residency.load(std::sync::atomic::Ordering::Acquire)))
-        .map(|(i, l)| (i, now.saturating_sub(l.last_used.load(Relaxed)), l.size()))
-        .collect();
-    let decision = crate::vram::Decision {
-        idle_ms,
-        ..decision
-    };
-    let picked: Vec<&Live> = crate::vram::pick(decision, &candidates)
-        .into_iter()
-        .map(|i| &live[i])
-        .collect();
-    let evicted = evict(device, &picked, now);
-    if evicted.0 > 0 {
-        tracing::info!(
-            "evicted {} idle host textures no heap slot holds ({:.0} MB)",
-            evicted.0,
-            evicted.1 as f64 / 1e6
-        );
+    if pressure.discard_disk_lazy {
+        let pages = crate::watch::discard_clean_filled(64);
+        if pages > 0 {
+            tracing::debug!(
+                pages,
+                mb = (pages * 64) / 1024,
+                "discarded clean disk-backed title pages under RAM/GTT pressure"
+            );
+        }
     }
 }
 
@@ -1599,7 +1640,7 @@ fn reclaim(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue, byt
         .filter(|l| l.key != except && !held.slots.contains_key(&l.key))
         .filter_map(|l| Some((l, l.reserved.as_ref()?, l.last_used.load(Relaxed))))
         .filter(|(_, r, last)| {
-            now.saturating_sub(*last) >= crate::vram::IDLE_MS && !r.host_written.load(Relaxed) && r.tiles.pooled()
+            now.saturating_sub(*last) >= crate::vram::IDLE_MS && !r.host_written.any() && r.tiles.pooled()
         })
         .collect();
     picked.sort_unstable_by_key(|&(_, _, last)| last);
@@ -1842,7 +1883,7 @@ impl HostTexture {
             pages: Pages::default(),
             plan,
             state: state.into(),
-            host_written: std::sync::Arc::new(false.into()),
+            host_written: std::sync::Arc::default(),
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
             bytes: std::sync::Arc::new(bytes.into()),
@@ -2846,9 +2887,10 @@ fn create_reserved(
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
-    if crate::tiles::held(memory as *const u8, layout)
-        .iter()
-        .all(|&h| h)
+    if !crate::tiles::pool::on()
+        && crate::tiles::held(memory as *const u8, layout)
+            .iter()
+            .all(|&h| h)
     {
         return None;
     }
@@ -3814,6 +3856,16 @@ pub(crate) mod tests {
 
     /// A committed resource.
     #[cfg(windows)]
+    /// The title memory of a committed resource of ours.
+    pub(crate) fn committed_memory(this: This) -> &'static mut [u8] {
+        let Backing::Committed(ref memory) = resource(this).backing else {
+            panic!("not committed");
+        };
+        // SAFETY: the resource's own allocation, alive while the test holds
+        // the resource.
+        unsafe { std::slice::from_raw_parts_mut(memory.ptr.as_ptr(), memory.layout.size()) }
+    }
+
     pub(crate) fn committed(desc: &ResourceDesc, state: u32) -> This {
         let null = std::ptr::null();
         let mut made = null;
@@ -4405,7 +4457,11 @@ pub(crate) mod tests {
             "level 0 not backed: {} of {whole}",
             copy.size()
         );
-        assert_eq!(copy.pages.objects().len(), 1);
+        if crate::tiles::pool::on() {
+            assert!(tiles.pooled(), "pooled reserved texture takes tiles from shared heaps");
+        } else {
+            assert_eq!(copy.pages.objects().len(), 1);
+        }
         assert!(tiles.due(u64::MAX), "level 0 still to back");
         // Uploaded as it is.
         let list = host.new_list().unwrap();
@@ -4426,7 +4482,11 @@ pub(crate) mod tests {
             crate::texture::MARKED.take().contains(&(image as usize)),
             "listed for its next upload"
         );
-        assert_eq!(copy.pages.objects().len(), 2);
+        if crate::tiles::pool::on() {
+            assert!(tiles.pooled());
+        } else {
+            assert_eq!(copy.pages.objects().len(), 2);
+        }
         assert!(!tiles.due(u64::MAX), "every level backed");
         // Made resident and uploaded to.
         let list = host.new_list().unwrap();
@@ -4545,6 +4605,7 @@ pub(crate) mod tests {
                         source,
                     )]);
                 }
+                list.gpu_op();
                 list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 if state != source {
                     list.list.ResourceBarrier(&[crate::host::transition(
@@ -4981,6 +5042,7 @@ pub(crate) mod tests {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
+            back.gpu_op();
             back.list.CopyTextureRegion(
                 (&raw const out_to).cast(),
                 0,

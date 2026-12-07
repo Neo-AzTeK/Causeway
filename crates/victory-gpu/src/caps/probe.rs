@@ -2,7 +2,10 @@
 //! failure leaves its field `None` (Microsoft's advice for older runtimes
 //! that do not know a feature structure).
 
-use super::{AdapterInfo, Caps, ExistingHeaps, MemoryCaps, ShaderModel, WORKAROUNDS, WaveLanes};
+use super::{
+    AdapterInfo, Caps, DirtyTracker, DiscardMode, ExistingHeaps, MemoryCaps, OsMemoryCaps, ShaderModel, WORKAROUNDS,
+    WaveLanes,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::*;
@@ -54,7 +57,8 @@ impl Caps {
         let o19 = query::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>(device, D3D12_FEATURE_D3D12_OPTIONS19);
         let arch = query::<D3D12_FEATURE_DATA_ARCHITECTURE1>(device, D3D12_FEATURE_ARCHITECTURE1);
         let va = query::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>(device, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT);
-        let (adapter, memory) = adapter_info(device);
+        let (adapter, memory, non_local_budget) = adapter_info(device);
+        let os_memory = probe_os_memory();
         let mut caps = Caps {
             generation: Caps::next_generation(),
             adapter,
@@ -75,6 +79,11 @@ impl Caps {
             uma: arch.map(|a| a.UMA.as_bool()),
             gpu_upload_heap: o16.map(|o| o.GPUUploadHeapSupported.as_bool()),
             memory,
+            non_local_budget,
+            os_memory,
+            vulkan_native: None,
+            vulkan_requested: crate::switch::on("VICTORY_VULKAN"),
+            native_swizzle: options.map(|o| o.StandardSwizzle64KBSupported.as_bool()),
             existing_heaps: existing_heaps(device),
             unified_memory: None,
             formats: formats
@@ -98,6 +107,9 @@ impl Caps {
         caps.apply_workarounds(WORKAROUNDS);
         // After the workarounds: the driver is picked by the adapter's ids.
         caps.unified_memory = crate::um::driver::caps(&caps.adapter);
+        if !caps.adapter.software {
+            caps.vulkan_native = super::vulkan::probe();
+        }
         tracing::info!("host caps (generation {}): {}", caps.generation, caps.summary());
         caps
     }
@@ -115,17 +127,58 @@ fn existing_heaps(device: &ID3D12Device) -> ExistingHeaps {
     }
 }
 
+/// Probes OS virtual memory fast paths (`MEM_WRITE_WATCH` and
+/// `DiscardVirtualMemory`) once at device creation.
+fn probe_os_memory() -> OsMemoryCaps {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Memory as mem;
+
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    // SAFETY: the allocation is ours, 4096 bytes, written and watched once, then
+    // released; the out-pointers are live locals.
+    let write_watch = unsafe {
+        let p = mem::VirtualAlloc(
+            std::ptr::null(),
+            4096,
+            mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+            mem::PAGE_READWRITE,
+        );
+        if p.is_null() {
+            false
+        } else {
+            p.cast::<u8>().write_volatile(1);
+            let mut addrs = [std::ptr::null_mut(); 4];
+            let mut count = addrs.len();
+            let mut gran = 0u32;
+            let ok = mem::GetWriteWatch(0, p, 4096, addrs.as_mut_ptr(), &mut count, &mut gran) == 0 && count >= 1;
+            mem::VirtualFree(p, 0, mem::MEM_RELEASE);
+            ok
+        }
+    };
+    // SAFETY: `GetModuleHandleA`/`GetProcAddress` take NUL-terminated literals.
+    let discard = unsafe {
+        let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        !k32.is_null() && GetProcAddress(k32, c"DiscardVirtualMemory".as_ptr().cast()).is_some()
+    };
+    OsMemoryCaps {
+        dirty_tracking: if write_watch { DirtyTracker::WriteWatch } else { DirtyTracker::Veh },
+        discard_pages: if discard { DiscardMode::DiscardVirtualMemory } else { DiscardMode::None },
+        io_uring: false,
+    }
+}
+
 /// Who the adapter is and what memory it reports. Failures leave defaults.
-fn adapter_info(device: &ID3D12Device) -> (AdapterInfo, MemoryCaps) {
+fn adapter_info(device: &ID3D12Device) -> (AdapterInfo, MemoryCaps, Option<u64>) {
     let mut info = AdapterInfo::default();
     let mut memory = MemoryCaps::default();
+    let mut non_local_budget = None;
     // SAFETY: plain DXGI queries on interfaces this function owns.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
-            return (info, memory);
+            return (info, memory, non_local_budget);
         };
         let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()) else {
-            return (info, memory);
+            return (info, memory, non_local_budget);
         };
         if let Ok(d) = adapter.GetDesc1() {
             let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
@@ -144,9 +197,13 @@ fn adapter_info(device: &ID3D12Device) -> (AdapterInfo, MemoryCaps) {
             if a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m).is_ok() {
                 memory.budget = Some(m.Budget);
             }
+            let mut nl = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut nl).is_ok() {
+                non_local_budget = Some(nl.Budget);
+            }
         }
     }
-    (info, memory)
+    (info, memory, non_local_budget)
 }
 
 #[cfg(test)]

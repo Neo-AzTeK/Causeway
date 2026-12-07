@@ -5,8 +5,25 @@
 //! shortcut: the query calls are found by name in the source text, so a
 //! macro that builds the name would pass.
 
-/// The calls that ask a device or adapter what it supports.
-const QUERY_CALLS: [&str; 2] = ["CheckFeatureSupport", "CheckInterfaceSupport"];
+/// The calls that ask a device or adapter what it supports: D3D12, then
+/// Vulkan through ash and by entry-point name. Not here: a Vulkan device's
+/// identity and memory types (`get_physical_device_memory_properties`,
+/// queue families), which pick where to allocate, and a surface's formats
+/// and present modes, which the swapchain asks of its window.
+const QUERY_CALLS: [&str; 12] = [
+    "CheckFeatureSupport",
+    "CheckInterfaceSupport",
+    "get_physical_device_features",
+    "get_physical_device_properties",
+    "get_physical_device_format_properties",
+    "get_physical_device_image_format_properties",
+    "get_physical_device_sparse_image_format_properties",
+    "enumerate_device_extension_properties",
+    "vkGetPhysicalDeviceFeatures",
+    "vkGetPhysicalDeviceFormatProperties",
+    "vkGetPhysicalDeviceImageFormatProperties",
+    "vkEnumerateDeviceExtensionProperties",
+];
 
 /// This tool names the calls and talks to no GPU.
 const CHECKER_DIR: &str = "xtask/";

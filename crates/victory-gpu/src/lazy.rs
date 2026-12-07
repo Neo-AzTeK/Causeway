@@ -63,6 +63,11 @@ impl Load {
         self.source.size()
     }
 
+    /// Monotonic identifier for this load.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// What names its bytes across runs ([`Source::key`]).
     pub fn key(&self) -> Option<Vec<u8>> {
         self.key.get_or_init(|| self.source.key()).clone()
@@ -295,7 +300,6 @@ impl Page {
 
     /// Whether it holds bytes shaders wrote into a host copy
     /// ([`Source::copy`]).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn gpu_written(&self) -> bool {
         self.0.iter().any(|p| matches!(&p.bytes, Bytes::Load(l, _) if l.copy().is_some()))
     }

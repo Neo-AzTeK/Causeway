@@ -2,7 +2,138 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::c_void;
+
+static SHOWN_PLANES: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+static SHOWN_HOSTS: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+fn record_shown_plane(r: usize, host_raw: usize) {
+    for (arr, val) in [(&SHOWN_PLANES, r), (&SHOWN_HOSTS, host_raw)] {
+        if val == 0 {
+            continue;
+        }
+        for slot in arr {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur == val {
+                break;
+            }
+            if cur == 0 && slot.compare_exchange(0, val, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn is_shown_plane(r: usize) -> bool {
+    r != 0 && SHOWN_PLANES.iter().any(|s| s.load(Ordering::Relaxed) == r)
+}
+
+pub(crate) fn is_shown_host(host_raw: usize) -> bool {
+    host_raw != 0 && SHOWN_HOSTS.iter().any(|s| s.load(Ordering::Relaxed) == host_raw)
+}
+
+/// Swapchain planes written by a native Vulkan compute dispatch this frame:
+/// `(plane This, title VA, byte length)`. `present()` reads the title memory
+/// and uploads it to the host texture, since compute writes go to title memory
+/// (via the sparse BDA readback) rather than a graphics `VkRenderTarget`.
+static COMPUTE_PLANE_WRITES: std::sync::Mutex<Vec<(usize, u64, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn record_compute_plane_write(res: usize, addr: u64, len: usize) {
+    if res == 0 || len == 0 {
+        return;
+    }
+    let mut w = COMPUTE_PLANE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if !w.iter().any(|&(r, a, _)| r == res && a == addr) {
+        w.push((res, addr, len));
+        tracing::info!(res, addr, len, "compute dispatch writes a shown swapchain plane");
+    }
+}
+
+/// Copies `[addr, addr + len)` from title memory into a fresh `Vec`, reading
+/// only committed, readable pages (holes read as zero) so a partially
+/// committed or guarded allocation cannot fault.
+fn read_title_memory(addr: u64, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len as u64)?;
+    let mut out = vec![0u8; len];
+    let mut p = addr as usize;
+    let endp = end as usize;
+    while p < endp {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data; all-zero is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` only inspects the address and writes `info`, which is live.
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            break;
+        }
+        let next = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(endp);
+        if next <= p {
+            break;
+        }
+        let readable = info.State == MEM_COMMIT
+            && info.Protect != 0
+            && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+        if readable {
+            let chunk = next - p;
+            let off = p - addr as usize;
+            // SAFETY: `VirtualQuery` confirmed `[p, p + chunk)` is committed/readable;
+            // `out` has room for the whole range.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    p as *const u8,
+                    out.as_mut_ptr().add(off),
+                    chunk,
+                );
+            }
+        }
+        p = next;
+    }
+    Some(out)
+}
+
+/// Takes (clears) the recorded compute-written swapchain planes.
+pub(crate) fn take_compute_plane_writes() -> Vec<(usize, u64, usize)> {
+    let mut w = COMPUTE_PLANE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *w)
+}
+
+/// The render-target key of the last native Vulkan graphics draw this frame.
+/// `present()` falls back to it when the shown plane has neither a render
+/// target of its own nor a compute write (i.e. the FSR composite is absent),
+/// so the last rendered scene is shown instead of black.
+static LAST_GRAPHICS_RT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_last_graphics_rt(key: usize) {
+    LAST_GRAPHICS_RT.store(key, Ordering::Relaxed);
+}
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -299,7 +430,6 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -318,7 +448,22 @@ extern "system" fn present(
 ) -> HRESULT {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     crate::pause::presented();
-    if frame.is_power_of_two() {
+    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
+        let dump_dir = if frame == 250 {
+            Some("/tmp/vk_rts/f250")
+        } else if frame == 275 {
+            Some("/tmp/vk_rts/f275")
+        } else {
+            None
+        };
+        if let Some(dir) = dump_dir
+            && let Some(vk) = crate::vk::global()
+        {
+            let _ = std::fs::create_dir_all(dir);
+            vk.dump_render_targets_to_ppm(dir);
+        }
+    }
+    if frame.is_power_of_two() || (crate::vk::active() && frame.is_multiple_of(100)) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
@@ -332,13 +477,17 @@ extern "system" fn present(
         };
         #[cfg(not(windows))]
         let (drawn, dispatched) = (0, 0);
+        let (refused_draws, refused_dispatches, refused_dispatch_reasons) = crate::vk::refused::take();
         tracing::info!(
             frame,
             draws,
             drawn,
             dispatches,
             dispatched,
-            "frame presented (since the last line: draws and dispatches, and those run on the host)"
+            refused_draws,
+            refused_dispatches,
+            refused_dispatch_reasons,
+            "frame presented (since the last line: draws and dispatches, those run on the host, and those the Vulkan backend refused)"
         );
         #[cfg(windows)]
         if frame >= 256 {
@@ -370,8 +519,268 @@ extern "system" fn present(
             })
             .collect();
         if let Some(&(top, _, top_state)) = shown.last() {
+            if let Some(vk) = crate::vk::global() {
+                static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+                static WORLD_LOGS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                static LIT_LOGS: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let now_drawn = crate::draw::drawn();
+                let frame_drawn = now_drawn.saturating_sub(LAST_DRAWN.swap(now_drawn, Ordering::Relaxed));
+                let active_log = frame_drawn > 100
+                    && WORLD_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
+                // Only the compute flush is needed here: the title memory the
+                // compute-writes path reads must be complete. The graphics
+                // batch is flushed by whatever needs it next (each readback
+                // flushes, and so does `present_render_targets`), and an idle
+                // flush would only drain the queue twice per presented frame.
+                let _ = vk.flush_compute_batch(crate::vk::sparse());
+                let compute_writes = take_compute_plane_writes();
+                // Diagnostic: one-shot dump of every Vulkan render target once
+                // the world is well underway, so we can tell whether any
+                // offscreen shader output is lit (presentation/format bug) or
+                // every RT is zero (shader/graphics-state bug).
+
+                for &(r, texture, _) in &shown {
+                    use windows::core::Interface;
+                    record_shown_plane(r as usize, texture.as_raw() as usize);
+                    // Skip the 33 MB 4K readback + 8.3M-pixel scan on planes the
+                    // GPU did not touch this frame (idle/loading frames), unless a
+                    // one-shot PPM dump for this frame range is still pending.
+                    let rt_gen = vk.render_target_generation(r as usize);
+                    let rkey = r as usize;
+                    static LAST_GEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+                        std::sync::OnceLock::new();
+                    let changed = {
+                        let map = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                        let prev = g.get(&rkey).copied().unwrap_or(0);
+                        g.insert(rkey, rt_gen);
+                        rt_gen != prev && rt_gen > 0
+                    };
+                    // Loading-phase throttle: the title redraws its static loading
+                    // screen each tick (gen bumps every frame); skip the 33 MB
+                    // readback + host upload for up to 15 consecutive frames and
+                    // reuse the cached host swapchain texture.
+                    static SKIPPED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> =
+                        std::sync::OnceLock::new();
+                    let skip = {
+                        let map = SKIPPED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        let mut s = map.lock().unwrap_or_else(|e| e.into_inner());
+                        let c = s.get(&rkey).copied().unwrap_or(0);
+                        // Never skip the first frame: a prior readback must have
+                        // populated the host texture (last_gen > 0) before reuse.
+                        let have_prior = {
+                            let g = LAST_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                            g.lock().unwrap_or_else(|e| e.into_inner()).get(&rkey).copied().unwrap_or(0) > 0
+                        };
+                        if frame_drawn <= 15 && have_prior && c < 15 {
+                            s.insert(rkey, c + 1);
+                            true
+                        } else {
+                            s.insert(rkey, 0);
+                            false
+                        }
+                    };
+                    let rb_start = std::time::Instant::now();
+                    let readback = if !skip && vk.has_render_target(r as usize) && changed {
+                        vk.readback_render_target(r as usize)
+                    } else {
+                        None
+                    };
+                    let readback_ms = rb_start.elapsed().as_secs_f64() * 1000.0;
+                    if readback.is_some() && (frame < 8 || frame.is_multiple_of(50)) {
+                        tracing::info!(frame, plane = r as usize, readback_ms, "present readback timing");
+                    }
+                    if let Some((rgba, w, h)) = readback {
+                        let lit = rgba.as_chunks::<4>().0.iter().filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                        if (36..=42).contains(&frame) {
+                            tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan plane frame 36..42");
+                        }
+                        if frame >= 39 && lit > 0 {
+                            static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.as_chunks::<4>().0 {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame39.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame39.ppm");
+                            }
+                        }
+                        if lit > 0 && lit < 100_000 {
+                            static DIAG_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !DIAG_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.as_chunks::<4>().0 {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_diag.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_diag.ppm");
+                            }
+                        }
+                        if frame >= 32 && lit > 0 {
+                            static INTRO_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !INTRO_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.as_chunks::<4>().0 {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_intro_ui.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_intro_ui.ppm");
+                            }
+                        }
+                        if frame >= 45 && lit > 20_000 {
+                            static MENU_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !MENU_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.as_chunks::<4>().0 {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_menu.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_menu.ppm");
+                            }
+                        }
+                        // Post-button dump: after "Press Any Button" has gone,
+                        // whatever the frames actually output (regardless of lit).
+                        if frame >= 75 {
+                            static POST_BTN_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !POST_BTN_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.as_chunks::<4>().0 {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_post_btn.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_post_btn.ppm");
+                            }
+                        }
+                        // Late dump: the frame 192+ menu/world transition.
+                        if frame >= 200 {
+                            static LATE_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !LATE_DUMPED.swap(true, Ordering::Relaxed) {
+                                let mut ppm = Vec::with_capacity((w * h * 3) as usize + 16);
+                                ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                                for px in rgba.as_chunks::<4>().0 {
+                                    ppm.extend_from_slice(&px[..3]);
+                                }
+                                let _ = std::fs::write("/tmp/frame_late.ppm", &ppm);
+                                tracing::info!(frame, w, h, lit, "wrote /tmp/frame_late.ppm");
+                            }
+                        }
+                        if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
+                            tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, first = ?&rgba[..rgba.len().min(16)], "native Vulkan plane readback");
+                        }
+                    } else if let Some(&(_, addr, len)) =
+                        compute_writes.iter().find(|&&(res, _, _)| res == r as usize)
+                    {
+                        // Written by a native Vulkan compute pass into title memory:
+                        // read it back and upload, mirroring the graphics path.
+                        // SAFETY: `texture` is a live D3D12 resource; `GetDesc` only reads its description.
+                        let w = unsafe { texture.GetDesc() }.Width as u32;
+                        // SAFETY: as above.
+                        let h = unsafe { texture.GetDesc() }.Height;
+                        if let Some(rgba) = read_title_memory(addr, len)
+                            && rgba.len() >= (w as usize) * (h as usize) * 4
+                        {
+                            let lit = rgba.as_chunks::<4>().0.iter().filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                            if active_log || (lit > 0 && LIT_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6) {
+                                tracing::info!(frame, frame_drawn, plane = r as usize, w, h, lit, "native Vulkan compute plane readback");
+                            }
+                        } else if active_log {
+                            tracing::info!(frame, plane = r as usize, len, w, h, "native Vulkan compute plane: short title memory");
+                        }
+                    } else if active_log {
+                        tracing::info!(frame, frame_drawn, plane = r as usize, "native Vulkan plane: no render target");
+                    }
+                }
+            }
+            // Stage 2: present directly via the native Vulkan swapchain when
+            // native graphics is active, bypassing the D3D12 upload/present and
+            // the frame_drawn<=15 skip (which caused black frames).
+            let native_presented = match crate::vk::global() {
+                Some(vk) => {
+                    crate::host::ensure_title_hwnd(3840, 2160);
+                    let hwnd = crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut c_void;
+                    // Composite every shown plane, bottom first, into the
+                    // swapchain image (the Series S title presents two: its
+                    // scene/video under its interface), like the host's
+                    // `planes` blend pass does on D3D12. Planes without a
+                    // native render target are skipped; when none has one,
+                    // fall back to the last graphics render target.
+                    let mut keys: Vec<usize> = shown
+                        .iter()
+                        .filter(|&&(r, _, _)| vk.has_render_target(r as usize))
+                        .map(|&(r, _, _)| r as usize)
+                        .collect();
+                    if keys.is_empty() {
+                        let g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
+                        if g != 0 && vk.has_render_target(g) {
+                            keys.push(g);
+                        }
+                    }
+                    let shown_keys: Vec<usize> = shown.iter().map(|&(r, _, _)| r as usize).collect();
+                    let last_g = LAST_GRAPHICS_RT.load(Ordering::Relaxed);
+                    // Always on and throttled (the dump line above needs
+                    // VICTORY_DUMP_VK_RTS): a composite that shows fewer
+                    // planes than the title presented — or nothing at all —
+                    // is the black-screen state, so a plain run's log names
+                    // which planes were left out.
+                    static SKIPPED_PLANES: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if keys.len() < shown.len()
+                        && (SKIPPED_PLANES.fetch_add(1, Ordering::Relaxed) < 20
+                            || frame.is_multiple_of(100))
+                    {
+                        let missing: Vec<usize> = shown
+                            .iter()
+                            .filter(|&&(r, _, _)| !vk.has_render_target(r as usize))
+                            .map(|&(r, _, _)| r as usize)
+                            .collect();
+                        tracing::warn!(
+                            frame,
+                            ?missing,
+                            composited = keys.len(),
+                            shown = shown.len(),
+                            last_graphics_rt = last_g,
+                            "native Vulkan present: planes without a render target are left out of the composite"
+                        );
+                    }
+                    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1") {
+                        let detail: Vec<(usize, u64, bool)> = shown
+                            .iter()
+                            .map(|&(r, _, _)| {
+                                let k = r as usize;
+                                (k, vk.render_target_generation(k), vk.has_render_target(k))
+                            })
+                            .collect();
+                        tracing::info!(?keys, ?shown_keys, ?detail, last_graphics_rt = last_g, frame, "present_render_targets composite");
+                    }
+                    vk.present_render_targets(hwnd, &keys)
+                }
+                _ => false,
+            };
             let planes: Vec<_> = shown.iter().map(|&(_, texture, state)| (texture, state)).collect();
-            let result = host.present(&planes, frame);
+            // When native graphics is active, never fall back to the D3D12
+            // swapchain (avoids the dual-swapchain HWND collision); the native
+            // present already ran (or the plane was not ready yet).
+            let result = if crate::vk::active() {
+                // Preserve host.present's GPU-settle side effect (prevents the
+                // title's null-write crash) without creating the D3D12 swapchain.
+                host.settle();
+                crate::host::pump_pending();
+                let mhwnd = windows::Win32::Foundation::HWND(crate::host::TITLE_HWND.load(Ordering::Relaxed) as *mut _);
+                host.tick_native_meter(mhwnd);
+                Some(true)
+            } else if native_presented {
+                Some(true)
+            } else {
+                host.present(&planes, frame)
+            };
             for &(r, _, state) in &shown {
                 crate::resource::host_transition(r, state);
             }

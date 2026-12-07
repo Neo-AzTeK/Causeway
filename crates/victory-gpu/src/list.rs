@@ -433,6 +433,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             #[cfg(feature = "diagnostics")]
             list.note_barrier("barrier (the title's)");
+            list.gpu_op();
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
@@ -517,16 +518,51 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if refused_copy(unsafe { to.GetDesc() }.Format.0 as u32, unsafe { from.GetDesc() }.Format.0 as u32) {
                 return;
             }
-            if crate::texture::title_written(from) {
+            // The native mirror blit runs as before, now first: a whole-target
+            // copy of a native render target. When it ran, the D3D12 record
+            // that only fed the D3D12 copy is skipped (`skip_mirrored_ops`):
+            // the upload, the state barriers and `CopyResource`; readbacks
+            // upload what they read again. The D3D12 copy goes stale, as it
+            // already does at the first native draw into the target.
+            let mut native_only = false;
+            if let Some(vk) = crate::vk::global() {
+                vk.invalidate_sampled_image(dst as usize);
+                let src_key = src as usize;
+                let dst_key = dst as usize;
+                if vk.has_render_target(src_key) {
+                    let (dw, dh, dfmt) = crate::resource::host_resource(dst)
+                        .map(|r| {
+                            // SAFETY: a live resource.
+                            unsafe { r.GetDesc() }
+                        })
+                        .map(|d| (d.Width as u32, d.Height, crate::vk::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(ash::vk::Format::R8G8B8A8_UNORM, |(f, _, _)| f)))
+                        .unwrap_or((0, 0, ash::vk::Format::R8G8B8A8_UNORM));
+                    native_only = vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
+                        && crate::switch::kept("skip_mirrored_ops");
+                }
+            }
+            if !native_only && crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
-            crate::texture::host_written(dst);
+            if !native_only {
+                ensure_state(list, dst, COPY_DEST);
+                ensure_state(list, src, COPY_SOURCE);
+            }
+            crate::texture::host_written_by(list, dst, None);
+            if crate::queue::is_shown_plane(dst as usize) {
+                static COPY_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if COPY_PLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    let src_vk = crate::vk::global().is_some_and(|v| v.has_render_target(src as usize));
+                    tracing::info!(dst = dst as usize, src = src as usize, src_vk, "swapchain plane written by copy_resource");
+                }
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            if !native_only {
+                list.gpu_op();
+                // SAFETY: an open list and live textures.
+                unsafe { list.list.CopyResource(to, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -610,6 +646,58 @@ extern "system" fn copy_texture_region(
         if from_format.is_some_and(|f| refused_copy(unsafe { to.GetDesc() }.Format.0 as u32, f)) {
             return;
         }
+        if crate::queue::is_shown_plane(dst.resource as usize) {
+            static COPY_REGION_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if COPY_REGION_PLANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                let src_vk = crate::vk::global().is_some_and(|v| v.has_render_target(src.resource as usize));
+                tracing::info!(
+                    dst = dst.resource as usize,
+                    src = src.resource as usize,
+                    src_kind = src.kind,
+                    src_vk,
+                    "swapchain plane written by copy_texture_region"
+                );
+            }
+        }
+        // The native mirror blit runs as before, now first: a whole-target
+        // blit of a native render target. When it ran and the copy is the
+        // whole resource (no box, mip 0 on both sides), the D3D12 record
+        // that only fed the D3D12 copy is skipped (`skip_mirrored_ops`):
+        // the upload, the state barriers and `CopyTextureRegion`; readbacks
+        // upload what they read again. Boxed or per-mip copies keep their
+        // D3D12 record, and the D3D12 copy goes stale, as it already does at
+        // the first native draw into the target.
+        let whole = src.kind != FOOTPRINT
+            && dst.kind != FOOTPRINT
+            && source_box.is_null()
+            && src.subresource() == 0
+            && dst.subresource() == 0;
+        let mut native_only = false;
+        if let Some(vk) = crate::vk::global() {
+            let dst_key = dst.resource as usize;
+            vk.invalidate_sampled_image(dst_key);
+            let src_key = src.resource as usize;
+            if src.kind != FOOTPRINT && vk.has_render_target(src_key) {
+                let (dw, dh, dfmt) = crate::resource::host_resource(dst.resource)
+                    .map(|r| {
+                        // SAFETY: a live resource.
+                        unsafe { r.GetDesc() }
+                    })
+                    .map(|d| (d.Width as u32, d.Height, crate::vk::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32)).map_or(ash::vk::Format::R8G8B8A8_UNORM, |(f, _, _)| f)))
+                    .unwrap_or((0, 0, ash::vk::Format::R8G8B8A8_UNORM));
+                native_only = whole
+                    && vk.copy_render_target(src_key, dst_key, dw, dh, dfmt)
+                    && crate::switch::kept("skip_mirrored_ops");
+            }
+        }
+        if native_only {
+            crate::texture::host_written_by(
+                list,
+                dst.resource,
+                (dst.kind != FOOTPRINT).then(|| dst.subresource()),
+            );
+            return;
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
@@ -646,7 +734,7 @@ extern "system" fn copy_texture_region(
             from.resource = texture.as_raw().cast_const().cast();
         }
         ensure_state(list, dst.resource, COPY_DEST);
-        crate::texture::host_written(dst.resource);
+        crate::texture::host_written_by(list, dst.resource, (dst.kind != FOOTPRINT).then(|| dst.subresource()));
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -674,6 +762,7 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        list.gpu_op();
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -821,6 +910,7 @@ fn texture_to_buffer(
     let host_box = D3D12_BOX { left, top, front, right, bottom, back };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("read back {:?} to {:?} {f:?}", src.resource, dst.resource));
+    list.gpu_op();
     // SAFETY: an open list; both locations in the host's layout, naming live
     // resources.
     unsafe {
@@ -893,9 +983,10 @@ extern "system" fn resolve(
         const RESOLVE_SOURCE: u32 = 0x2000;
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
-        crate::texture::host_written(dst);
+        crate::texture::host_written_by(list, dst, Some(dst_sub));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+        list.gpu_op();
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -967,6 +1058,26 @@ extern "system" fn clear_rtv(
         if !crate::resource::renderable(texture) {
             return;
         }
+        // The native mirror clear runs as before, now first: a whole-target
+        // clear. With no rectangles it is the whole op, so the D3D12 record
+        // is skipped (`skip_mirrored_ops`): the state barrier, the view and
+        // `ClearRenderTargetView`, which no native draw reads; the D3D12
+        // copy goes stale, as it already does at the first native draw into
+        // the target. With rectangles both run, as before.
+        let native_clear = || {
+            if crate::vk::active()
+                && let Some(vk) = crate::vk::global()
+                && vk.has_render_target(record.resource as usize)
+            {
+                vk.clear_render_target(record.resource as usize, *color)
+            } else {
+                false
+            }
+        };
+        let skip = rects.is_none() && crate::switch::kept("skip_mirrored_ops");
+        if skip && native_clear() {
+            return;
+        }
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(texture, record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -981,6 +1092,10 @@ extern "system" fn clear_rtv(
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("clear target {:#x} to {color:?}", record.resource as usize));
+            if !skip {
+                let _ = native_clear();
+            }
+            list.gpu_op();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -1017,12 +1132,36 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        // The native mirror clears depth, whole-target, as before now first.
+        // With no rectangles and no stencil asked it is the whole op, so the
+        // D3D12 record is skipped (`skip_mirrored_ops`): the state barrier,
+        // the view and `ClearDepthStencilView`; the D3D12 copy goes stale, as
+        // it already does at the first native draw into the target.
+        let native_clear = || {
+            if crate::vk::active()
+                && let Some(vk) = crate::vk::global()
+                && flags & 1 != 0
+                && vk.has_depth_target(record.resource as usize)
+            {
+                vk.clear_depth_target(record.resource as usize, depth)
+            } else {
+                false
+            }
+        };
+        let skip = rects.is_none() && flags & 2 == 0 && crate::switch::kept("skip_mirrored_ops");
+        if skip && native_clear() {
+            return;
+        }
         ensure_state(list, record.resource, DEPTH_WRITE);
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             format!("clear depth {:#x} flags {flags} depth {depth} stencil {stencil}", record.resource as usize)
         });
+        if !skip {
+            let _ = native_clear();
+        }
+        list.gpu_op();
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -2146,6 +2285,78 @@ pub(crate) mod tests {
         }
         assert!(bytes(target, 8192) == expected);
         for o in [list, allocator, image, source, target] {
+            slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        }
+    }
+
+    /// What a host copy writes into a texture is kept level by level, from
+    /// when its list is submitted. A 16x8 texture of two levels the title
+    /// fills, a copy of another value into its small level only:
+    /// - a list recorded after the copy's but submitted before it reads the
+    ///   memory in both levels (on the console the copy has not run yet);
+    /// - after the copy's list ran and the memory changed, the large level
+    ///   follows the memory (a texture streamed bigger) and the small one
+    ///   holds the copy.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_copy_into_one_level_keeps_that_level_once_submitted() {
+        use crate::resource::{PlacedFootprint, buffer_bytes, tests as made};
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        const COPIED: u8 = 0xc0;
+        let image = made::committed(&made::texture(16, 8, 28, 2), COPY_DEST);
+        let source = made::committed(&made::buffer(4096), 0);
+        let targets = [made::committed(&made::buffer(8192), 0), made::committed(&made::buffer(8192), 0)];
+        // SAFETY: the buffers hold this many bytes.
+        let bytes = |b: This, n: usize| unsafe { std::slice::from_raw_parts_mut(buffer_bytes(b).unwrap().0, n) };
+        bytes(source, 4096).fill(COPIED);
+        let footprint = |offset, width, height| PlacedFootprint {
+            offset,
+            format: 28,
+            width,
+            height,
+            depth: 1,
+            row_pitch: 256,
+        };
+        // Level 0 at byte 0 of a target, level 1 at byte 4096.
+        let level = |sub: u64| CopyLocation { resource: image, kind: 0, footprint: footprint(sub, 16 >> sub, 8 >> sub) };
+        let at = |resource, offset, sub: u32| CopyLocation { resource, kind: 1, footprint: footprint(offset, 16 >> sub, 8 >> sub) };
+        let null = std::ptr::null();
+        let read_back = |list, target| {
+            copy_texture_region(list, &at(target, 0, 0), 0, 0, 0, &level(0), null);
+            copy_texture_region(list, &at(target, 4096, 1), 0, 0, 0, &level(1), null);
+        };
+        // The bytes of the two levels in a target.
+        let levels = |target| {
+            let b = bytes(target, 8192);
+            let rows = |from: usize, w: usize, h: usize| (0..h).flat_map(|y| b[from + y * 256..][..w * 4].to_vec()).collect::<Vec<u8>>();
+            (rows(0, 16, 8), rows(4096, 8, 4))
+        };
+
+        made::committed_memory(image).fill(0x11);
+        let (copy, copy_allocator) = open_list();
+        copy_texture_region(copy, &level(1), 0, 0, 0, &at(source, 0, 1), null);
+        let (first, first_allocator) = open_list();
+        read_back(first, targets[0]);
+        submit(first);
+        let (large, small) = levels(targets[0]);
+        assert!(large.iter().all(|&b| b == 0x11), "before the copy ran, level 0: {:x?}", &large[..8]);
+        assert!(small.iter().all(|&b| b == 0x11), "before the copy ran, level 1: {:x?}", &small[..8]);
+
+        submit(copy);
+        made::committed_memory(image).fill(0x22);
+        let (second, second_allocator) = open_list();
+        read_back(second, targets[1]);
+        submit(second);
+        let (large, small) = levels(targets[1]);
+        assert!(large.iter().all(|&b| b == 0x22), "after the copy, level 0 from memory: {:x?}", &large[..8]);
+        assert!(small.iter().all(|&b| b == COPIED), "after the copy, level 1 copied: {:x?}", &small[..8]);
+
+        for o in [copy, copy_allocator, first, first_allocator, second, second_allocator, image, source] {
+            slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        }
+        for o in targets {
             slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         }
     }

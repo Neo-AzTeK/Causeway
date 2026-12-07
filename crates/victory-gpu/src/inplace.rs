@@ -1017,7 +1017,22 @@ fn open_here(at: u64, n: u64) -> Option<Opened> {
     // Unified memory, wholly shown by the driver's pools; a range running
     // past them is copied (the mirror reads zeros where nothing is shown).
     if crate::um::holds(at as usize) {
-        return crate::um::covers(at as usize, n as usize).then(|| open_unified(host, at, n)).flatten();
+        let covered = crate::um::covers(at as usize, n as usize);
+        let opened = covered.then(|| open_unified(host, at, n)).flatten();
+        #[cfg(feature = "diagnostics")]
+        if opened.is_none() {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                tracing::info!(
+                    at = format_args!("{at:#x}"),
+                    n,
+                    covered,
+                    shown_to = format_args!("{:#x}", crate::um::shown_to(at as usize)),
+                    "unified memory: a range starting in a pool not opened in place (first 20)"
+                );
+            }
+        }
+        return opened;
     }
     #[cfg(test)]
     let forced = FORM.with(std::cell::Cell::get);
@@ -1154,12 +1169,22 @@ fn open_unified(host: &crate::host::Host, at: u64, n: u64) -> Option<Opened> {
     // 64 KiB offset (`mirror::placed`).
     let placed = unsafe { host.device.CreatePlacedResource(&heap, start - chunk, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
     match (placed, buffer) {
-        (Ok(()), Some(buffer)) => Some(Opened { buffer, heap, start, len, pins: false, place: None }),
+        (Ok(()), Some(buffer)) => {
+            crate::um::residency::heat(start as usize, len as usize);
+            Some(Opened { buffer, heap, start, len, pins: false, place: None })
+        }
         (r, _) => {
             refused(&r.err().unwrap_or_else(windows::core::Error::empty), start, len);
             None
         }
     }
+}
+
+/// Opens a buffer over `[at, at + n)` in its chunk mirror without recording
+/// an `Opened` entry (for card-side readbacks in [`crate::pull`]).
+pub(crate) fn unified_buffer(host: &crate::host::Host, at: u64, n: u64) -> Option<(ID3D12Resource, u64)> {
+    let opened = open_unified(host, at, n)?;
+    Some((opened.buffer, opened.start))
 }
 
 fn refused(e: &windows::core::Error, start: u64, len: u64) {
@@ -1211,7 +1236,125 @@ pub(crate) mod tests {
     /// writes stay watched.
     #[test]
     fn unified_title_memory_is_used_through_its_chunk_mirror() {
+        used_through_its_chunk_mirror(false);
+    }
+
+    /// The same with the pool in video memory (`Pool::on_card`, the
+    /// console's write-combined memory): the GPU copies there, the CPU
+    /// reads its result through the same addresses.
+    #[test]
+    fn unified_title_memory_in_video_memory_is_used_through_its_chunk_mirror() {
+        if crate::um::title::on_card().1 == 0 {
+            eprintln!("skipped: no CPU-mapped video memory for title pools");
+            return;
+        }
+        used_through_its_chunk_mirror(true);
+    }
+
+    fn used_through_its_chunk_mirror(card: bool) {
         let _tables = crate::memory::tests::tables();
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !crate::um::title::active() {
+            eprintln!("skipped: VICTORY_UM off or no driver alias");
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let len = 4 * MIB;
+        let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut core::ffi::c_void,
+            HighestEndingAddress: crate::um::title::highest() as *mut core::ffi::c_void,
+            Alignment: len,
+        };
+        let mut p = mem::MEM_EXTENDED_PARAMETER::default();
+        p.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        p.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: a fresh placeholder of ours.
+        let at = unsafe {
+            mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), len, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, &mut p, 1)
+        } as usize;
+        assert_ne!(at, 0);
+        let pool = if card { crate::um::title::Pool::on_card(len) } else { crate::um::title::Pool::new(len) }.expect("pool");
+        assert_eq!(pool.is_on_card(), card);
+        assert!(pool.show(0, len, at));
+        let words = at as *mut u32;
+        for i in 0..(64 << 10) / 4 {
+            // SAFETY: inside the shown range.
+            unsafe { words.add(i).write(0xC0DE_0000 | i as u32) };
+        }
+        let opened = super::open(at as u64 + 0x10, 2 * MIB as u64).expect("opened through the mirror");
+        assert_eq!((opened.start, opened.pins), (at as u64, false));
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; both ranges inside the buffer, apart.
+        unsafe { list.list.CopyBufferRegion(&opened.buffer, MIB as u64, &opened.buffer, 0, 64 << 10) };
+        list.close();
+        host.execute(&[&list]);
+        for i in [0usize, 1, 4095, (64 << 10) / 4 - 1] {
+            // SAFETY: inside the shown range; the GPU finished.
+            let got = unsafe { words.add(MIB / 4 + i).read_volatile() };
+            assert_eq!(got, 0xC0DE_0000 | i as u32, "dword {i} of the GPU's copy");
+        }
+        drop(opened);
+        crate::um::title::hide(at, len);
+    }
+
+    /// A title buffer first used before driver pages are mapped under it
+    /// gets a host copy; once the runtime maps a pool's pages there (as
+    /// `XMemMapPhysicalPages` does), its next use is in place, not that
+    /// copy refreshed every frame.
+    #[test]
+    fn a_buffer_copied_before_pool_pages_are_mapped_under_it_goes_in_place() {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !crate::um::title::active() {
+            eprintln!("skipped: VICTORY_UM off or no driver alias");
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 4 * MIB;
+        let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut core::ffi::c_void,
+            HighestEndingAddress: crate::um::title::highest() as *mut core::ffi::c_void,
+            Alignment: len,
+        };
+        let mut p = mem::MEM_EXTENDED_PARAMETER::default();
+        p.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        p.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: a fresh placeholder of ours.
+        let at = unsafe {
+            mem::VirtualAlloc2(GetCurrentProcess(), std::ptr::null_mut(), len, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, &mut p, 1)
+        } as usize;
+        assert_ne!(at, 0);
+        let (resource, start, n) = (0x5eed_0001usize, at as u64 + 0x340, 0x2_0000u64);
+        crate::shadow::register(resource, start, n);
+        let before = crate::shadow::find(start, n).expect("a copy before the mapping");
+        assert!(!before.is_in_place(), "nothing shown yet: a host copy");
+
+        let pool = crate::um::title::Pool::new(len).expect("pool");
+        assert!(pool.show(0, len, at));
+        crate::title_memory_remapped(at, len);
+        let after = crate::shadow::find(start, n).expect("a copy after the mapping");
+        let in_place = after.is_in_place();
+
+        drop((before, after));
+        crate::shadow::unregister(resource, start);
+        crate::title_memory_remapped(at, len);
+        crate::um::title::hide(at, len);
+        assert!(in_place, "pool pages under the buffer: used in place");
+    }
+
+    /// A structured view off its copy's elements, in memory the pools show,
+    /// reads the title's memory in place from a page a whole number of
+    /// elements below it, not a copy of its own; the GPU reads there what
+    /// the CPU wrote.
+    #[test]
+    fn a_view_off_its_copys_elements_in_pool_memory_is_read_in_place() {
         use windows_sys::Win32::System::Memory as mem;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         if !crate::um::title::active() {
@@ -1238,25 +1381,54 @@ pub(crate) mod tests {
         assert_ne!(at, 0);
         let pool = crate::um::title::Pool::new(len).expect("pool");
         assert!(pool.show(0, len, at));
-        let words = at as *mut u32;
-        for i in 0..(64 << 10) / 4 {
+        crate::title_memory_remapped(at, len);
+        // 16 bytes into a page: 24-byte elements fall on the page 128 KiB
+        // below, not on this one.
+        let view = at as u64 + 0x3_0010;
+        let words = view as *mut u32;
+        for i in 0..64 {
             // SAFETY: inside the shown range.
-            unsafe { words.add(i).write(0xC0DE_0000 | i as u32) };
+            unsafe { words.add(i).write(0xFACE_0000 | i as u32) };
         }
-        let opened = super::open(at as u64 + 0x10, 2 * MIB as u64).expect("opened through the mirror");
-        assert_eq!((opened.start, opened.pins), (at as u64, false));
+        let (shadow, _) = crate::shadow::for_view(view, 24 * 10, 24).expect("a copy");
+        let (in_place, offset) = (shadow.is_in_place(), shadow.offset(view));
+
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut back: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back) }
+            .expect("a read-back buffer");
+        let back = back.expect("made");
         let list = host.new_list().unwrap();
-        // SAFETY: an open list; both ranges inside the buffer, apart.
-        unsafe { list.list.CopyBufferRegion(&opened.buffer, MIB as u64, &opened.buffer, 0, 64 << 10) };
+        // SAFETY: an open list; both ranges inside their buffers.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &shadow.buffer, offset, 256) };
         list.close();
         host.execute(&[&list]);
-        for i in [0usize, 1, 4095, (64 << 10) / 4 - 1] {
-            // SAFETY: inside the shown range; the GPU finished.
-            let got = unsafe { words.add(MIB / 4 + i).read_volatile() };
-            assert_eq!(got, 0xC0DE_0000 | i as u32, "dword {i} of the GPU's copy");
-        }
-        drop(opened);
+        host.settle();
+        let mut got = std::ptr::null_mut();
+        // SAFETY: a read-back buffer the GPU finished writing.
+        unsafe { back.Map(0, None, Some(&mut got)) }.expect("mapped");
+
+        drop(shadow);
+        crate::title_memory_remapped(at, len);
         crate::um::title::hide(at, len);
+        assert!(in_place, "in place, not a copy of its own");
+        assert_eq!(offset % 24, 0, "the view starts on an element of its copy");
+        for i in [0usize, 1, 63] {
+            // SAFETY: the mapped buffer holds 256 bytes.
+            let word = unsafe { got.cast::<u32>().add(i).read_volatile() };
+            assert_eq!(word, 0xFACE_0000 | i as u32, "dword {i} read by the GPU");
+        }
     }
 
     #[test]

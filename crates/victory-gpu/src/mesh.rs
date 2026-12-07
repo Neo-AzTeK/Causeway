@@ -435,6 +435,7 @@ pub(crate) fn run_direct(
     mut bind: impl FnMut(bool) -> bool,
 ) -> bool {
     let l = &list.list;
+    list.gpu_op();
     // SAFETY: live buffers.
     let (base, bases) = unsafe { (scratch.buffer.GetGPUVirtualAddress(), scratch.bases.GetGPUVirtualAddress()) };
     let [vertices, triangles, first_group] = layout.compute;
@@ -500,6 +501,7 @@ pub(crate) fn run_indirect(
     (stride, max): (u32, u32),
     mut bind: impl FnMut(bool) -> bool,
 ) -> Result<(), &'static str> {
+    list.gpu_op();
     let records = max.min(RECORDS);
     if max > records {
         static PAST: std::sync::Once = std::sync::Once::new();

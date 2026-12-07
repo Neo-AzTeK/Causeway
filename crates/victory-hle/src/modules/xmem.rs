@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -97,6 +97,7 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    let original_protect = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -132,7 +133,7 @@ pub extern "system" fn XMemVirtualAlloc(
         && kind & MEM_COMMIT != 0
         && !placeholder
         && protect == PAGE_READWRITE
-        && let Some(at) = unified_block(size, lowest, highest, requirements.Alignment)
+        && let Some(at) = unified_block(Source::Virtual, (kind, flags, original_protect), size, lowest, highest, requirements.Alignment)
     {
         return at;
     }
@@ -173,6 +174,22 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, size as i64);
+        if let Some(vmm) = victory_gpu::vmm::global() {
+            let class = if original_protect & PAGE_WRITECOMBINE != 0 {
+                victory_gpu::vmm::AllocClass::WriteCombine
+            } else if original_protect & 0x800 != 0 {
+                victory_gpu::vmm::AllocClass::GpuOnly
+            } else {
+                victory_gpu::vmm::AllocClass::ReadWrite
+            };
+            vmm.register_range(
+                at as u64,
+                size as u64,
+                class,
+                victory_gpu::vmm::PageHome::HostRam,
+                victory_gpu::vmm::next_tick(),
+            );
+        }
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -340,9 +357,22 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // above and are copied for the GPU.
     if size >= PAGE
         && layout.align() <= PAGE
-        && let Some(at) = unified_block(size, 1 << 32, address_range(0).1, PAGE)
+        && let Some(at) = unified_block(Source::Default, (0, attributes, 0), size, 1 << 32, address_range(0).1, PAGE)
     {
         return at;
+    }
+    // Blocks of a page or more are title virtual memory, write-watched
+    // like `XMemVirtualAlloc`'s: the GPU side copies the pages the title
+    // wrote, not the whole block for each submission that reads it (a 20
+    // MB block, 147 MB a frame in run umb-alloc-1; preparing 4435 -> 4257
+    // ms, runs tracked-off-1 / tracked-on-1). VICTORY_TRACKED_DEFAULT=0:
+    // the host heap, as before.
+    if tracked_default(size, layout.align(), *TRACKED_DEFAULT) {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        if !at.is_null() {
+            TRACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+            return at;
+        }
     }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
@@ -368,9 +398,29 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
+/// Page blocks as title virtual memory (see [`XMemAllocDefault`]); off
+/// with `VICTORY_TRACKED_DEFAULT=0`.
+static TRACKED_DEFAULT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("VICTORY_TRACKED_DEFAULT").map_or(true, |v| v != "0"));
+
+/// [`XMemAllocDefault`] blocks that are title virtual memory, by address.
+static TRACKED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a block of `size` bytes aligned to `align` is served as title
+/// virtual memory: whole 64 KiB pages or more, no stricter alignment, and
+/// the switch `on`.
+fn tracked_default(size: usize, align: usize, on: bool) -> bool {
+    on && size >= PAGE && align <= PAGE
+}
+
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() || unified_free(address as usize) {
+        return;
+    }
+    if TRACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
+        // Its in-place copies go first; the release may wait for them.
+        victory_gpu::title_memory_release(address as usize);
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
@@ -399,15 +449,48 @@ static UNIFIED: Mutex<BTreeMap<usize, (usize, victory_gpu::um::title::Pool)>> = 
 /// `[lowest, highest]` aligned to `align` (64 KiB at least), committed and
 /// read-write; `None` when unified memory is off or a step fails, and the
 /// caller then allocates as before.
-/// Only with `VICTORY_UM_BLOCKS=1` too: the title has lost the device
-/// before its menu with it (`docs/TODO/radv-unified-memory.md`).
-fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
+/// Only with `VICTORY_UM_BLOCKS` too: the title has lost the device
+/// before its menu with it (`docs/TODO/radv-unified-memory.md`). `1`: both
+/// sources; `virtual`: `XMemVirtualAlloc` commits only; `default`:
+/// `XMemAllocDefault` blocks only. A source followed by `@<mask>` (hex)
+/// serves only the blocks of it whose number (in the order asked, from 0)
+/// is a bit of the mask (diagnostics: which block loses the device).
+fn unified_block(source: Source, asked: (u32, u64, u32), size: usize, lowest: usize, highest: usize, align: usize) -> Option<*mut c_void> {
     use victory_gpu::um::{SPACE, title};
-    static WANTED: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").is_ok_and(|v| v == "1"));
-    if !*WANTED || !title::active() || size < PAGE {
+    static WANTED: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("VICTORY_UM_BLOCKS").ok());
+    static ASKED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let card = on_card(source, asked.2, card_write_combined());
+    let (sources, mask) = match WANTED.as_deref().map(|w| w.split_once('@').unwrap_or((w, ""))) {
+        Some((sources, mask)) => (sources, u64::from_str_radix(mask.trim_start_matches("0x"), 16).unwrap_or(u64::MAX)),
+        None if card => ("", u64::MAX),
+        None => return None,
+    };
+    let wanted = card
+        || match sources {
+            "1" => true,
+            "virtual" => source == Source::Virtual,
+            "default" => source == Source::Default,
+            _ => false,
+        };
+    if !wanted || !title::active() || size < PAGE {
         return None;
     }
+    let number = ASKED[source as usize].fetch_add(1, Ordering::Relaxed);
+    // A block for video memory is not the mask's to refuse: the mask picks
+    // what goes to system memory pools.
+    if !card && (number >= 64 || mask & (1 << number) == 0) {
+        tracing::info!(?source, number, kb = size >> 10, asked = format_args!("{asked:x?}"), "unified memory: title block left to the host");
+        return None;
+    }
+    let (pooled, heap) = title::pooled();
     let len = size.next_multiple_of(PAGE);
+    // In video memory if asked write-combined and the card has room;
+    // otherwise system memory, within its share of the heap.
+    let card_pool = if card { title::Pool::on_card(len) } else { None };
+    if card_pool.is_none() && !title::room_for(len, heap) {
+        tracing::info!(?source, number, kb = size >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, "unified memory: title block left to the host, no room");
+        return None;
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest.max(SPACE.0) as *mut c_void,
         HighestEndingAddress: highest.min(title::highest()) as *mut c_void,
@@ -431,14 +514,57 @@ fn unified_block(size: usize, lowest: usize, highest: usize, align: usize) -> Op
     if at == 0 {
         return None;
     }
-    let Some(pool) = title::Pool::new(len).filter(|pool| pool.show(0, len, at)) else {
+    let Some(pool) = card_pool.or_else(|| title::Pool::new(len)).filter(|pool| pool.show(0, len, at)) else {
         // SAFETY: the placeholder just reserved, still one.
         unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
         return None;
     };
+    let pool_on_card = pool.is_on_card();
     victory_gpu::ledger::add(victory_gpu::ledger::Owner::TitleVirtual, len as i64);
     UNIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (len, pool));
+    let (pooled, heap) = title::pooled();
+    let (on_card_now, card_room) = title::on_card();
+    tracing::info!(?source, number, at = format_args!("{at:#x}"), kb = len >> 10, asked = format_args!("{asked:x?}"), pooled_mb = pooled >> 20, heap_mb = heap >> 20, card = pool_on_card, card_mb = on_card_now >> 20, card_room_mb = card_room >> 20, "unified memory: title block");
     Some(at as *mut c_void)
+}
+
+/// `PAGE_WRITECOMBINE`: memory the title writes for the GPU and does not
+/// read back.
+const PAGE_WRITECOMBINE: u32 = 0x400;
+
+/// Whether `PAGE_WRITECOMBINE` virtual blocks should go directly to CPU-mapped
+/// on-card VRAM (`Pool::on_card`): enabled automatically when the driver
+/// reports on-card room (`um::title::on_card().1 > 0`, unless
+/// `VICTORY_UM_CARD=0`), or forced with `VICTORY_UM_CARD=1`.
+fn card_write_combined() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| match std::env::var("VICTORY_UM_CARD").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => victory_gpu::um::title::on_card().1 > 0,
+    }
+}
+
+/// Whether a block goes to video memory (`Pool::on_card`), when `on`
+/// (`VICTORY_UM_CARD=1`): an `XMemVirtualAlloc` commit asked write-combined
+/// (`protect`), as on the console, where the CPU writes it and the GPU
+/// reads it. It takes no room in the system memory heap the card maps
+/// (full at 7.6 GB on the 16 GB laptop: the 1.28 GB write-combined block
+/// lost the device there). The CPU reads it uncached: off until measured.
+fn on_card(source: Source, protect: u32, on: bool) -> bool {
+    on && source == Source::Virtual && protect & PAGE_WRITECOMBINE != 0
+}
+
+/// Where a block of [`unified_block`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A read-write `XMemVirtualAlloc` commit.
+    Virtual,
+    /// An `XMemAllocDefault` block.
+    Default,
 }
 
 /// Whether `at` starts a block of [`unified_block`].
@@ -1313,6 +1439,24 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    #[test]
+    fn only_write_combined_commits_go_to_video_memory_and_only_when_asked() {
+        // The laptop's block 1 asked 0x2404, block 0 0x22004.
+        assert!(on_card(Source::Virtual, 0x2404, true));
+        assert!(!on_card(Source::Virtual, 0x2404, false), "off unless switched on");
+        assert!(!on_card(Source::Virtual, 0x22004, true));
+        assert!(!on_card(Source::Default, 0x2404, true));
+    }
+
+    #[test]
+    fn only_page_blocks_are_tracked_and_only_when_asked() {
+        assert!(tracked_default(PAGE, 16, true));
+        assert!(tracked_default(20 * MIB, PAGE, true));
+        assert!(!tracked_default(20 * MIB, PAGE, false), "off when switched off");
+        assert!(!tracked_default(PAGE - 1, 16, true));
+        assert!(!tracked_default(PAGE, 2 * PAGE, true));
     }
 
     #[test]

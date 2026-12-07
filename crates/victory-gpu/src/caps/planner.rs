@@ -6,7 +6,7 @@
 //!    `>=`, never `==`.
 //! 3. A refusal carries what was needed and what the host has.
 
-use super::{Caps, ExistingHeaps, Refusal, ShaderModel};
+use super::{Caps, DirtyTracker, DiscardMode, ExistingHeaps, Refusal, ShaderModel};
 
 /// Lane counts a shader needs to give the same results as on the console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,4 +317,131 @@ pub fn format_choice(caps: &Caps, candidates: &[(u32, u32)]) -> Result<u32, Refu
                 "none probed as supported",
             )
         })
+}
+
+/// Top-level GPU graphics backend selected by [`backend_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// Standard D3D12 backend (native Windows or Wine/vkd3d-proton).
+    D3D12,
+    /// Native Vulkan backend (Phase 3, bypassing vkd3d-proton).
+    VulkanNative,
+}
+
+/// The native Vulkan backend when the run asked for it and the probed
+/// Vulkan device covers what it needs (64-bit buffer device addresses,
+/// sparse buffers and 2D images, `shaderInt64`, dynamic rendering); D3D12
+/// otherwise. One backend serves the whole run: what the Vulkan backend
+/// cannot serve it refuses and counts, it never hands to D3D12.
+pub fn backend_plan(caps: &Caps) -> BackendKind {
+    if caps.vulkan_requested
+        && caps.vulkan_native.is_some_and(|v| {
+            v.buffer_device_address
+                && v.sparse_residency_buffer
+                && v.sparse_residency_image_2d
+                && v.shader_int64
+                && v.dynamic_rendering
+        })
+    {
+        BackendKind::VulkanNative
+    } else {
+        BackendKind::D3D12
+    }
+}
+
+/// How the GPU addresses the Title VMM's 40-bit virtual address space.
+/// Ordered from weakest fallback to fastest hardware tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoryBackendTier {
+    /// Tier 3: bounded software page table (`memory.rs`) over single-home heaps.
+    SoftwareTable,
+    /// Tier 2: one `2^40` D3D12 reserved buffer (`CreateReservedResource` + batched `UpdateTileMappings`).
+    ReservedBuffer,
+    /// Tier 1: native hardware VA (Vulkan BDA/sparse, patched RADV alias, or true UMA).
+    UnifiedNative,
+}
+
+/// Complete memory-management plan derived purely from [`Caps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBackendPlan {
+    pub tier: MemoryBackendTier,
+    pub sparse_tile_pool: bool,
+    pub rebar_direct_wc: bool,
+    pub native_swizzle: bool,
+    pub dirty_tracking: DirtyTracker,
+    pub discard_pages: DiscardMode,
+}
+
+/// Selects the Title VMM backing tier and OS/hardware fast paths from [`Caps`].
+pub fn memory_backend(caps: &Caps) -> MemoryBackendPlan {
+    let vulkan_ok = backend_plan(caps) == BackendKind::VulkanNative;
+    let um_ok = unified_memory(caps).is_ok();
+    let tier = if vulkan_ok || um_ok {
+        MemoryBackendTier::UnifiedNative
+    } else if reserved_address_space(caps).is_ok() {
+        MemoryBackendTier::ReservedBuffer
+    } else {
+        MemoryBackendTier::SoftwareTable
+    };
+    let native_swizzle =
+        caps.native_swizzle == Some(true) || caps.vulkan_native.is_some_and(|v| v.native_swizzle);
+    let sparse_tile_pool = reserved_textures(caps) || vulkan_ok;
+    let rebar_direct_wc = gpu_upload_copies(caps) || um_ok || vulkan_ok;
+    MemoryBackendPlan {
+        tier,
+        sparse_tile_pool,
+        rebar_direct_wc,
+        native_swizzle,
+        dirty_tracking: caps.os_memory.dirty_tracking,
+        discard_pages: caps.os_memory.discard_pages,
+    }
+}
+
+/// How sampled console textures are stored in VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TextureStoragePlan {
+    /// Fallback: whole committed host textures.
+    Committed,
+    /// Universal baseline (Tiled Tier 2+ / Vulkan sparse): reserved/sparse
+    /// textures backed by one budgeted VRAM tile pool (NULL unmap = 0).
+    SparseTilePool,
+    /// Hardware/driver fast path: zero-copy native 64 KiB swizzle sampling.
+    NativeSwizzle,
+}
+
+pub fn texture_storage_plan(caps: &Caps) -> TextureStoragePlan {
+    let m = memory_backend(caps);
+    if m.native_swizzle {
+        TextureStoragePlan::NativeSwizzle
+    } else if m.sparse_tile_pool {
+        TextureStoragePlan::SparseTilePool
+    } else {
+        TextureStoragePlan::Committed
+    }
+}
+
+/// What the native Vulkan graphics path may bind, derived purely from [`Caps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphicsBindPlan {
+    /// The native Vulkan backend draws ([`backend_plan`] is `VulkanNative`).
+    pub enabled: bool,
+    /// How many sampled images one shader stage may read (`maxPerStageDescriptorSampledImages`).
+    pub max_per_stage_sampled_images: u32,
+    /// How many sampled images one descriptor set may hold (`maxDescriptorSetSampledImages`).
+    pub max_descriptor_set_sampled_images: u32,
+}
+
+/// Selects the native Vulkan graphics path and its SRV limits from [`Caps`].
+///
+/// `enabled` follows [`backend_plan`]. The SRV counts come from the probed
+/// `VulkanCaps` limits; `0` means unknown, which callers treat as "no
+/// multi-SRV" and refuse the draw.
+pub fn graphics_bind_plan(caps: &Caps) -> GraphicsBindPlan {
+    let enabled = backend_plan(caps) == BackendKind::VulkanNative;
+    let v = caps.vulkan_native;
+    GraphicsBindPlan {
+        enabled,
+        max_per_stage_sampled_images: v.map_or(0, |v| v.max_per_stage_descriptor_sampled_images),
+        max_descriptor_set_sampled_images: v.map_or(0, |v| v.max_descriptor_set_sampled_images),
+    }
 }

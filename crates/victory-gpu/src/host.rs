@@ -68,6 +68,8 @@ pub(crate) struct Host {
     messages: Option<ID3D12InfoQueue>,
     next_rtv: AtomicU32,
     presenter: Mutex<Presentation>,
+    /// FPS/draws meter for the native Vulkan present path (no IDXGISwapChain3).
+    native_meter: Mutex<Meter>,
     /// Set once a submission left running (`VICTORY_ASYNC`) has run.
     left_event: HANDLE,
     /// Whether one is left running, and the title fence signals that wait
@@ -200,7 +202,7 @@ static REMOVAL_SURVIVED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// `VICTORY_SURVIVE_REMOVAL=1`: a device removal after a submission is
 /// logged and the run goes on without the GPU, instead of ending it.
-fn survive_removal() -> bool {
+pub(crate) fn survive_removal() -> bool {
     std::env::var_os("VICTORY_SURVIVE_REMOVAL").is_some_and(|v| v == "1")
 }
 
@@ -341,7 +343,25 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         let caps = crate::caps::Caps::probe(&device, &[]);
+        let vmm = crate::vmm::init(&caps);
+        tracing::info!(
+            plan = ?vmm.plan(),
+            backend = ?crate::caps::backend_plan(&caps),
+            vulkan_native = ?caps.vulkan_native,
+            "title VMM initialized"
+        );
         crate::vram::init(adapter.clone(), &caps);
+        crate::vk::init(&caps);
+        if let Some(sparse) = crate::vk::sparse() {
+            vmm.attach_backend(sparse);
+        }
+        // Always attach the D3D12 reserved-VA backend too: native VK graphics
+        // takes over the graphics path, but D3D12 (vkd3d-proton) fallback
+        // draws/copies still access reserved VAs (0x8121d3xxxxxx) that must be
+        // backed, or the GPUVM faults and the device is lost.
+        if let Some(rb) = crate::reserved_va::init(&device, &queue, &caps) {
+            vmm.attach_backend(rb);
+        }
         // An adapter that did not describe itself has no name.
         if !caps.adapter.name.is_empty() {
             tracing::info!(
@@ -387,6 +407,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(Presentation::default()),
+            native_meter: Mutex::new(Meter::new()),
             left_event,
             flight: Mutex::new(Flight::default()),
             landed: std::sync::Condvar::new(),
@@ -554,6 +575,22 @@ fn create_hardware_device() -> windows::core::Result<ID3D12Device> {
     }
 }
 
+/// The groups a submission runs, and the run each belongs to. Each run's
+/// lists start at `firsts[run]` and end at the next run's start (the last
+/// ends at `lists_len`); a run whose lists all stayed unsubmitted
+/// (`VICTORY_SKIP_EMPTY_SUBMITS`) leaves an empty range, which drops out
+/// of both.
+fn submission_groups(firsts: &[usize], lists_len: usize) -> (Vec<(usize, usize)>, Vec<usize>) {
+    firsts
+        .iter()
+        .copied()
+        .zip(firsts.iter().skip(1).copied().chain([lists_len]))
+        .enumerate()
+        .filter(|&(_, (a, b))| a < b)
+        .map(|(run, (a, b))| ((a, b), run))
+        .unzip()
+}
+
 #[cfg(test)]
 mod tests {
     /// Set when a submission starts preparing with no hold in force.
@@ -578,22 +615,20 @@ mod tests {
         assert!(!PREPARED_UNHELD.load(Ordering::Relaxed), "a submission prepared with no hold");
     }
 
-    /// Groups put before the runs' own (the probe's video-memory copy)
-    /// shift every run by one: group 0 is no run, and the last run's group
-    /// comes before the read-back of the marks, which is no run either.
+    /// A run whose lists all stayed unsubmitted leaves no group; the groups
+    /// that remain keep their own runs (`VICTORY_SKIP_EMPTY_SUBMITS`).
     #[test]
-    fn groups_name_their_runs() {
-        use super::run_of_group;
-        // No group before the runs: group i is run i; the marks' group after.
-        assert_eq!(
-            (0..4).map(|g| run_of_group(g, 0, 3)).collect::<Vec<_>>(),
-            [Some(0), Some(1), Some(2), None]
-        );
-        // The probe's copy first: group i is run i - 1.
-        assert_eq!(
-            (0..5).map(|g| run_of_group(g, 1, 3)).collect::<Vec<_>>(),
-            [None, Some(0), Some(1), Some(2), None]
-        );
+    fn skipped_runs_drop_out_of_the_submission_groups() {
+        // Three runs, the middle one recorded nothing; two lists each for
+        // the others.
+        let firsts = [0, 2, 2, 4];
+        let (groups, runs) = super::submission_groups(&firsts, 4);
+        assert_eq!(groups, [(0, 2), (2, 4)]);
+        assert_eq!(runs, [0, 2]);
+        // Every run skipped: nothing of the D3D12 queue to run at all.
+        let (groups, runs) = super::submission_groups(&[0, 0], 0);
+        assert!(groups.is_empty());
+        assert!(runs.is_empty());
     }
 
     /// A list noting more commands than one chunk has slots: each command
@@ -759,7 +794,7 @@ mod tests {
         unsafe { at.cast::<u32>().copy_from([0x5u32, 0x80].as_ptr(), 2) };
         let list = host.new_list().unwrap();
         // SAFETY: an open list, live buffers.
-        unsafe { list.list.CopyBufferRegion(&bits.gpu, 8, &src, 0, 8) };
+        unsafe { list.gpu_op(); list.list.CopyBufferRegion(&bits.gpu, 8, &src, 0, 8) };
         list.keep(&src);
         list.read_marks(&bits);
         list.close();
@@ -802,7 +837,7 @@ mod tests {
         let read = || unsafe { to.cast::<u32>().read_volatile() };
         let copy = host.new_list().unwrap();
         // SAFETY: an open list, live buffers.
-        unsafe { copy.list.CopyBufferRegion(&dst, 0, &src, 0, 4) };
+        unsafe { copy.gpu_op(); copy.list.CopyBufferRegion(&dst, 0, &src, 0, 4) };
         copy.keep(&src);
         copy.keep(&dst);
         copy.close();
@@ -887,6 +922,77 @@ mod tests {
             0,
             "the holds are let go"
         );
+    }
+
+    /// `VICTORY_ASYNC`: what a submission left running wrote into a host
+    /// copy is in title memory by the time the title sees its queue fence
+    /// reach the value, read by a thread spinning on the fence (the title
+    /// never sees the signal before the copy-back).
+    #[test]
+    fn title_memory_holds_a_left_submissions_writes_when_its_fence_shows() {
+        use crate::object::{This, slot};
+        use std::sync::atomic::AtomicU32;
+        use std::sync::Arc;
+        let Some(host) = host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let page = crate::watch::PAGE;
+        let p = crate::watch::tests::pool(1);
+        // SAFETY: our pool.
+        unsafe { (p as *mut u32).write_volatile(0) };
+        crate::shadow::register(p, p as u64, page as u64);
+        let Some(copy) = crate::shadow::find(p as u64, page as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            println!("skipped: no host copy");
+            return;
+        };
+        if copy.is_in_place() {
+            drop(copy);
+            crate::shadow::unregister(p, p as u64);
+            println!("skipped: read in place (shader writes there are dropped)");
+            return;
+        }
+        // SAFETY: a live buffer.
+        let offset = copy.gpu(p as u64) - unsafe { copy.buffer.GetGPUVirtualAddress() };
+        let mut fence: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            crate::object::S_OK
+        );
+        let value = slot::<extern "system" fn(This) -> u64>(fence, 0x40);
+        let (src, from) = host.shared_buffer(256).unwrap();
+        for round in 1..=3u64 {
+            let written = 0xC0DE_0000 + round as u32;
+            // SAFETY: our mapped buffer, the GPU idle on it.
+            unsafe { from.cast::<u32>().write_volatile(written) };
+            copy.update(p, page);
+            let list = host.new_list().unwrap();
+            list.defer_gpu_write(&copy, p, 4, false);
+            // SAFETY: an open list, live buffers.
+            unsafe { list.gpu_op(); list.list.CopyBufferRegion(&copy.buffer, offset, &src, 0, 4) };
+            list.keep(&src);
+            list.close();
+            // The title: spins until the fence shows the value, then reads.
+            let seen = Arc::new(AtomicU32::new(0));
+            let (at, shown) = (fence as usize, seen.clone());
+            let title = std::thread::spawn(move || {
+                while value(at as This) < round {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: our pool.
+                shown.store(unsafe { (p as *const u32).read_volatile() }, Ordering::SeqCst);
+            });
+            host.submit(&[&list], true);
+            if !host.defer_signal(fence, round) {
+                crate::fence::signal(fence, round);
+            }
+            host.settle();
+            title.join().unwrap();
+            assert_eq!(seen.load(Ordering::SeqCst), written, "round {round}: written back before the signal");
+        }
+        drop(copy);
+        crate::shadow::unregister(p, p as u64);
     }
 
     #[test]
@@ -1078,6 +1184,10 @@ pub(crate) struct HostList {
     /// A copy of ours replaced the list's compute root signature and
     /// pipeline: draws and dispatches set theirs again.
     rebind: std::sync::atomic::AtomicBool,
+    /// Whether the list recorded work the D3D12 queue must run: a list
+    /// whose every op ran on native Vulkan stays clear, so its submission
+    /// can be skipped (`VICTORY_SKIP_EMPTY_SUBMITS`).
+    gpu_ops: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// The pipelines the list binds, for reports of slow submissions.
@@ -1742,6 +1852,8 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// Conversion buffers (`crate::detile`), pooled again at the reset.
     pooled: Vec<crate::detile::Pooled>,
+    /// Per-list bump arena and reusable scratch buffers for GPU texture detiling.
+    detile_arena: crate::detile::Arena,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -1829,6 +1941,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 rebind: false.into(),
+                gpu_ops: std::sync::atomic::AtomicBool::new(false),
                 prelude: (prelude_allocator, prelude),
                 pipelines: Mutex::default(),
                 id,
@@ -2032,15 +2145,28 @@ impl Host {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let journaling = crate::watch::Timed::new(crate::copystat::C::JournalUs);
         journal_push(*submitted + 1, runs);
+        #[cfg(feature = "diagnostics")]
+        drop(journaling);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::default();
         let mut converting = crate::texture::ConversionLists::new();
+        // Lists whose every op ran on native Vulkan stay unsubmitted
+        // (`VICTORY_SKIP_EMPTY_SUBMITS`): the D3D12 queue runs nothing of
+        // them and the fence below is still signalled, so every waiter
+        // sees them done. Ours (the upload list, conversions) and any list
+        // that recorded a D3D12 op are submitted as before.
+        let skip_empty = crate::switch::on("VICTORY_SKIP_EMPTY_SUBMITS");
+        let upload_list = uploads.as_ref().map(|u| u.list() as *const HostList);
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            let converting_timer = crate::watch::Timed::new(crate::copystat::C::ConvertUs);
             if let Some(converted) = converting.record(self, std::mem::take(&mut batch.convert)) {
                 converted.touch_textures();
                 if let Some(prelude) = converted.prelude() {
@@ -2049,11 +2175,18 @@ impl Host {
                 lists.push(converted.list.cast().ok());
             }
             #[cfg(feature = "diagnostics")]
+            drop(converting_timer);
+            #[cfg(feature = "diagnostics")]
             let _timed = crate::watch::Timed::new(crate::copystat::C::PreludeUs);
-            if let Some(prelude) = list.prelude() {
-                lists.push(Some(prelude));
+            let submitted = !skip_empty
+                || upload_list.is_some_and(|u| std::ptr::eq(*list, u))
+                || list.has_gpu_ops();
+            if submitted {
+                if let Some(prelude) = list.prelude() {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
             }
-            lists.push(list.list.cast().ok());
         }
         #[cfg(feature = "diagnostics")]
         let flushing = crate::watch::Timed::new(crate::copystat::C::LastFlushUs);
@@ -2081,6 +2214,8 @@ impl Host {
         // the remap take the bytes their addresses show, after the steps
         // above wrote title memory (given back once the GPU is done). One
         // list's lock at a time: a submission may name a list twice.
+        #[cfg(feature = "diagnostics")]
+        let lend_timer = crate::watch::Timed::new(crate::copystat::C::LendUs);
         let lending = {
             let mut let_go: Vec<InPlaceUse> = Vec::new();
             // Each range once: lists declare overlapping views many times.
@@ -2111,6 +2246,8 @@ impl Host {
             }
             crate::inplace::lend(let_go.iter().map(|(s, r)| (&**s, r)))
         };
+        #[cfg(feature = "diagnostics")]
+        drop(lend_timer);
         // The ranges the lists' shaders write in place, each once
         // (marked written once they have run).
         let written_in_place: Vec<(u64, u64)> = runs
@@ -2195,11 +2332,12 @@ impl Host {
         // to do (shortcut: a hypothesis for the ~2.7 s submission the host
         // reset, not verified on a real GPU). Only the last call waits,
         // unless diagnostics time each list (`VICTORY_GPU_TIMING`).
-        let mut groups: Vec<&[Option<ID3D12CommandList>]> = firsts
-            .iter()
-            .zip(firsts.iter().skip(1).chain([&lists.len()]))
-            .map(|(&a, &b)| &lists[a..b])
-            .collect();
+        // Runs left empty (nothing submitted for them, above) drop out; the
+        // run each group belongs to is kept beside it.
+        #[allow(unused_mut)]
+        let (ranges, mut group_runs) = submission_groups(&firsts, lists.len());
+        let mut groups: Vec<&[Option<ID3D12CommandList>]> =
+            ranges.iter().map(|&(a, b)| &lists[a..b]).collect();
         // Diagnostics, `VICTORY_ONE_EXECUTE=1`: the title's runs (after the
         // upload run) in one call, as a replay sends a submission's lists:
         // what the calls between them cost the card. Timing only: a run's
@@ -2209,7 +2347,8 @@ impl Host {
             let start = usize::from(uploads.is_some());
             if groups.len() > start + 1 {
                 groups.truncate(start);
-                groups.push(&lists[firsts[start]..]);
+                groups.push(&lists[ranges[start].0..]);
+                group_runs.truncate(start + 1);
             }
         }
         // First, with the probe on: what the refreshes wrote, to the copies
@@ -2240,6 +2379,13 @@ impl Host {
             .flatten()];
         if tail[0].is_some() {
             groups.push(&tail);
+        }
+        if skip_empty && groups.is_empty() {
+            // Nothing of the D3D12 queue to run (every list stayed
+            // unsubmitted); the fence below is still signalled, so the
+            // lists count as done. Only with the switch on: without it,
+            // a submission of no lists signalled nothing, as before.
+            groups.push(&[]);
         }
         #[cfg(feature = "diagnostics")]
         drop(marking);
@@ -2274,6 +2420,12 @@ impl Host {
         // And the GPU way's detiling on our compute queue, after them.
         let detiles = uploads.as_ref().and_then(|u| u.detiles());
         let queued = copies.is_some() || detiles.is_some();
+        if let Some(vmm) = crate::vmm::global() {
+            vmm.flush_backend();
+        }
+        if let Some(vk) = crate::vk::global() {
+            vk.flush_compute_batch(crate::vk::sparse());
+        }
         // Waited submissions timing no single list: a stamp before each
         // group and after the last. `order` is the groups as sent, each
         // with its index in `groups` (none for a stamp).
@@ -2333,7 +2485,11 @@ impl Host {
                         }
                         crate::ledger::probe(|| self.queue.ExecuteCommandLists(upload));
                     }
-                    None => crate::ledger::probe(|| self.queue.ExecuteCommandLists(group)),
+                    None => {
+                        if !group.is_empty() {
+                            crate::ledger::probe(|| self.queue.ExecuteCommandLists(group));
+                        }
+                    }
                 }
                 if leaving && i + 1 == sends {
                     *submitted += 1;
@@ -2363,7 +2519,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::resource::life::note(0, crate::resource::life::RAN, *submitted, 0);
-            let run = of.and_then(|g| run_of_group(g, lead, runs.len()));
+            let run = of.and_then(|g| g.checked_sub(lead)).and_then(|g| group_runs.get(g).copied());
             #[cfg(feature = "diagnostics")]
             if let Some(r) = run.filter(|_| each) {
                 // SAFETY: a plain query.
@@ -2432,7 +2588,7 @@ impl Host {
                         C::GpuToVideoUs
                     } else if uploads.is_some() && std::ptr::eq(group.as_ptr(), lists.as_ptr()) {
                         C::GpuUploadRunUs
-                    } else if run_of_group(g, lead, runs.len()).is_some() {
+                    } else if g.checked_sub(lead).is_some_and(|g| group_runs.get(g).is_some()) {
                         C::GpuCardUs
                     } else {
                         C::GpuTailUs
@@ -3300,6 +3456,7 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clear_gpu_ops();
         self.pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3343,10 +3500,17 @@ impl HostList {
         if let Some(Some(twin)) = copy.twin.get()
             && crate::twin::route(self, &copy, twin, wanted)
         {
+            // The route recorded the twin's barriers and copy on this list.
+            self.gpu_op();
             return None;
         }
         let wanted = legal_state(texture, wanted);
-        self.track(&copy, wanted).map(|before| (texture, before))
+        let tracked = self.track(&copy, wanted);
+        if tracked.is_some() {
+            // The caller records the barrier this asked for.
+            self.gpu_op();
+        }
+        tracked.map(|before| (texture, before))
     }
 
     /// Stamps the host textures the list holds as used now, at the normal
@@ -3426,6 +3590,23 @@ impl HostList {
     /// again (once).
     pub(crate) fn take_rebind(&self) -> bool {
         self.rebind.swap(false, Ordering::Relaxed)
+    }
+
+    /// Marks that the list recorded work the D3D12 queue must run (a draw,
+    /// a copy, a clear, a barrier), so its submission cannot be skipped.
+    pub(crate) fn gpu_op(&self) {
+        self.gpu_ops.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the list recorded work the D3D12 queue must run: a list of
+    /// only native-Vulkan ops stays clear.
+    pub(crate) fn has_gpu_ops(&self) -> bool {
+        self.gpu_ops.load(Ordering::Relaxed)
+    }
+
+    /// A reset list records nothing: the marks of what it recorded go.
+    pub(crate) fn clear_gpu_ops(&self) {
+        self.gpu_ops.store(false, Ordering::Relaxed);
     }
 
     /// At submission: the list that moves each texture this list uses from
@@ -3537,6 +3718,7 @@ impl HostList {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
         };
+        self.gpu_op();
         #[cfg(feature = "diagnostics")]
         self.note_barrier(what);
         #[cfg(not(feature = "diagnostics"))]
@@ -3906,6 +4088,10 @@ impl HostList {
         self.deferred().pooled.push(buffer);
     }
 
+    pub(crate) fn with_detile_arena<R>(&self, f: impl FnOnce(&mut crate::detile::Arena) -> R) -> R {
+        f(&mut self.deferred().detile_arena)
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -4167,12 +4353,7 @@ impl Batch {
             let took = started.elapsed();
             #[cfg(feature = "diagnostics")]
             {
-                use crate::copystat::{C, add, range};
-                // The step's time, shared out evenly.
-                let us = took.as_micros() as u64 / stale.len() as u64;
-                for &(_, from, len) in &stale {
-                    range(from, len, us, 0);
-                }
+                use crate::copystat::{C, add};
                 add(C::Updates, stale.len() as u64);
                 add(C::UpdateNs, took.as_nanos() as u64);
             }
@@ -4230,6 +4411,25 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moving = crate::watch::Timed::new(crate::copystat::C::MoveUs);
+    // Video memory the title's pools show: mapped while shown, read
+    // uncached, so with streaming loads (11 -> 14 MB/s in
+    // `streaming_reads_of_video_memory_are_faster` on the laptop).
+    if !title_dst && crate::um::title::on_card_any(src as usize, len) {
+        if len >= crate::pull::LEAST
+            && let Some(host) = host()
+            // SAFETY: the caller guarantees `dst` is writable for `len` bytes.
+            && unsafe { crate::pull::read(host, src as usize, dst, len) }
+        {
+            return;
+        }
+        if crate::um::title::on_card_covers(src as usize, len) {
+            // SAFETY: the pool's shown range holds `[src, src + len)`; the
+            // caller's destination is `len` bytes it may write.
+            unsafe { crate::um::title::read_streaming(dst, src, len) };
+            return;
+        }
+        crate::um::residency::read_through(src as usize, len);
+    }
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
     drop(moving);
@@ -4903,6 +5103,13 @@ impl Meter {
 }
 
 impl Host {
+    /// Tick the native-present FPS/draws meter (logs `{fps} fps ... {draws}
+    /// draws/frame` and `dropped by cause:`) without creating a swapchain.
+    pub(crate) fn tick_native_meter(&self, hwnd: HWND) {
+        let mut m = self.native_meter.lock().unwrap_or_else(|e| e.into_inner());
+        m.frame(hwnd);
+    }
+
     /// Shows `planes` (host textures, bottom first, each in its host state,
     /// which it stays in) as frame `frame` (saved if captures are on). One
     /// plane is copied as it is; several are blended (`crate::planes`) at
@@ -5074,6 +5281,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height).map_err(|e| ("window", e))?,
         };
+        TITLE_HWND.store(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -5114,6 +5322,18 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
+/// The title's window handle, published so the native Vulkan swapchain can
+/// present to it (Stage 2).
+pub(crate) static TITLE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Ensure `TITLE_HWND` is set (creating a window if the title has none) before
+/// the first native present, so `IDXGISwapChain3` is bypassed entirely.
+pub(crate) fn ensure_title_hwnd(width: u32, height: u32) {
+    if TITLE_HWND.load(std::sync::atomic::Ordering::Relaxed) != 0 { return; }
+    let hwnd = title_window().or_else(|| window(width, height).ok());
+    if let Some(h) = hwnd {
+        TITLE_HWND.store(h.0 as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -5454,13 +5674,6 @@ fn traced(what: &str) {
     }
 }
 
-/// The run whose lists submission group `group` holds, when `lead` groups
-/// that are no run go before the runs' own (the probe's video-memory copy)
-/// and others may follow them (the read-back of the marks).
-fn run_of_group(group: usize, lead: usize, runs: usize) -> Option<usize> {
-    group.checked_sub(lead).filter(|&run| run < runs)
-}
-
 /// Diagnostics, `VICTORY_GPU_TIMING`: every command of the list during
 /// whose run (each list alone) the device was found removed.
 fn removed_during(runs: &[&HostList], list: Option<usize>) -> String {
@@ -5670,6 +5883,19 @@ fn pump() {
     // SAFETY: the standard message loop of this thread's window.
     unsafe {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// Non-blocking window message pump, called per native present so the title's
+/// window state stays live (prevents the +0x23cf683 null write).
+pub(crate) fn pump_pending() {
+    let mut message = MSG::default();
+    // SAFETY: peeks this thread's messages without blocking.
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) != windows::core::BOOL(0) {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }

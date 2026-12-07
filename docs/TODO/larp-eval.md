@@ -1,0 +1,55 @@
+# larp-eval
+
+Not a ranked problem: a task the owner asked for (2026-12-06). Decide whether
+to build on `iceboerg00/larp-amd` (a VIctory-derived layer, GPL-3.0) or keep
+porting into Causeway. Its runs and notes stay on the developer's machine.
+
+## Found
+
+- Same title build as ours (`victory-game::KnownBuild`'s hash); its patch
+  bytes match. Its speed comes from about 240 title hooks: the graphics heap,
+  the write-combined heap, the stream pager and texture events are fed when
+  the title announces a write, not watched. That removes the preparing costs
+  `xmem-ports` measures.
+- Builds here with `cargo xwin` and Arch's `directx-shader-compiler`. Runs
+  under Wine (our `wineprefix`, vkd3d-proton) on the RX 6800S, Series S,
+  with a stream budget: it reaches the world, with frame preparing in
+  milliseconds against our seconds.
+- No 3D in that run: no PC upscaler (DLSS, or FSR from `LARP_FSR_PATH`) was
+  given, so the title takes its own FidelityFX path. larp refuses those
+  compute programs ("no DXIL part": they carry an `ACCC` part). We
+  translate them (`native::fspx_program`, plus the world-white-exits fixes).
+- Ray tracing is off under Wine: one of larp's own HLSL passes fails in
+  Wine's d3dcompiler (`RWByteAddressBuffer.Load4`). Try Microsoft's
+  `d3dcompiler_47` in the prefix.
+- Memory under Series S: video memory full, the process partly swapped, and
+  its pipeline cache takes several GB of disk on the first start.
+
+- With FSR 3.1 (`LARP_FSR_PATH`, AMD's signed DLLs from FidelityFX-SDK
+  v2.4.0), larp's hook answers the title's upscaler: draws dropped for a
+  missing pipeline fall to about one a frame, and the frame rate holds.
+  About ten minutes in, no frame begins for 20 s and the title's watchdog
+  writes to address 0 (the same site as `title-null-write`). Memory had room
+  left, so the cause of the stall is unknown.
+- The title's crash reporter tries to upload its report over HTTP under Wine.
+
+- Owner, FSR run: the world draws, but lighting is far too dark and faces
+  are wrong (jaws down).
+- Ray tracing is on with Microsoft's `d3dcompiler_47` beside `larp.exe`
+  (`WINEDLLOVERRIDES=d3dcompiler_47=n`, prefix unchanged): no draws or
+  indirect dispatches dropped any more. Runs without network (`unshare -cn`)
+  start fine.
+- Both FSR runs ended about ten minutes in, with the title's crash log
+  showing its streaming tile heap full (`--stream-budget 2000`, used to the
+  last MB) and thousands of streaming requests queued. Try a bigger budget.
+
+## Next
+
+1. Owner decision (2026-12-06): shelve the native Vulkan backend, keep the
+   D3D12 + vkd3d-proton path, and port larp's generic pieces one at a time.
+   First: its descriptor staging (one host view per distinct record, per-draw
+   slot lists), rewritten as our own code on a short branch, with tests and
+   before/after heap-sync numbers.
+2. larp runs: try `--stream-budget 2500`; find what stalls for 20 s.
+3. Port our `ACCC`/FSPX support into larp-shader, so the title's own
+   upscaler path works without PC DLLs. That is a natural upstream PR.

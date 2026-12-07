@@ -18,6 +18,8 @@
 #[cfg(windows)]
 pub(crate) mod driver;
 #[cfg(windows)]
+pub(crate) mod residency;
+#[cfg(windows)]
 pub mod title;
 
 /// The card driver's mirrors of the title range: one card mapping of the
@@ -66,6 +68,16 @@ pub(crate) fn covers(at: usize, n: usize) -> bool {
         let _ = (at, n);
         false
     }
+}
+
+/// Where the pools' shown ranges that follow one another from `at` end
+/// (`at` itself where none shows it; diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shown_to(at: usize) -> usize {
+    #[cfg(windows)]
+    return title::shown_to(at);
+    #[cfg(not(windows))]
+    at
 }
 
 /// Whether the card driver's pool shows title memory at `at` (never off

@@ -1,7 +1,8 @@
 //! Time the title did not get because the host held one of its threads far
-//! longer than the console would (pipelines made while a draw waits, each
-//! submission's preparation, wait and copy-back, target dumps), kept out of
-//! the title's long sleeps.
+//! longer than the console would (pipelines made while a draw waits, or by
+//! the pipeline workers while the title waits them out, each submission's
+//! preparation, wait and copy-back, target dumps), kept out of the title's
+//! long sleeps.
 //!
 //! A title may watch itself: a thread that sleeps a second at a time, and
 //! ends the process after enough sleeps with no sign of life, unless one

@@ -53,6 +53,10 @@ pub struct Smoke {
     /// the "steady world lines" area. A measure: needs --gate.
     #[arg(long, requires = "gate", value_parser = clap::value_parser!(u64).range(1..=100000))]
     world_lines: Option<u64>,
+    /// Stop early if no world line appears this many seconds after the story
+    /// pack opens (0 disables the early stop).
+    #[arg(long, default_value_t = NO_WORLD_CAP as u64, value_parser = clap::value_parser!(u64).range(0..=86400))]
+    no_world_cap: u64,
     /// Before the title starts, waits at most this long for a quiet machine
     /// (no compiler running, under 30% of the CPU and enough free memory, see
     /// --quiet-commit-gb and --quiet-ram-gb, for 20 s); 0 starts at
@@ -84,6 +88,11 @@ pub struct Smoke {
     /// A diagnostics build to run instead of building one.
     #[arg(long)]
     exe_victory: Option<PathBuf>,
+    /// The `wine` that runs the diagnostics build, for a Wine other than
+    /// the OS's binfmt one (a Proton's `files/bin/wine`); its prefix still
+    /// comes from the environment (`WINEPREFIX`).
+    #[arg(long, requires = "exe_victory")]
+    wine: Option<PathBuf>,
     /// The console model the title sees (`victory run --console`): it picks
     /// resolution and memory budgets by it. Series S by default, as `run`.
     #[arg(long, default_value = "series-s", value_parser = ["series-x", "series-s"], conflicts_with = "log")]
@@ -197,8 +206,9 @@ pub fn run(root: &Path, args: &Smoke) -> Result<()> {
     create(&args.out)?;
     // A crash or a removed device is a failure, not a run to repeat.
     if matches!(end, Some((End::NoWorld, _))) && !log.broke() {
+        let cap = args.no_world_cap;
         println!(
-            "smoke: no world line {NO_WORLD_CAP:.0} s after the story000 pack opened: stopped \
+            "smoke: no world line {cap} s after the story000 pack opened: stopped \
              early; rerun if the digest says STARVED, else read the log"
         );
     }
@@ -310,12 +320,14 @@ fn checkout_of(exe: &Path) -> Option<PathBuf> {
 /// The commit is the one the title was built from: with `--exe-victory`,
 /// the checkout that holds that build (`unknown` outside any), not this one,
 /// which is named on its own line (`runner`).
+#[allow(clippy::too_many_arguments)]
 fn write_run_info(
     root: &Path,
     exe_victory: Option<&Path>,
     out: &Path,
     console: &str,
     config: &Path,
+    wine: Option<&Path>,
     env: &[(String, OsString)],
     (why, gate): (&str, bool),
 ) -> Result<()> {
@@ -348,6 +360,9 @@ gate {}
         one_line(why),
         if gate { "yes" } else { "no" },
     );
+    if let Some(wine) = wine {
+        text += &format!("wine {}\n", wine.display());
+    }
     if let Some(exe) = exe_victory {
         let (runner, _) = git_state(root);
         text += &format!("build {}
@@ -647,7 +662,7 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     let mut record = std::fs::OpenOptions::new().append(true).open(&record_path)?;
 
     let why = args.why.as_deref().context("--why is required")?;
-    write_run_info(root, args.exe_victory.as_deref(), &out, &args.console, &config, &set, (why, args.gate))?;
+    write_run_info(root, args.exe_victory.as_deref(), &out, &args.console, &config, args.wine.as_deref(), &set, (why, args.gate))?;
     if let Some(seconds) = prebuilt {
         let mut info = File::options().append(true).open(out.join("run.txt"))?;
         std::io::Write::write_all(&mut info, format!("prebuild {seconds:.0} s\n").as_bytes())
@@ -655,7 +670,16 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
     }
     let log = out.join("log.txt");
     let file = File::create(&log).context("creating log.txt")?;
-    let mut command = Command::new(&victory);
+    let mut command = match &args.wine {
+        // The diagnostics build runs under this wine; without one the OS's
+        // binfmt runs it, as before.
+        Some(wine) => {
+            let mut command = Command::new(wine);
+            command.arg(&victory);
+            command
+        }
+        None => Command::new(&victory),
+    };
     clean(&mut command, std::env::vars_os().map(|(name, _)| name));
     for (name, value) in &set {
         command.env(name, value);
@@ -669,13 +693,14 @@ fn launch(root: &Path, args: &Smoke) -> Result<(PathBuf, (End, f64))> {
         .stdout(file.try_clone()?)
         .stderr(file);
     let mut watch = Watch::new(&log, args.world_lines.map(|asked| asked as usize));
+    watch.no_world_cap = args.no_world_cap as f64;
     // A run that records a frame holds the title still while it captures
     // (minutes for a world frame): it gets all of --seconds too.
     let records = args.envs.iter().any(|(n, v)| n == "VICTORY_RECORD" && !v.is_empty());
     watch.world_cap = (!args.gate && !records).then_some(WORLD_CAP);
     // A run played by hand, or through the first-start screens, may sit in the
     // menus for long: only a run on the default keys is stopped for no world.
-    watch.no_world_stop = args.keys.is_none() && !args.accept_terms;
+    watch.no_world_stop = args.keys.is_none() && !args.accept_terms && args.no_world_cap > 0;
     watch.early = (!args.no_early_stop).then(|| Early::new(args.flat_frames));
     let mut meter = load::Meter::default();
     let mut beside = Load::default();
@@ -1101,10 +1126,17 @@ impl Follow {
 /// first line when quiet, 176 s and 264 s when starved).
 const NO_WORLD_CAP: f64 = 150.0;
 
+/// Whether a run has gone `cap` seconds since the story000 pack opened
+/// without a world line (all times Unix seconds).
+fn no_world_stalled_after(pack: Option<f64>, world: Option<f64>, now: f64, cap: f64) -> bool {
+    world.is_none() && pack.is_some_and(|at| now - at >= cap)
+}
+
 /// Whether a run has gone `NO_WORLD_CAP` seconds since the story000 pack opened
 /// without a world line (all times Unix seconds).
+#[cfg(test)]
 fn no_world_stalled(pack: Option<f64>, world: Option<f64>, now: f64) -> bool {
-    world.is_none() && pack.is_some_and(|at| now - at >= NO_WORLD_CAP)
+    no_world_stalled_after(pack, world, now, NO_WORLD_CAP)
 }
 
 /// Follows the growing log: for `--world-lines`, the world cap and the
@@ -1114,6 +1146,7 @@ struct Watch {
     asked: Option<usize>,
     reached: bool,
     no_world_stop: bool,
+    no_world_cap: f64,
     /// Seconds of world the run gets (`None`: --gate, all of --seconds).
     world_cap: Option<f64>,
     /// The early stop (`None`: --no-early-stop).
@@ -1122,13 +1155,13 @@ struct Watch {
 
 impl Watch {
     fn new(log_file: &Path, asked: Option<usize>) -> Watch {
-        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true, world_cap: None, early: None }
+        Watch { log: Follow::new(log_file), asked, reached: false, no_world_stop: true, world_cap: None, early: None, no_world_cap: NO_WORLD_CAP }
     }
 
     /// Whether the run is over early, and why: the lines asked for were there
     /// at the look before this one (the run goes on for one more, so that what
     /// a world line brings with it, its drops by cause and reason, is in the
-    /// log), the world cap has passed, or no world line came `NO_WORLD_CAP`
+    /// log), the world cap has passed, or no world line came `no_world_cap`
     /// seconds after the story pack opened. A log that cannot be read is never
     /// enough: the run goes to its cap. `now` is Unix time.
     fn enough(&mut self, now: f64) -> Option<End> {
@@ -1147,7 +1180,7 @@ impl Watch {
             Some(End::Early(stop))
         } else if world_capped(world, self.world_cap, now) {
             Some(End::WorldCap)
-        } else if self.no_world_stop && no_world_stalled(pack, world, now) {
+        } else if self.no_world_stop && no_world_stalled_after(pack, world, now, self.no_world_cap) {
             Some(End::NoWorld)
         } else {
             None
@@ -1459,7 +1492,7 @@ mod tests {
         let built = git(&["rev-parse", "--short=10", "HEAD"]);
         let exe = tree.join("target/diag/victory.exe");
         let root = std::path::absolute(".").unwrap();
-        write_run_info(&root, Some(&exe), &out, "series-s", Path::new("c"), &[], ("w", true)).unwrap();
+        write_run_info(&root, Some(&exe), &out, "series-s", Path::new("c"), None, &[], ("w", true)).unwrap();
         let text = std::fs::read_to_string(out.join("run.txt")).unwrap();
         assert!(text.contains(&format!("commit {built}
 branch detached
@@ -1469,7 +1502,7 @@ dirty no
 runner "), "{text}");
         // Outside any checkout: unknown, not this one's.
         let loose = base.join("loose.exe");
-        write_run_info(&root, Some(&loose), &out, "series-s", Path::new("c"), &[], ("w", true)).unwrap();
+        write_run_info(&root, Some(&loose), &out, "series-s", Path::new("c"), None, &[], ("w", true)).unwrap();
         let text = std::fs::read_to_string(out.join("run.txt")).unwrap();
         assert!(text.starts_with("commit unknown
 branch unknown
@@ -1583,12 +1616,15 @@ dirty unknown
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A look that finds no GPU process.
+    /// A look that finds no GPU process. Only the `windows` tests use it, so
+    /// it stays out of the way of the Linux dead-code check.
+    #[cfg(windows)]
     fn no_gpu() -> Result<Others> {
         Ok(Others::default())
     }
 
     /// Refuses at its first wait: for tests that must not wait.
+    #[cfg(windows)]
     const REFUSE_NOW: Patience = Patience {
         poll: Duration::from_millis(10),
         every: Duration::from_secs(60),
@@ -1754,6 +1790,7 @@ dirty unknown
             why: None,
             gate: false,
             world_lines: None,
+            no_world_cap: 150,
             quiet_wait: 0,
             quiet_commit_gb: 0,
             quiet_ram_gb: 0,
@@ -1764,6 +1801,7 @@ dirty unknown
             priority: None,
             keys: None,
             exe_victory: None,
+            wine: None,
             console: "series-x".into(),
             log: Some(root.join("README.md")),
             envs: vec![],

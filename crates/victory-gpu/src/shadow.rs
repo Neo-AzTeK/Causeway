@@ -29,8 +29,8 @@ pub(crate) struct Shadow {
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
-    start: u64,
-    len: u64,
+    pub(crate) start: u64,
+    pub(crate) len: u64,
     /// Made for missed pages alone ([`cover`]): views of memory there find
     /// another copy ([`find`]), so page tables prefer any other.
     missed_pages: bool,
@@ -1403,15 +1403,26 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             crate::overlapprobe::touch(crate::overlapprobe::Hit::Refresh, a, b);
         }
+        #[cfg(feature = "diagnostics")]
+        for (i, &n) in bytes.iter().enumerate() {
+            let shadow = refreshes[i].0;
+            if n != 0 {
+                crate::copystat::range(shadow.start as usize, shadow.len as usize, n as u64, 0, 0);
+            }
+        }
         // Long copies in pieces, so the pool shares them.
         const PIECE: usize = 256 << 10;
         let total: usize = bytes.iter().sum();
         let spread = crate::pool::threads() > 0 && total >= 2 * PIECE;
-        if spread {
-            let cut: Vec<(usize, usize, usize)> = copies
+        let cut: Vec<(usize, usize, usize)> = if spread {
+            copies
                 .iter()
                 .flat_map(|&(i, a, b)| (a..b).step_by(PIECE).map(move |x| (i, x, (x + PIECE).min(b))))
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if spread {
             crate::pool::for_each(cut.len(), &|k| {
                 let (i, a, b) = cut[k];
                 refreshes[i].0.copy(a, b);
@@ -1427,8 +1438,15 @@ impl Shadow {
         // ranges done with, which nothing compares).
         #[cfg(feature = "diagnostics")]
         let _snapshots = crate::watch::Timed::new(crate::copystat::C::UpdateBusyUs);
-        for &(i, a, b) in &copies {
-            refreshes[i].0.to_snapshot(a, b);
+        if spread {
+            crate::pool::for_each(cut.len(), &|k| {
+                let (i, a, b) = cut[k];
+                refreshes[i].0.to_snapshot(a, b);
+            });
+        } else {
+            for &(i, a, b) in &copies {
+                refreshes[i].0.to_snapshot(a, b);
+            }
         }
         #[cfg(feature = "diagnostics")]
         if stale_back::on() {
@@ -2254,6 +2272,31 @@ pub(crate) fn holder(at: u64) -> String {
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// [`in_place`] for memory the card driver's pools show, so GPU texture
+/// detiling reads title memory where it lies, with no staging copy.
+///
+/// Not section-backed memory: since section views stay known to the GPU side, a
+/// detile read from a section view gave zeros (the intro's video green,
+/// the loading screen's picture missing); it is filled from an upload
+/// buffer there, as before.
+pub(crate) fn in_place_for_detile(at: u64, n: u64) -> Option<Arc<Shadow>> {
+    let end = at.saturating_add(n.max(1) - 1);
+    if crate::um::holds(at as usize) && crate::um::holds(end as usize) {
+        return in_place(at, n);
+    }
+    None
+}
+
+/// [`in_place`] for memory the card driver's pools show, none elsewhere:
+/// no host copy is made, on any device.
+#[allow(dead_code)]
+pub(crate) fn in_place_pooled(at: u64, n: u64) -> Option<Arc<Shadow>> {
+    if !crate::um::holds(at as usize) || !crate::um::holds((at + n.max(1) - 1) as usize) {
+        return None;
+    }
+    in_place(at, n)
+}
+
 /// The in-place copy of the view holding `[at, at + n)`, opened on first
 /// use; none where it needs a host copy (`crate::inplace::open`).
 fn in_place(at: u64, n: u64) -> Option<Arc<Shadow>> {
@@ -2296,11 +2339,36 @@ pub(crate) fn let_go_count() -> u64 {
 /// copy no later call let go.
 pub(crate) fn let_go(at: u64, len: u64) {
     let end = at.saturating_add(len);
+    // Memory the card driver's pools show now: host copies over it give
+    // way too, and their buffers go in place on their next use instead of
+    // being refreshed for good (a buffer first used before the runtime
+    // mapped pool pages under it). Lists holding a copy keep it.
+    if crate::um::holds(at as usize) {
+        let mut dropped = false;
+        for (&(start, _), entry) in buffers().iter_mut() {
+            if start < end && entry.end > at && entry.shadow.as_ref().is_some_and(|s| !s.is_in_place()) {
+                entry.shadow = None;
+                dropped = true;
+            }
+        }
+        LOOSE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(start, n), _| {
+            let keep = start >= end || start + n <= at;
+            dropped |= !keep;
+            keep
+        });
+        if dropped {
+            changed();
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         let mut map = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         crate::inplace::forget(at, len);
         let hit: Vec<u64> = map.range(..end).filter(|(_, s)| s.start + s.len > at).map(|(&k, _)| k).collect();
-        hit.iter().filter_map(|k| map.remove(k)).collect()
+        let mut gone: Vec<Arc<Shadow>> = hit.iter().filter_map(|k| map.remove(k)).collect();
+        let mut on_element = ON_ELEMENT.lock().unwrap_or_else(|e| e.into_inner());
+        let hit: Vec<u64> = on_element.range(..end).filter(|(_, s)| s.start + s.len > at).map(|(&k, _)| k).collect();
+        gone.extend(hit.iter().filter_map(|k| on_element.remove(k)));
+        gone
     };
     if gone.is_empty() {
         return;
@@ -2695,7 +2763,103 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shad
     }
     #[cfg(feature = "diagnostics")]
     VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(shadow) = in_place_on_element(address, len, element) {
+        return Some((shadow, true));
+    }
     exact(address, len).map(|s| (s, true))
+}
+
+#[cfg(test)]
+#[test]
+fn a_page_a_whole_number_of_elements_below_is_found_where_one_is() {
+    const PAGE: u64 = 1 << 16;
+    let at = 0x1234_0000u64;
+    assert_eq!(element_page(at + 0x30010, 24, PAGE), Some(at + 0x10000));
+    assert_eq!(element_page(at + 0x30000 + 48, 24, PAGE), Some(at + 0x30000));
+    // 12 off an 8-byte common divisor: no page lies so.
+    assert_eq!(element_page(at + 0x3000c, 24, PAGE), None);
+    assert_eq!(element_page(at + 0x30004, 0, PAGE), None);
+    // Never below address 0.
+    assert_eq!(element_page(0x10, 24, PAGE), None);
+    for (address, element) in [(at + 0x30010, 24), (at + 0x7_7770, 48), (at + 0x5_0008, 12), (at + 0x5_0040, 456)] {
+        let start = element_page(address, element, PAGE).expect("a page");
+        assert!(start.is_multiple_of(PAGE) && start <= address && (address - start).is_multiple_of(element));
+    }
+}
+
+/// [`in_place_on_element`] asked over pool memory, found no page, failed to
+/// open (diagnostics); and the (element, address mod 64) of those with no
+/// page.
+#[cfg(feature = "diagnostics")]
+static ON_ELEMENT_ASKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+#[cfg(feature = "diagnostics")]
+static ON_ELEMENT_ELEMENTS: Mutex<BTreeMap<(u64, u64), u64>> = Mutex::new(BTreeMap::new());
+
+/// In-place copies that start where a view's elements fall, by start
+/// ([`in_place_on_element`]).
+static ON_ELEMENT: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+
+/// Memory the card driver's pools show, for a view of `len` bytes at
+/// `address` off its copy's elements: an in-place copy from a 64 KiB page
+/// at or below `address` a whole number of `element`s before it, so the
+/// view reads the title's memory where it lies instead of a copy of its
+/// own refreshed every frame. None where no page lies so (an address off
+/// the common divisor of the element and the page) or the pools do not
+/// show the whole range.
+fn in_place_on_element(address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
+    const PAGE: u64 = 1 << 16;
+    if !crate::um::holds(address as usize) {
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    ON_ELEMENT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(start) = element_page(address, element, PAGE) else {
+        #[cfg(feature = "diagnostics")]
+        {
+            ON_ELEMENT_ASKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ON_ELEMENT_ELEMENTS.lock().unwrap_or_else(|e| e.into_inner()).entry((element, address % 64)).and_modify(|n| *n += 1).or_insert(1);
+        }
+        return None;
+    };
+    let end = address.checked_add(len.max(1))?;
+    let mut map = ON_ELEMENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = map.get(&start)
+        && end <= start + shadow.len
+    {
+        return Some(shadow.clone());
+    }
+    let Some(opened) = crate::inplace::open(start, end - start) else {
+        #[cfg(feature = "diagnostics")]
+        ON_ELEMENT_ASKS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
+    let shadow = Shadow::opened(opened);
+    if shadow.start != start {
+        return None;
+    }
+    map.insert(start, shadow.clone());
+    Some(shadow)
+}
+
+/// The highest multiple of `page` at or below `address` that lies a whole
+/// number of `element`s before it, if any.
+fn element_page(address: u64, element: u64, page: u64) -> Option<u64> {
+    if element == 0 {
+        return None;
+    }
+    let (mut a, mut b) = (element, page);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    if !address.is_multiple_of(a) {
+        return None;
+    }
+    // Pages below `address` step its distance by `page` modulo `element`:
+    // `element / a` steps cover every residue there is.
+    let first = address - address % page;
+    (0..element / a)
+        .map_while(|i| first.checked_sub(i * page))
+        .find(|start| (address - start).is_multiple_of(element))
 }
 
 /// Asks for, and copies made of, views off their copy's elements, the
@@ -2715,6 +2879,19 @@ pub(crate) fn log_views(frames: f64) {
         .values()
         .filter(|w| w.strong_count() > 0)
         .count();
+    let [pool, no_page, failed] = [0, 1, 2].map(|i| ON_ELEMENT_ASKS[i].swap(0, Relaxed));
+    let mut kinds: Vec<((u64, u64), u64)> = std::mem::take(&mut *ON_ELEMENT_ELEMENTS.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+    kinds.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let kinds: Vec<String> = kinds.iter().take(6).map(|((e, m), n)| format!("{e} at {m} mod 64: {:.0}", *n as f64 / frames)).collect();
+    if pool > 0 {
+        tracing::info!(
+            "  of them in pool memory: {:.0}/frame, {:.0} with no page on an element ({}), {:.0} not opened",
+            pool as f64 / frames,
+            no_page as f64 / frames,
+            kinds.join(", "),
+            failed as f64 / frames
+        );
+    }
     if asks > 0 {
         tracing::info!(
             "buffer views off their copy's elements: {:.0} asked for/frame, {:.0} copies made/frame ({:.1} KB), largest {largest} bytes, {live} live",

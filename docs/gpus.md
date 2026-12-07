@@ -111,7 +111,10 @@ planner result in a `static`/`OnceLock`; that is stale after the first loss.
 
 Only `caps/`. `cargo xtask policy` (`xtask/src/capability.rs`) rejects a
 `CheckFeatureSupport` or `CheckInterfaceSupport` in any other Rust file (the
-checker's own, under `xtask/`, aside):
+checker's own, under `xtask/`, aside), and the Vulkan feature, property,
+extension and format queries (`caps/vulkan.rs` picks the device `vk/` uses).
+A Vulkan device's memory types and queue families, and a surface's formats,
+are not capability questions and stay where they are used:
 
 | Kind of question | Where it goes |
 |------------------|---------------|

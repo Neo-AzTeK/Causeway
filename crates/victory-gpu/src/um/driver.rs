@@ -213,9 +213,11 @@ pub(crate) struct Driver {
     unmap2: Unmap2,
     /// The memory type of cached system memory.
     pub(crate) ram: u32,
+    /// The size of its heap: what the card can map of system memory at
+    /// once (the kernel's GTT), every user's together.
+    pub(crate) ram_heap: u64,
     /// The memory type of video memory the CPU maps, and the bytes of it
     /// title pools may take; `None` without a resizable BAR.
-    #[cfg_attr(not(test), expect(dead_code, reason = "pools on the card, docs/TODO/radv-unified-memory.md step 4"))]
     pub(crate) vram: Option<(u32, u64)>,
     /// 64 KiB of ours every pool operation names as its memory (the patched
     /// driver keys pools by address, not by this handle).
@@ -351,6 +353,7 @@ fn load(adapter: &AdapterInfo) -> Option<Driver> {
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..(memory.types as usize).min(32)];
     let ram = kinds.iter().position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
+    let ram_heap = memory.heap.get(kinds[ram as usize].heap as usize).map_or(0, |h| h.size);
     let vram = bar_memory(&memory).map(|(kind, heap)| (kind, card_room(heap)));
 
     let priority = 1.0f32;
@@ -388,6 +391,7 @@ fn load(adapter: &AdapterInfo) -> Option<Driver> {
         map2,
         unmap2,
         ram,
+        ram_heap,
         vram,
         anchor: 0,
         caps: UnifiedMemoryCaps { card_room: vram.map(|(_, room)| room), ..UnifiedMemoryCaps::default() },

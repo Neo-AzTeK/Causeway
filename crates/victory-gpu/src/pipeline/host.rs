@@ -49,6 +49,23 @@ pub(crate) struct GraphicsState {
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
 }
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        Self {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            inputs: self.inputs.clone(),
+            names: self.names.clone(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
 
 impl Default for GraphicsState {
     fn default() -> Self {
@@ -281,6 +298,9 @@ impl GraphicsState {
                     offset,
                     format,
                     per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                    // SAFETY: D3D12 requires `SemanticName` to be a NUL-terminated string.
+                    semantic: unsafe { CStr::from_ptr(e.SemanticName.0.cast()) }.to_string_lossy().into_owned(),
+                    semantic_index: e.SemanticIndex,
                 }
             })
             .collect()
@@ -288,12 +308,16 @@ impl GraphicsState {
 }
 
 /// One input element: vertex buffer slot, byte offset, format.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Input {
     pub(crate) slot: u32,
     pub(crate) offset: u32,
     pub(crate) format: u32,
     pub(crate) per_instance: bool,
+    /// Semantic name from `D3D12_INPUT_ELEMENT_DESC::SemanticName`.
+    pub(crate) semantic: String,
+    /// Semantic index from `D3D12_INPUT_ELEMENT_DESC::SemanticIndex`.
+    pub(crate) semantic_index: u32,
 }
 
 /// The console's own primitive topology types.
@@ -336,8 +360,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
-    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: Option<ID3D12PipelineState>,
+    pub(crate) root: Option<ID3D12RootSignature>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// A graphics pipeline of the console's rectangle lists whose geometry
@@ -364,6 +388,11 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline on a host without mesh shaders: this is its draw
     /// pass, and here is its compute pass.
     pub(crate) emulated: Option<Box<EmulatedMesh>>,
+    /// A native-Vulkan-only pipeline: its `pso`/`root` are null; the Vulkan
+    /// backend runs it or refuses the draw.
+    pub(crate) native_only: bool,
+    /// The D3D12-derived state of the native Vulkan pipeline.
+    pub(crate) vk_state: crate::vk::PsoState,
 }
 
 /// The compute pass of an emulated mesh pipeline and its scratch layout.
@@ -401,6 +430,16 @@ impl Pass<'_> {
     }
 }
 
+/// Logs a line once per process.
+fn once_log(msg: &'static str) {
+    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&msg) {
+        seen.push(msg);
+        tracing::warn!("{msg}");
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -416,9 +455,60 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        // Native Vulkan first: when native graphics is enabled and this is a
+        // graphics pipeline whose shaders translate to SPIR-V, build a
+        // native-only pipeline in milliseconds and DO NOT queue an eager
+        // D3D12/DXIL (vkd3d-proton) compilation that would stall the world
+        // transition. A draw the native path cannot run is refused.
+        if crate::vk::active()
+            && g.is_some()
+            && let Some(native) = Self::build_native(shaders, g)
+        {
+            return Some(native);
+        }
+        // Native Vulkan compute: a single compute stage that translates to
+        // SPIR-V needs no D3D12 PSO (try_dispatch_native_vulkan uses the
+        // shader's SPIR-V directly); skip the eager vkd3d-proton compile.
+        if crate::vk::active() && g.is_none() && shaders.len() == 1 {
+            let cs = &shaders[0];
+            if cs.stage == "compute" && cs.spirv().is_some() && cs.translated().is_some() {
+                return Some(HostPipeline {
+                    compute: true,
+                    mesh: false,
+                    pso: None,
+                    root: None,
+                    stages: vec![Stage {
+                        shader: cs.clone(),
+                        user_data: None,
+                        root_cbvs: Vec::new(),
+                        root_srvs: Vec::new(),
+                        root_uavs: Vec::new(),
+                        memory: None,
+                        memory_dirty: None,
+                        view_addresses: None,
+                        samplers: None,
+                        counted: false,
+                    }],
+                    name: format!("{shaders:?} (native)"),
+                    rectangles: false,
+                    slots: 0,
+                    fallback: false,
+                    inputs: Vec::new(),
+                    marks: None,
+                    scratch: Vec::new(),
+                    emulated: None,
+                    native_only: true,
+                    vk_state: crate::vk::PsoState::default(),
+                });
+            }
+        }
+        // D3D12 build (compute, mesh, or SPIR-V-untranslatable graphics).
         let made = Self::build(shaders, g, false, Pass::Title);
         if made.is_some() || !fallback::enabled() {
-            return made;
+            if made.is_some() {
+                return made;
+            }
+            return Self::build_native(shaders, g);
         }
         let g = g?;
         let ps = shaders.iter().find(|s| s.stage == "pixel")?;
@@ -426,6 +516,74 @@ impl HostPipeline {
         flat.fallback = true;
         fallback::made(ps);
         Some(flat)
+    }
+
+    /// A native-Vulkan-only host pipeline: the D3D12 `build` refused (a stage
+    /// does not translate to the D3D12 host form) but every stage translates
+    /// to SPIR-V. It carries the title's stages and vertex input layout so
+    /// `try_execute_native_vulkan_graphics` can run it; its `pso`/`root` are
+    /// null because the native path never uses them. `None` unless native
+    /// Vulkan graphics is enabled and both graphics stages have SPIR-V.
+    fn build_native(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        // The SRV-limit checks run in draw.rs.
+        let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        let vs = find("vertex")?;
+        let ps = find("pixel")?;
+        once_log("build_native: trying native Vulkan-only pipeline");
+        // Both graphics stages must translate to SPIR-V, and their lightweight
+        // translation metadata (`translated()` / `user_data` push-constant
+        // layout) must be populated so `try_execute_native_vulkan_graphics`
+        // reads the title's root values (no D3D12/PSO creation).
+        vs.spirv()?;
+        ps.spirv()?;
+        vs.translated()?;
+        ps.translated()?;
+        let g = g?;
+        let stages = vec![
+            Stage {
+                shader: vs.clone(),
+                user_data: None,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                memory: None,
+                memory_dirty: None,
+                view_addresses: None,
+                samplers: None,
+                counted: false,
+            },
+            Stage {
+                shader: ps.clone(),
+                user_data: None,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                memory: None,
+                memory_dirty: None,
+                view_addresses: None,
+                samplers: None,
+                counted: false,
+            },
+        ];
+        Some(HostPipeline {
+            compute: false,
+            mesh: false,
+            // No D3D12 PSO/root: the native path never uses them, and
+            // `native_only` keeps the D3D12 draw path off them.
+            pso: None,
+            root: None,
+            stages,
+            name: format!("{shaders:?} (native)"),
+            rectangles: false,
+            slots: g.slots(),
+            fallback: false,
+            inputs: g.elements(),
+            marks: None,
+            scratch: Vec::new(),
+            emulated: None,
+            native_only: true,
+            vk_state: crate::vk::PsoState::from_d3d12(&g.blend.RenderTarget[0], &g.rasterizer, &g.depth),
+        })
     }
 
     /// The compute pipeline of `shaders` for dispatches counted in threads
@@ -455,8 +613,8 @@ impl HostPipeline {
         let signatures = match (&compute.scratch[..], &draw.scratch[..]) {
             (&[vertices, triangles, first], &[drawn]) => crate::mesh::signatures(
                 &host()?.device,
-                (&compute.root, [vertices, triangles, first]),
-                (&draw.root, drawn),
+                (compute.root.as_ref()?, [vertices, triangles, first]),
+                (draw.root.as_ref()?, drawn),
             )
             .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "no indirect signatures for an emulated mesh pipeline"))
             .ok(),
@@ -836,8 +994,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
-                pso,
-                root,
+                pso: Some(pso),
+                root: Some(root),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 rectangles: false,
@@ -847,6 +1005,8 @@ impl HostPipeline {
                 fallback: false,
                 scratch,
                 emulated: None,
+                native_only: false,
+                vk_state: crate::vk::PsoState::default(),
             });
         }
         let Some(g) = g else {
@@ -873,8 +1033,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
-                pso,
-                root,
+                pso: Some(pso),
+                root: Some(root),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 rectangles: false,
@@ -884,6 +1044,8 @@ impl HostPipeline {
                 fallback: false,
                 scratch,
                 emulated: None,
+                native_only: false,
+                vk_state: crate::vk::PsoState::default(),
             });
         }
 
@@ -970,8 +1132,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: mesh_draw,
-            pso,
-            root,
+            pso: Some(pso),
+            root: Some(root),
             stages: bound,
             name: format!("{shaders:?}"),
             rectangles: !gs.is_empty(),
@@ -981,6 +1143,8 @@ impl HostPipeline {
             marks,
             scratch,
             emulated: None,
+            native_only: false,
+            vk_state: crate::vk::PsoState::from_d3d12(&g.blend.RenderTarget[0], &g.rasterizer, &g.depth),
         })
     }
 }
@@ -1259,7 +1423,7 @@ mod tests {
         let made = |stage, shader: victory_shader::emit::HostShader| {
             let s = Arc::new(Shader::new(stage, stage.as_bytes()));
             s.translated
-                .set(Some(Translated { host: shader, used: Vec::new() }))
+                .set(Some(Translated { host: shader, used: Vec::new(), vs_inputs: Vec::new() }))
                 .ok()
                 .unwrap();
             s
@@ -1408,6 +1572,7 @@ mod tests {
             .set(Some(Translated {
                 host: host_vs,
                 used: Vec::new(),
+                vs_inputs: Vec::new(),
             }))
             .ok()
             .unwrap();

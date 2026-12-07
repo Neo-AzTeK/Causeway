@@ -61,6 +61,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    pub(crate) container_hash: [u8; 32],
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
@@ -68,6 +69,10 @@ pub(crate) struct Shader {
     /// the first such dispatch that needs it (`crate::list`'s `DispatchX`).
     #[cfg(windows)]
     counted: OnceLock<Option<Translated>>,
+    /// Direct SPIR-V 1.5 translation (`PhysicalStorageBuffer64`) for native
+    /// Vulkan compute dispatch when `BackendKind::VulkanNative` is active.
+    #[cfg(windows)]
+    spirv: OnceLock<Option<victory_shader::emit::spirv::SpirvShader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -92,14 +97,29 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let full = blake3::hash(bytes);
+        let hash = full.to_hex()[..16].to_owned();
+        if std::env::var_os("VICTORY_DUMP_GFX10").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && let Some(dir) = std::env::var_os("VICTORY_CAPTURE")
+        {
+            let gfx_dir = std::path::PathBuf::from(dir).join("gfx10");
+            let path = gfx_dir.join(format!("{stage}_{hash}.bin"));
+            if !path.exists() {
+                let _ = std::fs::create_dir_all(&gfx_dir);
+                let _ = std::fs::write(&path, bytes);
+            }
+        }
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash,
+            container_hash: *full.as_bytes(),
             container: bytes.to_vec(),
             #[cfg(windows)]
             translated: OnceLock::new(),
             #[cfg(windows)]
             counted: OnceLock::new(),
+            #[cfg(windows)]
+            spirv: OnceLock::new(),
         }
     }
 }
@@ -109,6 +129,9 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// The vertex shader's input signature (`StageIo::Vs` inputs), empty for
+    /// non-vertex stages; used to assign SPIR-V `Location`s by semantic.
+    pub(crate) vs_inputs: Vec<victory_shader::native::VsInput>,
 }
 
 #[cfg(windows)]
@@ -123,6 +146,64 @@ impl Shader {
                 self.translate(false)
             })
             .as_ref()
+    }
+
+    /// The container's `ISG1` input semantics: (semantic name, semantic
+    /// index, signature row), empty when it has none; the row is the SPIR-V
+    /// `Location` a native pipeline binds that semantic at.
+    pub(crate) fn vs_input_semantics(&self) -> Vec<(String, u32, u32)> {
+        victory_shader::emit::vs_input_semantics(&self.container).unwrap_or_default()
+    }
+
+    /// Direct SPIR-V 1.5 translation (`PhysicalStorageBuffer64`), made lazily
+    /// for compute, vertex, and pixel shaders when native Vulkan is active.
+    pub(crate) fn spirv(&self) -> Option<&victory_shader::emit::spirv::SpirvShader> {
+        self.spirv
+            .get_or_init(|| {
+                let res = match self.stage {
+                    "compute" => victory_shader::emit::translate_compute_spirv(&self.container),
+                    "vertex" => victory_shader::emit::translate_vertex_spirv(&self.container),
+                    "pixel" => victory_shader::emit::translate_pixel_spirv(&self.container),
+                    "mesh" => victory_shader::emit::translate_mesh_spirv(&self.container),
+                    _ => return None,
+                };
+                match res {
+                    Ok(spv) => Some(spv),
+                    Err(e) => {
+                        tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "SPIR-V translation unsupported");
+                        #[cfg(feature = "diagnostics")]
+                        self.dump_rejected_spirv(&e);
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// With `VICTORY_CAPTURE`: a module the emitter's CFG check refused,
+    /// emitted again without it, as `spirv/rejected/<stage>_<hash>.spv`, for
+    /// `cargo xtask spirv-val` to name the rule it breaks. Never run.
+    #[cfg(feature = "diagnostics")]
+    fn dump_rejected_spirv(&self, e: &victory_shader::ShaderError) {
+        let Some(dir) = std::env::var_os("VICTORY_CAPTURE") else {
+            return;
+        };
+        if !e.to_string().contains("unstructured SPIR-V CFG") {
+            return;
+        }
+        let stage = match self.stage {
+            "compute" => victory_shader::HwStage::Cs,
+            "vertex" => victory_shader::HwStage::Vs,
+            "pixel" => victory_shader::HwStage::Ps,
+            "mesh" => victory_shader::HwStage::Ms,
+            _ => return,
+        };
+        let Ok(spv) = victory_shader::emit::translate_spirv(&self.container, stage, false) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir).join("spirv").join("rejected");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{}_{}.spv", self.stage, self.hash)), spv.as_bytes());
     }
 
     /// The translation for dispatches counted in threads
@@ -345,11 +426,18 @@ fn with_resources(
                     HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
                 )
             })
-            .map(|p| p.used)
+            .map(|p| {
+                let vs_inputs = match &p.io {
+                    victory_shader::StageIo::Vs { inputs, .. } => inputs.clone(),
+                    _ => Vec::new(),
+                };
+                (p.used, vs_inputs)
+            })
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => Default::default(),
     };
-    Ok(Translated { host, used })
+    let (used, vs_inputs) = used;
+    Ok(Translated { host, used, vs_inputs })
 }
 
 #[repr(C)]

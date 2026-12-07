@@ -30,6 +30,8 @@ pub(crate) mod per_resource;
 mod planner;
 #[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+pub(crate) mod vulkan;
 pub mod reference;
 #[cfg(test)]
 mod tests;
@@ -37,10 +39,11 @@ mod tests;
 mod address_probe;
 
 pub use planner::{
-    BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, MemoryPlan, WaveNeed, WavePlan, aniso_point_mip,
-    atomics64_heap, barycentrics, binding_plan, doubles, format_choice, gpu_upload_copies, heap_indexing, memory_plan, mesh_shaders,
-    min_lod_clamp, reserved_textures, wave64_native, wave_plan, reserved_address_space, TITLE_ADDRESS_BITS,
-    UnifiedMemoryPlan, unified_memory,
+    BackendKind, BindingClass, BindingPlan, BudgetSource, FALLBACK_BUDGET, GraphicsBindPlan, MemoryBackendPlan, MemoryBackendTier, MemoryPlan,
+    TextureStoragePlan, UnifiedMemoryPlan, WaveNeed, WavePlan, aniso_point_mip, atomics64_heap, backend_plan, barycentrics,
+    binding_plan, doubles, format_choice, gpu_upload_copies, graphics_bind_plan, heap_indexing, memory_backend, memory_plan, mesh_shaders,
+    min_lod_clamp, reserved_address_space, reserved_textures, texture_storage_plan, TITLE_ADDRESS_BITS, unified_memory,
+    wave64_native, wave_plan,
 };
 
 use std::collections::BTreeMap;
@@ -110,6 +113,65 @@ pub struct UnifiedMemoryCaps {
     pub card_room: Option<u64>,
 }
 
+/// Fastest CPU write-tracking mechanism available from the OS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DirtyTracker {
+    /// Fallback: `VirtualProtect(PAGE_READONLY)` + vectored exception handler.
+    #[default]
+    Veh,
+    /// Win32/Wine `MEM_WRITE_WATCH` (`GetWriteWatch`), zero fault traps.
+    WriteWatch,
+    /// Native Linux `userfaultfd` write-protect (`UFFDIO_WRITEPROTECT`).
+    UserfaultfdWp,
+}
+
+/// Mechanism to discard clean `DiskLazy` host RAM pages back to disk without
+/// unmapping their virtual range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiscardMode {
+    #[default]
+    None,
+    /// Win32 `DiscardVirtualMemory` / `MEM_RESET`.
+    DiscardVirtualMemory,
+    /// Native Linux `madvise(MADV_DONTNEED)`.
+    MadviseDontNeed,
+}
+
+/// OS-level virtual memory capabilities probed once at startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OsMemoryCaps {
+    pub dirty_tracking: DirtyTracker,
+    pub discard_pages: DiscardMode,
+    pub io_uring: bool,
+}
+
+/// Host native Vulkan capabilities (Phase 3 native Vulkan backend, bypassing
+/// vkd3d-proton on Linux). `None` when not probed or unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VulkanCaps {
+    pub buffer_device_address: bool,
+    pub sparse_residency_buffer: bool,
+    pub sparse_residency_image_2d: bool,
+    pub descriptor_buffer: bool,
+    pub subgroup64: bool,
+    pub memory_budget: bool,
+    pub native_swizzle: bool,
+    pub external_memory_host: bool,
+    /// `shaderInt64`: the emitted SPIR-V declares `Int64`.
+    pub shader_int64: bool,
+    /// Vulkan 1.3 `dynamicRendering`: graphics passes need it.
+    pub dynamic_rendering: bool,
+    /// `VkPhysicalDeviceLimits::maxPerStageDescriptorSampledImages`: sampled
+    /// images one shader stage may read. `0` when the probe could not read it.
+    pub max_per_stage_descriptor_sampled_images: u32,
+    /// `VkPhysicalDeviceLimits::maxDescriptorSetSampledImages`: sampled images
+    /// one descriptor set may hold. `0` when the probe could not read it.
+    pub max_descriptor_set_sampled_images: u32,
+    /// `VkPhysicalDeviceLimits::maxPerStageDescriptorStorageImages`: storage
+    /// images one shader stage may write. `0` when the probe could not read it.
+    pub max_per_stage_descriptor_storage_images: u32,
+}
+
 /// Who the adapter is. For logs and [`WORKAROUNDS`] only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -161,6 +223,19 @@ pub struct Caps {
     /// maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR).
     pub gpu_upload_heap: Option<bool>,
     pub memory: MemoryCaps,
+    /// The OS non-local (GTT / shared system memory) budget for this process
+    /// (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), when the query worked.
+    pub non_local_budget: Option<u64>,
+    /// OS-level dirty-tracking and page-discard capabilities.
+    pub os_memory: OsMemoryCaps,
+    /// Native host Vulkan capabilities (Phase 3), `None` when absent.
+    pub vulkan_native: Option<VulkanCaps>,
+    /// The run asked for the native Vulkan backend (`VICTORY_VULKAN=1`). Not
+    /// a device fact: kept here so [`backend_plan`] stays a function of `Caps`.
+    pub vulkan_requested: bool,
+    /// Whether the hardware/driver can sample console 64 KiB tiled textures
+    /// in place without detiling.
+    pub native_swizzle: Option<bool>,
     /// Which form of opening existing memory as a heap the device has
     /// (`OpenExistingHeapFromAddress`): the GPU then uses title memory in
     /// place, without a host copy (`crate::shadow`).
@@ -302,3 +377,4 @@ impl Workaround {
 /// Known bugs. Empty until a real device is seen to lie: add an entry with
 /// its evidence (`docs/gpus.md`).
 pub static WORKAROUNDS: &[Workaround] = &[];
+

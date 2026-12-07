@@ -1397,6 +1397,8 @@ impl Shared {
         #[cfg(not(feature = "diagnostics"))]
         let keep_places = false;
         places.clear();
+        #[cfg(feature = "diagnostics")]
+        let placing = crate::watch::Timed::new(crate::copystat::C::MemPlaceUs);
         let blocks = table_into(
             &ranges,
             &missed,
@@ -1409,11 +1411,20 @@ impl Shared {
             &mut owner,
             keep_places.then_some(&mut places),
         );
+        #[cfg(feature = "diagnostics")]
+        drop(placing);
         SHOWN.store(owner.iter().filter(|o| **o == Some(Holder::Shown)).count() as u64, std::sync::atomic::Ordering::Relaxed);
         let dwords = &self.scratch.dwords;
+        #[cfg(feature = "diagnostics")]
+        let writing = crate::watch::Timed::new(crate::copystat::C::MemTableUs);
         // SAFETY: the mapping has room for `CAPACITY` blocks, which `table`
         // keeps to; no submission runs.
         unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), self.data as *mut u32, dwords.len()) };
+        #[cfg(feature = "diagnostics")]
+        {
+            drop(writing);
+            crate::copystat::add(crate::copystat::C::MemTableDwords, dwords.len() as u64);
+        }
         tracing::debug!(copies = ranges.len(), blocks = blocks.len() - 1, "title memory page table");
         self.layout = Arc::new(Layout {
             copies: named,
@@ -1662,6 +1673,10 @@ fn cover_missed() {
 /// brought up to date (`add` takes a copy's range, once per submission
 /// until a step writes title memory).
 pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::C;
+    #[cfg(feature = "diagnostics")]
+    let eager = crate::watch::Timed::new(C::MemEagerUs);
     if shows_sections() {
         let (buffers, bytes) = crate::shadow::copy_every_buffer();
         stats(|s| {
@@ -1669,7 +1684,13 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
             s.eager_bytes += bytes;
         });
     }
+    #[cfg(feature = "diagnostics")]
+    drop(eager);
+    #[cfg(feature = "diagnostics")]
+    let covering = crate::watch::Timed::new(C::MemCoverUs);
     cover_missed();
+    #[cfg(feature = "diagnostics")]
+    drop(covering);
     // A table a submission left running reads is rewritten once it is
     // complete (`crate::overlap`); waited for outside the locks.
     let wait = crate::overlap::reads_table(key);
@@ -1683,6 +1704,10 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
                 if wait {
                     return Some(None);
                 }
+                #[cfg(feature = "diagnostics")]
+                let _rewriting = crate::watch::Timed::new(C::MemRewriteUs);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(C::MemRewrites, 1);
                 s.rewrite(heap, now);
             }
             Some(Some(s.layout.clone()))
@@ -1700,9 +1725,13 @@ pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize
     if let Some(l) = &layout {
         miss_probe::snapshot(l);
     }
+    #[cfg(feature = "diagnostics")]
+    let _adding = crate::watch::Timed::new(C::MemAddUs);
     for c in layout.iter().flat_map(|l| &l.copies) {
         let (start, len) = c.range();
         add(c, start as usize, len as usize);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(C::MemAdded, 1);
     }
 }
 

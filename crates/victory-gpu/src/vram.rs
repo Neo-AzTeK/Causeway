@@ -60,6 +60,51 @@ pub(crate) const SAMPLE_MS: u64 = 250;
 /// Time between log lines of budget and usage.
 pub(crate) const LOG_MS: u64 = 1000;
 
+/// Dual-pool live memory pressure across local VRAM, non-local GTT/shared GPU
+/// memory, and host system RAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) local_pct: u64,
+    pub(crate) non_local_pct: u64,
+    pub(crate) host_ram_low: bool,
+    /// Unmap cold sparse texture tiles (`UpdateTileMappings(NULL)`).
+    pub(crate) shed_sparse_tiles: bool,
+    /// Skip allocating top mip level (mip 0) on new streamed textures under high VRAM pressure.
+    pub(crate) clamp_mip0: bool,
+    /// Whether demoting VRAM pages into system/GTT memory is safe right now.
+    pub(crate) demote_vram_to_ram_ok: bool,
+    /// Discard clean `DiskLazy` host RAM pages back to disk.
+    pub(crate) discard_disk_lazy: bool,
+}
+
+/// Non-local GTT usage percent above which VRAM->RAM demotion pauses and clean
+/// `DiskLazy` pages are discarded back to disk.
+pub(crate) const NON_LOCAL_HIGH_PCT: u64 = 80;
+
+/// Pure dual-pool governor decision from local VRAM, non-local GTT, and host RAM.
+pub(crate) fn governor_decide(
+    local_budget: u64,
+    local_usage: u64,
+    non_local_budget: u64,
+    non_local_usage: u64,
+    host_avail_ram: u64,
+    host_total_ram: u64,
+) -> Pressure {
+    let local_pct = if local_budget > 0 { percent(local_budget, local_usage) } else { 0 };
+    let non_local_pct = if non_local_budget > 0 { percent(non_local_budget, non_local_usage) } else { 0 };
+    let host_ram_low = host_total_ram > 0 && host_avail_ram < host_total_ram / 8;
+    let non_local_tight = non_local_pct >= NON_LOCAL_HIGH_PCT;
+    Pressure {
+        local_pct,
+        non_local_pct,
+        host_ram_low,
+        shed_sparse_tiles: local_pct >= HIGH_PCT,
+        clamp_mip0: local_pct >= READ_PCT,
+        demote_vram_to_ram_ok: !non_local_tight && !host_ram_low,
+        discard_disk_lazy: non_local_tight || host_ram_low,
+    }
+}
+
 /// What to lower.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Decision {
@@ -174,7 +219,7 @@ pub(crate) fn pick<K: Copy>(decision: Decision, candidates: &[(K, u64, u64)]) ->
 }
 
 #[cfg(windows)]
-pub(crate) use host::{init, room, room_for_copy, room_for_read, tick};
+pub(crate) use host::{clamp_mip0, init, pressure, room, room_for_copy, room_for_read, tick};
 
 #[cfg(windows)]
 mod host {
@@ -213,6 +258,47 @@ mod host {
         unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
             .ok()
             .map(|()| (info.Budget, info.CurrentUsage))
+    }
+
+    /// Non-local (GTT / shared system memory) (budget, usage) of the adapter.
+    fn query_non_local(adapter: &IDXGIAdapter3) -> Option<(u64, u64)> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a live adapter and an out structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut info) }
+            .ok()
+            .map(|()| (info.Budget, info.CurrentUsage))
+    }
+
+    /// Host physical memory `(available, total)` via `GlobalMemoryStatusEx`.
+    fn query_host_ram() -> (u64, u64) {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut s = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: properly sized out struct.
+        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 {
+            (s.ullAvailPhys, s.ullTotalPhys)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Live dual-pool memory pressure across VRAM, GTT/non-local, and host RAM.
+    pub(crate) fn pressure() -> Pressure {
+        let Some(monitor) = MONITOR.get() else {
+            return Pressure { demote_vram_to_ram_ok: true, ..Pressure::default() };
+        };
+        let asked = monitor.adapter.as_ref().and_then(query);
+        let (local_budget, local_usage) = resolve(asked, monitor.plan, crate::resource::resident_bytes());
+        let (nl_budget, nl_usage) = monitor.adapter.as_ref().and_then(query_non_local).unwrap_or((0, 0));
+        let (host_avail, host_total) = query_host_ram();
+        governor_decide(local_budget, local_usage, nl_budget, nl_usage, host_avail, host_total)
+    }
+
+    /// Whether new streamed textures should clamp mip 0 under high VRAM pressure.
+    pub(crate) fn clamp_mip0() -> bool {
+        pressure().clamp_mip0
     }
 
     /// [`has_room`] now, from the adapter's live figures (else the plan's
@@ -471,5 +557,28 @@ mod tests {
         assert!(pick(Decision { free: 0, idle_ms: 0 }, &c).is_empty());
         // Not enough idle ones: all of them go, no more.
         assert_eq!(pick(Decision { free: 10_000, idle_ms: 400 }, &c), [3, 1]);
+    }
+
+    #[test]
+    fn dual_pool_governor_tracks_local_non_local_and_host_ram() {
+        // Healthy: plenty of VRAM, GTT, and host RAM.
+        let p = governor_decide(8 * GB, 4 * GB, 8 * GB, 3 * GB, 8 * GB, 16 * GB);
+        assert!(!p.shed_sparse_tiles && !p.clamp_mip0 && p.demote_vram_to_ram_ok && !p.discard_disk_lazy);
+
+        // Warm (78%): below HIGH_PCT (85%), keep growing the sparse pool without thrashing.
+        let p = governor_decide(8 * GB, 6_400 * (1 << 20), 8 * GB, 3 * GB, 8 * GB, 16 * GB);
+        assert!(!p.shed_sparse_tiles && !p.clamp_mip0 && p.demote_vram_to_ram_ok && !p.discard_disk_lazy);
+
+        // VRAM high (87% >= HIGH_PCT, < READ_PCT): shed sparse tiles, keep mip 0, demotion still safe.
+        let p = governor_decide(8 * GB, 7 * GB, 8 * GB, 3 * GB, 8 * GB, 16 * GB);
+        assert!(p.shed_sparse_tiles && !p.clamp_mip0 && p.demote_vram_to_ram_ok && !p.discard_disk_lazy);
+
+        // VRAM critical (92% >= READ_PCT) and GTT tight (87%): shed tiles, clamp mip 0, stop demoting, discard clean DiskLazy.
+        let p = governor_decide(8 * GB, 7_500 * (1 << 20), 8 * GB, 7 * GB, 8 * GB, 16 * GB);
+        assert!(p.shed_sparse_tiles && p.clamp_mip0 && !p.demote_vram_to_ram_ok && p.discard_disk_lazy);
+
+        // Host RAM low (< 1/8 available): stop demoting VRAM->RAM and discard clean DiskLazy pages.
+        let p = governor_decide(8 * GB, 4 * GB, 8 * GB, 2 * GB, GB, 16 * GB);
+        assert!(p.host_ram_low && !p.demote_vram_to_ram_ok && p.discard_disk_lazy);
     }
 }

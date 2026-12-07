@@ -190,6 +190,9 @@ pub(crate) struct Tiles {
     packed_tiles: u32,
     /// Every level backed: nothing more to look at.
     done: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `state.seen` for fast `Tiles::due` checks.
+    seen_maps: AtomicU64,
+    seen_ms: AtomicU64,
     state: std::sync::Mutex<State>,
 }
 
@@ -270,6 +273,8 @@ impl Tiles {
             packed_first,
             packed_tiles,
             done: false.into(),
+            seen_maps: AtomicU64::new(u64::MAX),
+            seen_ms: AtomicU64::new(0),
             state: std::sync::Mutex::new(State {
                 mapped: vec![false; packed_first as usize],
                 packed: false,
@@ -286,11 +291,17 @@ impl Tiles {
         if self.done.load(Relaxed) {
             return false;
         }
+        let maps = MAPS.load(Relaxed);
+        if self.seen_maps.load(Relaxed) == maps
+            && now_ms.saturating_sub(self.seen_ms.load(Relaxed)) < LOOK_AGAIN_MS
+        {
+            return false;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if now_ms.saturating_sub(state.seen.1) >= LOOK_AGAIN_MS {
             return true;
         }
-        if state.seen.0 == MAPS.load(Relaxed) {
+        if state.seen.0 == maps {
             return false;
         }
         let start = self.memory;
@@ -299,6 +310,7 @@ impl Tiles {
         // Remaps elsewhere: nothing to look at for them.
         if !touched {
             state.seen.0 = last;
+            self.seen_maps.store(last, Relaxed);
         }
         touched
     }
@@ -331,12 +343,14 @@ impl Tiles {
         }
         // Seen before looking: a remap after this is looked at next time.
         state.seen = (maps, now_ms);
+        self.seen_maps.store(maps, Relaxed);
+        self.seen_ms.store(now_ms, Relaxed);
         let looking = std::time::Instant::now();
         let held = held(self.memory as *const u8, &self.layout);
         LOOKS[0].fetch_add(1, Relaxed);
         LOOKS[1].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
-        let new: Vec<u32> =
-            (0..self.packed_first).filter(|&m| !state.mapped[m as usize] && held[m as usize]).collect();
+        let clamp_mip0 = crate::vram::clamp_mip0();
+        let new = select_mips(self.packed_first, &state.mapped, &held, clamp_mip0);
         let packed = !state.packed && self.packed_tiles > 0;
         if new.is_empty() && !packed {
             return None;
@@ -367,8 +381,14 @@ impl Tiles {
             return None;
         }
         let bytes = u64::from(tiles) * TILE;
-        // From the pool, freeing what is short once; else a heap of its own.
-        let mut from_pool = pool::take(device, tiles);
+        // From the pool, recycling idle tiles before growing a new pool heap
+        // under VRAM pressure; else a heap of its own.
+        let reclaim_first = crate::vram::pressure().shed_sparse_tiles;
+        let mut from_pool = if reclaim_first {
+            pool::take_existing(tiles)
+        } else {
+            pool::take(device, tiles)
+        };
         if from_pool.is_none() && pool::on() {
             reclaim(bytes);
             from_pool = pool::take(device, tiles);
@@ -451,6 +471,8 @@ impl Tiles {
         state.packed = false;
         // Looked at again at the next grow.
         state.seen = (u64::MAX, 0);
+        self.seen_maps.store(u64::MAX, Relaxed);
+        self.seen_ms.store(0, Relaxed);
         self.done.store(false, Relaxed);
         tiles * TILE
     }
@@ -475,6 +497,17 @@ impl Drop for Tiles {
 /// there are any (`packed_tiles`; without them `packed` is never set).
 fn backed(state: &State, packed_tiles: u32) -> bool {
     state.mapped.iter().all(|&m| m) && (state.packed || packed_tiles == 0)
+}
+
+/// Standard mip levels to map now: held in title memory and not yet mapped,
+/// deferring mip 0 when VRAM is under critical pressure (`clamp_mip0`) and
+/// coarser standard mips exist so textures stay visible at lower cost until
+/// headroom returns.
+fn select_mips(packed_first: u32, mapped: &[bool], held: &[bool], clamp_mip0: bool) -> Vec<u32> {
+    let skip_zero = clamp_mip0 && packed_first > 1;
+    (0..packed_first)
+        .filter(|&m| (!skip_zero || m > 0) && !mapped[m as usize] && held[m as usize])
+        .collect()
 }
 
 /// Runs of consecutive tiles in `tiles` (in order): starts and counts.
@@ -512,13 +545,19 @@ pub(crate) mod pool {
         /// of a new one while under [`Free::most`]. The heap, whether it is
         /// new, and the tiles.
         pub(super) fn take(&mut self, n: u32) -> Option<(usize, bool, Vec<u32>)> {
+            self.take_with_growth(n, true)
+        }
+
+        /// Like [`Self::take`], optionally refusing to grow a new heap so the
+        /// caller can reclaim idle tiles from existing heaps first.
+        pub(super) fn take_with_growth(&mut self, n: u32, allow_new: bool) -> Option<(usize, bool, Vec<u32>)> {
             if n == 0 || n > CHUNK {
                 return None;
             }
             if let Some(h) = self.heaps.iter().position(|f| f.len() >= n as usize) {
                 return Some((h, false, self.heaps[h].drain(..n as usize).collect()));
             }
-            if self.heaps.len() < self.most {
+            if allow_new && self.heaps.len() < self.most {
                 self.heaps.push((n..CHUNK).collect());
                 return Some((self.heaps.len() - 1, true, (0..n).collect()));
             }
@@ -558,10 +597,21 @@ pub(crate) mod pool {
     /// The pool's size in bytes for `setting` (`VICTORY_TEXTURE_POOL`) and
     /// a video memory budget of `budget` bytes: whole heaps, at least one;
     /// `None` if off.
+    #[cfg(test)]
     pub(super) fn size(setting: Option<&str>, budget: u64) -> Option<u64> {
-        let bytes = match setting? {
-            "1" => budget / 2,
-            mb => mb.parse::<u64>().ok().filter(|&m| m > 1)? << 20,
+        size_for(setting, budget, false)
+    }
+
+    /// Like [`size`], defaulting on at half the budget when `default_on`
+    /// (`caps::texture_storage_plan` selects `SparseTilePool`) unless
+    /// `VICTORY_TEXTURE_POOL=0`.
+    pub(super) fn size_for(setting: Option<&str>, budget: u64, default_on: bool) -> Option<u64> {
+        let bytes = match setting {
+            Some("0") => return None,
+            Some("1") => budget / 2,
+            Some(mb) => mb.parse::<u64>().ok().filter(|&m| m > 1)? << 20,
+            None if default_on => budget / 2,
+            None => return None,
         };
         let heap = u64::from(CHUNK) * TILE;
         Some((bytes / heap).max(1) * heap)
@@ -575,12 +625,23 @@ pub(crate) mod pool {
                 return 0;
             };
             let budget = crate::caps::memory_plan(&host.caps).budget;
+            let default_on = matches!(
+                crate::caps::texture_storage_plan(&host.caps),
+                crate::caps::TextureStoragePlan::SparseTilePool
+                    | crate::caps::TextureStoragePlan::NativeSwizzle
+            );
             let setting = std::env::var("VICTORY_TEXTURE_POOL").ok();
-            let Some(bytes) = size(setting.as_deref(), budget) else {
+            let Some(bytes) = size_for(setting.as_deref(), budget, default_on) else {
                 return 0;
             };
             let heaps = (bytes / (u64::from(CHUNK) * TILE)) as usize;
-            tracing::info!(mb = bytes >> 20, heaps, budget_mb = budget >> 20, "texture pool: reserved textures take their tiles from it");
+            tracing::info!(
+                mb = bytes >> 20,
+                heaps,
+                budget_mb = budget >> 20,
+                default_on,
+                "texture pool: reserved textures take their tiles from it"
+            );
             heaps
         })
     }
@@ -588,6 +649,17 @@ pub(crate) mod pool {
     /// Whether the pool is on.
     pub(crate) fn on() -> bool {
         heaps_wanted() > 0
+    }
+
+    /// `n` tiles from an already-allocated pool heap without growing a new one.
+    pub(super) fn take_existing(n: u32) -> Option<(usize, ID3D12Heap, Vec<u32>)> {
+        if heaps_wanted() == 0 {
+            return None;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = pool.as_mut()?;
+        let (index, _, tiles) = pool.free.take_with_growth(n, false)?;
+        Some((index, pool.heaps[index].clone(), tiles))
     }
 
     /// `n` tiles of one heap of the pool: the heap's index, the heap and
@@ -707,7 +779,7 @@ mod tests {
 
     #[test]
     fn the_pool_size_is_whole_heaps_of_the_setting() {
-        use super::pool::size;
+        use super::pool::{size, size_for};
         let heap = 64 << 20;
         let gb = 1u64 << 30;
         assert_eq!(size(None, 8 * gb), None);
@@ -716,6 +788,21 @@ mod tests {
         assert_eq!(size(Some("1"), 8 * gb), Some(4 * gb));
         assert_eq!(size(Some("100"), 8 * gb), Some(heap), "rounded down to whole heaps");
         assert_eq!(size(Some("2"), 8 * gb), Some(heap), "at least one");
+        assert_eq!(size_for(None, 8 * gb, true), Some(4 * gb), "caps default enables pool");
+        assert_eq!(size_for(Some("0"), 8 * gb, true), None, "explicit 0 overrides caps default");
+    }
+
+    #[test]
+    fn mip0_clamps_under_critical_vram_pressure() {
+        let mapped = [false, false, false];
+        let held = [true, true, true];
+        assert_eq!(select_mips(3, &mapped, &held, false), vec![0, 1, 2]);
+        assert_eq!(select_mips(3, &mapped, &held, true), vec![1, 2]);
+        // Single standard mip is never dropped (otherwise nothing maps).
+        assert_eq!(select_mips(1, &[false], &[true], true), vec![0]);
+        // Once pressure clears, mip 0 maps on the next grow.
+        let after = [false, true, true];
+        assert_eq!(select_mips(3, &after, &held, false), vec![0]);
     }
     use super::*;
     use victory_formats::texture::{Desc, Dimension, Swizzle};

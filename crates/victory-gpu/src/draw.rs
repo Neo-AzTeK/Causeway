@@ -21,7 +21,17 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+
+/// The native depth target's format (`VK_FORMAT_D32_SFLOAT`).
+const DEPTH_FORMAT: ash::vk::Format = ash::vk::Format::D32_SFLOAT;
 use crate::pipeline::host::HostPipeline;
+
+/// Vertex buffer bindings: `(slot, buffer, offset)`.
+type VertexBindings = Vec<(u32, ash::vk::Buffer, u64)>;
+/// Cache of non-fresh table entries: `(slot, table_addr, offset_dwords, kind)` -> `(header_words, table_gen)`.
+type TableCache = std::collections::HashMap<(u8, u64, u32, u8), ([u32; 3], u64)>;
+/// One logged SRV binding.
+type BindLogEntry = (u32, u8, u32, Option<usize>, bool, Option<(u32, u32, ash::vk::Format)>, bool);
 
 /// Where the root view's address lies in the copy its raw view shows, else
 /// why a draw or dispatch reading it must be dropped.
@@ -142,6 +152,15 @@ pub(crate) struct State {
     /// The thread counts of the dispatch being bound, where it is counted in
     /// threads ([`State::dispatch_threads`]).
     thread_totals: Option<[u32; 3]>,
+    /// Generation bumped whenever render targets, external state, or UAVs
+    /// invalidate cached `table_entry` / `readable` work within this list.
+    table_gen: u64,
+    /// Per-list cache of non-fresh table entries already mirrored & made
+    /// readable at `table_gen`: `(slot, table_addr, offset_dwords, kind)` ->
+    /// `(header_words, table_gen)`.
+    table_cache: TableCache,
+    /// Per-list cache of `read_through_table` calls: `(slot, table_addr, n)` -> `table_gen`.
+    read_table_cache: std::collections::HashMap<(u8, u64, u32), u64>,
 }
 
 impl Drop for State {
@@ -416,6 +435,7 @@ impl State {
         // No title heaps (0) differ from what the host list has, too.
         (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
         self.heaps_bound = false;
+        self.table_gen = self.table_gen.wrapping_add(1);
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -479,6 +499,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.table_gen = self.table_gen.wrapping_add(1);
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -502,6 +523,22 @@ impl State {
                 continue;
             }
             self.targets.push(record.resource as usize);
+            {
+                use windows::core::Interface;
+                let raw = texture.as_raw() as usize;
+                if crate::queue::is_shown_plane(record.resource as usize) || crate::queue::is_shown_host(raw) {
+                    static SET_TARGET_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if SET_TARGET_PLANE.fetch_add(1, Ordering::Relaxed) < 10 {
+                        tracing::info!(
+                            rt = record.resource as usize,
+                            same_this = crate::queue::is_shown_plane(record.resource as usize),
+                            same_host = crate::queue::is_shown_host(raw),
+                            raw,
+                            "swapchain plane bound via set_targets"
+                        );
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(list, record.resource);
             rtvs.push(host.rtv(texture, record.desc().as_ref()));
@@ -631,6 +668,14 @@ impl State {
             not_run("another kind of pipeline");
             return false;
         }
+        // The Vulkan backend's draws do not get here: those it cannot run
+        // are refused (`vk::refused`), and a native-only pipeline has no D3D12
+        // state to fall back on.
+        if crate::vk::active() || p.native_only {
+            crate::vk::refused::draw();
+            not_run("refused by the Vulkan backend");
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text("draw"));
         if !self.bind(list, p, false) {
@@ -693,8 +738,8 @@ impl State {
         // A depth copy of ours (`crate::twin`) ran a compute pipeline.
         if list.take_rebind() {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            (self.host_pipeline, self.host_roots[1]) = (p.pso.as_raw() as usize, 0);
+            unsafe { l.SetPipelineState(p.pso.as_ref().unwrap()) };
+            (self.host_pipeline, self.host_roots[1]) = (p.pso.as_ref().unwrap().as_raw() as usize, 0);
         }
         true
     }
@@ -721,28 +766,33 @@ impl State {
         let memory_heap = self.heaps[0] == 0
             && p.stages.iter().any(|s| s.memory.is_some() || has_root_views(&s.translated().host));
         self.bind_heaps(list, memory_heap);
-        let root = p.root.as_raw() as usize;
+        // A native-only pipeline has no D3D12 root; the caller substitutes the
+        // lazy fallback before this. Skip if still missing.
+        let Some(root_sig) = p.root.as_ref() else {
+            return false;
+        };
+        let root = root_sig.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(p.root.as_ref().unwrap());
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(p.root.as_ref().unwrap());
                 }
             }
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != p.pso.as_ref().unwrap().as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(p.pso.as_ref().unwrap()) };
+            self.host_pipeline = p.pso.as_ref().unwrap().as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep(p.pso.as_ref().unwrap());
+            list.keep(p.root.as_ref().unwrap());
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding(&p.name);
@@ -795,6 +845,10 @@ impl State {
             }
             crate::bindless::note_draw(writes);
         }
+        let writes_tables = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.host.heap_writes || t.used.iter().any(|u| u.kind == ResourceType::Uav)
+        });
         for stage in &p.stages {
             let t = stage.translated();
             self.table_failed = false;
@@ -806,11 +860,11 @@ impl State {
                 // SAFETY: an open list, a live root signature and pipeline.
                 unsafe {
                     if compute {
-                        l.SetComputeRootSignature(&p.root);
+                        l.SetComputeRootSignature(p.root.as_ref().unwrap());
                     }
-                    l.SetPipelineState(&p.pso);
+                    l.SetPipelineState(p.pso.as_ref().unwrap());
                 }
-                self.host_pipeline = p.pso.as_raw() as usize;
+                self.host_pipeline = p.pso.as_ref().unwrap().as_raw() as usize;
                 self.host_roots[1] = if compute { root } else { 0 };
             }
             if self.table_failed {
@@ -1028,6 +1082,9 @@ impl State {
                 }
             }
         }
+        if writes_tables {
+            self.table_gen = self.table_gen.wrapping_add(1);
+        }
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
         true
@@ -1205,6 +1262,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("clear uav {values:x?} float {float}: {}", describe(Some(&view))));
         // SAFETY: an open list; both slots view the live resource.
+        list.gpu_op();
+        // SAFETY: `list` is open; `resource`, the descriptor handles and `values` outlive the call.
         unsafe {
             if float {
                 let values = values.map(f32::from_bits);
@@ -1288,12 +1347,1309 @@ impl State {
         self.thread_totals = None;
     }
 
+    /// Attempts to run a `Caps`-eligible compute dispatch directly on native
+    /// Vulkan (`victory_gpu::vk`) via SPIR-V `PhysicalStorageBuffer64`.
+    fn try_dispatch_native_vulkan(&self, p: &HostPipeline, groups: [u32; 3]) -> Result<(), &'static str> {
+        let Some(vk) = crate::vk::global() else {
+            return Err("no VkContext");
+        };
+        if crate::vk::lost() {
+            return Err("device lost");
+        }
+        if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
+            return Err("no sparse BDA backend");
+        }
+        if self.thread_totals.is_some() {
+            return Err("thread totals");
+        }
+        if p.stages.len() != 1 {
+            return Err("not one stage");
+        }
+        let shader = &p.stages[0].shader;
+        let Some(t) = shader.translated() else {
+            return Err("not translated");
+        };
+        if !t
+            .host
+            .user_data
+            .iter()
+            .all(|u| matches!(u.root, RootType::Constants | RootType::Descriptor | RootType::Table))
+        {
+            once!(pipeline = p.name, "native Vulkan compute skipped: unsupported root type");
+            return Err("unsupported root type");
+        }
+        let Some(spv) = shader.spirv() else {
+            once!(pipeline = p.name, "native Vulkan compute skipped: SPIR-V unsupported");
+            return Err("no SPIR-V");
+        };
+        let mut push = [0u32; 20];
+        // (map start, map len, copy start, copy len, uav): the whole shadow
+        // region is MAPPED so every tile the shader may touch is defined, but
+        // only a 64 KiB window around the used address is COPIED from title
+        // memory (regions of 182 MB made each dispatch walk tens of thousands
+        // of pages and memcpy the whole buffer).
+        let mut root_ranges: Vec<(u64, usize, u64, usize, bool)> = Vec::new();
+        for u in &t.host.user_data {
+            if u.root == RootType::Constants || u.root == RootType::Table {
+                if (u.index as usize) < 16 {
+                    push[u.index as usize] = self.user_value(true, u.slot, u.root, u.dword);
+                }
+            } else if u.root == RootType::Descriptor && u.dword < 2 {
+                let Some(Root::View(addr)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                    return Err("root descriptor not bound");
+                };
+                if (u.index as usize) < 16 {
+                    push[u.index as usize] = (*addr >> (32 * u.dword)) as u32;
+                }
+                if u.dword == 0 {
+                    let Some(shadow) = crate::shadow::find(*addr, 1) else {
+                        return Err("root descriptor without shadow");
+                    };
+                    let uav = t.used.iter().any(|r| {
+                        r.slot == u.slot
+                            && r.root == RootType::Descriptor
+                            && r.kind == ResourceType::Uav
+                    });
+                    let end = shadow.start + shadow.len;
+                    // shortcut: only a 64 KiB window around the root
+                    // descriptor is copied, not the whole shadow region: a
+                    // root CBV the shader reads past the window (larger than
+                    // 64 KiB) takes those bytes from whatever an earlier copy
+                    // left in the sparse mirror.
+                    let win = ((*addr).clamp(shadow.start, end - 1) & !0xFFFF).max(shadow.start);
+                    let win_end = (win + 65536).min(end);
+                    root_ranges.push((shadow.start, shadow.len as usize, win, (win_end - win) as usize, uav));
+                }
+            }
+        }
+        for r in t.used.iter().filter(|r| r.root == RootType::Table) {
+            if r.kind == ResourceType::Sampler {
+                continue;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(r.slot)) else {
+                return Err("table not bound");
+            };
+            let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+            if let Some(desc_shadow) = crate::shadow::find(desc_addr, 32) {
+                let end = desc_shadow.start + desc_shadow.len;
+                // The same 64 KiB window, but it always covers the 32-byte
+                // descriptor itself: its offset is 4-byte granular, so it can
+                // straddle the window's 64 KiB edge.
+                let win = (desc_addr.clamp(desc_shadow.start, end - 1) & !0xFFFF).max(desc_shadow.start);
+                let win_end = (win + 65536).min(end).max(desc_addr + 32);
+                root_ranges.push((desc_shadow.start, desc_shadow.len as usize, win, (win_end - win) as usize, false));
+            }
+            let Some(raw_view) = crate::descriptor::view(desc_addr) else {
+                return Err("table descriptor unreadable");
+            };
+            let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+            let range = match view {
+                View::Constant(addr, size) => Some((addr, u64::from(size))),
+                ref v => crate::descriptor::host::buffer_range(v),
+            };
+            // Texture SRV/UAV (no buffer range): skip, do not drop the dispatch;
+            // these bind via the 2D image loop below.
+            if range.is_none()
+                && matches!(view, View::Shader(..) | View::Unordered(..))
+            {
+                continue;
+            }
+            let Some((addr, len)) = range else {
+                return Err("table view without buffer range");
+            };
+            let Some(shadow) = crate::shadow::find(addr, 1) else {
+                return Err("table view without shadow");
+            };
+            // Copy exactly the view's range (addr, len), not the whole shadow.
+            root_ranges.push((shadow.start, shadow.len as usize, addr, len as usize, r.kind == ResourceType::Uav));
+            if r.kind == ResourceType::Uav
+                && let View::Unordered(res, _, _) = view
+                && crate::queue::is_shown_plane(res)
+            {
+                crate::queue::record_compute_plane_write(res, addr, len as usize);
+            }
+        }
+        if !root_ranges.is_empty() {
+            let Some(sparse) = crate::vk::sparse() else {
+                return Err("no sparse backend");
+            };
+            push[16] = sparse.bda_base as u32;
+            push[17] = (sparse.bda_base >> 32) as u32;
+            // Upper 32 bits of the descriptor-heap base for 32-bit Table ptrs.
+            push[18] = self
+                .compute
+                .iter()
+                .find_map(|r| match *r {
+                    Root::Table(addr) if addr != 0 => Some((addr >> 32) as u32),
+                    _ => None,
+                })
+                .or_else(|| {
+                    (self.heaps[0] != 0)
+                        .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
+                })
+                .unwrap_or(0);
+            let mut vt = Some(std::time::Instant::now());
+            let mut copied = 0usize;
+            for &(mstart, mlen, cstart, clen, _) in &root_ranges {
+                if mlen == 0 {
+                    continue;
+                }
+                // Map the whole region (no faults on tiles the shader touches),
+                // copy only the needed window.
+                if !sparse.ensure_mapped(mstart, mlen) {
+                    return Err("sparse map failed");
+                }
+                if clen == 0 {
+                    continue;
+                }
+                if !Self::copy_committed_to_sparse(sparse, cstart, clen, true) {
+                    return Err("copy to sparse failed");
+                }
+                copied += clen;
+            }
+            Self::vk_mark("dispatch-copies", &mut vt);
+            if copied > 0 && Self::vk_timing_on() {
+                tracing::info!(copied, "vk timing: dispatch copied bytes");
+            }
+            // Patch only the table descriptors actually used by this compute
+            // shader (32 bytes each) so it never dereferences a raw "vVIE"
+            // handle and triggers a TCP GPUVM fault, without scanning the whole
+            // 64 KiB table.
+            for r in &t.used {
+                if r.root == RootType::Table
+                    && r.kind != ResourceType::Sampler
+                    && let Some(&Root::Table(table)) = self.compute.get(usize::from(r.slot))
+                    && table != 0
+                {
+                    let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+                    Self::patch_vvie_descriptors(sparse, desc_addr, 32);
+                }
+            }
+        }
+        // UAV write-back still covers the whole mapped region: the shader may
+        // have written anywhere in it.
+        let uav_readbacks: Vec<(u64, usize)> = root_ranges
+            .iter()
+            .filter_map(|&(mstart, mlen, _, _, uav)| (uav && mlen > 0).then_some((mstart, mlen)))
+            .collect();
+        if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
+            let spv_dir = std::path::PathBuf::from(dir).join("spirv");
+            let path = spv_dir.join(format!("{}.spv", shader.hash));
+            if !path.exists() {
+                let _ = std::fs::create_dir_all(&spv_dir);
+                let bytes: Vec<u8> = spv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(&path, &bytes);
+            }
+        }
+        // Bind 2D SRVs (0..15) and a storage-image UAV (32) from the compute
+        // root tables/descriptors, resolving render targets (incl. the shown
+        // swapchain plane) and detiled sampled images. `(binding, view, image, is_uav)`.
+        let mut images: Vec<crate::vk::DispatchImage> = Vec::new();
+        let max_per_stage = vk.caps.max_per_stage_descriptor_sampled_images;
+        let max_storage = vk.caps.max_per_stage_descriptor_storage_images;
+        let mut srv_count = 0u32;
+        let mut uav_bound = false;
+        'scan: for root in &self.compute {
+            let Root::Table(base) = *root else { continue };
+            for offset in 0..64u64 {
+                let desc_addr = base.wrapping_add(offset * 32);
+                let Some(raw_view) = crate::descriptor::view(desc_addr) else { continue };
+                let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+                let res_key = match view {
+                    View::Shader(r, _) | View::Unordered(r, _, _) => r,
+                    _ => continue,
+                };
+                let is_uav = matches!(view, View::Unordered(..));
+                if is_uav {
+                    if uav_bound || (max_storage != 0 && srv_count >= max_storage) {
+                        continue;
+                    }
+                    // The shown swapchain plane UAV: resolve to its VkRenderTarget
+                    // image (never a null BDA write) and record for present().
+                    if let (Some(img), Some(v)) = (
+                        vk.render_target_image(res_key),
+                        vk.render_target_view(res_key),
+                    ) {
+                        images.push((32, v, img, true));
+                        uav_bound = true;
+                        vk.bump_render_target_generation(res_key);
+                        crate::queue::record_compute_plane_write(res_key, 0, 0);
+                        if crate::queue::is_shown_plane(res_key) {
+                            crate::queue::record_compute_plane_write(res_key, desc_addr, 32);
+                        }
+                        continue;
+                    }
+                    // Non-render-target UAV: skip (BDA path handles buffers).
+                    continue;
+                }
+                // SRV
+                if max_per_stage != 0 && srv_count >= max_per_stage {
+                    break 'scan;
+                }
+                if let Some(v) = vk.render_target_view(res_key)
+                    && let Some(img) = vk.render_target_image(res_key)
+                {
+                    images.push((srv_count, v, img, false));
+                    srv_count += 1;
+                    continue;
+                }
+                if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
+                    && let Some(v) = vk.get_or_upload_sampled_image_fmt(res_key, tw, th, vk_fmt, &linear)
+                {
+                    // Sampled images are not render targets; no image handle to
+                    // transition (they are created in SHADER_READ_ONLY layout).
+                    images.push((srv_count, v, ash::vk::Image::null(), false));
+                    srv_count += 1;
+                }
+            }
+        }
+        vk.alloc_current_desc_set();
+        vk.queue_compute_dispatch_images(
+            shader.container_hash,
+            &spv.words,
+            &push[..spv.push_constant_dwords as usize],
+            groups,
+            spv.required_subgroup_size,
+            &uav_readbacks,
+            &images,
+        )?;
+        once!(pipeline = p.name, "dispatched compute shader natively via Vulkan SPIR-V");
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn user_value_vk(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
+        if root == RootType::Table
+            && let Some(Root::Table(handle)) = self.roots_ref(compute).get(usize::from(slot))
+            && dword < 2
+        {
+            return (*handle >> (32 * dword)) as u32;
+        }
+        self.user_value(compute, slot, root, dword)
+    }
+
+    /// Maps `[addr, addr + len)` in `sparse` and copies only the committed,
+    /// readable sub-ranges from title memory (skipping uncommitted or guarded
+    /// holes so streamed/partially-committed allocations cannot fault).
+    fn copy_committed_to_sparse(
+        sparse: &crate::vk::VkSparseBackend<'_>,
+        addr: u64,
+        len: usize,
+        import: bool,
+    ) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        };
+        if len == 0 {
+            return true;
+        }
+        if import {
+            sparse.ensure_host_imported(addr, len);
+        }
+        if !sparse.ensure_mapped(addr, len) {
+            return false;
+        }
+        let mut p = addr as usize;
+        let Some(end) = p.checked_add(len) else {
+            return false;
+        };
+        while p < end {
+            // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data; all-zero is valid.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: `VirtualQuery` only inspects the address and writes `info`, which is live.
+            let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+            if n == 0 {
+                break;
+            }
+            let next = (info.BaseAddress as usize)
+                .saturating_add(info.RegionSize)
+                .min(end);
+            if next <= p {
+                break;
+            }
+            let readable = info.State == MEM_COMMIT
+                && info.Protect != 0
+                && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+            if readable {
+                let chunk = next - p;
+                // SAFETY: `VirtualQuery` just confirmed `[p, p + chunk)` is `MEM_COMMIT` and readable.
+                let src = unsafe { std::slice::from_raw_parts(p as *const u8, chunk) };
+                if !sparse.write_mapped(p as u64, src) {
+                    return false;
+                }
+            }
+            p = next;
+        }
+        true
+    }
+
+    /// Rewrites "vVIE" (0x45495676) synthetic descriptor handles in the sparse
+    /// BDA copy of `[addr, addr + len)` into real GFX10 V# descriptors (for
+    /// buffer views) or zeros (for textures/other), and uploads the target
+    /// buffer range so a native shader reads live data instead of a dangling
+    /// "vVIE" VA that would GPUVM-fault. Only the sparse copy is patched; live
+    /// title memory keeps "vVIE" so `descriptor::view()` still resolves it.
+    fn patch_vvie_descriptors(sparse: &crate::vk::VkSparseBackend<'_>, addr: u64, len: usize) {
+        const VVIE: u32 = u32::from_le_bytes(*b"vVIE");
+        let mut buf = vec![0u8; len];
+        if !sparse.read_mapped(addr, &mut buf) {
+            return;
+        }
+        let dwords = len / 4;
+        let mut patched = false;
+        for i in 0..dwords.saturating_sub(2) {
+            if u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap()) != VVIE {
+                continue;
+            }
+            let handle = addr + (i * 4) as u64;
+            let words: [u32; 4] = match crate::descriptor::view(handle) {
+                Some(View::Constant(a, s)) => {
+                    let _ = Self::upload_title_range(sparse, a, s as usize, true);
+                    [a as u32, ((a >> 32) as u32) & 0xffff | (16 << 16), s, 0]
+                }
+                Some(ref v) => {
+                    if let Some((a, l)) = crate::descriptor::host::buffer_range(v) {
+                        let _ = Self::upload_title_range(sparse, a, l as usize, true);
+                        let stride = crate::descriptor::host::view_stride(v).max(1);
+                        let num = (l / stride as u64).max(1) as u32;
+                        [a as u32, ((a >> 32) as u32) & 0xffff | (stride << 16), num, 0]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                }
+                None => [0, 0, 0, 0],
+            };
+            for (k, w) in words.iter().enumerate() {
+                buf[i * 4 + k * 4..i * 4 + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            patched = true;
+        }
+        if patched {
+            let _ = sparse.write_mapped(addr, &buf);
+        }
+    }
+
+    /// Whether the 64 KiB root-table range at `addr` was already uploaded into
+    /// the sparse buffer during the current presented frame. Caches the last
+    /// upload per table address, so a frame's draws do not re-copy and re-scan
+    /// the same 64 KiB table (and its "vVIE" patch) on every draw.
+    ///
+    /// shortcut: a table the title rewrites between two draws of the same
+    /// presented frame is not re-uploaded; the later draws keep reading the
+    /// frame's first copy of it.
+    fn table_uploaded_this_frame(addr: u64) -> bool {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<(u64, std::collections::HashMap<u64, u64>)>> = Mutex::new(None);
+        let frame = crate::queue::presented();
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_frame, map) = g.get_or_insert_with(|| (frame, std::collections::HashMap::new()));
+        if *last_frame != frame {
+            map.clear();
+            *last_frame = frame;
+        }
+        match map.get(&addr) {
+            Some(&f) => f == frame,
+            None => {
+                map.insert(addr, frame);
+                false
+            }
+        }
+    }
+
+    /// Maps and fills the sparse-buffer range holding the shadowed title
+    /// memory region that covers `addr` (at least `len` bytes, if the region
+    /// is that long), so native shaders read the title's bytes instead of
+    /// zeros. Returns whether the range is mapped.
+    fn upload_title_range(sparse: &crate::vk::VkSparseBackend<'_>, addr: u64, len: usize, import: bool) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let Some(s) = crate::shadow::find(addr, 1).filter(|s| s.len > 0) else {
+            // Not shadowed: map it so reads are defined (zeros).
+            return sparse.ensure_mapped(addr, len.max(1));
+        };
+        let end = (addr + len.max(1) as u64).min(s.start + s.len);
+        if end <= addr {
+            return sparse.ensure_mapped(addr, 1);
+        }
+        let n = (end - addr) as usize;
+        Self::copy_committed_to_sparse(sparse, addr, n, import)
+    }
+
+    /// Compiles and caches native Vulkan Vertex+Pixel SPIR-V pipelines when
+    /// Counts the distinct sampled-image (SRV) views the graphics root tables
+    /// reference, so the caller can fall back to D3D12 when the device's
+    /// `maxPerStageDescriptorSampledImages` is exceeded.
+    fn required_sampled_images(&self) -> u32 {
+        let mut seen: Vec<u32> = Vec::new();
+        'outer: for root in &self.graphics {
+            let Root::Table(base) = *root else { continue };
+            // Same range the binder scans (offset 0..64); cap at the table size.
+            for offset in 0..64u64 {
+                if seen.len() as u32 >= crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES {
+                    break 'outer;
+                }
+                let view = crate::descriptor::view(base.wrapping_add(offset * 32));
+                let res_key = match view {
+                    Some(crate::descriptor::View::Shader(r, _))
+                    | Some(crate::descriptor::View::Unordered(r, _, _)) => r,
+                    _ => continue,
+                };
+                let k = res_key as u32;
+                if !seen.contains(&k) {
+                    seen.push(k);
+                }
+            }
+        }
+        seen.len() as u32
+    }
+
+    /// the backend is native Vulkan.
+    fn try_prepare_native_vulkan_graphics(
+        &self,
+        p: &HostPipeline,
+        color_format: ash::vk::Format,
+        depth_format: ash::vk::Format,
+    ) -> Option<(ash::vk::PipelineLayout, ash::vk::Pipeline)> {
+        let vk = crate::vk::global()?;
+        if crate::vk::sparse().is_none_or(|s| s.bda_base == 0) {
+            return None;
+        }
+        if p.compute || p.stages.len() != 2 {
+            return None;
+        }
+        // Fall back to D3D12 if the pipeline needs more sampled images than the
+        // device exposes per stage or per descriptor set.
+        let required_srvs = self.required_sampled_images();
+        let max_per_stage = vk.graphics_max_per_stage_sampled_images();
+        let max_per_set = vk.graphics_max_descriptor_set_sampled_images();
+        let over = (max_per_stage != 0 && required_srvs > max_per_stage)
+            || (max_per_set != 0 && required_srvs > max_per_set);
+        if over {
+            once!(pipeline = p.name, "native Vulkan graphics: more sampled images than the device exposes; falling back to D3D12");
+            return None;
+        }
+        let vs = &p.stages[0].shader;
+        let ps = &p.stages[1].shader;
+        if vs.stage != "vertex" || ps.stage != "pixel" {
+            return None;
+        }
+        let vs_spv = vs.spirv()?;
+        let ps_spv = ps.spirv()?;
+        if let Some(dir) = std::env::var_os("VICTORY_CAPTURE") {
+            let spv_dir = std::path::PathBuf::from(dir).join("spirv");
+            for (sh, spv) in [(vs, &vs_spv), (ps, &ps_spv)] {
+                let path = spv_dir.join(format!("{}_{}.spv", sh.stage, sh.hash));
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(&spv_dir);
+                    let bytes: Vec<u8> = spv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::write(&path, &bytes);
+                }
+            }
+        }
+        let _ = vk.ensure_descriptor_heap_bda(64 * 1024);
+        let mut attrs: Vec<crate::vk::VertexAttr> = Vec::with_capacity(p.inputs.len());
+        let mut bindings: Vec<crate::vk::VertexBinding> = Vec::new();
+        // The vertex shader's SPIR-V assigns each input a `Location` equal
+        // to its signature row (spirv.rs:1392), and the container's `ISG1`
+        // signature names the semantic of each row. Bind each input
+        // element to that row by semantic name (case-insensitive, as D3D12
+        // matches) and semantic index — the index alone is not the row:
+        // POSITION0, COLOR0 and TEXCOORD0 all have index 0 — skipping
+        // elements the vertex shader does not read (their `Location` is
+        // not in its SPIR-V) and ones that would repeat a `Location`.
+        // Fall back to the enumeration index only when the signature is
+        // unavailable.
+        let vs_inputs = p
+            .stages
+            .first()
+            .and_then(|s| s.shader.translated())
+            .map(|t| t.vs_inputs.as_slice())
+            .unwrap_or(&[]);
+        let semantics = vs.vs_input_semantics();
+        let mut ins: Vec<String> = Vec::with_capacity(p.inputs.len());
+        for (loc, inp) in p.inputs.iter().enumerate() {
+            let location = if semantics.is_empty() {
+                loc as u32
+            } else {
+                let Some((_, _, row)) = semantics.iter().find(|(name, index, _)| {
+                    name.eq_ignore_ascii_case(&inp.semantic) && *index == inp.semantic_index
+                }) else {
+                    continue;
+                };
+                if !vs_inputs.is_empty()
+                    && !vs_inputs.iter().any(|vi| u32::from(vi.row) == *row)
+                {
+                    continue;
+                }
+                *row
+            };
+            if attrs.iter().any(|a| a.location == location) {
+                continue;
+            }
+            let vk_fmt = crate::vk::dxgi_to_vk_format(crate::resource::pc_format(inp.format))
+                .map_or(ash::vk::Format::R32G32B32A32_SFLOAT, |(f, _, _)| f);
+            attrs.push(crate::vk::VertexAttr {
+                location,
+                binding: inp.slot,
+                format: vk_fmt,
+                offset: inp.offset,
+            });
+            ins.push(format!(
+                "loc{location} slot{} off{} fmt{}->vk{} inst{}",
+                inp.slot, inp.offset, inp.format, vk_fmt.as_raw(), inp.per_instance
+            ));
+            if !bindings.iter().any(|b| b.binding == inp.slot) {
+                let stride = self
+                    .vertex
+                    .get(inp.slot as usize)
+                    .map_or(0, |v| v.stride);
+                bindings.push(crate::vk::VertexBinding {
+                    binding: inp.slot,
+                    stride,
+                    per_instance: inp.per_instance,
+                });
+            }
+        }
+        // D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5; everything else draws as a list.
+        let vk_topology = if self.topology == 5 {
+            ash::vk::PrimitiveTopology::TRIANGLE_STRIP
+        } else {
+            ash::vk::PrimitiveTopology::TRIANGLE_LIST
+        };
+        static PREP_LOGGED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+        let mut pl = PREP_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if !pl.contains(&vs.container_hash) {
+            pl.push(vs.container_hash);
+            let binds: Vec<String> = bindings
+                .iter()
+                .map(|b| format!("binding{} stride{}", b.binding, b.stride))
+                .collect();
+            tracing::info!(pipeline = %p.name, inputs = ?ins, bindings = ?binds, "native Vulkan pipeline inputs");
+        }
+        let desc = crate::vk::GraphicsPipelineDesc {
+            color_format,
+            depth_format,
+            topology: vk_topology,
+            state: p.vk_state,
+            bindings,
+            attrs,
+            push_dwords: 34,
+        };
+        vk.get_or_compile_graphics_pipeline(vs.container_hash, ps.container_hash, &vs_spv.words, &ps_spv.words, &desc)
+    }
+
+    /// Whether `VICTORY_VK_TIMING` is on (env-gated stopwatch for the native
+    /// hot path, so a slow frame can be broken down without a profiler).
+    fn vk_timing_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_VK_TIMING"))
+    }
+
+    /// Logs each labelled section's milliseconds (first 200 marks only).
+    fn vk_mark(label: &'static str, t: &mut Option<std::time::Instant>) {
+        if !Self::vk_timing_on() {
+            return;
+        }
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) >= 200 {
+            return;
+        }
+        if let Some(t0) = t.take() {
+            tracing::info!(label, ms = t0.elapsed().as_secs_f64() * 1000.0, "vk timing");
+        }
+        *t = Some(std::time::Instant::now());
+    }
+
+    /// Executes a graphics draw natively via `execute_graphics_pass`
+    /// on sparse 2D color/depth `VkImageView`s.
+    fn try_execute_native_vulkan_graphics(
+        &self,
+        p: &HostPipeline,
+        vertices: u32,
+        instances: u32,
+        indexed_params: Option<(u32, i32, u32)>,
+        first_vertex: u32,
+    ) -> bool {
+        let mut vt = Some(std::time::Instant::now());
+        // The first 10 reasons a draw is refused (`vk::refused` counts them).
+        let native_reason = |why: &str| {
+            static NATIVE_REASON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if NATIVE_REASON.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                tracing::warn!(pipeline = p.name, reason = why, "native Vulkan draw refused");
+            }
+        };
+        let Some(vk) = crate::vk::global() else {
+            native_reason("no VkContext");
+            return false;
+        };
+        if crate::vk::lost() {
+            native_reason("device lost");
+            return false;
+        }
+        if cfg!(feature = "diagnostics") {
+            // `VICTORY_VK_SKIP_DRAW=<text>`: draws whose pipeline name holds it are dropped.
+            static SKIP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let skip = SKIP.get_or_init(|| std::env::var("VICTORY_VK_SKIP_DRAW").ok().filter(|s| !s.is_empty()));
+            if skip.as_deref().is_some_and(|t| p.name.contains(t)) {
+                return true;
+            }
+        }
+        let Some(&rt_key) = self.targets.first() else {
+            native_reason("no render target");
+            return false;
+        };
+        // Refuse a draw that needs more sampled images than the device
+        // exposes per stage or per descriptor set (0 = unknown, do not block).
+        let max_per_stage = vk.graphics_max_per_stage_sampled_images();
+        let max_per_set = vk.graphics_max_descriptor_set_sampled_images();
+        let req = self.required_sampled_images();
+        if (max_per_stage != 0 && req > max_per_stage) || (max_per_set != 0 && req > max_per_set) {
+            native_reason(&format!("SRV limit: req={req} per_stage={max_per_stage} per_set={max_per_set}"));
+            return false;
+        }
+        // D3D12X RECTLIST (topology 17): expand 3 corner vertices into 6
+        // (two triangles) in a sparse scratch buffer, mirroring the D3D12
+        // fallback's `rectangles()` expansion.
+        let rect_scratch: Option<(VertexBindings, u32)> = if self.topology == RECTANGLES
+            && indexed_params.is_none()
+        {
+            let p_inputs: Vec<(u32, u32)> = p
+                .inputs
+                .iter()
+                .filter(|e| !e.per_instance)
+                .map(|e| (e.offset, e.format))
+                .collect();
+            let rects = vertices / 3;
+            let mut out: Vec<(u32, ash::vk::Buffer, u64)> = Vec::new();
+            let mut ok = rects > 0;
+            // Ring allocator for the expanded scratch: round each allocation up
+            // to 64 bytes inside 0x2000..0xF000, flushing the graphics batch and
+            // resetting when the next slot would overflow, so batched RECTLIST
+            // draws / multiple slots never overwrite each other. The cursor is a
+            // static so it persists across batched draws.
+            static RECT_SCRATCH_NEXT: AtomicU64 = AtomicU64::new(0x2000);
+            for slot in 0..32usize {
+                let elems: Vec<(u32, u32)> = p
+                    .inputs
+                    .iter()
+                    .filter(|e| e.slot as usize == slot && !e.per_instance)
+                    .map(|e| (e.offset, e.format))
+                    .collect();
+                if elems.is_empty() {
+                    continue;
+                }
+                let v = self.vertex[slot];
+                let stride = u64::from(v.stride);
+                let from = v.address + u64::from(first_vertex) * stride;
+                if v.address == 0
+                    || stride == 0
+                    || u64::from(first_vertex + vertices) * stride > u64::from(v.size)
+                {
+                    ok = false;
+                    break;
+                }
+                let Some(sp) = crate::vk::sparse() else {
+                    ok = false;
+                    break;
+                };
+                let src_len = (u64::from(rects) * 3 * stride) as usize;
+                let dst_len = (u64::from(rects) * 6 * stride) as usize;
+                let alloc = (dst_len as u64).div_ceil(64) * 64;
+                if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_RECT_BUFFER") {
+                    // A plain host-visible vertex buffer instead of the sparse one.
+                    let mut src = vec![0u8; src_len];
+                    if !Self::upload_title_range(sp, from, src_len, true) || !sp.read_mapped(from, &mut src) {
+                        ok = false;
+                        break;
+                    }
+                    let mut dst = vec![0u8; dst_len];
+                    crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elems);
+                    let Some((buf, off)) = vk.rect_ring_write(&dst) else {
+                        ok = false;
+                        break;
+                    };
+                    out.push((slot as u32, buf, off));
+                    continue;
+                }
+                let mut next = RECT_SCRATCH_NEXT.load(Ordering::Relaxed);
+                if next + alloc > 0xF000 {
+                    let _ = vk.flush_graphics_batch();
+                    next = 0x2000;
+                }
+                let begin = next;
+                next += alloc;
+                RECT_SCRATCH_NEXT.store(next, Ordering::Relaxed);
+                let mut src = vec![0u8; src_len];
+                if !Self::upload_title_range(sp, from, src_len, true) {
+                    ok = false;
+                    break;
+                }
+                if !sp.read_mapped(from, &mut src) {
+                    ok = false;
+                    break;
+                }
+                let mut dst = vec![0u8; dst_len];
+                crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elems);
+                if !sp.ensure_mapped(begin, dst_len) {
+                    ok = false;
+                    break;
+                }
+                if !sp.write_mapped(begin, &dst) {
+                    ok = false;
+                    break;
+                }
+                out.push((slot as u32, sp.buffer, begin));
+            }
+            let _ = p_inputs;
+            if ok { Some((out, rects * 6)) } else { None }
+        } else {
+            None
+        };
+        // A RECTLIST draw that could not be expanded must not run with raw,
+        // unexpanded vertices.
+        if self.topology == RECTANGLES && indexed_params.is_none() && rect_scratch.is_none() {
+            native_reason("rectlist expansion failed");
+            return false;
+        }
+        // Merge the scratch overrides with any remaining (e.g. instanced) slots
+        // from `vbufs` rather than discarding the non-overridden ones.
+        let (vertices, vbufs_override): (u32, Option<VertexBindings>) = match &rect_scratch {
+            Some((scratch, count)) => {
+                let mut merged: VertexBindings = scratch.clone();
+                if let Some(sparse) = crate::vk::sparse() {
+                    let overridden: std::collections::HashSet<u32> =
+                        scratch.iter().map(|&(s, _, _)| s).collect();
+                    for (slot, v) in self.vertex.iter().enumerate() {
+                        let slot = slot as u32;
+                        if overridden.contains(&slot) {
+                            continue;
+                        }
+                        if v.address != 0
+                            && v.size != 0
+                            && Self::upload_title_range(sparse, v.address, v.size as usize, true)
+                        {
+                            merged.push((slot, sparse.buffer, v.address));
+                        }
+                    }
+                }
+                (*count, Some(merged))
+            }
+            None => (vertices, None),
+        };
+        let (w, h, color_fmt) = crate::resource::host_resource(rt_key as crate::object::This)
+            .map(|r| {
+                // SAFETY: valid D3D12 resource handle.
+                let d = unsafe { r.GetDesc() };
+                let vk_fmt = crate::vk::dxgi_to_vk_format(crate::resource::pc_format(d.Format.0 as u32))
+                    .map_or(ash::vk::Format::R8G8B8A8_UNORM, |(f, _, _)| f);
+                (d.Width.max(1) as u32, d.Height.max(1), vk_fmt)
+            })
+            .unwrap_or((1280, 720, ash::vk::Format::R8G8B8A8_UNORM));
+        let Some((view, vw, vh)) = vk.get_or_create_render_target(rt_key, w, h, color_fmt) else {
+            let fmt = color_fmt.as_raw();
+            once!("native Vulkan graphics: no render target ({w}x{h} fmt {fmt})");
+            native_reason(&format!("no Vk render target {w}x{h} fmt {fmt}"));
+            return false;
+        };
+        let depth_view = if self.depth != 0 {
+            vk.get_or_create_depth_target(self.depth, vw, vh, DEPTH_FORMAT).map(|(v, _, _)| v)
+        } else {
+            None
+        };
+        let depth_format = if depth_view.is_some() { DEPTH_FORMAT } else { ash::vk::Format::UNDEFINED };
+        let Some((layout, pso)) = self.try_prepare_native_vulkan_graphics(p, color_fmt, depth_format) else {
+            once!(pipeline = p.name, "native Vulkan graphics: pipeline not prepared");
+            native_reason("pipeline not prepared (try_prepare returned None)");
+            return false;
+        };
+        // Bind every live SRV texture from the graphics root tables into
+        // DescriptorSet 0 sampled-image array (bindings 0..N-1) and the shared
+        // sampler into the sampler array (bindings N..2N-1), detiling GFX10-
+        // tiled memory safely via `texture::committed` + `victory_formats`.
+        // N = min(GRAPHICS_MAX_SAMPLED_IMAGES, maxPerStageDescriptorSampledImages).
+        let cap = {
+            let per_stage = vk.graphics_max_per_stage_sampled_images();
+            let per_set = vk.graphics_max_descriptor_set_sampled_images();
+            let n = crate::vk::GRAPHICS_MAX_SAMPLED_IMAGES;
+            let mut c = n;
+            if per_stage != 0 {
+                c = c.min(per_stage);
+            }
+            if per_set != 0 {
+                c = c.min(per_set);
+            }
+            c
+        };
+        let mut bound: u32 = 0;
+        let fallback_view = vk.fallback_image_view();
+        // Fresh descriptor set for this draw so its image writes do not clobber
+        // other draws recorded earlier in the same batch.
+        vk.alloc_current_desc_set();
+        let mut sampled_rt_images: Vec<ash::vk::Image> = Vec::new();
+        let mut sampled_rt_keys: Vec<usize> = Vec::new();
+        let mut bind_log: Vec<BindLogEntry> = Vec::new();
+        // Bind SRVs in the shader's translated resource order (t.used), which
+        // matches spirv.rs's ascending-rsrc binding 0..N-1, not raw table offset.
+        let mut used_tex: Vec<&victory_shader::UsedResource> = p
+            .stages
+            .get(1)
+            .and_then(|s| s.shader.translated())
+            .map(|t| {
+                t.used
+                    .iter()
+                    .filter(|u| {
+                        u.root == victory_shader::RootType::Table
+                            && u.kind != victory_shader::ResourceType::Sampler
+                            && u.kind != victory_shader::ResourceType::Cbv
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        used_tex.sort_by_key(|u| (u.user_data, u.table_offset_dwords));
+        // A texture sampled multiple times occupies only 1 binding slot.
+        used_tex.dedup_by_key(|u| (u.slot, u.table_offset_dwords));
+        let mut slot = 0u32;
+        Self::vk_mark("bind-srvs-prep", &mut vt);
+        for u in used_tex {
+            if slot >= cap {
+                break;
+            }
+            let Some(&Root::Table(base)) = self.graphics.get(usize::from(u.slot)) else { continue };
+            let off = u64::from(u.table_offset_dwords) * 4;
+            let raw_view = crate::descriptor::view(base.wrapping_add(off));
+            let view = raw_view
+                .as_ref()
+                .and_then(crate::descriptor::host::placed_texture)
+                .or(raw_view);
+            let res_key = match view {
+                Some(crate::descriptor::View::Shader(r, _))
+                | Some(crate::descriptor::View::Unordered(r, _, _)) => Some(r),
+                _ => None,
+            };
+            // Buffers are read via BDA, not image slots; skip without consuming a slot.
+            if view.as_ref().is_some_and(|v| crate::descriptor::host::buffer_range(v).is_some()) {
+                continue;
+            }
+            let mut placed = false;
+            if let Some(res_key) = res_key {
+                if let Some(rt_view) = vk.render_target_view(res_key) {
+                    vk.bind_sampled_image(slot, rt_view);
+                    sampled_rt_keys.push(res_key);
+                    if res_key != rt_key
+                        && let Some(img) = vk.render_target_image(res_key)
+                    {
+                        sampled_rt_images.push(img);
+                    }
+                    placed = true;
+                } else if let Some((tw, th, vk_fmt, linear)) = crate::resource::detile_mip0(res_key as This)
+                    && let Some(srv_view) = vk.get_or_upload_sampled_image_fmt_ex(
+                        res_key, tw, th, vk_fmt, &linear,
+                        crate::texture::title_written_key(res_key),
+                    )
+                {
+                    vk.bind_sampled_image(slot, srv_view);
+                    placed = true;
+                    // VICTORY_DUMP_VK_RTS: the detiled bytes a texture was
+                    // uploaded from, one PPM per resource per run (4-byte
+                    // RGBA-like formats only), so a wrong-channel video frame
+                    // can be told apart from a wrong write into the target it
+                    // lands in (docs/TODO/vk-intro-present.md).
+                    if std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1")
+                        && matches!(
+                            vk_fmt,
+                            ash::vk::Format::R8G8B8A8_UNORM
+                                | ash::vk::Format::R8G8B8A8_SRGB
+                                | ash::vk::Format::B8G8R8A8_UNORM
+                                | ash::vk::Format::B8G8R8A8_SRGB
+                        )
+                    {
+                        static DUMPED: std::sync::OnceLock<
+                            std::sync::Mutex<std::collections::HashSet<usize>>,
+                        > = std::sync::OnceLock::new();
+                        const MAX_DUMPS: usize = 64;
+                        let dumped = DUMPED
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                        let mut dumped = dumped.lock().unwrap_or_else(|e| e.into_inner());
+                        if dumped.len() < MAX_DUMPS && dumped.insert(res_key) {
+                            let fmt = vk_fmt.as_raw();
+                            let path = format!("/tmp/vk_tex/{res_key}_{tw}x{th}_fmt{fmt}.ppm");
+                            let mut ppm = Vec::with_capacity(linear.len() / 4 * 3 + 16);
+                            ppm.extend_from_slice(format!("P6\n{tw} {th}\n255\n").as_bytes());
+                            for px in linear.as_chunks::<4>().0 {
+                                ppm.extend_from_slice(&px[..3]);
+                            }
+                            if std::fs::create_dir_all("/tmp/vk_tex").is_ok() {
+                                let _ = std::fs::write(&path, &ppm);
+                                tracing::info!(res_key, tw, th, vk_fmt = fmt, path, "dumped a detiled texture");
+                            }
+                        }
+                    }
+                }
+            }
+            if !placed && fallback_view != ash::vk::ImageView::null() {
+                vk.bind_sampled_image(slot, fallback_view);
+            }
+            bind_log.push((
+                slot,
+                u.slot,
+                u.table_offset_dwords,
+                res_key,
+                res_key.is_some_and(|k| vk.has_render_target(k)),
+                res_key
+                    .and_then(|k| crate::resource::detile_mip0(k as This).map(|(w, h, f, _)| (w, h, f))),
+                placed,
+            ));
+            bound = bound.max(slot + 1);
+            slot += 1;
+        }
+        Self::vk_mark("sampled-textures", &mut vt);
+        // Once per pipeline: how each sampled-image slot resolved, to tell a
+        // texture bound from title memory from one bound from a native
+        // render-target image (an offscreen pass another draw wrote).
+        {
+            static BIND_LOGGED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+            let mut bl = BIND_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+            let ps_hash = p.stages[1].shader.container_hash;
+            if !bl.contains(&ps_hash) {
+                bl.push(ps_hash);
+                let binds: Vec<String> = bind_log
+                    .iter()
+                    .map(|&(slot, root, off, res, rt, detile, placed)| {
+                        format!(
+                            "slot{slot} root{root}+{off}x4 res {res:?} rt={} detile {:?} placed={placed}",
+                            u8::from(rt),
+                            detile
+                        )
+                    })
+                    .collect();
+                tracing::info!(pipeline = %p.name, slots = ?binds, "native Vulkan sampled-image slots");
+            }
+        }
+        let mut push = [0u32; 34];
+        if let Some(t) = p.stages[0].shader.translated() {
+            for u in &t.host.user_data {
+                if (u.index as usize) < 15 {
+                    push[u.index as usize] = self.user_value_vk(false, u.slot, u.root, u.dword);
+                }
+            }
+        }
+        if let Some(t) = p.stages[1].shader.translated() {
+            for u in &t.host.user_data {
+                if (u.index as usize) < 15 {
+                    push[15 + u.index as usize] = self.user_value_vk(false, u.slot, u.root, u.dword);
+                }
+            }
+        }
+        let indexed = if let Some((first_index, vertex_offset, first_instance)) = indexed_params {
+            let Some(sparse) = crate::vk::sparse() else {
+                return false;
+            };
+            if self.index.address == 0 || !Self::upload_title_range(sparse, self.index.address, self.index.size as usize, true) {
+                return false;
+            }
+            // DXGI_FORMAT_R32_UINT (42), else 16-bit.
+            let index_type =
+                if self.index.format == 42 { ash::vk::IndexType::UINT32 } else { ash::vk::IndexType::UINT16 };
+            Some(crate::vk::VkIndexedDraw {
+                buffer: sparse.buffer,
+                offset: self.index.address,
+                index_type,
+                first_index,
+                vertex_offset,
+                first_instance,
+            })
+        } else {
+            None
+        };
+        let mut vbufs: Vec<(u32, ash::vk::Buffer, u64)> = Vec::new();
+        if let Some(sparse) = crate::vk::sparse() {
+            push[30] = sparse.bda_base as u32;
+            push[31] = (sparse.bda_base >> 32) as u32;
+            // Upper 32 bits of the descriptor-heap base for 32-bit Table ptrs.
+            push[32] = self
+                .graphics
+                .iter()
+                .find_map(|r| match *r {
+                    Root::Table(addr) if addr != 0 => Some((addr >> 32) as u32),
+                    _ => None,
+                })
+                .or_else(|| {
+                    (self.heaps[0] != 0)
+                        .then(|| (crate::descriptor::heap(self.heaps[0] as This).start >> 32) as u32)
+                })
+                .unwrap_or(0);
+            Self::vk_mark("index+vertex", &mut vt);
+            for root in &self.graphics {
+                match *root {
+                    Root::View(addr) | Root::Table(addr) if addr != 0 => {
+                        // A 64 KiB root table already uploaded this frame is not
+                        // re-copied/re-scanned per draw (cached per address).
+                        if Self::table_uploaded_this_frame(addr) {
+                            continue;
+                        }
+                        let _ = Self::upload_title_range(sparse, addr, 65536, false);
+                        if matches!(root, Root::Table(_)) {
+                            Self::patch_vvie_descriptors(sparse, addr, 65536);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Buffers the tables' descriptors name (constant buffers etc.):
+            // the shaders read raw descriptors from title memory and follow
+            // their addresses, so those bytes must be present too.
+            for stage in &p.stages {
+                let Some(t) = stage.shader.translated() else {
+                    continue;
+                };
+                for r in t.used.iter().filter(|r| r.root == RootType::Table) {
+                    if r.kind == ResourceType::Sampler {
+                        continue;
+                    }
+                    let Some(Root::Table(table)) = self.graphics.get(usize::from(r.slot)) else {
+                        continue;
+                    };
+                    let desc_addr = table + u64::from(r.table_offset_dwords) * 4;
+                    let range = match crate::descriptor::view(desc_addr) {
+                        Some(View::Constant(addr, size)) => Some((addr, u64::from(size))),
+                        Some(ref v) => crate::descriptor::host::buffer_range(v),
+                        None => None,
+                    };
+                    if let Some((addr, len)) = range {
+                        let _ = Self::upload_title_range(sparse, addr, len as usize, true);
+                        // The title's table holds our `vVIE` records, not
+                        // hardware descriptors: patch the sparse copy with
+                        // the address and size the shader decodes.
+                        let words = [addr as u32, (addr >> 32) as u32 & 0xffff, len as u32, 0];
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let _ = sparse.write_mapped(desc_addr, &bytes);
+                    }
+                }
+            }
+            for (slot, v) in self.vertex.iter().enumerate() {
+                if v.address != 0 && v.size != 0 && Self::upload_title_range(sparse, v.address, v.size as usize, true) {
+                    vbufs.push((slot as u32, sparse.buffer, v.address));
+                }
+            }
+        }
+        Self::vk_mark("tables+cbv+vertex", &mut vt);
+        static DBG_DRAWS: AtomicU64 = AtomicU64::new(0);
+        if DBG_DRAWS.fetch_add(1, Ordering::Relaxed) < 6
+            && let Some(sparse) = crate::vk::sparse()
+        {
+            let mut roots_text = String::new();
+            for (i, r) in self.graphics.iter().enumerate() {
+                use std::fmt::Write as _;
+                let _ = match *r {
+                    Root::View(a) => write!(roots_text, " [{i}] view {a:#x}"),
+                    Root::Table(a) => write!(roots_text, " [{i}] table {a:#x}"),
+                    _ => write!(roots_text, " [{i}] other"),
+                };
+            }
+            let dump = |name: &str, addr: u64, len: usize| {
+                let mut b = vec![0u8; len];
+                let ok = sparse.read_mapped(addr, &mut b);
+                let words: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+                tracing::info!(name, addr = format_args!("{addr:#x}"), ok, words = ?words, "native Vulkan graphics data");
+                words
+            };
+            tracing::info!(roots = %roots_text, topology = self.topology, "native Vulkan graphics roots");
+            let ps_addr = u64::from(push[23]) | (u64::from(push[24]) << 32);
+            let w = dump("ps user table", ps_addr, 32);
+            if w.len() >= 2 {
+                let buf = u64::from(w[0]) | (u64::from(w[1] & 0xffff) << 32);
+                dump("ps cbuffer +32", buf + 32, 32);
+                let sh = crate::shadow::find(buf, 1).map(|s| (s.start, s.len));
+                // Diagnostics only: skip null/zero buffers (the title may not have
+                // filled the cbuffer yet).
+                if buf != 0 {
+                    // SAFETY: diagnostics only; `buf` is non-null title memory, read unaligned.
+                    let raw: [u32; 24] = unsafe { (buf as *const [u32; 24]).read_unaligned() };
+                    tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, raw = ?raw, "native Vulkan graphics cbuffer source");
+                } else {
+                    tracing::info!(buf = format_args!("{buf:#x}"), shadow = ?sh, "native Vulkan graphics cbuffer source (null)");
+                }
+            }
+            for &(slot, _, addr) in &vbufs {
+                tracing::info!(slot, "native Vulkan graphics vertex slot");
+                dump("vertex buffer", addr, 64);
+            }
+            for i in &p.inputs {
+                tracing::info!(slot = i.slot, offset = i.offset, format = i.format, "native Vulkan graphics input");
+            }
+        }
+        Self::vk_mark("pre-execute", &mut vt);
+        let ok = vk.execute_graphics_pass(&crate::vk::GraphicsPass {
+            layout,
+            pipeline: pso,
+            color_view: view,
+            depth_view,
+            width: vw,
+            height: vh,
+            push_constants: &push,
+            vertex_count: vertices,
+            instance_count: instances,
+            indexed,
+            vertex_buffers: vbufs_override.as_ref().unwrap_or(&vbufs),
+            sampled_rt_images: &sampled_rt_images,
+        });
+        Self::vk_mark("execute_graphics_pass", &mut vt);
+        if ok {
+            crate::vk::journal::draw(&p.name, rt_key);
+        }
+        // A draw that samples another pass's offscreen render target and
+        // renders into a shown plane composes that target into the plane
+        // (the Bink intro video into the swapchain plane). Make the transfer
+        // explicit with a native blit as well, so the plane really receives
+        // the content even where reading a native render target as a sampled
+        // image does not produce it.
+        // `VICTORY_VK_NO_COMPOSE_BLIT` (diagnostics) turns this blit off.
+        if ok
+            && !(cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_VK_NO_COMPOSE_BLIT"))
+            && crate::queue::is_shown_plane(rt_key)
+            && let Some(&src) = sampled_rt_keys
+                .iter()
+                .find(|&&k| k != rt_key && vk.has_render_target(k) && !crate::queue::is_shown_plane(k))
+            && vk.render_target_dims(src) == Some((vw, vh))
+        {
+            let dfmt = vk.render_target_fmt(rt_key).unwrap_or(color_fmt);
+            static COMPOSE_BLIT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if vk.copy_render_target(src, rt_key, vw, vh, dfmt)
+                && COMPOSE_BLIT.fetch_add(1, Ordering::Relaxed) < 20
+            {
+                Self::vk_mark("compose_blit", &mut vt);
+                tracing::info!(
+                    pipeline = %p.name,
+                    src,
+                    rt_key,
+                    "native Vulkan offscreen RT blitted into the shown plane after a composing draw"
+                );
+            }
+        }
+        // Diagnostic: a draw that sampled another pass's render-target image
+        // composes it; read the target back right after it, before later
+        // draws of the frame cover it, to tell a broken sample from one a
+        // later draw hides.
+        if ok
+            && !sampled_rt_images.is_empty()
+            && std::env::var("VICTORY_DUMP_VK_RTS").ok().as_deref() == Some("1")
+        {
+            static COMPOSITE_DUMPS: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            // Sample at most once per 25 frames (250/275 stay covered) so a
+            // dump run's per-draw flush + 33 MB readback does not dominate the
+            // frame cost being measured.
+            let sampled_frame = crate::queue::presented() >= 230 && crate::queue::presented().is_multiple_of(25);
+            if sampled_frame && COMPOSITE_DUMPS.fetch_add(1, Ordering::Relaxed) < 300
+            {
+                let _ = vk.flush_graphics_batch();
+                if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
+                    let lit = rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                        .count();
+                    let colors = rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| (p[0], p[1], p[2]))
+                        .collect::<std::collections::HashSet<_>>()
+                        .len();
+                    tracing::info!(
+                        frame = crate::queue::presented(),
+                        pipeline = %p.name,
+                        depth = self.depth,
+                        w,
+                        h,
+                        lit,
+                        colors,
+                        push = ?&push[..],
+                        first = ?&rgba[..rgba.len().min(8)],
+                        "native Vulkan target after composing draw"
+                    );
+                }
+            }
+        }
+        if crate::queue::is_shown_plane(rt_key) && (24..=40).contains(&crate::queue::presented()) {
+            let _ = vk.flush_graphics_batch();
+            if let Some((rgba, w, h)) = vk.readback_render_target(rt_key) {
+                let lit = rgba.as_chunks::<4>().0.iter().filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+                tracing::info!(
+                    frame = crate::queue::presented(),
+                    kind = "draw",
+                    pipeline = %p.name,
+                    topology = self.topology,
+                    completes_rects = self.completes_rectangles(),
+                    vertices,
+                    w,
+                    h,
+                    lit,
+                    first = ?&rgba[..rgba.len().min(8)],
+                    "native Vulkan plane after draw"
+                );
+            }
+        }
+        static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
+        if ok {
+            crate::queue::set_last_graphics_rt(rt_key);
+            vk.mark_render_target_dirty(rt_key);
+        }
+        let n = NATIVE_DRAWS.fetch_add(1, Ordering::Relaxed);
+        if n < 20 || n.is_multiple_of(2000) {
+            tracing::info!(
+                n,
+                ok,
+                pipeline = %p.name,
+                vertices,
+                instances,
+                vw,
+                vh,
+                vbufs = vbufs.len(),
+                push = ?&push[..],
+                "native Vulkan graphics draw"
+            );
+        }
+        ok
+    }
+
     /// Runs a dispatch of `x` by `y` by `z` groups with the host pipeline `p`.
     fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, [x, y, z]: [u32; 3]) {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        let native = self.try_dispatch_native_vulkan(p, [x, y, z]);
+        let Err(why) = native else {
+            return;
+        };
+        if crate::vk::active() {
+            crate::vk::refused::dispatch(&p.name, why);
+            return;
+        }
+        // Diagnostic: identified the swapchain plane writer as compute pipeline
+        // [compute 4763147331717b20] (dispatch 480x270, the FSR upscale/composite).
+        // Disabled: `view()` dereferences the descriptor-table GPU VA, which can fault.
+        // for root in &self.compute {
+        //     if let Root::Table(table) = *root {
+        //         for off in 0..8u64 {
+        //             if let Some(crate::descriptor::View::Unordered(res, _, _)) =
+        //                 crate::descriptor::view(table.wrapping_add(off * 32))
+        //             {
+        //                 if crate::queue::is_shown_plane(res as usize) {
+        //                     static COMPUTE_PLANE: std::sync::atomic::AtomicUsize =
+        //                         std::sync::atomic::AtomicUsize::new(0);
+        //                     if COMPUTE_PLANE.fetch_add(1, Ordering::Relaxed) < 10 {
+        //                         tracing::info!(res = res as usize, pipeline = %p.name, x, y, z, "swapchain plane bound as compute UAV");
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //     }
+        // }
         #[cfg(feature = "diagnostics")]
         list.note_writer(|| self.writer_text(&format!("dispatch {x}x{y}x{z}")));
         if !self.bind(list, p, true) {
@@ -1313,6 +2669,8 @@ impl State {
             self.probe_writers(list, true);
         }
         // SAFETY: an open list with everything set.
+        list.gpu_op();
+        // SAFETY: `list` is open with the pipeline and roots bound by `prepare_for`.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         {
@@ -1458,6 +2816,15 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if let Some(&rt) = self.targets.first()
+            && crate::queue::is_shown_plane(rt)
+        {
+            static MESH_PLANE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if MESH_PLANE.fetch_add(1, Ordering::Relaxed) < 10 {
+                let pname = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                tracing::info!(rt, x, ?pname, "swapchain plane drawn via dispatch_mesh");
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         #[cfg(feature = "diagnostics")]
@@ -1478,6 +2845,8 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     // SAFETY: an open list with everything set.
+                    list.gpu_op();
+                    // SAFETY: `l6` is the open host list with the mesh pipeline bound.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -1597,11 +2966,26 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
+        let table = *table;
         let handle = table + u64::from(u.table_offset_dwords) * 4;
+        // SAFETY: descriptor slot in title memory; checking the 12-byte header
+        // avoids re-locking HEAPS/HostHeap/SHADOW when unchanged at `table_gen`.
+        let hdr = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let kind_key: u8 = match u.kind {
+            ResourceType::Cbv => 0,
+            ResourceType::Srv => 1,
+            ResourceType::Uav => 2,
+            ResourceType::Sampler => 3,
+            ResourceType::Other(n) => 4u8.saturating_add(n),
+        };
+        let key = (u.slot, table, u.table_offset_dwords, kind_key);
+        if self.table_cache.get(&key) == Some(&(hdr, self.table_gen)) {
+            return;
+        }
         let Some(heap) = self.heap_of(handle) else {
             return;
         };
@@ -1610,6 +2994,7 @@ impl State {
         };
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u, &view, true);
+            self.table_cache.insert(key, (hdr, self.table_gen));
         }
     }
 
@@ -1626,57 +3011,68 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _part = crate::copystat::rec(crate::copystat::Rec::Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
-        let mut fresh: Vec<u8> = Vec::new();
-        // Tables reaching past a host heap smaller than the title's (a
-        // host that caps its view heaps) are made afresh too: the title's
-        // slots there have no host slot of their own.
+        let roots = self.roots_ref(compute);
+        // Group table slots once instead of scanning `used` and locking `HEAPS`
+        // three times per draw.
+        let mut slots: [(u8, u64, u32, bool); 16] = [(0, 0, 0, false); 16];
+        let mut slot_count = 0usize;
+        let mut has_fresh = false;
         for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) {
-                continue;
-            }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            let end = table + u64::from(u.table_offset_dwords) * 4;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-                continue;
-            };
-            if index >= host.count() {
-                #[cfg(feature = "diagnostics")]
-                crate::descriptor::host::census::PAST_TABLES
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                fresh.push(u.slot);
+            let entry_idx = u.table_offset_dwords / 8 + 1;
+            let pos = slots[..slot_count].iter().position(|s| s.0 == u.slot);
+            if let Some(i) = pos {
+                if entry_idx > slots[i].2 {
+                    slots[i].2 = entry_idx;
+                }
+            } else if slot_count < slots.len() {
+                slots[slot_count] = (u.slot, table, entry_idx, false);
+                slot_count += 1;
             }
         }
-        fresh.sort_unstable();
-        fresh.dedup();
+        if slot_count == 0 {
+            return Vec::new();
+        }
+        for s in &mut slots[..slot_count] {
+            let Some(heap) = self.heap_of(s.1) else {
+                continue;
+            };
+            if let Some(host) = heap.host() {
+                let end = s.1 + u64::from(s.2.saturating_sub(1)) * 32;
+                if let Some(index) = heap.index(end)
+                    && index >= host.count()
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::host::census::PAST_TABLES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    s.3 = true;
+                    has_fresh = true;
+                } else if let Some(base) = heap.index(s.1) {
+                    let rkey = (s.0, s.1, s.2);
+                    if self.read_table_cache.get(&rkey) != Some(&self.table_gen) {
+                        host.read_through_table(base, s.2);
+                        self.read_table_cache.insert(rkey, self.table_gen);
+                    }
+                }
+            }
+        }
         for u in used.iter().filter(tables) {
-            if !fresh.contains(&u.slot) {
+            let is_fresh = slots[..slot_count].iter().any(|s| s.0 == u.slot && s.3);
+            if !is_fresh {
                 self.table_entry(list, u, compute);
             }
         }
-        // A table read in the heap: its range up to the last entry named,
-        // the entries between too (a shader may index a descriptor array),
-        // counts as a table's, so that give-back leaves those slots
-        // (`descriptor::host`; read marks see only reads by index).
-        let mut in_heap: Vec<u8> = used.iter().filter(tables).map(|u| u.slot).filter(|s| !fresh.contains(s)).collect();
-        in_heap.sort_unstable();
-        in_heap.dedup();
-        for slot in in_heap {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
-            };
-            let n = used.iter().filter(tables).filter(|u| u.slot == slot).map(|u| u.table_offset_dwords / 8 + 1).max().unwrap_or(1);
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            if let (Some(host), Some(base)) = (heap.host(), heap.index(table)) {
-                host.read_through_table(base, n);
-            }
+        if !has_fresh {
+            return Vec::new();
         }
+        let mut fresh: Vec<u8> = slots[..slot_count]
+            .iter()
+            .filter(|s| s.3)
+            .map(|s| s.0)
+            .collect();
+        fresh.sort_unstable();
         let mut made = Vec::new();
         for slot in fresh {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -2275,6 +3671,7 @@ impl State {
                         UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
                     },
                 };
+                list.gpu_op();
                 // SAFETY: an open list.
                 unsafe { list.list.ResourceBarrier(&[all]) };
                 crate::list::ensure_state(list, r as This, COPY_SOURCE);
@@ -2410,6 +3807,26 @@ impl State {
         // Rectangles: completed by the pipeline's geometry shader, else
         // expanded into vertex buffers of their own.
         let rects = self.topology == RECTANGLES && !self.completes_rectangles();
+        if self.pipeline != 0
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && self.try_execute_native_vulkan_graphics(p, vertices, instances, None, first)
+        {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if crate::vk::active() {
+            crate::vk::refused::draw();
+            return;
+        }
+        if let Some(&rt) = self.targets.first()
+            && crate::queue::is_shown_plane(rt)
+        {
+            static PLANE_FALLBACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if PLANE_FALLBACK.fetch_add(1, Ordering::Relaxed) < 10 {
+                let pname = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                tracing::info!(rt, rects, topology = self.topology, ?pname, indexed = false, "swapchain plane drawn via D3D12 fallback");
+            }
+        }
         let ran = self.prepare(list, false)
             && (!rects || self.rectangles(list, vertices, first) || {
                 not_run("rectangle vertices outside their buffer");
@@ -2430,6 +3847,8 @@ impl State {
                 self.probe_writers(list, false);
             }
             // SAFETY: an open list with everything set.
+            list.gpu_op();
+            // SAFETY: `list` is open with the pipeline and roots bound by `prepare`.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -2523,6 +3942,27 @@ impl State {
             once!("indexed rectangles not drawn");
             not_run("indexed rectangles");
         }
+        if !rects
+            && self.pipeline != 0
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && self.try_execute_native_vulkan_graphics(p, indices, instances, Some((first, base, first_instance)), 0)
+        {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if crate::vk::active() {
+            crate::vk::refused::draw();
+            return;
+        }
+        if let Some(&rt) = self.targets.first()
+            && crate::queue::is_shown_plane(rt)
+        {
+            static PLANE_FALLBACK_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if PLANE_FALLBACK_IDX.fetch_add(1, Ordering::Relaxed) < 10 {
+                let pname = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                tracing::info!(rt, rects, topology = self.topology, ?pname, indexed = true, "swapchain plane drawn via D3D12 fallback");
+            }
+        }
         let ran = !rects && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -2532,6 +3972,8 @@ impl State {
                 self.probe_writers(list, false);
             }
             // SAFETY: an open list with everything set.
+            list.gpu_op();
+            // SAFETY: `list` is open with the pipeline, roots and index buffer bound by `prepare`.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -2733,6 +4175,8 @@ impl State {
         self.probe_writers(list, kind == DISPATCH);
         // SAFETY: an open list with everything set; the buffers are host
         // copies the list keeps alive (refresh), the signature is cached.
+        list.gpu_op();
+        // SAFETY: `list` is open; the signature and argument/counter buffers are live (kept by the list).
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
