@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 #[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-use crate::caps::{Caps, MemoryBackendTier, TITLE_ADDRESS_BITS, memory_backend, memory_plan, reserved_address_space};
+use crate::caps::{Caps, TITLE_ADDRESS_BITS, memory_plan, reserved_address_space};
 #[cfg(windows)]
 use crate::vmm::{GpuMemoryBackend, PAGE_SIZE, PageHome};
 
@@ -374,14 +374,14 @@ impl GpuMemoryBackend for ReservedBufferBackend {
 }
 
 /// Whether the process should initialize the Tier 2 reserved buffer backend:
-/// on automatically when `caps::memory_backend` selects `ReservedBuffer`
-/// (or explicitly forced with `VICTORY_RESERVED_VA=1`), disabled with `0`.
+/// only when asked (`VICTORY_RESERVED_VA=1`) and `caps` allow
+/// [`reserved_address_space`]. Not by default where
+/// `caps::memory_backend` selects `ReservedBuffer`: a device whose caps
+/// allow the `2^40`-byte reservation can still be lost creating it, with
+/// no error before that to fall back on, and every later list of the run
+/// fails.
 pub fn wanted(caps: &Caps) -> bool {
-    match std::env::var("VICTORY_RESERVED_VA").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => reserved_address_space(caps).is_ok(),
-        _ => memory_backend(caps).tier == MemoryBackendTier::ReservedBuffer,
-    }
+    std::env::var("VICTORY_RESERVED_VA").ok().as_deref() == Some("1") && reserved_address_space(caps).is_ok()
 }
 
 #[cfg(windows)]
@@ -445,7 +445,9 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
-        if reserved_address_space(&host.caps).is_err() {
+        // Only where asked: a device it loses is the one every test shares.
+        if !wanted(&host.caps) {
+            eprintln!("skipped: VICTORY_RESERVED_VA=1 not set");
             return;
         }
         let backend = ReservedBufferBackend::new(host.device.clone(), host.queue.clone(), &host.caps)

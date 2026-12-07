@@ -385,19 +385,22 @@ const PART: usize = 4 << 10;
 /// allocates private pools with `MEM_WRITE_WATCH`); pages marked by anything
 /// other than a title write fault go whole (`Guards::whole`).
 pub(crate) fn write_watch() -> bool {
+    // Tests ask for it themselves: the plan's default would follow
+    // whichever test made the host first.
     #[cfg(test)]
-    if tests::WRITE_WATCH.get() {
-        return true;
-    }
-    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    match *ENV.get_or_init(|| match std::env::var("VICTORY_WRITE_WATCH").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }) {
-        Some(v) => v,
-        None => crate::vmm::global()
-            .is_some_and(|v| v.plan().dirty_tracking == crate::caps::DirtyTracker::WriteWatch),
+    return tests::WRITE_WATCH.get();
+    #[cfg(not(test))]
+    {
+        static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        match *ENV.get_or_init(|| match std::env::var("VICTORY_WRITE_WATCH").ok().as_deref() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }) {
+            Some(v) => v,
+            None => crate::vmm::global()
+                .is_some_and(|v| v.plan().dirty_tracking == crate::caps::DirtyTracker::WriteWatch),
+        }
     }
 }
 

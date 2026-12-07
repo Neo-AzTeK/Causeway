@@ -6,9 +6,20 @@ use super::*;
 
 const RGBA8: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
+/// A Vulkan context where the run asks for the backend (`VICTORY_VULKAN=1`),
+/// as title runs do: on a driver the backend fails, a test of it may end
+/// the whole test process, not just fail.
+fn context() -> Option<VkContext> {
+    if !crate::switch::on("VICTORY_VULKAN") {
+        eprintln!("skipped: VICTORY_VULKAN=1 not set");
+        return None;
+    }
+    VkContext::new()
+}
+
 #[test]
 fn native_vulkan_dispatches_direct_spirv_bda_shader() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return; // no native Vulkan 1.3+ GPU here
     };
     assert!(ctx.caps.buffer_device_address);
@@ -68,7 +79,7 @@ fn native_vulkan_dispatches_direct_spirv_bda_shader() {
 
 #[test]
 fn native_vulkan_executes_wave64_loop_smem_lds_and_atomic_shader() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     let words: &[u32] = &[
@@ -135,7 +146,7 @@ fn native_vulkan_executes_wave64_loop_smem_lds_and_atomic_shader() {
 #[test]
 fn native_vulkan_imports_host_pointer_zero_copy_bda() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     if !ctx.caps.external_memory_host {
@@ -156,7 +167,7 @@ fn native_vulkan_imports_host_pointer_zero_copy_bda() {
 
 #[test]
 fn native_vulkan_batches_dispatches_and_allocates_descriptor_buffer() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     if ctx.caps.descriptor_buffer {
@@ -201,7 +212,7 @@ fn native_vulkan_batches_dispatches_and_allocates_descriptor_buffer() {
 
 #[test]
 fn native_vulkan_creates_sparse_image_2d_and_graphics_pipeline() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     if ctx.caps.sparse_residency_image_2d {
@@ -243,7 +254,7 @@ fn native_vulkan_creates_sparse_image_2d_and_graphics_pipeline() {
 
 #[test]
 fn native_vulkan_executes_dynamic_rendering_draw_on_sparse_image() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     if !ctx.caps.sparse_residency_image_2d {
@@ -292,7 +303,7 @@ fn native_vulkan_executes_dynamic_rendering_draw_on_sparse_image() {
 #[test]
 fn native_vulkan_sparse_zero_copy_host_import() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     let caps = crate::caps::Caps::unknown();
@@ -314,7 +325,7 @@ fn native_vulkan_sparse_zero_copy_host_import() {
 
 #[test]
 fn native_vulkan_compiles_graphics_pipeline_with_descriptor_set_0() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     let to_bytes = |ws: &[u32]| {
@@ -350,7 +361,7 @@ fn native_vulkan_compiles_graphics_pipeline_with_descriptor_set_0() {
 
 #[test]
 fn native_vulkan_executes_graphics_pass_with_depth_and_descriptor_image() {
-    let Some(ctx) = VkContext::new() else {
+    let Some(ctx) = context() else {
         return;
     };
     if !ctx.caps.sparse_residency_image_2d {
