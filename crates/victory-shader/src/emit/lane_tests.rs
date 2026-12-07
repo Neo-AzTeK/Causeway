@@ -807,6 +807,35 @@ fn a_wave64_double_sum_runs_on_two_waves_of_32() {
     }
 }
 
+/// The XboxBvhBuilder box-node pass's lane offsets (its
+/// words as the console compiled them): each lane's count (high byte of its
+/// header word, `v10`) totalled through dpp8, `row_mirror`,
+/// `v_permlanex16_b32` and lane reads 32 and 0 (`s27`), then summed before
+/// each lane through `row_shr` steps, `v_permlanex16_b32 .. fi:1` over the
+/// rows that EXEC leaves out, lane read 31 into the upper half, less the
+/// lane's own (`v2`). Wrong offsets there read children from other data.
+#[test]
+fn a_wave64_prefix_sum_of_the_bvh_builder_runs_on_two_waves_of_32() {
+    // The total, then the sums before each lane.
+    let total = [0xBE8C_25C1, 0xD501_0001, 0x0032_1480, 0x4A02_02E9, 0xDE54_C101, 0x4A02_02E9, 0x9360_1201, 0x4A02_02E9, 0x0009_2401, 0x4A02_02FA, 0xFF09_4001, 0xD778_0002, 0x0201_0101, 0x4A02_0302, 0xD760_000E, 0x0001_4101, 0x4A02_020E, 0xD760_001B, 0x0001_0101, 0xBEFE_040C];
+    let scan = [0xBE8C_25C1, 0xD501_0001, 0x0032_1480, 0x7E04_0301, 0x4A04_04FA, 0xFF09_1102, 0x4A04_04FA, 0xFF01_1202, 0x4A04_04FA, 0xFF01_1402, 0x4A04_04FA, 0xFF01_1802, 0xBEFE_03FF, 0xFFFF_0000, 0xBEFF_03FF, 0xFFFF_0000, 0xD778_4803, 0x0305_8302, 0x4A04_0503, 0xD760_000E, 0x0001_3F02, 0xBEFE_0380, 0xBEFF_03C1, 0x4A04_040E, 0xBEFE_03C1, 0xBEFF_03C1, 0x4C04_0302, 0xBEFE_040C];
+    for (count, f) in [
+        (0x3614_0083u32, (|l: u32| l & 3) as fn(u32) -> u32), // v_and_b32 v10, 3, v0
+        (0x7E14_0300, |l| l),                                // v_mov_b32 v10, v0
+    ] {
+        let counts: Vec<u32> = (0..64).map(f).collect();
+        let before: Vec<u32> = (0..64).map(|l| counts[..l].iter().sum()).collect();
+        let sum: u32 = counts.iter().sum();
+        // v8 = v2, the sum before the lane; v8 = s27, the total.
+        for (tail, want) in [(0x7E10_0302u32, before), (0x7E10_021B, vec![sum; 64])] {
+            let body = [&[count][..], &total, &scan, &[tail]].concat();
+            if let Some(got) = on_waves_of_32(&body, 64) {
+                assert_eq!(got, want, "{count:#x} {tail:#x}");
+            }
+        }
+    }
+}
+
 #[test]
 fn wave64_lane_reads_run_on_two_waves_of_32() {
     let lane = [

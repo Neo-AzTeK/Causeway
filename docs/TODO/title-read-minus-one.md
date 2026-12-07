@@ -154,3 +154,12 @@ stops.
       what an earlier pass wrote) or arguments that are not the console's.
       Next: watch-5 logs each dispatch's argument table
       (`VICTORY_PROBE_COUNT`, `table ...`).
+- [ ] watch-5 (no stop): 7685 dispatches of the BVH box-node pass over 2262 BVHs, all
+      in the tiled heap and used in place. Its arguments are root
+      constants [node offset s8, link offset s9 (negative: the links lie
+      just before the nodes' base), box base s10, flags s11 = 0] and root
+      views u0 = u1 = the BVH. Of the 63 unbacked tiled-heap pages it
+      reached, 61 lie outside every node span, within 256 MiB above a BVH:
+      where parent-link stores of box children holding garbage go.
+      Next: watch-6 reads the nodes back after the list
+      (`VICTORY_PROBE_BVH_NODES`): are the children garbage as laid down?
