@@ -45,7 +45,13 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       mean ~19 calls, 73 of one call, so ~15 ms a frame of it. Most
       batches end with another starting at once in the same list:
       copystat's "emulated mesh batches per frame" line names what ended
-      them.
+      them. Live, ~208 batches a frame for ~3,400 calls, ~120 ended by
+      the title's stencil reference; kept with each waiting call now
+      (two gate runs against mf-2 and brw-1, no regression, frame within
+      noise): ~101 batches. Left: draws, direct mesh dispatches and
+      clears between mesh calls, and the 64-call cap (~26 a frame). The
+      batch overheads together are likely ~10 ms; most of the path's
+      ~90 ms is its programs' own work.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
