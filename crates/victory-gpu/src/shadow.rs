@@ -2082,11 +2082,9 @@ pub(crate) fn holder(at: u64) -> String {
     if out.is_empty() { "nothing".into() } else { out.join(", ") }
 }
 
-/// Whether a title buffer's copy of `size` bytes made now skips title
-/// memory used in place for a copy of its own: made for shaders' writes
-/// ([`for_writes`]) and going to video memory
-/// (`crate::vramcopy::places_written`). Not loose windows: in a world run
-/// they took video memory from host textures (`docs/TODO/frame-100ms.md`). The card
+/// Whether a copy of `size` bytes made now skips title memory used in
+/// place for a copy of its own: made for shaders' writes ([`for_writes`])
+/// and going to video memory (`crate::vramcopy::places_written`). The card
 /// stores into section memory tens of times slower than into video memory
 /// (`docs/TODO/frame-100ms.md`); its pages take the copy's place in the
 /// page table where it holds them whole (`crate::memory`).
@@ -2437,7 +2435,9 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());
     }
-    if let Some(shadow) = in_place(address, end - address) {
+    if !copy_for_writes(len)
+        && let Some(shadow) = in_place(address, end - address)
+    {
         return Some(shadow);
     }
     let (buffer, data, upload) = host_copy(len)?;
