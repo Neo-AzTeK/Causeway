@@ -277,3 +277,24 @@ stops.
       main 917 ms (GPU 555), branch 934 ms (GPU 589), no crash. Its slowest
       submission was 858 ms on main and 520 ms on the branch, so such stalls
       happen on both sides.
+- [x] merge of origin/main (215 commits: VMM, Vulkan, xmem) into
+      claude/overlap. Main alone loses the device at start on the GTX 1070:
+      the backend plan made the 2^40-byte reserved address space the
+      default, and creating it removes the device (omerge-1: no world
+      frame). Fixed: opt-in with VICTORY_RESERVED_VA=1; write watch under
+      tests only by the test's switch; Vulkan device tests only with
+      VICTORY_VULKAN=1 (victory-gpu lib 553 passed, was aborting).
+      omerge-2 (300 s, ASYNC=1): crash at a new address, a read of -1 from
+      a CPU object (0x1302c6bf0) whose page is also shown at its +16 GiB
+      alias, held in place there (0x5302c0000+0x10000). The branch alone
+      had 4 clean 300 s runs. Suspects from main: section views now known
+      to the GPU side (more in place), write watch on by default (takes
+      copy only the 4 KiB parts the OS saw written). The bytes written
+      over the object were fp16 bounds (+-65504, +-min normal): a box
+      started empty, so a compute pass storing through a wrong address,
+      as the BVH pass did. omerge-3 (probes): clean, 24 stale puts (the
+      branch's probe runs had 0-65). omerge-4..6 plain: clean, 884, 908,
+      1034 ms. So 1 crash in 5 merged runs, against 0 in 6 for the branch
+      alone. Merged into main and pushed. Next: when it crashes again,
+      the writer of the alias page (MISSES probe) and an A/B with
+      VICTORY_WRITE_WATCH=0.
