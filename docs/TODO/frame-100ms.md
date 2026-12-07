@@ -338,6 +338,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       console would take ~20 us for it. What sets such programs' time
       needs the card's own code (SASS) or registers per program
       (Nsight 2025.4, below); without them, variants timed in `sim`.
+      Corrected (2026-12-07): the "12%" and "not a lever" above came from
+      `sim`'s wall clock around one submission. On the card's timestamps
+      (`sim --repeat 50`, median) the host's conversion makes e457 3.4x
+      faster: narrowing was most of these programs' time. Now exact on
+      the host (`f16_nearest_even`: `|f|` rounded in f32 to the halves'
+      step at its size, then the host's conversion of that exact value,
+      plus overflow, NaN and sign): e457 0.199 -> 0.124 ms, 0709 0.168 ->
+      0.105, f842 0.478 -> 0.287, outputs equal to the recorded ones;
+      whole frame (`--compare`, 10 loops) 611.2 -> 604.8 ms. The integer
+      path is kept for round-toward-zero only. Left: e457 at 0.124 ms
+      against 0.059 with the bare conversion (the correction's adds and
+      selects).
       Registers of the frame's 19 costliest title programs (2026-12-07,
       Nsight 2025.4 attached to the whole-frame replay of wrec-42, Linked
       Programs filtered `pipeline <pso>`; extracts of each one's longest

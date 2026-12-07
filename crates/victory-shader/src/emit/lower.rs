@@ -2878,13 +2878,16 @@ impl<'a> Lower<'a> {
 
     /// `f` as an f16 in the low bits, rounded as the program's MODE says at
     /// this point: toward zero where it set that for 16-bit results (the
-    /// title does around its 16-bit interpolation), else to nearest even;
-    /// f32 denormals read as zero; on the bits, where the host's own
-    /// conversion rounds as it likes (toward zero on the RX 6700 XT and WARP).
+    /// title does around its 16-bit interpolation), else to nearest even
+    /// ([`Self::f16_nearest_even`]); f32 denormals read as zero; on the
+    /// bits, where the host's own conversion rounds as it likes (toward zero
+    /// on the RX 6700 XT and WARP).
     // shortcut: rounding toward +-infinity, or a mode not known at this
     // point (paths that set it differently join), rounds to nearest even.
     fn narrow16(&mut self, f: V) -> V {
-        let rtz = self.mode16 == Some(3);
+        if self.mode16 != Some(3) {
+            return self.f16_nearest_even(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -2897,18 +2900,8 @@ impl<'a> Lower<'a> {
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
+        let normal = self.s.m.bin(c, Bin::LShr, rebased, k13);
+        let (inf, big) = (k(self, 0x7C00), k(self, 0x7BFF));
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
         let normal = self.s.m.select(c, over, big, normal);
         let infinity = k(self, 0x7F80_0000);
@@ -2926,24 +2919,7 @@ impl<'a> Lower<'a> {
         let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
         let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
         let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
+        let den = self.s.m.bin(c, Bin::LShr, mant, s);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
@@ -2955,6 +2931,56 @@ impl<'a> Lower<'a> {
         let payload = self.s.m.bin(c, Bin::And, payload, low10);
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// `f` as an f16 in the low bits, rounded to nearest even, as the
+    /// console. `|f|` is rounded in f32 to the step of halves at its size
+    /// (`(|f| + c) - c`, `c` 2^13 times its power of two, at least 2^-14's:
+    /// the denormal halves' step), which an f32 add rounds to nearest even;
+    /// the host's conversion of that value, a half exactly, is exact however
+    /// the host rounds. Past the largest half's midpoint to infinity (65520)
+    /// the result is infinity; a NaN keeps the top of its payload, quieted
+    /// (as the RX 6700 XT, RDNA2 like the console, converts); f32 denormals
+    /// give zero.
+    fn f16_nearest_even(&mut self, f: V) -> V {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let (abs_mask, exponent) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let abs_bits = self.s.m.bin(c, Bin::And, x, abs_mask);
+        let a = self.s.m.cast(c, Cast::Bitcast, abs_bits, f32t);
+        // c = 2^13 * max(2^e, 2^-14): the exponent field plus 13.
+        let e = self.s.m.bin(c, Bin::And, x, exponent);
+        let least = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, e, least);
+        let e = self.s.m.select(c, small, least, e);
+        let k13 = k(self, 13 << 23);
+        let magic = self.s.m.bin(c, Bin::Add, e, k13);
+        let magic = self.s.m.cast(c, Cast::Bitcast, magic, f32t);
+        let up = self.s.m.bin(c, Bin::Add, a, magic);
+        let rounded = self.s.m.bin(c, Bin::Sub, up, magic);
+        let h = self
+            .s
+            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[rounded]);
+        let low15 = k(self, 0x7FFF);
+        let r = self.s.m.bin(c, Bin::And, h, low15);
+        // From the midpoint between the largest half and 65536 on: infinity.
+        let (midpoint, inf) = (self.s.m.f32(65520f32.to_bits()), k(self, 0x7C00));
+        let over = self.s.m.cmp(c, pred::OGE, a, midpoint);
+        let r = self.s.m.select(c, over, inf, r);
+        // A NaN keeps the top of its payload, quieted.
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs_bits, exponent);
+        let k13 = k(self, 13);
+        let payload = self.s.m.bin(c, Bin::LShr, abs_bits, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        let (k16, sign_bit) = (k(self, 16), k(self, 0x8000));
+        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sign = self.s.m.bin(c, Bin::And, sign, sign_bit);
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 

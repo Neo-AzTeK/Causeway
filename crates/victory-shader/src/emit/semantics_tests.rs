@@ -2804,6 +2804,35 @@ fn f16_results_round_to_nearest_even() {
     defect(p, F16_ROUND);
 }
 
+/// `v_cvt_f16_f32` on the values where narrowing to nearest even can go
+/// wrong: each half of a spread over every exponent (denormal halves too),
+/// the midpoints to its neighbour (ties, to the even one) and one f32 step
+/// either side of them, the last finite half up to infinity (65504-65536,
+/// the midpoint 65520), f32 denormals, infinities and NaN payloads; both
+/// signs.
+#[test]
+fn f16_narrowing_rounds_to_nearest_even_on_ties_and_edges() {
+    let half = |h: u32| -> f64 {
+        let (e, m) = (h >> 10 & 0x1F, f64::from(h & 0x3FF));
+        if e == 0 { m * 2f64.powi(-24) } else { (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15) }
+    };
+    let mut xs = Vec::new();
+    for h in (0..0x7BFFu32).step_by(97).chain([0, 1, 2, 0x3FE, 0x3FF, 0x400, 0x401, 0x7BFE]) {
+        let (lo, hi) = (half(h), half(h + 1));
+        let mid = ((lo + hi) / 2.0) as f32;
+        let at = (lo as f32).to_bits();
+        xs.extend([at, mid.to_bits(), mid.to_bits() - 1, mid.to_bits() + 1, at + 1]);
+    }
+    for f in [65504.0f32, 65519.0, 65519.996, 65520.0, 65520.004, 65535.0, 65536.0, 1e6] {
+        xs.push(f.to_bits());
+    }
+    xs.extend([1, 0x7F_FFFF, 0x7F80_0000, 0x7FC0_0000, 0x7F80_0001, 0x7FBF_E000, 0x7FC0_2001]);
+    let both: Vec<u32> = xs.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect();
+    assert_clean(check(&[probe([vop1(0x0A, 5, v(1))], unary(&both), F16, |i| {
+        vec![i[3] & 0xFFFF_0000 | to_f16(f64::from(fl(ftz(i[0]))), false)]
+    })]));
+}
+
 /// f16 arithmetic gives the same bits on every host: the f32 intermediate
 /// of an add or multiply of halves is exact or rounds innocuously, and the
 /// narrowing is on the bits. Guards against the hosts' own narrowing,
