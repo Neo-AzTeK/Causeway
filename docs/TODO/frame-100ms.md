@@ -394,4 +394,11 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       host's and ~22,000 of released views. Next: make the descriptor
       outside the lock, or keep host descriptors by the record's words
       across generations (`recording-cost` step 3, views created per
-      frame).
+      frame). Ruled out (run same-1, 2026-12-07): of the ~35,000 made a
+      frame, 160-330 get the view they held before (under 1%): the
+      title writes other views into those slots, not the same ones
+      again, so keeping descriptors by view saves nothing. Of the made
+      ones' time, placed buffer views lead (~16,000 at ~5.4 us, its
+      copy lookup `shadow::for_view` ~110 ms a frame over all buffer
+      views, ~40 ms of it ~350 single-view copies); constants ~9,700 at
+      ~2.3 us. All of it is on the title's threads, beside the card.
