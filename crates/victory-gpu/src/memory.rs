@@ -407,7 +407,10 @@ pub(crate) mod miss_probe {
                 match l.owner.get(entry).copied().flatten() {
                     Some(super::Holder::Copy(k)) => {
                         if let Some(copy) = l.copies.get(k).filter(|c| c.is_in_place()) {
-                            crate::trail::wrote(l1 << 28 | page << 16, 1 << 16, what, Some(copy.range()));
+                            let at = l1 << 28 | page << 16;
+                            if !bytes_written(at as u64, entry, l, what) {
+                                crate::trail::wrote(at, 1 << 16, what, Some(copy.range()));
+                            }
                         }
                     }
                     Some(super::Holder::Shown) => {
@@ -446,11 +449,22 @@ pub(crate) mod miss_probe {
         before.clear();
         for at in watched {
             let Some(entry) = entry_of(l, at) else { continue };
-            let Some(&(section, offset)) = l.places.get(&entry) else { continue };
+            let Some((section, offset)) = section_of(l, entry, at) else { continue };
             if let Some(bytes) = crate::inplace::section_page(section, offset) {
                 before.insert(at, bytes);
             }
         }
+    }
+
+    /// The section and offset of title page `at` (entry `entry` of `l`):
+    /// where the table shows it, or, for a page an in-place copy holds,
+    /// where the runtime mapped it.
+    fn section_of(l: &super::Layout, entry: usize, at: u64) -> Option<(usize, u64)> {
+        if let Some(&place) = l.places.get(&entry) {
+            return Some(place);
+        }
+        let (base, _, section, offset) = crate::inplace::view_at(at)?;
+        Some((section, offset + (at - base)))
     }
 
     /// The table entry of title page `at` in `l`.
@@ -459,12 +473,13 @@ pub(crate) mod miss_probe {
         Some(block * super::BLOCK + (at >> 16 & 0xFFF) as usize)
     }
 
-    /// A list wrote section page `at` (entry `entry` of `l`) in place: the
+    /// A list wrote section page `at` (entry `entry` of `l`, shown there or
+    /// held by an in-place copy) in place: the
     /// byte runs it changed since [`snapshot`] go into the trail as `what`
     /// (true), and the page is watched from now on if the title shows it
     /// elsewhere. False where its bytes were not kept.
     fn bytes_written(at: u64, entry: usize, l: &super::Layout, what: &'static str) -> bool {
-        let Some(&(section, offset)) = l.places.get(&entry) else { return false };
+        let Some((section, offset)) = section_of(l, entry, at) else { return false };
         let elsewhere = crate::watch::try_shown_elsewhere(at as usize).is_some_and(|o| !o.is_empty());
         if elsewhere {
             let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
