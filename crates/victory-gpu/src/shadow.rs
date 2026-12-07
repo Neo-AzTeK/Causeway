@@ -2634,6 +2634,29 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
         };
         return Some(window.or_else(buffer).unwrap_or(shadow));
     }
+    // Diagnostics: a window over memory used in place already is two
+    // memories for the same pages (the page table gives them to the
+    // window): the first few logged.
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let under: Vec<String> = open
+            .values()
+            .filter(|s| s.start < start + len && start < s.start + s.len)
+            .map(|s| format!("{:#x}+{:#x}", s.start, s.len))
+            .collect();
+        drop(open);
+        if !under.is_empty() && LINES.fetch_add(1, Relaxed) < 16 {
+            tracing::warn!(
+                window = format_args!("{start:#x}+{len:#x}"),
+                asked = format_args!("{address:#x}..{end:#x}"),
+                in_place = under.join(", "),
+                "a host window over memory used in place (probe)"
+            );
+        }
+    }
     let (buffer, data, upload) = host_copy(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     tracing::debug!(
