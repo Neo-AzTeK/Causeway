@@ -68,3 +68,15 @@ stops.
       crash-4's stray word fit too). Copy-back through the page table now
       records the runs it changed and logs runs beside a pointer into
       code, with their bytes.
+- [~] The cause found: the declared ranges' merge and copy-back through the
+      page table read a piece of title memory, merged the GPU's bytes in,
+      and wrote the whole piece back; title threads run meanwhile
+      (`VICTORY_ASYNC`), and a write of theirs landing between the read and
+      the write was undone (old bytes in CPU objects sharing a page with
+      what shaders wrote). The marked pages' copy-back had been fixed so
+      already (`safecopy::put_changed`, only the dwords that differ); now
+      all three use it (`shadow::put_changed_into_title`, test
+      `a_title_write_after_the_read_is_not_undone`). Crash-10 and 11 (the
+      copy-back probe, no stop) logged no run beside a pointer into code:
+      the undone writes are too rare to catch so. Proof: runs with no stop
+      where about one in four stopped.
