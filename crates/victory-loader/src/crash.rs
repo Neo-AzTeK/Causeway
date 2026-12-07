@@ -930,7 +930,8 @@ fn read_own(at: u64, into: &mut [u8]) -> bool {
     ok != 0 && read == into.len()
 }
 
-/// Writes to `dir`, for each register but `rsp` pointing at readable data
+/// Writes to `dir`, for each register but `rsp` and each stack word
+/// ([`stack_pointers`]) pointing at readable data
 /// (images left out), the readable run of 4 KiB blocks around that address
 /// within its 64 KiB page, each run once, as `<its first address>.bin`;
 /// returns how many it wrote. The report's few
@@ -945,7 +946,8 @@ fn save_register_pages(c: &CONTEXT, dir: &std::path::Path) -> usize {
     const PAGE: u64 = 0x1_0000;
     let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
     let mut saved = 0;
-    for (_, at) in pointer_registers(c) {
+    let stack = stack_pointers(c).into_iter().map(|(_, at)| ("stack", at));
+    for (_, at) in pointer_registers(c).into_iter().chain(stack) {
         let (page, here) = (at & !(PAGE - 1), at & !(BLOCK - 1));
         let mut block = [0; BLOCK as usize];
         if runs.iter().any(|run| run.contains(&here))
@@ -1012,9 +1014,49 @@ fn register_memory(c: &CONTEXT) -> Vec<String> {
                 }
             }
         }
+        // A bad pointer is often built from a table its caller keeps on
+        // the stack (the caller's locals), which no register names by the
+        // time of the fault.
+        for (offset, pointed) in stack_pointers(c) {
+            if let Some(n) = note(pointed) {
+                out.push(format!("  [[rsp+{offset:#x}]] {n}"));
+            }
+        }
     }
     out
 }
+
+/// Words of the faulting thread's stack, from `rsp` over the next
+/// [`STACK_LOOK`] bytes (its frame and its callers' nearest), that point at
+/// readable data outside images: (offset from `rsp`, the word), the first
+/// for each 64 KiB page, at most 16.
+#[cfg(any(feature = "diagnostics", test))]
+fn stack_pointers(c: &CONTEXT) -> Vec<(u64, u64)> {
+    const PAGE: u64 = 0x1_0000;
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut byte = [0u8; 1];
+    for offset in (0..STACK_LOOK).step_by(8) {
+        let mut word = [0; 8];
+        if out.len() == 16 || !read_own(c.Rsp.wrapping_add(offset), &mut word) {
+            break;
+        }
+        let w = u64::from_le_bytes(word);
+        if w < PAGE
+            || out.iter().any(|&(_, o)| o / PAGE == w / PAGE)
+            || module_of(w as usize).is_some()
+            || !read_own(w, &mut byte)
+        {
+            continue;
+        }
+        out.push((offset, w));
+    }
+    out
+}
+
+/// Bytes of the faulting thread's stack, above `rsp`, whose pointers the
+/// crash report follows ([`stack_pointers`]).
+#[cfg(any(feature = "diagnostics", test))]
+const STACK_LOOK: u64 = 0x400;
 
 /// What the runtime knows of title memory at an address, for the crash
 /// report ([`note_memory_on_crash`]).
@@ -1325,6 +1367,25 @@ mod tests {
             ["  [rcx] 0x1111 0x2 0x3 0x4 0x5 0x6 0x7 0x8888"]
         );
         std::hint::black_box(&data);
+    }
+
+    /// Stack words pointing at data are followed, once per 64 KiB page;
+    /// small numbers, code and unreadable addresses are not.
+    #[test]
+    fn stack_words_pointing_at_data_are_followed_once_per_page() {
+        let data = vec![7u64; 4];
+        let at = std::hint::black_box(&data).as_ptr() as u64;
+        let mut stack = vec![0u64; (STACK_LOOK / 8) as usize];
+        stack[0] = 0x10;
+        stack[1] = at;
+        stack[2] = at + 8;
+        stack[3] = stack_words_pointing_at_data_are_followed_once_per_page as *const () as u64;
+        stack[4] = u64::MAX;
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rsp = stack.as_ptr() as u64;
+        assert_eq!(stack_pointers(&context), [(8, at)]);
+        std::hint::black_box((&data, &stack));
     }
 
     #[test]

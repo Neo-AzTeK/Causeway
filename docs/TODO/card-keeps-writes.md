@@ -65,6 +65,9 @@ page, a load's bytes).
 - [x] The declared ranges' merge without a branch per byte (the GPU
       writes whole runs, so most words of a piece it wrote differ):
       64 MiB of such pieces 27.6 -> 7.6 ms (`merge_speed`, release).
+      merge-1 (crashed after 6 world lines, title-read-minus-one): merges
+      a frame 0.2-3.6 ms for 18-44 MB compared, against ~10-25 ms for the
+      same sizes before (lazyprobe-2, uplock-run2).
 - [ ] Copies in video memory: bring back only pages owed that are
       touched, not every marked page each submission (bring-back MB a
       frame down by the share never touched).
