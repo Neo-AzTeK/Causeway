@@ -300,6 +300,23 @@ pub(crate) fn copied_back(at: usize, title: &[u8], now: &[u8], what: &'static st
             copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
             "{what}: bytes beside a pointer into code (a CPU object?) (probe)"
         );
+        // How the page came to be shown where the GPU wrote it and where
+        // the title keeps objects: what each address shows and when it was
+        // mapped there (the first lines only).
+        if LINES.load(Ordering::Relaxed) <= 8 {
+            let page = (at + from) / PAGE * PAGE;
+            let elsewhere: Vec<String> = crate::watch::try_shown_elsewhere(page)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| format!("{o:#x}: {}", crate::inplace::physical(o as u64).unwrap_or_default()))
+                .collect();
+            tracing::warn!(
+                page = format_args!("{page:#x}"),
+                here = crate::inplace::physical(page as u64).unwrap_or_default(),
+                elsewhere = elsewhere.join(" | "),
+                "bytes beside a pointer into code: the page's mappings (probe)"
+            );
+        }
     }
     changed
 }

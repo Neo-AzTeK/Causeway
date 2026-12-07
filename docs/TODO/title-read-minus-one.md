@@ -133,3 +133,10 @@ stops.
       be shown at both addresses (the store-beside-code line now logs the
       page's mappings: when, and whether a page-mapping copy made them):
       a mapping the console has undone or never made.
+- [ ] watch-3 (no stop, 0.7 fps): no in-place store beside code this time,
+      but four copy-back runs of 2-3 bytes landed beside code pointers
+      ("written back (memory page table)", e.g. 0x7a739729c 0000 -> 4c80),
+      from host copies of tiled-heap-range windows 0x688000000 and
+      0x7a7000000/0x7a7800000 (+0x400000 each). The page-mappings line was
+      only on the in-place path; the copy-back warning now logs it too.
+      Next: watch-4 with the same probes.
