@@ -492,7 +492,14 @@ impl Shadow {
         };
         let host: &[u8] = &host;
         let mut title = vec![0u8; n];
-        if !crate::host::read_into(from as *const u8, &mut title) || title == host {
+        let read = crate::host::read_into(from as *const u8, &mut title);
+        // Again, after the read: a title write between the check above and
+        // the read faulted on the guarded page and marked it, and the bytes
+        // read are the title's, not the copy's from before.
+        if self.tracked.as_ref().is_some_and(|t| t.changed(page / PAGE)) {
+            return 0;
+        }
+        if !read || title == host {
             return 0;
         }
         // Title memory is the copy's bytes from before only where the copy
@@ -518,9 +525,11 @@ impl Shadow {
         if from == page && to == page + PAGE {
             stale_back::took(id, host);
         }
-        // Our write is not the title's: the copy holds the page as it is.
+        // Our write is not the title's: the copy holds the page as it is,
+        // unless the title wrote it while it was open for the put.
         if let Some(t) = &self.tracked {
             t.taken(&[page / PAGE]);
+            crate::watch::written_while_open(from, host);
         }
         n
     }
@@ -946,6 +955,9 @@ impl Shadow {
             const PIECE: usize = 64 << 10;
             let mut title = vec![0u8; PIECE];
             let mut synced = Vec::new();
+            // What title memory holds after each piece put back (the copy's
+            // bytes), to find the title's writes while it was open.
+            let mut expect: Vec<(usize, Vec<u8>)> = Vec::new();
             let piece = |at: usize| (PIECE - (start + at) % PIECE).min(to - at);
             // A copy in video memory: the pieces compared below are read
             // back first, in runs of adjacent pieces (a GPU copy and wait
@@ -1049,6 +1061,9 @@ impl Shadow {
                         #[cfg(feature = "diagnostics")]
                         first_written.get_or_insert((start + at) as u64);
                     }
+                    if self.tracked.is_some() && n == PIECE {
+                        expect.push((start + at, host.to_vec()));
+                    }
                     synced.push((start + at) / PAGE);
                 }
                 at += n;
@@ -1062,6 +1077,9 @@ impl Shadow {
             if let Some(t) = &self.tracked {
                 let whole: Vec<usize> = synced.into_iter().filter(|p| (first..last).contains(p)).collect();
                 t.taken(&whole);
+                for (at, bytes) in expect.iter().filter(|(at, _)| whole.contains(&(at / PAGE))) {
+                    crate::watch::written_while_open(*at, bytes);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackWatchUs, t4.elapsed().as_micros() as u64);
@@ -1196,7 +1214,10 @@ impl Shadow {
         let read = crate::host::read_into(from as *const u8, &mut title);
         #[cfg(feature = "diagnostics")]
         drop(reading);
-        if !read {
+        // Again, after the read: a title write between the check above and
+        // the read marked the page, and the bytes read are not the copy's
+        // from before.
+        if !read || (saved.is_none() && t.changed(page / PAGE)) {
             return None;
         }
         #[cfg(feature = "diagnostics")]

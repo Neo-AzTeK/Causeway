@@ -175,6 +175,9 @@ pub(crate) enum C {
     PartPages,
     UnguardedPages,
     DistinctTakenPages,
+    /// Pages a copy-back found written by the title while they were open
+    /// for its put ([`crate::watch::written_while_open`]).
+    WrittenWhileOpen,
     /// Lazy copy-back: pages (with their aliases) left owing what shaders
     /// wrote, and owed pages filled since (by a touch, our write or a
     /// remap).
@@ -692,11 +695,12 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::LazyReadUs as usize]),
     );
     tracing::info!(
-        "change checks per frame: {:.0} pages given to copy, {:.0} distinct in their frame; stay changed: {:.0} covered in part, {:.0} not guarded",
+        "change checks per frame: {:.0} pages given to copy, {:.0} distinct in their frame; stay changed: {:.0} covered in part, {:.0} not guarded, {:.2} written by the title during a copy-back's put",
         c[C::TakenPages as usize],
         c[C::DistinctTakenPages as usize],
         c[C::PartPages as usize],
         c[C::UnguardedPages as usize],
+        c[C::WrittenWhileOpen as usize],
     );
     tracing::info!(
         "copy-back per frame: {:.1} MB in pieces the GPU changed; compare {:.1} ms, title reads \

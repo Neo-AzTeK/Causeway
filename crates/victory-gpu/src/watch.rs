@@ -1811,6 +1811,31 @@ impl Drop for Writing {
     }
 }
 
+/// After a copy-back's put into title memory at `at` and its pages taken
+/// again ([`Tracked::taken`], guarded): title memory there is to hold
+/// `expect`. While the put held the pages open ([`gpu_writing`]) the
+/// title's writes there landed without a fault, and the take that follows
+/// would leave them out of every copy for good (the next copy-back puts
+/// the copy's bytes over them): pages that differ are marked changed in
+/// every tracker holding them. Returns how many.
+pub(crate) fn written_while_open(at: usize, expect: &[u8]) -> usize {
+    let mut now = vec![0u8; expect.len()];
+    let read = crate::host::read_into(at as *const u8, &mut now);
+    let (first, last) = (at / PAGE, (at + expect.len()).div_ceil(PAGE));
+    let mut marked = 0;
+    for page in first..last {
+        let (a, b) = ((page * PAGE).max(at) - at, ((page + 1) * PAGE).min(at + expect.len()) - at);
+        // Unreadable: unmapped or left without bytes since; changed is safe.
+        if !read || now[a..b] != expect[a..b] {
+            changed(&mut guards(), page, page + 1, false);
+            marked += 1;
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::WrittenWhileOpen, marked as u64);
+    marked
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler) or another write the
 /// guards do not see: opens its guarded blocks, marks them changed and
@@ -3206,6 +3231,39 @@ pub(crate) mod tests {
             t.any_changed(p + 3 * PAGE, p + 4 * PAGE),
             "a title write after copy-back"
         );
+        drop(t);
+        free(p);
+    }
+
+    /// A title write while a copy-back's put held the page open lands with
+    /// no fault: the take after the put would leave it out of the copy for
+    /// good. The read back after the take finds it and marks the page; a
+    /// page holding what was put stays taken.
+    #[test]
+    fn a_title_write_during_a_copy_back_put_marks_the_page() {
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        t.take(p, p + 2 * PAGE);
+        let mut expect = vec![0u8; 2 * PAGE];
+        // SAFETY: our pool, read while guarded.
+        unsafe { std::ptr::copy_nonoverlapping(p as *const u8, expect.as_mut_ptr(), 2 * PAGE) };
+        {
+            let _put = gpu_writing(p, 2 * PAGE);
+            expect[16] ^= 0x5a;
+            expect[PAGE + 16] ^= 0x5a;
+            // SAFETY: our pool, open for the put.
+            unsafe {
+                ((p + 16) as *mut u8).write_volatile(expect[16]);
+                ((p + PAGE + 16) as *mut u8).write_volatile(expect[PAGE + 16]);
+                // The title's write meanwhile, on the second page alone.
+                ((p + PAGE + 40) as *mut u8).write_volatile(0xa5 ^ expect[PAGE + 40]);
+            }
+        }
+        t.taken(&[p / PAGE, p / PAGE + 1]);
+        assert!(!t.any_changed(p, p + 2 * PAGE), "taken after the put");
+        assert_eq!(written_while_open(p, &expect), 1);
+        assert!(!t.any_changed(p, p + PAGE), "the page holding the put stays taken");
+        assert!(t.any_changed(p + PAGE, p + 2 * PAGE), "the title's write while open");
         drop(t);
         free(p);
     }
