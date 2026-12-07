@@ -263,3 +263,17 @@ stops.
       code, the bursts of float children gone (the 1-3 left are mostly the
       probe reading the window, not the copy the GPU used). Next: crash
       runs in the usual setup (ASYNC=1, OVERLAP=1), then the merge gate.
+- [x] onecopy proofs: onecopy-async-1 (ASYNC=1) and onecopy-proof-1
+      (300 s, ASYNC=1 OVERLAP=1, 1134 ms) clean, no copy-back beside code.
+- [x] merge gate. gate-onecopy (branch with OVERLAP, so main refused the
+      switch): branch clean, 978 ms. gate-onecopy2 (both without OVERLAP):
+      REGRESSION, main 899 ms (GPU 598), branch 1495 ms (GPU 830). From
+      2.5 min in, the branch's 15-25 list submissions took about 1 s each,
+      every 2 s, where main's took 250-300 ms. Memory used was the same
+      on both sides. regr-timing-1 (branch without OVERLAP, ONE_EXECUTE +
+      GPU_TIMING, 300 s) did not reproduce it: 959 ms, GPU 552, no
+      submission over 434 ms. So it was a stall in one run, not a lasting
+      cost. gate-onecopy3 (rerun, both without OVERLAP): no regression,
+      main 917 ms (GPU 555), branch 934 ms (GPU 589), no crash. Its slowest
+      submission was 858 ms on main and 520 ms on the branch, so such stalls
+      happen on both sides.
