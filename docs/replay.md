@@ -642,7 +642,12 @@ default 0, with `--warp` 0.001). Exit code 1 when an output differs.
 the recorded ones, so a changed translation is judged on the one command in
 about a second (load 0.3 to 0.8 s, command under 1 ms on the GTX 1070,
 15 to 160 ms on WARP). `--inputs` also checks that each input is in its
-resource as saved.
+resource as saved. `--repeat <n>` runs the command n more times, with what
+each run changed put back, and reports the card's own time (timestamps): the
+first run's, then the median and fastest of the others. Time a variant that
+way, never by the wall clock around one submission, which is mostly the
+submission's own cost (1.3 ms against 0.2 ms on the card for a one-group
+dispatch).
 
 The recorded output is not repeatable where earlier passes give out places
 with atomics (see "Runs that differ"): replaying the frame twice makes

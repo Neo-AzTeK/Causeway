@@ -63,11 +63,15 @@ pub struct Check {
     /// After the run, save what the outputs hold as the baseline.
     pub make_baseline: bool,
     pub show: usize,
+    /// Runs after the checked one, timed on the card: a lone command's
+    /// first run waits for the card to clock up, and the wall clock around
+    /// one submission counts its sending.
+    pub repeat: u32,
 }
 
 impl Default for Check {
     fn default() -> Self {
-        Check { inputs: false, tolerance: 0.0, show: 8, baseline: false, make_baseline: false }
+        Check { inputs: false, tolerance: 0.0, show: 8, baseline: false, make_baseline: false, repeat: 0 }
     }
 }
 
@@ -997,6 +1001,9 @@ pub struct Simulated {
     pub notes: Vec<String>,
     /// How long the command took to run, including the wait for it (ms).
     pub run_ms: f64,
+    /// The card's own time of each run (ms, timestamps around its list):
+    /// the checked run, then the repeats ([`Check::repeat`]).
+    pub card_ms: Vec<f64>,
     pub load_s: f64,
 }
 
@@ -1027,6 +1034,20 @@ impl Simulated {
             self.load_s,
             self.run_ms
         ));
+        if let [first, rest @ ..] = &self.card_ms[..] {
+            out.push_str(&format!("  on the card: {first:.3} ms"));
+            if !rest.is_empty() {
+                let mut sorted = rest.to_vec();
+                sorted.sort_by(f64::total_cmp);
+                out.push_str(&format!(
+                    "; {} runs after it: median {:.3} ms, fastest {:.3} ms",
+                    sorted.len(),
+                    sorted[sorted.len() / 2],
+                    sorted[0]
+                ));
+            }
+            out.push('\n');
+        }
         out
     }
 }
@@ -1101,6 +1122,10 @@ pub fn simulate(folder: &Path, o: &Options, c: &Check) -> Result<Simulated> {
         wire::Sim { outputs: outs, ..sim.clone() }.write(&folder.join("baseline-sim.bin"))?;
         report.notes.push("baseline saved: baseline.bin, baseline-sim.bin".into());
     }
+    for _ in 0..c.repeat {
+        player.once(&o, &mut made)?;
+    }
+    report.card_ms = made.1.frame_ms.clone();
     Ok(report)
 }
 

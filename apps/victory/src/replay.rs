@@ -378,6 +378,11 @@ pub(crate) struct Sim {
     /// Run the recorded program and save what it makes as the baseline.
     #[arg(long)]
     make_baseline: bool,
+    /// After the checked run, run the command this many times more (what
+    /// each run changed put back before the next) and report the card's
+    /// own time: the median and the fastest.
+    #[arg(long, default_value_t = 0)]
+    repeat: u32,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -397,6 +402,7 @@ pub(crate) fn simulate(s: Sim) -> Result<()> {
         inputs: s.inputs,
         baseline: s.baseline,
         make_baseline: s.make_baseline,
+        repeat: s.repeat,
     };
     let done = play::sim::simulate(&s.folder, &options, &check)?;
     print!("{}", done.text());
