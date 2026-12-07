@@ -191,3 +191,9 @@ stops.
       a host copy of a buffer takes such pages from in-place ones in the
       page table (`memory::table_into`). Next: the probe now keeps block
       hashes of every page a copy takes (watch-9).
+- [ ] watch-9, watch-10 (no stop, no copy-back beside code): the stale
+      write-back probe over every page taken found pages with one 16-byte
+      block "stale" among thousands the GPU changed (watch-10: 145 of
+      4096 checked), what 16-bit block hashes give by chance; at 64-byte
+      blocks (watch-9) 2 such pages. No sign yet of copy-backs undoing
+      title writes outside the stop's event. Probe now at 32-bit hashes.

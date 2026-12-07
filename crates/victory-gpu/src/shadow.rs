@@ -1784,13 +1784,13 @@ pub(crate) fn take_reads() -> Vec<u32> {
 // another both wrote through views goes back unless the withheld list
 // declared it.
 /// `VICTORY_PROBE_STALE_BACK=1` (diagnostics): for every whole page a host
-/// copy takes or puts back, a 16-bit hash of each 16-byte block as the copy then
+/// copy takes or puts back, a 32-bit hash of each 16-byte block as the copy then
 /// holds it, so that a copy-back through the page table can tell the blocks
 /// shaders changed (the copy's block hashes otherwise) from those only title
 /// memory changed since (the copy's block is as it took it): a copy-back
 /// writing the latter undoes title writes it did not see (a GPU write next
 /// to a CPU object is told from stale bytes over it). Kept for the [`KEPT`]
-/// pages taken last (8 KiB each).
+/// pages taken last (16 KiB each).
 #[cfg(feature = "diagnostics")]
 mod stale_back {
     use std::collections::{HashMap, VecDeque};
@@ -1799,7 +1799,7 @@ mod stale_back {
 
     use super::PAGE;
 
-    const KEPT: usize = 8192;
+    const KEPT: usize = 4096;
     const BLOCK: usize = 16;
 
     type Id = (usize, usize);
@@ -1807,7 +1807,7 @@ mod stale_back {
     /// Pages a copy-back put stale blocks on.
     static PAGES: AtomicU64 = AtomicU64::new(0);
 
-    static TAKEN: Mutex<Option<HashMap<Id, Vec<u16>>>> = Mutex::new(None);
+    static TAKEN: Mutex<Option<HashMap<Id, Vec<u32>>>> = Mutex::new(None);
     /// The kept pages, the one taken longest ago first.
     static ORDER: Mutex<VecDeque<Id>> = Mutex::new(VecDeque::new());
 
@@ -1816,13 +1816,14 @@ mod stale_back {
         *ON.get_or_init(|| crate::switch::on("VICTORY_PROBE_STALE_BACK"))
     }
 
-    /// 16 bits of a block's hash: one block in 65536 changed unseen.
-    fn hash(b: &[u8]) -> u16 {
+    /// 32 bits of a block's hash: a page of 4096 blocks all changed shows
+    /// one unchanged by chance once in a million pages (16 bits did in 4%).
+    fn hash(b: &[u8]) -> u32 {
         let h = b.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, w| {
             let w = u64::from_le_bytes(w.try_into().unwrap_or_default());
             (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(29)
         });
-        (h ^ h >> 16 ^ h >> 32 ^ h >> 48) as u16
+        (h ^ h >> 32) as u32
     }
 
     pub(super) fn forget(id: Id) {
@@ -1836,7 +1837,7 @@ mod stale_back {
         if !on() || bytes.len() < PAGE {
             return;
         }
-        let hashes: Vec<u16> = bytes[..PAGE].chunks(BLOCK).map(hash).collect();
+        let hashes: Vec<u32> = bytes[..PAGE].chunks(BLOCK).map(hash).collect();
         let mut m = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         let m = m.get_or_insert_with(HashMap::new);
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
