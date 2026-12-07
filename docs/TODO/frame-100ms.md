@@ -313,7 +313,16 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       0-2.5 GB/s), the memory controller ~2% busy while kernels run
       ~50-60% of the time. The card spends its time in the programs'
       instructions, or stalls it cannot hide at their occupancy (H6.4
-      in `docs/memory.md`).
+      in `docs/memory.md`). Instruction counts (wrec-42, the top ~40
+      programs by time, console instructions from `shader-info --disasm`
+      against `dxc -dumpbin` of `--retranslate`): DXIL is ~5x the console
+      program as a rule; f842, 0709 (555 -> ~15,000) and e457 (937 ->
+      17,500) are 16-bit math whose results are narrowed to f16 on the
+      bits (`narrow16`, ~50 integer ops each). The host's own conversion
+      in their place (a timing probe, whole-frame `--compare`, 10 loops
+      each): 590 -> 584 ms, and the picture 55 -> 42 dB (the GTX 1070
+      does not round as the console either). Not a lever; instruction
+      count alone does not set a program's time.
       No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
       Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
       Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
