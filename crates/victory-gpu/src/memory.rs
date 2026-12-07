@@ -1110,15 +1110,35 @@ struct Scratch {
     dwords: Vec<u32>,
 }
 
+/// What a copy is, for the page table: of copies holding a page whole, the
+/// later kind takes it ([`table_into`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Kind {
+    /// A loose window: memory outside title buffers, copied in 4 MiB
+    /// windows where an access reached past the copies in place there.
+    Window,
+    /// Title memory used in place: the GPU writes it itself, and a buffer
+    /// in it is viewed there, so a window made over it later yields (a
+    /// BVH builder pass writing through such a view and the next reading
+    /// by address otherwise saw two memories; problem
+    /// `title-read-minus-one`).
+    InPlace,
+    /// A title buffer's copy: views of the buffer use it, so it takes its
+    /// pages from copies in place (a buffer copied before the section view
+    /// around it was opened), and its writes reach title memory by
+    /// copy-back.
+    Buffer,
+}
+
 /// [`table_and_places`] into memory kept from the last build: the dwords
 /// into `scratch.dwords`, what each entry names into `owner` (both cleared
 /// first), and with `places` the section pages' places; returns the blocks.
-/// `in_place`: which copies are title memory used in place (missing: none).
+/// `kinds`: what each copy is ([`Kind`]; missing: a buffer's copy).
 #[allow(clippy::too_many_arguments)]
 fn table_into(
     copies: &[(u64, u64)],
     missed: &[bool],
-    in_place: &[bool],
+    kinds: &[Kind],
     pairs: &[Vec<u32>],
     null: u32,
     shown: &[Seen],
@@ -1130,20 +1150,11 @@ fn table_into(
     if let Some(p) = places.as_deref_mut() {
         p.clear();
     }
-    // In-place copies first: a host copy holding a page whole takes it
-    // from them, so shaders reaching a page by its address use the copy
-    // views of the same buffer use (a title buffer copied before the
-    // section view around it was opened), and their writes reach title
-    // memory by copy-back, not in place under that copy.
-    // `VICTORY_TABLE_IN_PLACE=1` (experiment): in-place copies last, so
-    // they keep their pages, and shaders reaching a page by its address
-    // see what the views of the buffer used in place write (the BVH
-    // builder's passes, problem `title-read-minus-one`).
-    static IN_PLACE_WINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let wins = *IN_PLACE_WINS.get_or_init(|| std::env::var("VICTORY_TABLE_IN_PLACE").is_ok_and(|v| v == "1"));
-    let placed = |k: usize| in_place.get(k).copied().unwrap_or(false) != wins;
+    // By kind, then larger first: a copy holding a page whole takes it
+    // from those before ([`Kind`]).
+    let kind = |k: usize| kinds.get(k).copied().unwrap_or(Kind::Buffer);
     let mut order: Vec<usize> = (0..copies.len()).collect();
-    order.sort_by_key(|&k| (std::cmp::Reverse(placed(k)), std::cmp::Reverse(copies[k].1)));
+    order.sort_by_key(|&k| (kind(k), std::cmp::Reverse(copies[k].1)));
     let Scratch { level1, owner, seen, dwords } = scratch;
     level1.clear();
     level1.resize(LEVEL1, 0);
@@ -1327,7 +1338,19 @@ impl Shared {
         }
         let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
         let missed: Vec<bool> = named.iter().map(|c| c.holds_missed_pages()).collect();
-        let in_place: Vec<bool> = named.iter().map(|c| c.is_in_place()).collect();
+        let windows = crate::shadow::loose_windows();
+        let kinds: Vec<Kind> = named
+            .iter()
+            .map(|c| {
+                if c.is_in_place() {
+                    Kind::InPlace
+                } else if windows.contains(&(Arc::as_ptr(c) as usize)) {
+                    Kind::Window
+                } else {
+                    Kind::Buffer
+                }
+            })
+            .collect();
         let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
         for (id, buffer, size) in &shown.sections {
             if self.sections.contains_key(id) {
@@ -1377,7 +1400,7 @@ impl Shared {
         let blocks = table_into(
             &ranges,
             &missed,
-            &in_place,
+            &kinds,
             &slots,
             self.null,
             &seen,
@@ -2037,6 +2060,23 @@ pub(crate) mod tests {
         assert_eq!(blocks.len(), 3, "null, low 256 MiB, the high buffer's");
     }
 
+    /// A loose window made over memory used in place yields it: shaders
+    /// reaching those pages by address see what the in-place buffer's
+    /// views wrote; the window keeps the pages only it holds.
+    #[test]
+    fn windows_leave_pages_used_in_place_to_them() {
+        let copies = [(0x170_0000, 0x20_0000), (0x140_0000, 0x40_0000)];
+        let pairs = [vec![102], vec![104]];
+        let missed = [false, false];
+        let (mut scratch, mut owner) = (Scratch::default(), Vec::new());
+        let blocks =
+            table_into(&copies, &missed, &[Kind::InPlace, Kind::Window], &pairs, 100, &[], &[], &mut scratch, &mut owner, None);
+        let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK
+            + (a >> 16 & 0xFFF) as usize;
+        assert_eq!(owner[entry(0x175_0000)], Some(Holder::Copy(0)), "the in-place copy's");
+        assert_eq!(owner[entry(0x150_0000)], Some(Holder::Copy(1)), "the window's own");
+    }
+
     /// A page that a host copy and a smaller copy used in place both hold
     /// whole is the host copy's (views of its buffer use it); what only the
     /// in-place one holds stays its own.
@@ -2048,7 +2088,7 @@ pub(crate) mod tests {
         let pairs = [vec![102], vec![104]];
         let missed = [false, false];
         let (mut scratch, mut owner) = (Scratch::default(), Vec::new());
-        let blocks = table_into(&copies, &missed, &[true, false], &pairs, 100, &[], &[], &mut scratch, &mut owner, None);
+        let blocks = table_into(&copies, &missed, &[Kind::InPlace, Kind::Buffer], &pairs, 100, &[], &[], &mut scratch, &mut owner, None);
         let entry = |a: u64| blocks.iter().position(|&l| l == (a >> 28) as usize).unwrap() * BLOCK
             + (a >> 16 & 0xFFF) as usize;
         assert_eq!(owner[entry(0x175_0000)], Some(Holder::Copy(1)));

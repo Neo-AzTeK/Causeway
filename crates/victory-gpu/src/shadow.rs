@@ -3010,6 +3010,11 @@ pub(crate) fn all() -> Vec<Arc<Shadow>> {
 /// buffers (memory in a view outside any buffer the title used is reached
 /// only through them). No copy the runtime let go: a buffer's entry may
 /// take one a lookup found just before [`let_go`] cleared the entries.
+/// The loose windows' copies, by pointer ([`crate::memory::Kind`]).
+pub(crate) fn loose_windows() -> std::collections::HashSet<usize> {
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().map(|s| Arc::as_ptr(s) as usize).collect()
+}
+
 pub(crate) fn for_tables() -> Vec<Arc<Shadow>> {
     let mut out = all();
     let named: std::collections::HashSet<usize> = out.iter().map(|s| Arc::as_ptr(s) as usize).collect();
