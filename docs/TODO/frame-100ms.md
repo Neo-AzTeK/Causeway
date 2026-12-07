@@ -24,8 +24,13 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       ~70 calls), each call switching between compute and draw work and
       waiting for the scratch twice. Run in batches (`mesh::run_batch`):
       gate run GPU 440 against 488 ms (improvement), no group past the
-      scratch, world frames alike. Left: direct mesh dispatches one by one;
-      the converters' one-lane passes with a barrier between each.
+      scratch, world frames alike. The converters then run at once after
+      the batch's first (scratch by compare-exchange, budget by atomics):
+      GPU 402 against 440 ms (within noise), no lost group. Left: direct
+      mesh dispatches one by one. A fresh recording, wrec-44 (w60, on C:),
+      replays at ~713 ms of command time: title compute ~295, mesh
+      compute ~140 (~27 µs each, 4,100 calls), detiling ~39 ms; its
+      `--compare` runs out of memory.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.

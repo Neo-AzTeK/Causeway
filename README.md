@@ -14,16 +14,16 @@ Live state: `docs/TODO/`.
 A world frame, median over world lines. Update this table after a measured run
 (`cargo xtask smoke --quiet`; how to read it: `docs/memory.md`).
 
-Measured 2026-12-07, `main` with emulated mesh calls run in batches,
-Series S settings, GTX 1070, warm caches pre-built, quiet machine, 24 steady
-world lines of a 300 s run (`VICTORY_ASYNC=1`). Goal: under 100 ms
-(`docs/TODO/frame-100ms.md`).
+Measured 2026-12-07, `main` with emulated mesh calls in batches and their
+converters run at once, Series S settings, GTX 1070, warm caches pre-built,
+quiet machine, 23 steady world lines of a 300 s run (`VICTORY_ASYNC=1`).
+Goal: under 100 ms (`docs/TODO/frame-100ms.md`).
 
 | Part | ms per frame |
 |------|-------------:|
-| **Frame** | **~775** |
-| Preparing (submitting thread) | ~210 |
-| GPU | ~440 |
+| **Frame** | **~750** |
+| Preparing (submitting thread) | ~205 |
+| GPU | ~400 |
 | Copy-back | ~70 |
 
 The host waits for the GPU after each of ~22 submissions, so a frame is about
