@@ -429,7 +429,43 @@ pub(crate) mod miss_probe {
     /// another address (a CPU object there sees what the GPU writes), by
     /// title address: their bytes are kept before each submission
     /// ([`snapshot`]), so a write names the bytes it changed, not the page.
-    static WATCHED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    static WATCHED: Mutex<Watched> = Mutex::new(Watched { pages: BTreeMap::new(), by_age: BTreeMap::new(), next: 0, full: false });
+
+    /// [`WATCHED`] pages by when they were last written in place: the
+    /// oldest goes when full (the first ones filled it at world entry, and
+    /// pages written later went unwatched).
+    struct Watched {
+        pages: BTreeMap<u64, u64>,
+        by_age: BTreeMap<u64, u64>,
+        next: u64,
+        full: bool,
+    }
+
+    impl Watched {
+        /// Notes `at` written now; true when it was not watched before.
+        fn written(&mut self, at: u64) -> bool {
+            let new = match self.pages.insert(at, self.next) {
+                Some(old) => {
+                    self.by_age.remove(&old);
+                    false
+                }
+                None => true,
+            };
+            self.by_age.insert(self.next, at);
+            self.next += 1;
+            if self.pages.len() > WATCHED_PAGES
+                && let Some((_, oldest)) = self.by_age.pop_first()
+            {
+                self.pages.remove(&oldest);
+                BEFORE.lock().unwrap_or_else(|e| e.into_inner()).remove(&oldest);
+                if !self.full {
+                    self.full = true;
+                    tracing::info!(pages = WATCHED_PAGES, "watched pages full: the oldest written go first (probe)");
+                }
+            }
+            new
+        }
+    }
 
     /// Bytes of [`WATCHED`] pages before the submission (or the last list
     /// that changed them), by title address.
@@ -444,7 +480,7 @@ pub(crate) mod miss_probe {
         if !on() || !super::writes_in_place() {
             return;
         }
-        let watched: Vec<u64> = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        let watched: Vec<u64> = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).pages.keys().copied().collect();
         let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
         before.clear();
         for at in watched {
@@ -483,8 +519,8 @@ pub(crate) mod miss_probe {
         let elsewhere = crate::inplace::shown_elsewhere(at);
         if elsewhere {
             let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-            if w.len() < WATCHED_PAGES && w.insert(at) && w.len().is_power_of_two() {
-                tracing::info!(pages = w.len(), "pages written in place that the title shows elsewhere, watched byte by byte (probe)");
+            if w.written(at) && w.pages.len().is_power_of_two() && !w.full {
+                tracing::info!(pages = w.pages.len(), "pages written in place that the title shows elsewhere, watched byte by byte (probe)");
             }
         }
         let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
