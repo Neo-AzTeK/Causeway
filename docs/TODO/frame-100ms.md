@@ -494,3 +494,12 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       copy lookup `shadow::for_view` ~110 ms a frame over all buffer
       views, ~40 ms of it ~350 single-view copies); constants ~9,700 at
       ~2.3 us. All of it is on the title's threads, beside the card.
+      Title buffers' lock (2026-12-07): lookups waited 58-88 ms a frame
+      for it (copystat, summed over threads), most of them finding a copy
+      made already. Read/write now, lookups shared (merge gate brw-1
+      against conv-1, no regression): made-slot locks held 123-132
+      against 190-290 ms a frame, waited 170-226 against 290-480,
+      `for_view` ~98 against ~120; the frame within noise (title
+      threads). Its lock still waits ~50-60 ms: writers (buffers
+      registered and released, copies made, `let_go` walking every
+      buffer) hold it; not timed apart.
