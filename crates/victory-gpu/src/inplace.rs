@@ -238,6 +238,19 @@ pub(crate) fn view_at(at: u64) -> Option<(u64, u64, usize, u64)> {
     Some((base, v.len, v.section, v.offset))
 }
 
+/// Diagnostics: whether the section page title address `at` shows is also
+/// shown at another title address now (a CPU object there sees what GPU
+/// work writes here).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shown_elsewhere(at: u64) -> bool {
+    let Ok(s) = SECTIONS.try_lock() else { return false };
+    let Some((section, offset)) = shown_now(&s.views, at) else { return false };
+    let page = at / PAGE * PAGE;
+    s.views.iter().any(|(&base, v)| {
+        v.section == section && (v.offset..v.offset + v.len).contains(&offset) && base + (offset - v.offset) != page
+    })
+}
+
 /// Whether title address `at` shows a page of a section now (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn in_section(at: u64) -> bool {

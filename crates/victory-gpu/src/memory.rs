@@ -480,11 +480,11 @@ pub(crate) mod miss_probe {
     /// elsewhere. False where its bytes were not kept.
     fn bytes_written(at: u64, entry: usize, l: &super::Layout, what: &'static str) -> bool {
         let Some((section, offset)) = section_of(l, entry, at) else { return false };
-        let elsewhere = crate::watch::try_shown_elsewhere(at as usize).is_some_and(|o| !o.is_empty());
+        let elsewhere = crate::inplace::shown_elsewhere(at);
         if elsewhere {
             let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-            if w.len() < WATCHED_PAGES {
-                w.insert(at);
+            if w.len() < WATCHED_PAGES && w.insert(at) && w.len().is_power_of_two() {
+                tracing::info!(pages = w.len(), "pages written in place that the title shows elsewhere, watched byte by byte (probe)");
             }
         }
         let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
