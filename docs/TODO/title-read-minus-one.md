@@ -80,3 +80,13 @@ stops.
       copy-back probe, no stop) logged no run beside a pointer into code:
       the undone writes are too rare to catch so. Proof: runs with no stop
       where about one in four stopped.
+- [ ] copyfix-1 (the put fixed): stopped all the same, at +0x4e8b4be, a
+      virtual call through 0x0000_0000_4fd2_c5e0. The object is one of a
+      run of 0xb8-byte records of one class on a page a disk load wrote
+      17.3 s before (filled, no write tracked after it: no copy-back, no
+      GPU work); every other record's table pointer is whole. In this one
+      bytes +4..+0xf are zero: the pointer's high half and a hash at +8
+      that the others repeat at +0x20. A write of zeros by dwords, the
+      first kept; nothing we track wrote the page. Next: the same runs with
+      `VICTORY_ASYNC=0` (do the stops need title threads running while we
+      copy?).
