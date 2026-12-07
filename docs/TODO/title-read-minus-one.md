@@ -163,3 +163,16 @@ stops.
       where parent-link stores of box children holding garbage go.
       Next: watch-6 reads the nodes back after the list
       (`VICTORY_PROBE_BVH_NODES`): are the children garbage as laid down?
+- [ ] watch-6 (stopped: read of 0 at +0x4fafc5d). The node check counted
+      children outside the BVH mostly in the last group of each dispatch
+      counted in threads: slots past the thread count, never written (the
+      check's mistake); 33 in whole groups, none on a page the pass
+      reached. The pass's wave64 prefix sum runs right as two waves of 32,
+      whole and last groups (`lane_tests`). The stop's report: the object
+      (0x30e76e510) is on a physical page shown also at +16 GiB
+      (0x70e760000, an in-place buffer open over it), where copy-back from
+      the page-table copy of 0x70e400000+0x400000 put 2-4 byte runs 26 s
+      before; the title's own writes to the page show only at its CPU
+      address. Lead: a copy-back over a page the title wrote through
+      another address since the copy took it puts the copy's stale bytes
+      back. Next: watch-7 with `VICTORY_PROBE_STALE_BACK` counts it.

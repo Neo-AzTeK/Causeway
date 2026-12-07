@@ -501,11 +501,22 @@ impl Shadow {
         if self.tracked.is_some() && from == page && to == page + PAGE {
             crate::trail::gpu_wrote_empty_bounds(from, host, &title, (self.start, self.len));
         }
+        #[cfg(feature = "diagnostics")]
+        let id = (std::ptr::from_ref(self) as usize, page);
+        #[cfg(feature = "diagnostics")]
+        if from == page && to == page + PAGE {
+            stale_back::check(id, page, &title, host, (self.start, self.len));
+        }
         {
             let _writing = crate::watch::gpu_writing(from, n);
             #[cfg(feature = "diagnostics")]
             crate::trail::copied_back(from, &title, host, "written back (memory page table)", (self.start, self.len));
             put_changed_into_title(from, &title, host);
+        }
+        // The copy holds the page as title memory now has it.
+        #[cfg(feature = "diagnostics")]
+        if from == page && to == page + PAGE {
+            stale_back::took(id, host.to_vec());
         }
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
@@ -1398,7 +1409,32 @@ impl Shadow {
         for &(i, a, b) in &copies {
             refreshes[i].0.to_snapshot(a, b);
         }
+        #[cfg(feature = "diagnostics")]
+        if stale_back::on() {
+            for &(i, a, b) in &copies {
+                refreshes[i].0.stale_took(a, b);
+            }
+        }
         bytes
+    }
+
+    /// `VICTORY_PROBE_STALE_BACK`: the copy's bytes `[from, to)` as it now
+    /// holds them, kept for pages shown at another address too.
+    #[cfg(feature = "diagnostics")]
+    fn stale_took(&self, from: usize, to: usize) {
+        let start = self.start as usize;
+        let (from, to) = (from.max(start), to.min(start + self.len as usize));
+        for page in (from / PAGE * PAGE..to).step_by(PAGE) {
+            let id = (std::ptr::from_ref(self) as usize, page);
+            if page < from || page + PAGE > to {
+                stale_back::forget(id);
+                continue;
+            }
+            let mut bytes = vec![0u8; PAGE];
+            if self.host_read(page - start, &mut bytes) {
+                stale_back::took(id, bytes);
+            }
+        }
     }
 
     /// Whether copying `pieces` (refresh, from, to, under a range shaders
@@ -1747,6 +1783,102 @@ pub(crate) fn take_reads() -> Vec<u32> {
 // shortcut: marks do not tell lists apart: a page that a withheld list and
 // another both wrote through views goes back unless the withheld list
 // declared it.
+/// `VICTORY_PROBE_STALE_BACK=1` (diagnostics): for pages of host copies
+/// that title memory shows at another address too, the bytes each copy
+/// last took or put back, so that a copy-back through the page table can
+/// tell the dwords shaders changed (the copy's bytes differ from those)
+/// from the dwords only title memory changed since (the copy's are as it
+/// took them): a copy-back writing the latter undoes title writes it did
+/// not see. Kept for at most [`KEPT`] pages.
+#[cfg(feature = "diagnostics")]
+mod stale_back {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::PAGE;
+
+    const KEPT: usize = 512;
+
+    type Id = (usize, usize);
+
+    static TAKEN: Mutex<Option<HashMap<Id, Vec<u8>>>> = Mutex::new(None);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PROBE_STALE_BACK"))
+    }
+
+    pub(super) fn forget(id: Id) {
+        if let Some(m) = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&id);
+        }
+    }
+
+    /// Copy `id.0` holds page `id.1` as `bytes`; kept only for a page shown
+    /// at another address.
+    pub(super) fn took(id: Id, bytes: Vec<u8>) {
+        if !on() {
+            return;
+        }
+        let shown_elsewhere = crate::watch::try_shown_elsewhere(id.1).is_some_and(|o| !o.is_empty());
+        let mut m = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        let m = m.get_or_insert_with(HashMap::new);
+        if !shown_elsewhere {
+            m.remove(&id);
+            return;
+        }
+        if m.len() >= KEPT && !m.contains_key(&id) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(KEPT, "stale write-backs (probe): pages kept full"));
+            return;
+        }
+        m.insert(id, bytes);
+    }
+
+    /// Before copy-back puts `host` over `title` at `page`: the dwords it
+    /// would put that shaders did not change but title memory did since the
+    /// copy took the page.
+    pub(super) fn check(id: Id, page: usize, title: &[u8], host: &[u8], copy: (u64, u64)) {
+        static PAGES: AtomicU64 = AtomicU64::new(0);
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        let m = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(taken) = m.as_ref().and_then(|m| m.get(&id)) else { return };
+        let (mut stale, mut gpu, mut first) = (0usize, 0usize, None);
+        let n = PAGE.min(title.len()).min(host.len()).min(taken.len());
+        for k in (0..n / 4 * 4).step_by(4) {
+            let (t, h, s) = (&title[k..k + 4], &host[k..k + 4], &taken[k..k + 4]);
+            if t == h {
+                continue;
+            }
+            if h == s {
+                stale += 1;
+                first.get_or_insert(k);
+            } else {
+                gpu += 1;
+            }
+        }
+        if stale == 0 {
+            return;
+        }
+        let pages = PAGES.fetch_add(1, Ordering::Relaxed) + 1;
+        if LINES.fetch_add(1, Ordering::Relaxed) < 64 || pages.is_power_of_two() {
+            let k = first.unwrap_or(0);
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            tracing::warn!(
+                page = format_args!("{page:#x}"),
+                stale,
+                gpu,
+                pages,
+                first = format_args!("+{k:#x}: title {} copy {}", hex(&title[k..k + 4]), hex(&host[k..k + 4])),
+                elsewhere = ?crate::watch::try_shown_elsewhere(page).unwrap_or_default().iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
+                copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
+                "copy-back puts stale dwords over title writes it did not see (probe)"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)]) {
     copy_back_marked_pages(&take_marks(withheld));
