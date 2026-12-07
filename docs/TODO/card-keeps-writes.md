@@ -77,11 +77,15 @@ page, a load's bytes).
       ranges), which must fill since the GPU reads there where it lies,
       at ~50 us each. Frame within noise (881 against 867 ms). Lazy as
       built moves the time, it does not save it.
-- [ ] Before it can pay: owed pages that in-place copies reach either not
-      owed at all (write those back as before, owe the rest), or filled
-      in one pass per submission (one protection change per run of pages,
-      not per page and alias). Count first how many of the ~3,100 owed
-      pages in-place ranges ever reach.
+- [x] Pages filled once owed written back from then on (branch
+      `claude/owe-unreached`, not merged), lazyon-5: still ~2,900 owed and
+      ~370 filled a frame, preparing 259 ms (255 without it): the fills
+      land on other pages each frame (memory that moves, such as rings of
+      per-frame buffers), so learning by page does not reach them.
+- [ ] Before it can pay: know at owe time that an in-place copy covers
+      the page (an index of in-place ranges by page), or fill in one pass
+      per submission (one protection change per run of pages, not per page
+      and alias). The most it can give is copy-back's ~20 ms a frame.
 - [ ] Copies in video memory: bring back only pages owed that are
       touched, not every marked page each submission (bring-back MB a
       frame down by the share never touched).
