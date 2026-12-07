@@ -214,3 +214,14 @@ stops.
       shortcut: a title write landing between that read and the put, on a
       dword the GPU changed too, still loses to the GPU's (a
       compare-exchange put would keep it).
+- [ ] putrace-1 (stop, with the put-race fix): the title's object at
+      0x290b8f3c0 had its code pointer's high dword made 0x000289c5 by a
+      page-table copy-back 3 s before, through 0x690b8f3c0 (the copy of
+      0x690800000+0x400000; the page shown at both, mapped by one
+      page-mapping copy). Another dword nearby got 0x0002bcb5: small
+      integers, 1-3 blocks a page over 0x690b8..0x690be (a scatter). The
+      fix's counter (written while open) stayed 0; the stale probe had no
+      take of that page. putrace-2 (no stop): no copy-back beside code; 7
+      stale pages in another 4 MiB copy (0x96bc00000, shown nowhere else).
+      Next: the miss probe now names the programs whose page-table writes
+      marked the page (`writers=` on the mappings line).
