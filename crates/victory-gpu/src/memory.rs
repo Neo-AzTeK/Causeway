@@ -1990,7 +1990,7 @@ pub(crate) mod tests {
         let _tables = tables();
         use crate::caps::ExistingHeaps;
         use crate::inplace::FORM;
-        use crate::inplace::tests::{unmap, view};
+        use crate::inplace::tests::{unmap_once_retired, view};
         if crate::host::host().is_none() {
             eprintln!("skipped: no host GPU");
             return;
@@ -2019,7 +2019,9 @@ pub(crate) mod tests {
         }
         crate::shadow::let_go(at as u64, len as u64);
         drop((l, copy));
-        assert!(unmap(at));
+        // Another test's table may name the copy until its submission
+        // settles.
+        assert!(unmap_once_retired(at), "the view unmaps once its copy let go");
     }
 
     /// A page shaders missed that the title committed has a copy before the

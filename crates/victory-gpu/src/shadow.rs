@@ -2185,12 +2185,25 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
+/// Read far more often than changed: most lookups find a copy made already
+/// ([`find_in`]), so they share the lock and only a change waits for it.
+static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
+/// The title buffers, to change.
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     #[cfg(feature = "diagnostics")]
     let asked = std::time::Instant::now();
-    let map = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_BUFFERS_WAIT, asked.elapsed().as_nanos() as u64);
+    map
+}
+
+/// The title buffers, to read.
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     crate::copystat::part(crate::copystat::PART_BUFFERS_WAIT, asked.elapsed().as_nanos() as u64);
     map
@@ -2229,7 +2242,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// Returns the buffers and bytes copied.
 pub(crate) fn copy_every_buffer() -> (u64, u64) {
     let wanted: Vec<(u64, u64)> =
-        buffers().iter().filter(|(_, e)| e.shadow.is_none()).map(|(k, e)| (k.0, e.end - k.0)).collect();
+        buffers_read().iter().filter(|(_, e)| e.shadow.is_none()).map(|(k, e)| (k.0, e.end - k.0)).collect();
     let mut done = (0, 0);
     for (start, len) in wanted {
         if len > 0 && find(start, len).is_some() {
@@ -2253,7 +2266,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn holder(at: u64) -> String {
     let mut out = Vec::new();
-    if let Ok(map) = BUFFERS.try_lock() {
+    if let Ok(map) = BUFFERS.try_read() {
         let inner = map.range(..=(at, usize::MAX)).rev().take(64).find(|(_, e)| e.end > at);
         if let Some((k, e)) = inner {
             out.push(format!("buffer {:#x}+{:#x} copy {}", k.0, e.end - k.0, e.shadow.is_some()));
@@ -2426,6 +2439,19 @@ pub(crate) fn cover(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// [`find`], loose memory copied in aligned pieces of `window` bytes.
 fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    // A buffer with its copy made: read under the shared lock. Anything
+    // else is looked up again under the exclusive one below.
+    {
+        let map = buffers_read();
+        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            None => {
+                drop(map);
+                return loose(address, end, window);
+            }
+            Some((_, e)) if e.shadow.is_some() => return e.shadow.clone(),
+            Some(_) => {}
+        }
+    }
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -2609,7 +2635,7 @@ pub(crate) fn holding(at: u64) -> Option<String> {
     };
     let holds = |s: &Shadow| s.start <= at && at < s.start + s.len;
     let mut out = Vec::new();
-    if let Ok(map) = BUFFERS.try_lock() {
+    if let Ok(map) = BUFFERS.try_read() {
         for ((start, _), e) in map.range(..=(at, usize::MAX)).rev().take(64) {
             if at < e.end {
                 let copy = e.shadow.as_deref().map_or("no copy".to_string(), describe);
@@ -2653,7 +2679,7 @@ fn peek_every_up_to(at: u64, len: u64, most: u64) -> Vec<(String, Vec<u8>)> {
     };
     let mut copies: Vec<(String, Arc<Shadow>)> = Vec::new();
     let holds = |s: &Shadow| s.start <= at && at + len <= s.start + s.len;
-    if let Ok(map) = BUFFERS.try_lock() {
+    if let Ok(map) = BUFFERS.try_read() {
         for ((start, _), e) in map.range(..=(at, usize::MAX)).rev().take(64) {
             if at < e.end
                 && let Some(s) = e.shadow.as_ref().filter(|s| holds(s))
@@ -2698,7 +2724,7 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
         // Not waiting for the buffers' lock: [`find_in`] takes this one
         // while holding it.
         let buffer = || {
-            BUFFERS.try_lock().ok().and_then(|b| {
+            BUFFERS.try_read().ok().and_then(|b| {
                 b.range(..=(address, usize::MAX))
                     .rev()
                     .take(64)
@@ -2912,7 +2938,7 @@ pub(crate) fn log_views(frames: f64) {
 /// [`find`] of one byte there picks, nothing made.
 #[cfg(feature = "diagnostics")]
 fn root_copy_elsewhere(copy: *const Shadow, own: (u64, u64), address: u64) -> Option<(u64, u64)> {
-    let map = buffers();
+    let map = buffers_read();
     let buffer = map
         .range(..=(address, usize::MAX))
         .rev()
@@ -3182,7 +3208,7 @@ fn placed_buffer() -> Option<(ID3D12Resource, *mut u8, Block)> {
 
 /// Every host copy of title memory made so far (buffers and windows).
 pub(crate) fn all() -> Vec<Arc<Shadow>> {
-    let mut all: Vec<Arc<Shadow>> = buffers().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all
 }
@@ -3228,7 +3254,7 @@ pub(crate) fn census() -> (Vec<(usize, usize)>, [usize; 3]) {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
