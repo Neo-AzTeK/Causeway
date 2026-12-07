@@ -688,10 +688,18 @@ pub(crate) fn lend<'a>(
 ) -> Lending {
     let mut lending = Lending::default();
     let wanted: Vec<Wanted> = {
+        #[cfg(feature = "diagnostics")]
+        let waiting = crate::watch::Timed::new(crate::copystat::C::LendLockUs);
         let s = sections();
+        #[cfg(feature = "diagnostics")]
+        drop(waiting);
+        #[cfg(feature = "diagnostics")]
+        let walking = crate::watch::Timed::new(crate::copystat::C::LendWalkUs);
         // By old page.
         let mut taken: std::collections::BTreeMap<usize, Reach> = std::collections::BTreeMap::new();
         for (shadow, ranges) in uses {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::LendUses, 1);
             if !shadow.is_let_go() {
                 continue;
             }
@@ -781,6 +789,10 @@ pub(crate) fn lend<'a>(
             }
         }
         let wanted: Vec<(usize, Reach)> = taken.into_iter().collect();
+        #[cfg(feature = "diagnostics")]
+        drop(walking);
+        #[cfg(feature = "diagnostics")]
+        let viewing = crate::watch::Timed::new(crate::copystat::C::LendViewsUs);
         // `page` shows another page now, so a view holding the old one is
         // at another address: one pass over the views for all of them.
         let mut shown: Vec<Vec<u64>> = vec![Vec::new(); wanted.len()];
@@ -799,6 +811,8 @@ pub(crate) fn lend<'a>(
             .map(|((old, w), shown)| (w.page, old, w.known, shown, w.within))
             .collect()
     };
+    #[cfg(feature = "diagnostics")]
+    let reading = crate::watch::Timed::new(crate::copystat::C::LendReadUs);
     // Every page's bytes are read before any old page is written: an
     // address may show another lent page now (pages swapped or moved along
     // a chain), whose own bytes it must lend. Through the kernel, which
@@ -843,6 +857,8 @@ pub(crate) fn lend<'a>(
             count(&COUNTS.unmapped);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    drop(reading);
     if !lending.pages.is_empty() || !lending.kept.is_empty() {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
