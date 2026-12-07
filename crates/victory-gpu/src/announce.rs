@@ -173,6 +173,13 @@ pub fn name_of(address: usize) -> &'static str {
     layout.1.iter().find(|(r, _)| r.contains(&address)).map_or("other", |&(_, name)| name)
 }
 
+/// The named range holding `address` ([`name_ranges`]), with its name.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn region_of(address: usize) -> Option<(Range<usize>, &'static str)> {
+    let layout = LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    layout.1.iter().find(|(r, _)| r.contains(&address)).cloned()
+}
+
 /// A texture's bytes in `memory` are complete, `levels` mip levels of them:
 /// the textures staged over it are read now, as after a disk load.
 pub fn texture_ready(memory: Range<usize>, levels: u32) {

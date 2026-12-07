@@ -1887,6 +1887,9 @@ struct Cover {
     /// (its first page) and 1 MiB of offset into it: pages, bytes, and the
     /// lowest and highest offset (in KiB) of a page missed there.
     other: BTreeMap<(usize, usize), (u64, u64, usize, usize)>,
+    /// The missed pages in a named region, over the run, by the region's
+    /// name and the tenth of its length they lie in (0 to 9).
+    named_at: BTreeMap<(&'static str, usize), u64>,
 }
 
 /// What the check counted in a frame (or in the run).
@@ -1987,6 +1990,7 @@ impl Cover {
             total: Tally::EMPTY,
             frames: 0,
             other: BTreeMap::new(),
+            named_at: BTreeMap::new(),
         }
     }
 
@@ -2069,6 +2073,10 @@ impl Cover {
             self.frame.missed_bytes += bytes as u64;
             let r = self.frame.regions.entry(crate::announce::name_of(page * PAGE)).or_default();
             (r.1, r.2) = (r.1 + 1, r.2 + bytes as u64);
+            if let Some((range, name)) = crate::announce::region_of(page * PAGE) {
+                let tenth = (page * PAGE - range.start) * 10 / (range.end - range.start).max(1);
+                *self.named_at.entry((name, tenth.min(9))).or_default() += 1;
+            }
             if crate::announce::name_of(page * PAGE) == "other"
                 && let Some(&(first, _)) = self.heap.iter().find(|&&(a, b)| (a..b).contains(&page))
             {
@@ -2093,6 +2101,10 @@ impl Cover {
             if let Some(&(a, b)) = self.heap.first() {
                 tracing::info!("heap coverage, heap buffer {:#x}+{:#x}", a * PAGE, (b - a) * PAGE);
             }
+        }
+        if self.frames.is_multiple_of(100) {
+            let at: Vec<String> = self.named_at.iter().map(|((n, t), c)| format!("{n} [{t}/10]: {c}")).collect();
+            tracing::info!("heap coverage, missed pages in named regions by tenth of the region: {}", at.join("; "));
         }
     }
 }

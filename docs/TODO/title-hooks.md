@@ -16,17 +16,37 @@ the same design as ours. See `larp-eval.md`.
 
 ## Shape
 
-- **Title-specific code lives in one place:** `crates/victory-game/src/hooks/`
-  (one file per hooked area), keyed by `KnownBuild`. It holds per-build
-  offsets under names we choose (allowed by `docs/assets.md`), the argument
-  layouts we need, and the detours. Nothing title-specific anywhere else.
+- **Title logic in `victory-game`, nothing title-specific anywhere else:**
+  `crates/victory-game/src/hooks/` (one file per hooked area), keyed by
+  `KnownBuild`. For the graphics heap: `heap.rs` is the table (per-build
+  function offsets with their prologue bytes, the structure layouts, under
+  names we chose, allowed by `docs/assets.md`); `heap_events.rs` is what each
+  function means: `HeapEvents` (layout + image base + the per-event state:
+  write-back marks, the transient pool's page marks, setters in flight) with
+  one method per event over a `ReadMem` trait, returning the byte ranges the
+  function wrote (`Vec<Range<usize>>`) or a note/guard that lives across the
+  title's function (`KeepNote`, `Setting`). It does not depend on `victory-gpu`
+  and its tests run on fake memory (a sparse byte map), no game files.
+- **The app is glue:** `apps/victory/src/title_hooks.rs` verifies each site's
+  bytes against the table, installs all or none through `victory-loader`
+  detours (`hook_replace`); `title_hooks/heap.rs` holds the 17 detours, each
+  calling the matching `HeapEvents` method around the title's function and
+  handing the ranges to `victory_gpu::announce::written`, plus `Raw` (the
+  `ReadMem` over the process's memory). No layouts, no title logic.
 - **Generic interface in `victory-gpu`:** a small `announce` module that any
   title (or none) may call, by meaning, not by title function:
   - `written(range)`: these bytes changed (mark changed, no fault needed);
   - `final_until_freed(range)`: copy once, stop watching until freed/remapped;
   - `released(range)`: memory gone (as `title_memory_freed`);
   - `texture_ready(memory, levels)`: a texture's bytes are complete;
-  - `will_read(range)`: the CPU is about to read GPU results (copy back now).
+  - `will_read(range)`: the CPU is about to read GPU results (copy back now);
+  - `announce_only_buffer_at(address)`: the registered title buffer holding
+    that address (lowest-starting, largest: the rule of larp's `heap_buffer`)
+    is the one the announcements feed; fed from its registration on, in
+    announce-only mode behind `VICTORY_ANNOUNCE_ONLY=1`; every other buffer
+    stays on detection. The address is the transient pool's first page, read by
+    the glue once the title has made the pool. No reservation flags anywhere
+    in `victory-gpu`.
   Each is a hint: with no hooks (another title, unknown build, switch off)
   the detection path does the same work, slower. A wrong or missed hint must
   degrade to detection, never to stale data where avoidable.
@@ -241,3 +261,55 @@ copy-back feed their own modules.
     Not implemented: `claim` applies at reservation time, before the buffer
     is registered, so it needs the registration hook (`shadow::register`) to
     decide; the owner's call with the A/B.
+
+- Refactor and buffer feed (2026-12-07, branch `title-hooks`).
+  - Commits: the heap events moved into `victory-game/src/hooks/heap_events.rs`
+    (21 tests on fake memory, one or more per event kind: flush, flip, the
+    three enqueues, discard, both kicks, phase end, material create/set/copy/
+    slots, bind (incl. the wait for a setter), record, draw record, view
+    lists); the app's `heap.rs` shrank to detours + `Raw`. Then announce by
+    buffer: `announce::claim/reserved/reservations` and the reservation list
+    are gone (XMem tells `announce::reservation_made`, diagnostics only, for
+    the writer watch); `announce_only_buffer_at(address)` + `shadow::register`
+    decide the buffer; the coverage check uses it. Wine: victory-game 42 and
+    victory 15 pass; victory-gpu lib 392 pass, 32 fail (the baseline set:
+    plain-memory watch tests; was 33).
+  - Behaviour run (diag build, hooks on, detection on, stable scene, world
+    reached, no hang/crash, `RX 6800S`): 17 of 17 hooked; `fed buffer
+    0xb10000..0xb910000` (the same heap buffer as before, found by the pool
+    address, no reservations). World lines: 0.3 fps, preparing 1351-1880 ms,
+    copying back 531-1038 ms over three runs (noise as ever).
+  - The earlier "inside misses 51" was a count over 900 frames of which almost
+    none were world frames (that run reached the world at its very end). In
+    world frames the misses inside the buffer are about 22-29 pages per frame
+    of ~380 faulted (~6%): transient pool 0 (all announced), frame heap 1
+    (the bottom-up write-back heap): 10-15 pages per frame, a third to a half
+    of each page (~330-730 KiB), nearly all in the top tenth of each of its
+    buffers (1040 of 1400 over 450 frames), heaps 2 and 3: ~1 each per frame
+    at the start and the end of the buffer, heap 5 (instance lists): 1 per
+    frame at the top tenth (62 KiB), the write-back pool region ~0.3 per
+    frame, and ~7 per frame in no named region (~350 KiB). The previous
+    commit gave the same per-frame picture in its last world frames, so the
+    refactor changes nothing.
+  - What larp does with frame heaps (`heap_events.rs` flip, `heapfeed`
+    `cards_own`): the flip tells only the bottom-up range of heaps 1-3 (from
+    the job's mark or the base to the bottom cursor, as ours); heap 4 only is
+    `cards_own` (card-only, never a copy's destination, as our `card_only`);
+    heap 5 is fed by the view-lists hook. So larp does not announce the top
+    of heap 1 either; its own check (`LARP_HEAP_CHECK=1`, a model of every
+    queued byte compared at each flip) is what would show it. Tried: also
+    announcing `[base + top cursor, base + size)` at the flip (the state's
+    high dword, taken as an offset from the base) for heaps 1-3 and 5: no
+    change in the misses (10-15 per frame for heap 1), so either the cursor
+    means something else or an unhooked writer lives there; reverted.
+  - Announce-only on that buffer (`VICTORY_ANNOUNCE_ONLY=1`, one run, pages
+    missed stay stale so not a result): world reached, no hang, 0.4 fps,
+    preparing 1407 ms, copying back 659 ms (same build, detection on: 0.3
+    fps, 1351 ms, 1038 ms). No A/B twice and no pixel diff: the inside misses
+    are neither closed nor card-only, so by the plan this stops here.
+  - Next: find the writer of the top tenth of frame heap 1's buffers
+    (`VICTORY_WRITER_RANGE` on one buffer's top, a world frame) and what the
+    ~7 unnamed pages per frame are (`log_other` by offset in the buffer); then
+    hook it or exempt it, then the A/B.
+  - Diagnostics added: every 100 frames the coverage check logs the missed
+    pages by named region and tenth of its length.
