@@ -32,3 +32,22 @@ stops.
       report: the crash report now follows stack words too and saves
       their pages (`crash::stack_pointers`). Next stop: read that page's
       history.
+- [ ] crash-4 (the fourth run with the stack-word report; crash-1..3 clean): the
+      breakpoint kind (0x80000003 at +0x3bf4). The title's free asks each
+      allocator whether it owns the pointer and stops when none does: a
+      tree's teardown (+0x4f46cb0, recursive) freed `[node+0x18]` =
+      0x0000_ec75_0000_0000. The node (0x38cb89960, saved) is one of a run
+      of like objects (`[vtable][..][u32 n, cap][ptr][u32 n, cap][ptr]`)
+      whose second array is empty (zeros) in every neighbour: one stray
+      value in the high half of a word, like merge-1's float. The page's
+      CPU writes do not reach +0x9978. Its physical page is also mapped at
+      0x78cb80000 (+16 GiB, both 59.7 s before), where an in-place buffer
+      (0x78cb80000+0x30000) is open, and 39.4 s before the stop a shader
+      wrote that page through the page table (in place, so straight into
+      the objects). The trail does not say which program (no
+      `VICTORY_PROBE_MISSES`). Lead, as in `memory-misses` (the BVH
+      programs once overwrote CPU objects in the title's linear view of its
+      physical pages; a later run logged far stores from the leaf pass): a
+      page-table store at a wrong address. Next: runs with
+      `VICTORY_PROBE_MISSES=1` until one stops; the trail then names the
+      program that wrote the object's page.
