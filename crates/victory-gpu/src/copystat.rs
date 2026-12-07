@@ -463,7 +463,9 @@ pub(crate) const PART_SLOW_PAST: usize = 11;
 pub(crate) const PART_SLOW_NONE: usize = 12;
 /// The made-slot lock held while making a slot, nanoseconds.
 pub(crate) const PART_MADE_HELD: usize = 13;
-static PARTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// Waiting for the title buffers' lock (`shadow::buffers`), nanoseconds.
+pub(crate) const PART_BUFFERS_WAIT: usize = 14;
+static PARTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 pub(crate) fn part(i: usize, n: u64) {
     PARTS[i].fetch_add(n, Relaxed);
@@ -1024,10 +1026,10 @@ pub(crate) fn log(frames: f64) {
         refresh[1] / 1e6,
         clamp[1] / 1e6
     );
-    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held] =
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
+    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held, buffers_wait] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms; waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
+        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms; waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms, for the title buffers' lock (all) {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
         mk / 1e6,
         viewed / 1e6,
         keep / 1e6,
@@ -1035,6 +1037,7 @@ pub(crate) fn log(frames: f64) {
         exact / 1e6,
         views_wait / 1e6,
         made_wait / 1e6,
+        buffers_wait / 1e6,
         held / 1e6
     );
     let held: Vec<String> = crate::watch::held_times()

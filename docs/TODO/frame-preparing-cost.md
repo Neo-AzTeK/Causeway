@@ -20,6 +20,9 @@ status: open
       wanted: ~0.5 ms; gate run preparing 206 against 234 ms (improvement),
       frame within noise. Lazy fills and range collection were already
       under 1 ms.
+- [x] Pool size (2026-12-07): `VICTORY_POOL_THREADS=6` (default 3 on 12
+      logical processors) against the default, same build, 300 s each:
+      preparing 220 against 206 ms, within noise. Not a lever.
 - [ ] Page-table rewrites again: two a frame in ~25 ms, placing and writing
       the table ~6 ms of it; the copystat line now splits off collecting
       copies (and making their views) and the sections shown: measure.

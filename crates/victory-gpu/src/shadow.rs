@@ -2188,7 +2188,12 @@ struct Entry {
 static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
 
 fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let map = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_BUFFERS_WAIT, asked.elapsed().as_nanos() as u64);
+    map
 }
 
 /// Counts copies made and title buffers released: [`all`] may differ when
