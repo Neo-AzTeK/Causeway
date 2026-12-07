@@ -593,6 +593,16 @@ fn shown_now(views: &std::collections::BTreeMap<u64, SectionView>, at: u64) -> O
     Some((v.section, v.offset + (at - base) / PAGE * PAGE))
 }
 
+/// Where address `at` (a page's start) shows the section page `own`, the
+/// first page past the view showing it: a view and a buffer placed in a
+/// section both advance a page a page, so every page of the view from `at`
+/// on shows the buffer's own page too. None where `at` shows another page,
+/// or no view is known there.
+fn shows_itself_until(views: &std::collections::BTreeMap<u64, SectionView>, at: u64, own: (usize, u64)) -> Option<u64> {
+    let (&base, v) = views.range(..=at).next_back().filter(|(b, v)| at < **b + v.len)?;
+    ((v.section, v.offset + (at - base) / PAGE * PAGE) == own).then(|| (base + v.len).div_ceil(PAGE) * PAGE)
+}
+
 /// The 64 KiB unit of sections, title views and remaps (the runtime's
 /// physical page).
 const PAGE: u64 = crate::watch::PAGE as u64;
@@ -698,28 +708,44 @@ pub(crate) fn lend<'a>(
             let Some(lowest) = ranges.iter().map(|&(at, _)| at.max(start)).filter(|&at| at < start + len).min() else {
                 continue;
             };
-            for page in (lowest / PAGE * PAGE..start + len).step_by(PAGE as usize) {
+            let (end, mut page) = (start + len, lowest / PAGE * PAGE);
+            while page < end {
                 let page_offset = offset + (page - start);
-                let within: Vec<(usize, usize)> = ranges
-                    .iter()
-                    .filter_map(|&(at, n)| {
-                        let (from, to) = (at.max(page), at.saturating_add(n).min(page + PAGE));
-                        (from < to).then(|| ((from - page) as usize, (to - page) as usize))
-                    })
-                    .collect();
-                // Not lent where the address shows this very page. With no
-                // view known there (memory mapped otherwise, or one the
-                // runtime is mapping right now, between `forget` and
+                // Not lent where the address shows this very page. A view
+                // and the buffer both advance a page a page, so a view
+                // showing this one shows the buffer's own pages to its end:
+                // they are passed over at once.
+                if let Some(past) = shows_itself_until(&s.views, page, (section, page_offset)) {
+                    page = past.min(end);
+                    continue;
+                }
+                // The next page is set now: the checks below may pass over
+                // this one.
+                let this = page;
+                page += PAGE;
+                let page = this;
+                let within = || -> Vec<(usize, usize)> {
+                    ranges
+                        .iter()
+                        .filter_map(|&(at, n)| {
+                            let (from, to) = (at.max(page), at.saturating_add(n).min(page + PAGE));
+                            (from < to).then(|| ((from - page) as usize, (to - page) as usize))
+                        })
+                        .collect()
+                };
+                // With no view known there (memory mapped otherwise, or one
+                // the runtime is mapping right now, between `forget` and
                 // `title_memory_section`, which may show this page again)
                 // it is lent only if the address shows other bytes (below).
                 // Pages with no view and no declared use (mostly addresses
                 // unmapped since) are left: their GPU writes are undone only
                 // in the ranges declared (`Kept`).
-                let known = match shown_now(&s.views, page) {
-                    Some(now) if now == (section, page_offset) => continue,
-                    Some(_) => true,
-                    None if within.is_empty() => continue,
-                    None => false,
+                let (known, within) = match shown_now(&s.views, page) {
+                    Some(_) => (true, within()),
+                    None => match within() {
+                        w if w.is_empty() => continue,
+                        w => (false, w),
+                    },
                 };
                 let old = view + page_offset as usize;
                 match taken.entry(old) {
@@ -2266,6 +2292,24 @@ pub(crate) mod tests {
     }
 
     use super::{ExistingHeaps, FORM, Region, window};
+
+    /// Lending passes over a view's pages that show the buffer's own pages
+    /// in one step, and stops at a page that shows another one.
+    #[test]
+    fn a_view_showing_the_buffers_own_page_shows_them_to_its_end() {
+        use super::{PAGE, SectionView, shows_itself_until};
+        let at = 0x2_0000_0000u64;
+        let views: std::collections::BTreeMap<u64, SectionView> = [
+            (at, SectionView { len: 4 * PAGE, section: 7, offset: 8 * PAGE }),
+            // Remapped: the next address shows another page of the section.
+            (at + 4 * PAGE, SectionView { len: 2 * PAGE, section: 7, offset: 40 * PAGE }),
+        ]
+        .into();
+        assert_eq!(shows_itself_until(&views, at + PAGE, (7, 9 * PAGE)), Some(at + 4 * PAGE));
+        assert_eq!(shows_itself_until(&views, at + 4 * PAGE, (7, 12 * PAGE)), None, "another page");
+        assert_eq!(shows_itself_until(&views, at + PAGE, (8, 9 * PAGE)), None, "another section");
+        assert_eq!(shows_itself_until(&views, at + 6 * PAGE, (7, 14 * PAGE)), None, "no view");
+    }
 
     fn region(start: u64, len: u64, allocation: u64) -> Region {
         Region { start, len, allocation, committed: true, mapped: true }

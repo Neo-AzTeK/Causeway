@@ -1276,16 +1276,30 @@ pub(crate) fn lazy_within(at: usize, len: usize) -> bool {
 /// GPU is about to read that memory where it lies (copies used in place,
 /// `crate::inplace`).
 pub(crate) fn fill_lazy(at: usize, len: usize) {
+    fill_lazy_many([(at, len)]);
+}
+
+/// [`fill_lazy`] of every range `(at, len)`, with one take of the guard lock
+/// to find their pages (a submission's in-place ranges are thousands, and
+/// title threads' faults wait on that lock).
+pub(crate) fn fill_lazy_many(ranges: impl IntoIterator<Item = (usize, usize)>) {
     if crate::ledger::bytes(crate::ledger::Owner::LazyPages) <= 0 {
         return;
     }
-    let pages: Vec<usize> = {
+    let mut pages: Vec<usize> = {
         let g = guards();
-        g.lazy
-            .range(at / PAGE..at.saturating_add(len).div_ceil(PAGE))
-            .map(|(&p, _)| p)
-            .collect()
+        let mut pages = Vec::new();
+        for (at, len) in ranges {
+            pages.extend(
+                g.lazy
+                    .range(at / PAGE..at.saturating_add(len).div_ceil(PAGE))
+                    .map(|(&p, _)| p),
+            );
+        }
+        pages
     };
+    pages.sort_unstable();
+    pages.dedup();
     for page in pages {
         fill_unlocked(page);
     }

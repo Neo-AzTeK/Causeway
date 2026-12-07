@@ -2241,9 +2241,7 @@ impl Host {
             // `Shadow::refresh`) take their bytes, as host copies read them
             // at submission: the GPU reads such a page without faulting.
             // Outside the list locks: a fill may read the disk.
-            for (at, n) in used {
-                crate::watch::fill_lazy(at, n);
-            }
+            crate::watch::fill_lazy_many(used);
             crate::inplace::lend(let_go.iter().map(|(s, r)| (&**s, r)))
         };
         #[cfg(feature = "diagnostics")]
