@@ -505,7 +505,7 @@ impl Shadow {
             let _writing = crate::watch::gpu_writing(from, n);
             #[cfg(feature = "diagnostics")]
             crate::trail::copied_back(from, &title, host, "written back (memory page table)", (self.start, self.len));
-            crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
+            put_changed_into_title(from, &title, host);
         }
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {
@@ -1023,7 +1023,7 @@ impl Shadow {
                         crate::trail::wrote(start + at, n, "written back", Some((self.start, self.len)));
                         #[cfg(feature = "diagnostics")]
                         let t6 = std::time::Instant::now();
-                        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                        put_changed_into_title(start + at, title, host);
                         #[cfg(feature = "diagnostics")]
                         let t7 = std::time::Instant::now();
                         drop(writing);
@@ -1255,26 +1255,7 @@ impl Shadow {
         let title = &back.title;
         #[cfg(feature = "diagnostics")]
         let putting = crate::watch::Timed::new(crate::copystat::C::MarkedPutUs);
-        if crate::safecopy::on() {
-            // Only the dwords that differ from what was read: the
-            // title's threads may write the rest meanwhile, and a whole
-            // page put back undid their writes. A page it cannot write
-            // (unmapped since): 4 KiB at a time, the others still go.
-            let put = |a: usize, b: usize| {
-                // SAFETY: title memory; a page that faults fails the put.
-                unsafe { crate::safecopy::put_changed((from + a) as *mut u8, &title[a..b], &now[a..b]) }
-            };
-            if !put(0, n) {
-                let mut a = 0;
-                while a < n {
-                    let b = ((from + a) / 4096 * 4096 + 4096 - from).min(n);
-                    put(a, b);
-                    a = b;
-                }
-            }
-        } else {
-            crate::host::write_mapped(from as *mut u8, now.as_ptr(), n);
-        }
+        put_changed_into_title(from, title, now);
         #[cfg(feature = "diagnostics")]
         {
             drop(putting);
@@ -2833,11 +2814,40 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// Writes `now` into title memory at `at`, where `was` is what was read
+/// there: only the dwords that differ. The title's threads may write the
+/// rest meanwhile (with `VICTORY_ASYNC` they run while copy-back does), and
+/// a whole piece written back undid their writes: CPU objects sharing a
+/// page with what shaders wrote took old bytes again (a pointer to freed
+/// memory, `docs/TODO/title-read-minus-one.md`). A page it cannot write
+/// (unmapped since): 4 KiB at a time, the others still go. Without safe
+/// copies (`VICTORY_SAFE_COPY=0`), all of it through the kernel, as before.
+fn put_changed_into_title(at: usize, was: &[u8], now: &[u8]) {
+    let n = was.len().min(now.len());
+    if !crate::safecopy::on() {
+        crate::host::write_mapped(at as *mut u8, now.as_ptr(), n);
+        return;
+    }
+    let put = |a: usize, b: usize| {
+        // SAFETY: title memory; a page that faults fails the put.
+        unsafe { crate::safecopy::put_changed((at + a) as *mut u8, &was[a..b], &now[a..b]) }
+    };
+    if !put(0, n) {
+        let mut a = 0;
+        while a < n {
+            let b = ((at + a) / 4096 * 4096 + 4096 - at).min(n);
+            put(a, b);
+            a = b;
+        }
+    }
+}
+
 /// One piece after a submission: `host` is the copy now, `old` what it held
-/// before, `title` title memory now. Puts the bytes the GPU changed
-/// (`host != old`) into `title` where the title has not changed them too,
-/// and makes `host` equal to `title`. Whether `title` changed.
-fn merge_gpu(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+/// before, `title` title memory now. Makes `host` title memory with the
+/// bytes the GPU changed (`host != old`) put in where the title has not
+/// changed them too; `title` stays as read, for [`put_changed_into_title`].
+/// Whether that differs from `title`.
+fn merge_gpu(title: &[u8], host: &mut [u8], old: &[u8]) -> bool {
     // By 8 bytes, without branches: a byte the GPU changed (`host` differs
     // from `old`) takes the copy's, the others keep the title's, as
     // [`merge_bytes`] does byte by byte. The GPU writes whole runs, so most
@@ -2845,17 +2855,16 @@ fn merge_gpu(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     // ~20-60 ms a frame of copy-back (`docs/TODO/card-keeps-writes.md`).
     let mut changed = 0u64;
     let words = title.len() / 8 * 8;
-    let (tw, tr) = title.split_at_mut(words);
+    let (tw, tr) = title.split_at(words);
     let (hw, hr) = host.split_at_mut(words);
     let (ow, or) = old.split_at(words);
-    let (tw, hw, ow) = (tw.as_chunks_mut::<8>().0, hw.as_chunks_mut::<8>().0, ow.as_chunks::<8>().0);
-    for ((t, h), o) in tw.iter_mut().zip(hw.iter_mut()).zip(ow.iter()) {
+    let (tw, hw, ow) = (tw.as_chunks::<8>().0, hw.as_chunks_mut::<8>().0, ow.as_chunks::<8>().0);
+    for ((t, h), o) in tw.iter().zip(hw.iter_mut()).zip(ow.iter()) {
         let (tv, hv, ov) = (u64::from_ne_bytes(*t), u64::from_ne_bytes(*h), u64::from_ne_bytes(*o));
         let gpu = nonzero_bytes(hv ^ ov);
         let merged = (hv & gpu) | (tv & !gpu);
         changed |= merged ^ tv;
-        *t = merged.to_ne_bytes();
-        *h = *t;
+        *h = merged.to_ne_bytes();
     }
     merge_bytes(tr, hr, or) || changed != 0
 }
@@ -2869,21 +2878,21 @@ fn nonzero_bytes(x: u64) -> u64 {
     (top >> 7) * 0xff
 }
 
-fn merge_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+fn merge_bytes(title: &[u8], host: &mut [u8], old: &[u8]) -> bool {
     let mut changed = false;
-    for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old.iter()) {
+    for ((t, h), o) in title.iter().zip(host.iter_mut()).zip(old.iter()) {
         if *h != *o && *t != *h {
-            *t = *h;
             changed = true;
+        } else {
+            *h = *t;
         }
-        *h = *t;
     }
     changed
 }
 
 /// The per-byte version, for comparison in tests.
 #[cfg(test)]
-fn merge_gpu_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
+fn merge_gpu_bytes(title: &[u8], host: &mut [u8], old: &[u8]) -> bool {
     merge_bytes(title, host, old)
 }
 
@@ -3630,9 +3639,9 @@ pub(crate) mod tests {
             for (i, b) in h.iter_mut().enumerate().skip(n / 3).take(n / 3) {
                 *b = if i % 5 == 0 { o[i] } else { b.wrapping_add(3) };
             }
-            let (mut t1, mut h1, o1) = (t.clone(), h.clone(), o.clone());
-            let (mut t2, mut h2, o2) = (t, h, o);
-            assert_eq!(merge_gpu(&mut t1, &mut h1, &o1), merge_gpu_bytes(&mut t2, &mut h2, &o2));
+            let (t1, mut h1, o1) = (t.clone(), h.clone(), o.clone());
+            let (t2, mut h2, o2) = (t, h, o);
+            assert_eq!(merge_gpu(&t1, &mut h1, &o1), merge_gpu_bytes(&t2, &mut h2, &o2));
             assert_eq!((t1, h1, o1), (t2, h2, o2));
         }
     }
@@ -3643,10 +3652,10 @@ pub(crate) mod tests {
     fn merge_speed() {
         let n = 64 << 20;
         let (t, h, o) = sample(n, 7);
-        let time = |f: fn(&mut [u8], &mut [u8], &[u8]) -> bool| {
-            let (mut t, mut h, o) = (t.clone(), h.clone(), o.clone());
+        let time = |f: fn(&[u8], &mut [u8], &[u8]) -> bool| {
+            let (t, mut h, o) = (t.clone(), h.clone(), o.clone());
             let at = std::time::Instant::now();
-            f(&mut t, &mut h, &o);
+            f(&t, &mut h, &o);
             at.elapsed()
         };
         println!("per byte {:?}, per word {:?} for 64 MiB", time(merge_gpu_bytes), time(merge_gpu));
@@ -3657,13 +3666,40 @@ pub(crate) mod tests {
                 *b = b.wrapping_add(1);
             }
         }
-        let time = |f: fn(&mut [u8], &mut [u8], &[u8]) -> bool| {
-            let (mut t, mut h, o) = (t.clone(), h.clone(), o.clone());
+        let time = |f: fn(&[u8], &mut [u8], &[u8]) -> bool| {
+            let (t, mut h, o) = (t.clone(), h.clone(), o.clone());
             let at = std::time::Instant::now();
-            f(&mut t, &mut h, &o);
+            f(&t, &mut h, &o);
             at.elapsed()
         };
         println!("GPU runs: per byte {:?}, per word {:?} for 64 MiB", time(merge_gpu_bytes), time(merge_gpu));
+    }
+
+    /// A title write landing after copy-back read the piece (its threads
+    /// run meanwhile) stays: only the dwords the GPU changed are put back,
+    /// not the piece as read (which undid such writes: old pointers in CPU
+    /// objects beside what shaders wrote).
+    #[test]
+    fn a_title_write_after_the_read_is_not_undone() {
+        let p = crate::watch::tests::pool(1);
+        let read = vec![0u8; 256];
+        // The GPU wrote dwords 4..8 and 100..104.
+        let mut now = read.clone();
+        now[4..8].fill(0x11);
+        now[100..104].fill(0x22);
+        // The title, after the read, wrote bytes beside them.
+        // SAFETY: our pool.
+        unsafe {
+            std::ptr::write_bytes((p + 8) as *mut u8, 0x5A, 8);
+            std::ptr::write_bytes((p + 200) as *mut u8, 0x5A, 4);
+        }
+        put_changed_into_title(p, &read, &now);
+        // SAFETY: our pool.
+        let title = unsafe { std::slice::from_raw_parts(p as *const u8, 256) };
+        assert_eq!(&title[4..8], &[0x11; 4]);
+        assert_eq!(&title[100..104], &[0x22; 4]);
+        assert_eq!(&title[8..16], &[0x5A; 8], "the title's write kept");
+        assert_eq!(&title[200..204], &[0x5A; 4], "the title's write kept");
     }
 
     /// The GPU's bytes reach title memory unless the title changed them too,
@@ -3672,10 +3708,10 @@ pub(crate) mod tests {
     fn gpu_bytes_merge() {
         let old = vec![1u8, 2, 3, 4];
         let mut host = vec![1u8, 9, 9, 4];
-        let mut title = vec![7u8, 2, 8, 4];
-        assert!(merge_gpu(&mut title, &mut host, &old));
-        assert_eq!(title, [7, 9, 9, 4]);
-        assert_eq!(host, title);
+        let title = vec![7u8, 2, 8, 4];
+        assert!(merge_gpu(&title, &mut host, &old));
+        assert_eq!(host, [7, 9, 9, 4]);
+        assert_eq!(title, [7, 2, 8, 4], "title memory as read, for the put");
     }
 
     /// Pages shaders marked (`copy_back_marks`, `victory_shader::emit`
