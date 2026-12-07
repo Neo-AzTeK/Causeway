@@ -2618,7 +2618,21 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
         return Some(shadow.clone());
     }
     if let Some(shadow) = in_place(address, end - address) {
-        return Some(shadow);
+        // Not in place where a host copy holds the range whole already
+        // (see [`holding_whole`]): another window's, or a buffer's.
+        let host = |s: &Arc<Shadow>| s.in_place.is_none() && s.start <= address && end <= s.start + s.len;
+        let window = map.range(..=(address, u64::MAX)).rev().take(64).find_map(|(_, s)| host(s).then(|| s.clone()));
+        // Not waiting for the buffers' lock: [`find_in`] takes this one
+        // while holding it.
+        let buffer = || {
+            BUFFERS.try_lock().ok().and_then(|b| {
+                b.range(..=(address, usize::MAX))
+                    .rev()
+                    .take(64)
+                    .find_map(|(_, e)| e.shadow.as_ref().filter(|s| host(s)).cloned())
+            })
+        };
+        return Some(window.or_else(buffer).unwrap_or(shadow));
     }
     let (buffer, data, upload) = host_copy(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
