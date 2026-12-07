@@ -709,6 +709,10 @@ pub(crate) fn lend<'a>(
                 continue;
             };
             let (end, mut page) = (start + len, lowest / PAGE * PAGE);
+            // Where the declared ranges are, by start: pages with no view
+            // and none of them are passed over.
+            let mut spans: Vec<(u64, u64)> = ranges.iter().map(|&(at, n)| (at, at.saturating_add(n))).collect();
+            spans.sort_unstable();
             while page < end {
                 let page_offset = offset + (page - start);
                 // Not lent where the address shows this very page. A view
@@ -719,34 +723,41 @@ pub(crate) fn lend<'a>(
                     page = past.min(end);
                     continue;
                 }
-                // The next page is set now: the checks below may pass over
-                // this one.
-                let this = page;
-                page += PAGE;
-                let page = this;
-                let within = || -> Vec<(usize, usize)> {
-                    ranges
-                        .iter()
-                        .filter_map(|&(at, n)| {
-                            let (from, to) = (at.max(page), at.saturating_add(n).min(page + PAGE));
-                            (from < to).then(|| ((from - page) as usize, (to - page) as usize))
-                        })
-                        .collect()
-                };
                 // With no view known there (memory mapped otherwise, or one
                 // the runtime is mapping right now, between `forget` and
                 // `title_memory_section`, which may show this page again)
                 // it is lent only if the address shows other bytes (below).
                 // Pages with no view and no declared use (mostly addresses
                 // unmapped since) are left: their GPU writes are undone only
-                // in the ranges declared (`Kept`).
-                let (known, within) = match shown_now(&s.views, page) {
-                    Some(_) => (true, within()),
-                    None => match within() {
-                        w if w.is_empty() => continue,
-                        w => (false, w),
-                    },
-                };
+                // in the ranges declared (`Kept`); the next page with either
+                // is where the walk goes on.
+                let known = shown_now(&s.views, page).is_some();
+                if !known {
+                    let next_view = s.views.range(page + 1..).next().map_or(u64::MAX, |(&base, _)| base);
+                    let next_use = spans.iter().filter(|&&(_, to)| to > page).map(|&(at, _)| at.max(page) / PAGE * PAGE).min();
+                    match next_use {
+                        Some(used) if used == page => {}
+                        Some(used) if used > page && used < next_view.min(end) => {
+                            page = used;
+                            continue;
+                        }
+                        _ => {
+                            page = next_view.min(end).max(page + PAGE);
+                            continue;
+                        }
+                    }
+                }
+                // The next page is set now: what follows is this one's.
+                let this = page;
+                page += PAGE;
+                let page = this;
+                let within: Vec<(usize, usize)> = spans
+                    .iter()
+                    .filter_map(|&(at, to)| {
+                        let (from, to) = (at.max(page), to.min(page + PAGE));
+                        (from < to).then(|| ((from - page) as usize, (to - page) as usize))
+                    })
+                    .collect();
                 let old = view + page_offset as usize;
                 match taken.entry(old) {
                     std::collections::btree_map::Entry::Vacant(e) => {
