@@ -127,11 +127,13 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU; emulated mesh calls left waiting are recorded first
 /// (`crate::draw::State::flush_mesh`).
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     with_state_as(this, (false, true), f);
 }
 
 /// [`with_state`] for a draw or dispatch (counted apart in diagnostics).
+#[track_caller]
 pub(crate) fn with_draw_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     with_state_as(this, (true, true), f);
 }
@@ -149,6 +151,7 @@ fn with_indirect_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut c
     with_state_as(this, (true, false), f);
 }
 
+#[track_caller]
 fn with_state_as(this: This, (draw, flush): (bool, bool), f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     // SAFETY: the title passes one of our lists.
@@ -174,6 +177,7 @@ fn with_state_as(this: This, (draw, flush): (bool, bool), f: impl FnOnce(&crate:
 /// [`host_list`], with the list's waiting emulated mesh calls recorded
 /// first: for title commands recorded straight into the host list.
 #[cfg(windows)]
+#[track_caller]
 fn flushed<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list(this)?;
     // SAFETY: the title passes one of our lists.

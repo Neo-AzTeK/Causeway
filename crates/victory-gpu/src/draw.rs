@@ -3003,10 +3003,13 @@ impl State {
     /// ([`State::execute_mesh_emulated`]) as one batch
     /// (`crate::mesh::run_batch`), each pass bound with the title state of
     /// its call. Called before anything else is recorded into the list.
+    #[track_caller]
     pub(crate) fn flush_mesh(&mut self, list: &HostList) {
         if self.mesh_queue.is_empty() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::mesh_flush(std::panic::Location::caller(), self.mesh_queue.len() as u64);
         let queue = std::mem::take(&mut self.mesh_queue);
         let Some(scratch) = crate::mesh::scratch() else {
             return;

@@ -541,6 +541,20 @@ pub(crate) fn range(src: usize, len: usize, bytes: u64, us: u64, kind: u32) {
 static SNAPSHOTS: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
 
 /// A snapshot of `bytes` of the copy of `[start, start + len)`.
+/// Emulated mesh batches by where in our code the call that ended each
+/// was recorded: (batches, calls).
+type Ended = HashMap<(&'static str, u32), (u64, u64)>;
+static MESH_FLUSHES: Mutex<Option<Ended>> = Mutex::new(None);
+
+/// A batch of `calls` emulated mesh calls ran, ended by a call recorded at
+/// `at` (`crate::draw::State::flush_mesh`).
+pub(crate) fn mesh_flush(at: &'static std::panic::Location<'static>, calls: u64) {
+    let mut map = MESH_FLUSHES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.get_or_insert_with(HashMap::new).entry((at.file(), at.line())).or_default();
+    e.0 += 1;
+    e.1 += calls;
+}
+
 pub(crate) fn snapshot(start: u64, len: u64, bytes: u64) {
     *SNAPSHOTS
         .lock()
@@ -1054,6 +1068,24 @@ pub(crate) fn log(frames: f64) {
         .map(|((start, len), bytes)| format!("{start:#x}+{len:#x} {:.1} MB", *bytes as f64 / 1e6 / frames))
         .collect();
     tracing::info!("  snapshots per frame by copy: {}", snapshots.join(", "));
+    let mut flushes: Vec<_> =
+        MESH_FLUSHES.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten().collect();
+    flushes.sort_by_key(|&(_, (n, _))| std::cmp::Reverse(n));
+    let (batches, calls) = flushes.iter().fold((0, 0), |(b, c), (_, (n, k))| (b + n, c + k));
+    let ended: Vec<String> = flushes
+        .iter()
+        .take(8)
+        .map(|((file, line), (n, k))| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {:.1} ({:.0} calls)", *n as f64 / frames, *k as f64 / frames)
+        })
+        .collect();
+    tracing::info!(
+        "  emulated mesh batches per frame: {:.1} of {:.0} calls; ended by: {}",
+        batches as f64 / frames,
+        calls as f64 / frames,
+        ended.join(", ")
+    );
     tracing::info!(
         "refresh batches per frame: {:.0} flushes, {:.0} invalidations; {:.0} refreshes of unchanged          ranges skipped, {:.0} run in {:.1} ms; {:.0} shader-write ranges scanned in {:.1} ms",
         c[C::BatchFlushes as usize],

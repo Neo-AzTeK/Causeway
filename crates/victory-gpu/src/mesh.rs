@@ -1303,4 +1303,227 @@ pub(crate) mod gpu_tests {
         let title = unsafe { data.cast::<u32>().read_volatile() };
         assert_eq!(title, 70_000, "the title's records are read, not written");
     }
+
+    /// Timing, run by hand (`--ignored --nocapture`): what one emulated
+    /// mesh call of one group costs on this card through the indirect
+    /// signature the emulated path uses (its root views set per record),
+    /// against the same program dispatched directly with the views set by
+    /// the list. Calls one after another, no barriers between (as in a
+    /// batch), then each after a barrier.
+    #[test]
+    #[ignore]
+    fn indirect_root_views_cost() {
+        const CALLS: u32 = 512;
+        const STAMPS: u32 = 9;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let scratch = scratch().expect("mesh scratch");
+        let p = passes(host);
+        let device = &host.device;
+        let signatures = signatures(device, (&p.compute.0, p.layout.compute), (&p.draw.0, p.layout.draw)).unwrap();
+        // The same program on a root with one constant more, set per record.
+        let (_, cs) = program(true);
+        let all = D3D12_SHADER_VISIBILITY_ALL;
+        let constant = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: MESH_SPACE, Num32BitValues: 1 },
+            },
+            ShaderVisibility: all,
+        };
+        let params = [
+            view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, all),
+            view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, all),
+            view(D3D12_ROOT_PARAMETER_TYPE_SRV, 1, all),
+            constant,
+        ];
+        let (croot, _) = crate::pipeline::host::root_signature(device, &params, &[], true).unwrap();
+        // SAFETY: a description pointing at a live shader and root.
+        let cpso: ID3D12PipelineState = unsafe {
+            device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&croot),
+                    CS: code(&cs.dxil),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let constant_signature = {
+            let mut c = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, ..Default::default() };
+            c.Anonymous.Constant = D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                RootParameterIndex: 3,
+                DestOffsetIn32BitValues: 0,
+                Num32BitValuesToSet: 1,
+            };
+            let args = [c, D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() }];
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 16,
+                NumArgumentDescs: 2,
+                pArgumentDescs: args.as_ptr(),
+                NodeMask: 0,
+            };
+            let mut out: Option<ID3D12CommandSignature> = None;
+            // SAFETY: the description points at live arguments.
+            unsafe { device.CreateCommandSignature(&desc, &croot, &mut out).unwrap() };
+            out.unwrap()
+        };
+        // SAFETY: live buffers.
+        let (base, bases) = unsafe { (scratch.buffer.GetGPUVirtualAddress(), scratch.bases.GetGPUVirtualAddress()) };
+        let views = [base, base + u64::from(LANES * p.layout.stride), bases];
+        let (records, data) = host.upload_buffer(u64::from(CALLS * (DISPATCH_RECORD + 16 + DRAW_RECORD))).unwrap();
+        // SAFETY: our mapped buffer, written before the list runs.
+        unsafe {
+            let w = data.cast::<u32>();
+            for r in 0..CALLS as usize {
+                let at = r * DISPATCH_RECORD as usize / 4;
+                for (k, a) in views.into_iter().enumerate() {
+                    w.add(at + 2 * k).write_volatile(a as u32);
+                    w.add(at + 2 * k + 1).write_volatile((a >> 32) as u32);
+                }
+                for k in 0..3 {
+                    w.add(at + 6 + k).write_volatile(1);
+                }
+            }
+            // Draw records last: the group's vertices and triangles.
+            let draws = (CALLS * (DISPATCH_RECORD + 16)) as usize / 4;
+            for r in 0..CALLS as usize {
+                let at = draws + r * DRAW_RECORD as usize / 4;
+                let words = [
+                    views[0] as u32,
+                    (views[0] >> 32) as u32,
+                    views[1] as u32,
+                    (views[1] >> 32) as u32,
+                    LANES * 12,
+                    DXGI_FORMAT_R32_UINT.0 as u32,
+                    LANES * 3,
+                    1,
+                    0,
+                    0,
+                    0,
+                ];
+                for (k, v) in words.into_iter().enumerate() {
+                    w.add(at + k).write_volatile(v);
+                }
+            }
+            // Constant records after them: the slot, one group.
+            let after = (CALLS * DISPATCH_RECORD) as usize / 4;
+            for r in 0..CALLS as usize {
+                for (k, v) in [r as u32, 1, 1, 1].into_iter().enumerate() {
+                    w.add(after + 4 * r + k).write_volatile(v);
+                }
+            }
+        }
+        let near = host.default_buffer(u64::from(CALLS * (DISPATCH_RECORD + 16 + DRAW_RECORD))).unwrap();
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
+                    &mut heap,
+                )
+                .unwrap();
+        }
+        let heap = heap.unwrap();
+        let (back, stamps) = host.shared_buffer(u64::from(STAMPS) * 8).unwrap();
+        let barrier = crate::indirect::uav_barrier();
+        let (_rt, rtv, list) = target(host);
+        let l = &list.list;
+        let [vertices, triangles, first] = p.layout.compute;
+        // SAFETY: an open list; live objects; the stamps are read after the
+        // list has run.
+        let (ticks, frequency) = unsafe {
+            l.CopyBufferRegion(&near, 0, &records, 0, u64::from(CALLS * (DISPATCH_RECORD + 16 + DRAW_RECORD)));
+            l.ResourceBarrier(&[crate::host::transition(
+                &near,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            )]);
+            l.ResourceBarrier(&[crate::host::transition(
+                &scratch.buffer,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            l.SetComputeRootSignature(&p.compute.0);
+            l.SetPipelineState(&p.compute.1);
+            l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            let mut stamp = 1;
+            for fenced in [false, true] {
+                for r in 0..CALLS {
+                    if fenced {
+                        l.ResourceBarrier(std::slice::from_ref(&barrier));
+                    }
+                    l.ExecuteIndirect(&signatures.0, 1, &near, u64::from(r * DISPATCH_RECORD), None, 0);
+                }
+                l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+                stamp += 1;
+                for _ in 0..CALLS {
+                    if fenced {
+                        l.ResourceBarrier(std::slice::from_ref(&barrier));
+                    }
+                    l.SetComputeRootUnorderedAccessView(vertices, views[0]);
+                    l.SetComputeRootUnorderedAccessView(triangles, views[1]);
+                    l.SetComputeRootShaderResourceView(first, views[2]);
+                    l.Dispatch(1, 1, 1);
+                }
+                l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+                stamp += 1;
+            }
+            l.SetComputeRootSignature(&croot);
+            l.SetPipelineState(&cpso);
+            l.SetComputeRootUnorderedAccessView(vertices, views[0]);
+            l.SetComputeRootUnorderedAccessView(triangles, views[1]);
+            l.SetComputeRootShaderResourceView(first, views[2]);
+            for fenced in [false, true] {
+                for r in 0..CALLS {
+                    if fenced {
+                        l.ResourceBarrier(std::slice::from_ref(&barrier));
+                    }
+                    l.ExecuteIndirect(&constant_signature, 1, &near, u64::from(CALLS * DISPATCH_RECORD + 16 * r), None, 0);
+                }
+                l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+                stamp += 1;
+            }
+            // Draws of what the last call wrote.
+            l.ResourceBarrier(&[crate::host::transition(&scratch.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ)]);
+            let mut bind = binder(&list, &p, &rtv);
+            bind(false);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let draws_at = u64::from(CALLS * (DISPATCH_RECORD + 16));
+            for r in 0..CALLS {
+                l.ExecuteIndirect(&signatures.1, 1, &near, draws_at + u64::from(r * DRAW_RECORD), None, 0);
+            }
+            l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+            stamp += 1;
+            let ibv = D3D12_INDEX_BUFFER_VIEW { BufferLocation: views[1], SizeInBytes: LANES * 12, Format: DXGI_FORMAT_R32_UINT };
+            for _ in 0..CALLS {
+                l.SetGraphicsRootShaderResourceView(p.layout.draw, views[0]);
+                l.IASetIndexBuffer(Some(&ibv));
+                l.DrawIndexedInstanced(LANES * 3, 1, 0, 0, 0);
+            }
+            l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, stamp);
+            l.ResourceBarrier(&[crate::host::transition(&scratch.buffer, READ, D3D12_RESOURCE_STATE_COMMON)]);
+            l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, STAMPS, &back, 0);
+            list.close();
+            host.execute(&[&list]);
+            let t: Vec<u64> = (0..STAMPS as usize).map(|i| stamps.cast::<u64>().add(i).read_volatile()).collect();
+            (t, host.queue.GetTimestampFrequency().unwrap() as f64)
+        };
+        let us = |i: usize| (ticks[i + 1] - ticks[i]) as f64 / frequency * 1e6 / f64::from(CALLS);
+        eprintln!(
+            "one-group mesh call, us each ({}): together: indirect {:.2}, direct {:.2}, indirect with a constant {:.2}; after a barrier: indirect {:.2}, direct {:.2}, indirect with a constant {:.2}; draws: indirect {:.2}, direct {:.2}",
+            host.caps.adapter.name,
+            us(0),
+            us(1),
+            us(4),
+            us(2),
+            us(3),
+            us(5),
+            us(6),
+            us(7)
+        );
+    }
 }
