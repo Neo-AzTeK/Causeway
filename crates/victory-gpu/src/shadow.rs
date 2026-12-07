@@ -1910,6 +1910,7 @@ mod stale_back {
                     gpu_blocks = gpu,
                     elsewhere = ?elsewhere.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
                     copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
+                    writers = crate::memory::miss_probe::host_copy_writers(page),
                     "copy-back over a page shown elsewhere: only blocks shaders changed (probe)"
                 );
             }
