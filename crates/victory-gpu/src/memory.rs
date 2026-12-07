@@ -1292,6 +1292,8 @@ impl Shared {
     /// back, the table rewritten. Only while no submission runs (the GPU
     /// reads the table and the views).
     fn rewrite(&mut self, heap: &HostHeap, now: u64) {
+        #[cfg(feature = "diagnostics")]
+        let collecting = crate::watch::Timed::new(crate::copystat::C::MemCopiesUs);
         let copies = crate::shadow::for_tables();
         let live: HashSet<usize> = copies.iter().map(|c| Arc::as_ptr(c) as usize).collect();
         self.pairs.retain(|copy, slots| {
@@ -1351,6 +1353,10 @@ impl Shared {
                 }
             })
             .collect();
+        #[cfg(feature = "diagnostics")]
+        drop(collecting);
+        #[cfg(feature = "diagnostics")]
+        let showing = crate::watch::Timed::new(crate::copystat::C::MemShownUs);
         let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
         for (id, buffer, size) in &shown.sections {
             if self.sections.contains_key(id) {
@@ -1385,6 +1391,8 @@ impl Shared {
                 Some(Seen { start, len, offset, size: *size, pairs: sections.get(id)?, section: *id })
             })
             .collect();
+        #[cfg(feature = "diagnostics")]
+        drop(showing);
         let regions: Vec<usize> = MISSES.lock().unwrap_or_else(|e| e.into_inner()).regions.iter().copied().collect();
         // The last layout's memory, where no list holds it any more.
         let (mut owner, mut places) = match Arc::get_mut(&mut self.layout) {

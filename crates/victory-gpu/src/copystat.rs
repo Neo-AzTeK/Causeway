@@ -173,6 +173,10 @@ pub(crate) enum C {
     MemPlaceUs,
     MemTableUs,
     MemTableDwords,
+    /// Of page-table rewrites: the copies collected and their views made,
+    /// the sections shown and their views (microseconds).
+    MemCopiesUs,
+    MemShownUs,
     PrepareUs,
     /// Title heap slots synced (their page written), and of all mirrored
     /// slots those made again.
@@ -780,11 +784,13 @@ pub(crate) fn log(frames: f64) {
         ];
         crate::descriptor::log_syncs(frames);
         tracing::info!(
-            "title-memory steps per frame: every buffer {:.1} ms, missed covered {:.1} ms, {:.0} page-table rewrites in {:.1} ms (placing {:.1} ms, table written {:.1} ms, {:.0} dwords), {:.0} copies added in {:.1} ms",
+            "title-memory steps per frame: every buffer {:.1} ms, missed covered {:.1} ms, {:.0} page-table rewrites in {:.1} ms (copies and their views {:.1} ms, sections shown {:.1} ms, placing {:.1} ms, table written {:.1} ms, {:.0} dwords), {:.0} copies added in {:.1} ms",
             ms(c[C::MemEagerUs as usize]),
             ms(c[C::MemCoverUs as usize]),
             c[C::MemRewrites as usize],
             ms(c[C::MemRewriteUs as usize]),
+            ms(c[C::MemCopiesUs as usize]),
+            ms(c[C::MemShownUs as usize]),
             ms(c[C::MemPlaceUs as usize]),
             ms(c[C::MemTableUs as usize]),
             c[C::MemTableDwords as usize],

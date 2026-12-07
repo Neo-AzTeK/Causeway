@@ -14,6 +14,15 @@ status: open
       map of ~125,000 section pages made afresh each time). Built in kept
       memory, the map only for the misses probe: ~16 ms and ~4,200 faults
       (merge gate; preparing as a whole within its noise).
+- [x] In-place lending (2026-12-07): ~32 ms a frame with nothing lent,
+      all of it the pass over every mapped view (`inplace::lend`, made at
+      every submission whatever was wanted). Skipped when no page is
+      wanted: ~0.5 ms; gate run preparing 206 against 234 ms (improvement),
+      frame within noise. Lazy fills and range collection were already
+      under 1 ms.
+- [ ] Page-table rewrites again: two a frame in ~25 ms, placing and writing
+      the table ~6 ms of it; the copystat line now splits off collecting
+      copies (and making their views) and the sections shown: measure.
 - [ ] Preparing's other parts, per frame (copy stats, gate runs): refresh
       batches ~55 ms, the last batch ~39 ms, heaps ~30 ms and heaps synced
       ~28 ms (~344,000 slots checked, ~31,000 made), GPU writes ~24 ms. The
