@@ -31,6 +31,21 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       replays at ~713 ms of command time: title compute ~295, mesh
       compute ~140 (~27 µs each, 4,100 calls), detiling ~39 ms; its
       `--compare` runs out of memory.
+      Live share (2026-12-07, `VICTORY_PROBE_NO_MESH=1` drops every
+      emulated call, run nomesh-1 against brw-1): GPU 295 against 388 ms,
+      so the path still costs ~90 ms a frame. Its calls' times in
+      `--timing detailed` (never under 17 µs, while the title's own
+      indirect dispatches go down to 1 µs) are mostly the driver's: on
+      the GTX 1070 an indirect compute call whose signature sets root
+      arguments (views or one constant alike) costs ~20 µs after a
+      barrier and ~2.5 µs back to back, against ~1.4 and ~0.2 µs for the
+      same program dispatched directly; indirect draws with a root view
+      cost as direct ones (`mesh` test `indirect_root_views_cost`, run by
+      hand). Live, a batch pays the ~20 µs once: wrec-44 has 239 batches,
+      mean ~19 calls, 73 of one call, so ~15 ms a frame of it. Most
+      batches end with another starting at once in the same list:
+      copystat's "emulated mesh batches per frame" line names what ended
+      them.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
