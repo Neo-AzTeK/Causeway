@@ -2221,6 +2221,8 @@ impl Host {
             // Each range once: lists declare overlapping views many times.
             let mut used: std::collections::BTreeSet<(usize, usize)> =
                 std::collections::BTreeSet::new();
+            #[cfg(feature = "diagnostics")]
+            let collecting = crate::watch::Timed::new(crate::copystat::C::LendCollectUs);
             for list in runs {
                 let deferred = list.deferred();
                 let_go.extend(
@@ -2241,7 +2243,16 @@ impl Host {
             // `Shadow::refresh`) take their bytes, as host copies read them
             // at submission: the GPU reads such a page without faulting.
             // Outside the list locks: a fill may read the disk.
+            #[cfg(feature = "diagnostics")]
+            {
+                drop(collecting);
+                crate::copystat::add(crate::copystat::C::LendRanges, used.len() as u64);
+            }
+            #[cfg(feature = "diagnostics")]
+            let filling = crate::watch::Timed::new(crate::copystat::C::LendFillUs);
             crate::watch::fill_lazy_many(used);
+            #[cfg(feature = "diagnostics")]
+            drop(filling);
             crate::inplace::lend(let_go.iter().map(|(s, r)| (&**s, r)))
         };
         #[cfg(feature = "diagnostics")]

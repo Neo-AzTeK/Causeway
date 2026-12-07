@@ -146,6 +146,11 @@ pub(crate) enum C {
     JournalUs,
     ConvertUs,
     LendUs,
+    /// Of lending: the lists' in-place ranges collected (ranges, time), and
+    /// their pages disk loads left without bytes filled (time).
+    LendRanges,
+    LendCollectUs,
+    LendFillUs,
     /// Of title-memory steps (`memory::prepare`): every buffer copied for
     /// shown sections, missed ranges covered, page tables rewritten (calls,
     /// time), copies added to the batch (copies, time).
@@ -777,6 +782,13 @@ pub(crate) fn log(frames: f64) {
             c[C::MemTableDwords as usize],
             c[C::MemAdded as usize],
             ms(c[C::MemAddUs as usize]),
+        );
+        tracing::info!(
+            "in-place lending per frame: {:.0} ranges collected in {:.1} ms, fills {:.1} ms, the rest (lending) {:.1} ms",
+            c[C::LendRanges as usize],
+            ms(c[C::LendCollectUs as usize]),
+            ms(c[C::LendFillUs as usize]),
+            ms(c[C::LendUs as usize] - c[C::LendCollectUs as usize] - c[C::LendFillUs as usize]),
         );
         let all = c[C::PrepareUs as usize];
         let named: f64 = parts.iter().map(|(_, v)| v).sum();
