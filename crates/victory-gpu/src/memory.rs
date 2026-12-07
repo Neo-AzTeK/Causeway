@@ -1135,7 +1135,13 @@ fn table_into(
     // views of the same buffer use (a title buffer copied before the
     // section view around it was opened), and their writes reach title
     // memory by copy-back, not in place under that copy.
-    let placed = |k: usize| in_place.get(k).copied().unwrap_or(false);
+    // `VICTORY_TABLE_IN_PLACE=1` (experiment): in-place copies last, so
+    // they keep their pages, and shaders reaching a page by its address
+    // see what the views of the buffer used in place write (the BVH
+    // builder's passes, problem `title-read-minus-one`).
+    static IN_PLACE_WINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wins = *IN_PLACE_WINS.get_or_init(|| std::env::var("VICTORY_TABLE_IN_PLACE").is_ok_and(|v| v == "1"));
+    let placed = |k: usize| in_place.get(k).copied().unwrap_or(false) != wins;
     let mut order: Vec<usize> = (0..copies.len()).collect();
     order.sort_by_key(|&k| (std::cmp::Reverse(placed(k)), std::cmp::Reverse(copies[k].1)));
     let Scratch { level1, owner, seen, dwords } = scratch;
