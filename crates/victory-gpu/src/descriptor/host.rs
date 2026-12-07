@@ -47,9 +47,7 @@ pub(crate) struct HostHeap {
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Made>,
     /// Per title slot, the record key it was made from, once made in full
-    /// and not left for draws (`Made::postponed`), or noted past the host's
-    /// slots; [`EMPTY`] where no record is and nothing is left to undo; 0
-    /// otherwise. A table read
+    /// and not left for draws (`Made::postponed`); 0 otherwise. A table read
     /// of a slot ready with the record the title holds there takes no lock
     /// ([`HostHeap::mirror`]): the draw names the slot, whose descriptor the
     /// card reads when the list runs, so the read is as if it had taken
@@ -194,10 +192,6 @@ struct Made {
     making: Vec<((u32, u64, bool), HostCopy)>,
     making_slots: std::collections::HashSet<u32>,
 }
-
-/// [`HostHeap::ready`] for a slot holding no record with its key forgotten
-/// and no pool slot: generation 0, which no record has.
-const EMPTY: u64 = 1;
 
 /// Frames without a read (read marks or a table) after which a slot made
 /// with a placed texture's view may be given back when video memory is
@@ -1180,16 +1174,9 @@ impl HostHeap {
         if tabled {
             self.tabled[index as usize].store((frame as u32).wrapping_add(1).max(1), Relaxed);
         }
-        // Made from this record in full already, or nothing there with
-        // nothing left to undo: no lock ([`HostHeap::ready`]).
-        let ready = self.ready[index as usize].load(Acquire);
-        if ready == EMPTY && tag != VIEW_TAG {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::part(crate::copystat::PART_READY, 1);
-            return None;
-        }
+        // Made from this record in full already: no lock ([`HostHeap::ready`]).
         if tag == VIEW_TAG
-            && ready == key
+            && self.ready[index as usize].load(Acquire) == key
             && let Some(view) = view_at(i, generation)
         {
             #[cfg(feature = "diagnostics")]
@@ -1220,9 +1207,6 @@ impl HostHeap {
                 }
             }
             self.unmap(index);
-            if tag != VIEW_TAG {
-                self.ready[index as usize].store(EMPTY, Release);
-            }
             return None;
         };
         // Made from this record already; one left for draws (postponed)
@@ -1240,8 +1224,6 @@ impl HostHeap {
                 made.queue.remove(&index);
             }
             self.unmap(index);
-            // Read again with this record, it is made already (`done`).
-            self.ready[index as usize].store(key, Release);
             return Some(view);
         }
         #[cfg(feature = "diagnostics")]
@@ -3836,12 +3818,11 @@ mod tests {
         let second = heap.mirror(2, handle(&mut slots, 2), true).expect("a view");
         assert!(second != first, "the new record's view");
         assert_eq!(heap.ready[2].load(Relaxed), key(&slots, 2), "ready with the new record");
-        // No view there any more: nothing read; read again, nothing to undo.
+        // No view there any more: nothing read, not ready.
         slots[2] = [0; 8];
         assert!(heap.mirror(2, handle(&mut slots, 2), true).is_none());
-        assert_eq!(heap.ready[2].load(Relaxed), EMPTY);
-        assert!(heap.mirror(2, handle(&mut slots, 2), true).is_none());
-        // A view written there again is made, not taken for the empty slot.
+        assert_eq!(heap.ready[2].load(Relaxed), 0);
+        // A view written there again is made, ready with it.
         super::super::record(handle(&mut slots, 2), View::Placed(false, resource, desc));
         assert!(heap.mirror(2, handle(&mut slots, 2), true).is_some());
         assert_eq!(heap.ready[2].load(Relaxed), key(&slots, 2));
