@@ -263,6 +263,11 @@ pub(crate) fn copied_back(at: usize, title: &[u8], now: &[u8], what: &'static st
     let n = title.len().min(now.len());
     let (mut k, mut runs, mut changed) = (0, 0, 0);
     while k < n {
+        // Equal words skipped whole: most of a page is.
+        if k % 8 == 0 && k + 8 <= n && title[k..k + 8] == now[k..k + 8] {
+            k += 8;
+            continue;
+        }
         if title[k] == now[k] {
             k += 1;
             continue;
@@ -276,7 +281,7 @@ pub(crate) fn copied_back(at: usize, title: &[u8], now: &[u8], what: &'static st
             wrote(at + from, k - from, what, Some(copy));
         }
         runs += 1;
-        if LINES.load(Ordering::Relaxed) >= 64 {
+        if runs > 32 || LINES.load(Ordering::Relaxed) >= 64 {
             continue;
         }
         let (lo, hi) = (from.saturating_sub(BESIDE) & !7, (k + BESIDE).min(n) & !7);
@@ -299,18 +304,33 @@ pub(crate) fn copied_back(at: usize, title: &[u8], now: &[u8], what: &'static st
     changed
 }
 
-/// Whether `word` points into a loaded image.
+/// Whether `word` points into a loaded image. The answer is kept per
+/// 64 KiB (the allocation granularity: one allocation each), as GPU data
+/// is full of title addresses and a query per word cost copy-back seconds
+/// a frame.
 pub(crate) fn in_image(word: u64) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    static KNOWN: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
     // Canonical user addresses above the low 4 GiB only: small numbers
     // and floats in a high half are not pointers.
     if !(0x1_0000_0000..0x8000_0000_0000).contains(&word) {
         return false;
     }
+    let granule = word >> 16;
+    if let Some(&known) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&granule) {
+        return known;
+    }
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: a query of our own address space into a local.
     let got = unsafe { VirtualQuery(word as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    got != 0 && info.Type == MEM_IMAGE
+    let image = got != 0 && info.Type == MEM_IMAGE;
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(HashMap::new);
+    if known.len() >= 1 << 16 {
+        known.clear();
+    }
+    known.insert(granule, image);
+    image
 }
 
 /// Copy-backs (`VICTORY_PROBE_EMPTY_BOUNDS`): `gpu` is what a host copy of
@@ -645,5 +665,18 @@ mod tests {
         let next = noted((page + PAGE) as u64);
         assert!(next.contains("+0x0..+0x8"), "{next}");
         assert_eq!(n.matches("ago").count(), WRITES);
+    }
+
+    /// Copy-back counts the bytes it changed, run by run, across equal
+    /// words skipped whole and runs that straddle a word.
+    #[test]
+    fn copied_back_counts_changed_bytes() {
+        let title = vec![0u8; 256];
+        let mut now = title.clone();
+        now[6..11].fill(1);
+        now[100] = 2;
+        now[248..256].fill(3);
+        let n = copied_back(0x7000_0000_0000, &title, &now, "test", (0, 0));
+        assert_eq!(n, 5 + 1 + 8);
     }
 }
