@@ -18,6 +18,14 @@ GPU part cut by about fifteen and the parts overlapped or cut.
 
 ## Next
 
+- [x] Emulated mesh passes (2026-12-07): replaying wrec-42 without the
+      mesh pipelines takes the frame from 588 to 389 ms on the card; the
+      ~3,800 emulated indirect mesh calls a frame come in ~50 runs (mean
+      ~70 calls), each call switching between compute and draw work and
+      waiting for the scratch twice. Run in batches (`mesh::run_batch`):
+      gate run GPU 440 against 488 ms (improvement), no group past the
+      scratch, world frames alike. Left: direct mesh dispatches one by one;
+      the converters' one-lane passes with a barrier between each.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
