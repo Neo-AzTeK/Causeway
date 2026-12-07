@@ -39,11 +39,6 @@ const KINDS: [&str; 4] = ["buffer", "unordered buffer", "placed texture", "other
 #[derive(Default)]
 pub(crate) struct Viewed {
     inner: Mutex<Inner>,
-    /// Held while a submission uploads the heap's textures ([`uploads`]):
-    /// the title releasing a texture waits for it ([`forget`]), and its
-    /// slots change meanwhile ([`Viewed::set`], under `inner` alone). Held
-    /// before `inner`, never after.
-    uploading: Mutex<()>,
 }
 
 type Range = (usize, u64, u64, bool);
@@ -299,7 +294,7 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     // the copy queue.
     let apart = spread || copies.is_some();
     // Spread: the CPU way's textures, refreshed together once all are
-    // known, then recorded; their heaps' uploads stay held until then.
+    // known, then recorded; their heaps stay locked until then.
     let mut held = Vec::new();
     let mut cpu: Vec<(This, windows::Win32::Graphics::Direct3D12::ID3D12Resource)> = Vec::new();
     let mut stagings: Vec<Arc<crate::texture::Staging>> = Vec::new();
@@ -323,22 +318,16 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
     let mut looked: Vec<usize> = Vec::new();
     for viewed in heaps {
         // Held while uploading: the title releasing a texture (and its
-        // memory) waits in `forget`. The slots are not: the title's threads
-        // binding views change them meanwhile, and a texture viewed after
-        // the look below waits for the next submission, as one viewed
-        // after the lists were recorded does.
-        let uploading = viewed.uploading.lock().unwrap_or_else(|e| e.into_inner());
-        let looking: Vec<usize> = {
-            let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if listed {
-                wanted
-                    .iter()
-                    .copied()
-                    .filter(|r| inner.textures.contains_key(r))
-                    .collect()
-            } else {
-                inner.textures.keys().copied().collect()
-            }
+        // memory) waits in `forget`.
+        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let looking: Vec<usize> = if listed {
+            wanted
+                .iter()
+                .copied()
+                .filter(|r| inner.textures.contains_key(r))
+                .collect()
+        } else {
+            inner.textures.keys().copied().collect()
         };
         for r in looking {
             if !done.insert(r) {
@@ -404,7 +393,7 @@ pub(crate) fn uploads(heaps: &[Arc<Viewed>]) -> Option<Uploads> {
             }
         }
         if apart {
-            held.push(uploading);
+            held.push(inner);
         }
     }
     if !stagings.is_empty() {
@@ -605,7 +594,6 @@ pub(crate) fn register(viewed: &Arc<Viewed>) {
 pub(crate) fn forget(resource: usize) {
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for viewed in heaps.iter().filter_map(std::sync::Weak::upgrade) {
-        let _uploaded = viewed.uploading.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.textures.remove(&resource).is_some() {
             inner
@@ -721,41 +709,6 @@ mod tests {
             "uploads waited on a lock it held"
         );
         assert!(viewed.inner.try_lock().is_ok(), "the heap's lock is let go");
-        assert!(viewed.uploading.try_lock().is_ok(), "the heap's upload lock is let go");
-    }
-
-    /// While a submission uploads a heap's textures, the title's threads
-    /// still change its slots (binding views must not wait for uploads),
-    /// and the title releasing a texture waits until the uploads end.
-    #[test]
-    fn slots_change_while_uploads_hold_the_heap() {
-        let viewed = Arc::new(Viewed::default());
-        register(&viewed);
-        let uploading = viewed.uploading.lock().unwrap();
-        let (set, was_set) = std::sync::mpsc::channel();
-        let v = viewed.clone();
-        std::thread::spawn(move || {
-            v.set(7, None, false);
-            let _ = set.send(());
-        });
-        assert!(
-            was_set.recv_timeout(std::time::Duration::from_secs(60)).is_ok(),
-            "a slot changed while the uploads held the heap"
-        );
-        let (gone, was_gone) = std::sync::mpsc::channel();
-        let (started, has_started) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = started.send(());
-            forget(0x7e57_0000);
-            let _ = gone.send(());
-        });
-        has_started.recv().unwrap();
-        assert!(was_gone.try_recv().is_err(), "forget waits for the uploads");
-        drop(uploading);
-        assert!(
-            was_gone.recv_timeout(std::time::Duration::from_secs(60)).is_ok(),
-            "forget ends once the uploads let the heap go"
-        );
     }
 
     /// The heap's textures read the same when the CPU way's copies run on
