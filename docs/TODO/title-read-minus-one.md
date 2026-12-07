@@ -197,3 +197,20 @@ stops.
       4096 checked), what 16-bit block hashes give by chance; at 64-byte
       blocks (watch-9) 2 such pages. No sign yet of copy-backs undoing
       title writes outside the stop's event. Probe now at 32-bit hashes.
+- [x] watch-11 (no stop): at 32-bit block hashes the stale write-back probe
+      found 14 real cases, all in one 4 MiB copy (0x96a400000): title
+      memory held floats in blocks the GPU never changed, and the copy
+      (zeros) was about to be put over them. Cause, from the code: the
+      page-table and declared-range copy-backs open the page for their put
+      (`gpu_writing`) and take it again after (`Tracked::taken`, guarded,
+      unchanged); a title write (or another copy's put) while it was open
+      landed with no fault and was left out of the copy, and the next
+      copy-back put the copy's old bytes over it. Also a write between the
+      changed check and the title read was taken for the copy's bytes from
+      before. Fixed: the page is read back after the take and marked
+      changed where it differs (`watch::written_while_open`, counted in
+      the "change checks" line), and the changed check runs again after
+      the read (page-table and marked copy-backs).
+      shortcut: a title write landing between that read and the put, on a
+      dword the GPU changed too, still loses to the GPU's (a
+      compare-exchange put would keep it).
