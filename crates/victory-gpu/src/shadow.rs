@@ -2364,17 +2364,13 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, window);
     };
-    if map.get(&key)?.shadow.is_none()
-        && let Some(shadow) = holding_whole(&map, key)
-    {
-        map.get_mut(&key)?.shadow = Some(shadow.clone());
-        changed();
-        return Some(shadow);
-    }
+    let held = map.get(&key)?.shadow.is_none().then(|| holding_whole(&map, key)).flatten();
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         if let Some(shadow) = in_place(key.0, len) {
+            // Not in place where a host copy holds it whole already.
+            let shadow = held.unwrap_or(shadow);
             entry.shadow = Some(shadow.clone());
             changed();
             return Some(shadow);
@@ -2404,8 +2400,8 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
 }
 
 /// A host copy made before that holds title buffer `key` whole: an
-/// enclosing buffer's or a loose window's. The buffer takes it rather than
-/// a copy of its own in place: the page table gives a page held whole by a
+/// enclosing buffer's or a loose window's. A buffer that would be used in
+/// place takes it rather than a copy of its own in place: the page table gives a page held whole by a
 /// host copy to that copy ([`crate::memory`]), so shaders reaching the
 /// buffer by address and through its views see one memory. With its own
 /// copy in place, a pass writing through a view (title memory) and the
@@ -3241,29 +3237,6 @@ pub(crate) mod tests {
     /// reads zeros as far as its views reach (its length rounded up to 256)
     /// and all of its own bytes after its first refresh; longer ones still
     /// get a buffer of their own.
-    /// A buffer placed inside one that has a host copy already takes that
-    /// copy: shaders reaching it by address (the page table gives the pages
-    /// to the enclosing copy) and through its views see one memory.
-    #[test]
-    fn a_buffer_inside_a_copied_one_takes_its_copy() {
-        let _placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
-        let _tables = crate::memory::tests::tables();
-        let p = crate::watch::tests::pool(3);
-        register(p, p as u64, 3 * PAGE as u64);
-        if host().is_none() {
-            unregister(p, p as u64);
-            eprintln!("skipped: no host GPU");
-            return;
-        }
-        let outer = find(p as u64, 3 * PAGE as u64).expect("a copy");
-        let inner = p + 1;
-        register(inner, p as u64 + PAGE as u64, PAGE as u64);
-        let found = find(p as u64 + PAGE as u64 + 8, 4).expect("a copy");
-        assert!(Arc::ptr_eq(&found, &outer), "the enclosing buffer's copy");
-        unregister(inner, p as u64 + PAGE as u64);
-        unregister(p, p as u64);
-    }
-
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_view_copy_of_its_own_is_not_a_root_views() {

@@ -2243,6 +2243,36 @@ pub(crate) mod tests {
         assert!(unmap_once_retired(at), "the view unmaps once its copy let go");
     }
 
+    /// A buffer in a view, inside a buffer copied to the host before the
+    /// view was opened, takes that copy: the page table gives the pages to
+    /// it, so shaders reaching them by address and the buffer's views see
+    /// one memory (problem `title-read-minus-one`).
+    #[test]
+    fn a_buffer_inside_a_host_copy_takes_it_not_its_view() {
+        let _tables = crate::memory::tests::tables();
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 2 * MIB;
+        let at = view(len);
+        let (outer, inner) = (at as u64, (at + 0x10000) as u64);
+        FORM.set(Some(ExistingHeaps::None));
+        crate::shadow::register(0x1a_5ef0, outer, 0x10_0000);
+        let host_copy = crate::shadow::find(outer, 16).expect("a copy");
+        assert!(!host_copy.in_place());
+        FORM.set(Some(ExistingHeaps::Part));
+        crate::shadow::register(0x1a_5ef1, inner, 0x2000);
+        let copy = crate::shadow::find(inner, 16).expect("a copy");
+        FORM.set(None);
+        assert!(std::sync::Arc::ptr_eq(&copy, &host_copy), "the enclosing host copy, not one in place");
+        crate::shadow::unregister(0x1a_5ef1, inner);
+        crate::shadow::unregister(0x1a_5ef0, outer);
+        crate::shadow::let_go(at as u64, len as u64);
+        drop((copy, host_copy));
+        assert!(unmap_once_retired(at), "the view unmaps once let go");
+    }
+
     /// A device that opens no existing memory (fake caps): the buffer gets
     /// a host copy, as before.
     #[test]
