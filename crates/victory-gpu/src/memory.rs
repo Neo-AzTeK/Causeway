@@ -502,10 +502,62 @@ pub(crate) mod miss_probe {
                 k += 1;
             }
             crate::trail::wrote(at as usize + from, k - from, what, None);
+            if elsewhere {
+                beside_code(at + from as u64, old, &now, from, k, what);
+            }
             runs += 1;
         }
         *old = now;
         true
+    }
+
+    /// Bytes around a changed run looked at for a pointer into code.
+    const BESIDE: usize = 64;
+
+    /// A shader changed bytes `from..to` of the page at `at - from` (`old`
+    /// before, `now` after) that the title also shows elsewhere: when a
+    /// word within [`BESIDE`] bytes held a pointer into a loaded image (a
+    /// CPU object's table of functions), the write likely reached a CPU
+    /// object, which the title's own GPU work does not do. Logged (at most
+    /// 64 lines) with the bytes before and after.
+    fn beside_code(at: u64, old: &[u8], now: &[u8], from: usize, to: usize, what: &str) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        if LINES.load(Ordering::Relaxed) >= 64 {
+            return;
+        }
+        let lo = from.saturating_sub(BESIDE) & !7;
+        let hi = (to + BESIDE).min(old.len()) & !7;
+        let word = |w: usize| u64::from_le_bytes(old[w..w + 8].try_into().unwrap_or_default());
+        let Some(code) = (lo..hi).step_by(8).find(|&w| in_image(word(w))) else {
+            return;
+        };
+        if LINES.fetch_add(1, Ordering::Relaxed) >= 64 {
+            return;
+        }
+        let shown = |b: &[u8]| b.iter().take(16).map(|x| format!("{x:02x}")).collect::<String>();
+        tracing::warn!(
+            address = format_args!("{at:#x}"),
+            len = to - from,
+            before = shown(&old[from..to]),
+            after = shown(&now[from..to]),
+            code_word = format_args!("{:+#x}", code as i64 - from as i64),
+            "{what}: a store beside a pointer into code (a CPU object?) (probe)"
+        );
+    }
+
+    /// Whether `word` points into a loaded image.
+    fn in_image(word: u64) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // Canonical user addresses above the low 4 GiB only: small numbers
+        // and floats in a high half are not pointers.
+        if !(0x1_0000_0000..0x8000_0000_0000).contains(&word) {
+            return false;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space into a local.
+        let got = unsafe { VirtualQuery(word as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        got != 0 && info.Type == MEM_IMAGE
     }
 
     /// Dispatches of `program` in one list missed `pages` (title
@@ -632,6 +684,20 @@ pub(crate) mod miss_probe {
                 e.regions,
                 alone.join(" ")
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// Code and a table of functions are in an image; heap data, a
+        /// float in a high half and small numbers are not.
+        #[test]
+        fn pointers_into_code_are_told_from_data() {
+            assert!(super::in_image(super::in_image as fn(u64) -> bool as usize as u64));
+            let heap = Box::new(0u64);
+            assert!(!super::in_image(&*heap as *const u64 as u64));
+            assert!(!super::in_image(0x4409_8000_0000_0123));
+            assert!(!super::in_image(0x0000_ec75_0000_0000_u64 >> 32));
         }
     }
 }
