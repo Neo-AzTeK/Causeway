@@ -1357,7 +1357,7 @@ impl Shared {
         drop(collecting);
         #[cfg(feature = "diagnostics")]
         let showing = crate::watch::Timed::new(crate::copystat::C::MemShownUs);
-        let shown = if shows_sections() { crate::inplace::shown() } else { crate::inplace::Shown::default() };
+        let shown = if shows_sections() { crate::inplace::shown() } else { Arc::default() };
         for (id, buffer, size) in &shown.sections {
             if self.sections.contains_key(id) {
                 continue;

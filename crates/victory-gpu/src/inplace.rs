@@ -206,6 +206,9 @@ struct Sections {
     views: std::collections::BTreeMap<u64, SectionView>,
     /// Sections by the runtime's identity for them.
     sections: std::collections::HashMap<usize, Section>,
+    /// Bumped whenever `views` changes: [`shown`] made for a generation
+    /// holds until the next.
+    generation: u64,
 }
 
 // SAFETY: a handle and a COM heap (agile), used under the lock.
@@ -291,6 +294,7 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
     }
     let own = s.sections.get(&section).map_or(0, |x| x.handle.0 as isize);
     s.views.insert(at as u64, SectionView { len: len as u64, section, offset });
+    s.generation += 1;
     own_views().insert(at as u64, (len as u64, own, offset));
     drop(s);
     // Page tables name every page a section shows, where they do ([`shown`]).
@@ -375,6 +379,9 @@ pub(crate) fn forget(at: u64, len: u64) {
         s.views.remove(&b);
         own.remove(&b);
     }
+    if gone {
+        s.generation += 1;
+    }
     drop(own);
     drop(s);
     if gone && crate::memory::shows_sections() {
@@ -413,15 +420,25 @@ pub(crate) fn own_view_of(id: usize) -> usize {
 }
 
 /// What [`Shown`] names now; empty where the device opens no sections.
-pub(crate) fn shown() -> Shown {
+/// Made again only once the views changed: a world frame's page tables are
+/// rewritten twice over a hundred thousand views, mostly unchanged since.
+pub(crate) fn shown() -> std::sync::Arc<Shown> {
+    static LAST: std::sync::Mutex<Option<(u64, std::sync::Arc<Shown>)>> = std::sync::Mutex::new(None);
     let mut out = Shown::default();
-    let Some(host) = crate::host::host() else { return out };
+    let Some(host) = crate::host::host() else { return out.into() };
     if !sections_wanted() || host.caps.existing_heaps == ExistingHeaps::None {
-        return out;
+        return out.into();
     }
-    let Ok(device3) = host.device.cast::<ID3D12Device3>() else { return out };
+    let Ok(device3) = host.device.cast::<ID3D12Device3>() else { return out.into() };
     let mut guard = sections();
-    let Sections { views, sections } = &mut *guard;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((generation, shown)) = &*last
+        && *generation == guard.generation
+    {
+        return shown.clone();
+    }
+    let generation = guard.generation;
+    let Sections { views, sections, .. } = &mut *guard;
     let mut index: std::collections::HashMap<usize, Option<usize>> = std::collections::HashMap::new();
     for (&at, v) in views.iter() {
         let k = *index.entry(v.section).or_insert_with(|| {
@@ -445,6 +462,8 @@ pub(crate) fn shown() -> Shown {
             out.views.push((at, v.len, k, v.offset));
         }
     }
+    let out = std::sync::Arc::new(out);
+    *last = Some((generation, out.clone()));
     out
 }
 
