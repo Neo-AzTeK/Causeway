@@ -68,6 +68,20 @@ page, a load's bytes).
       merge-1 (crashed after 6 world lines, title-read-minus-one): merges
       a frame 0.2-3.6 ms for 18-44 MB compared, against ~10-25 ms for the
       same sizes before (lazyprobe-2, uplock-run2).
+- [x] lazyon-4 (2026-12-07, 300 s, against gate-narrow1's run of the
+      same commit): no crash or hang. Copy-back 66.2 -> 46.7 ms (its
+      marked pages' work 50 -> 5.5 ms summed), preparing 234 -> 255 ms:
+      the last batch 36.6 -> 58.9. Owed ~3,100 pages a frame, ~480 filled,
+      ~30 of them by the title; the rest by in-place copies over the same
+      memory (`Shadow::pieces`, `gpu_writes`, the submission's in-place
+      ranges), which must fill since the GPU reads there where it lies,
+      at ~50 us each. Frame within noise (881 against 867 ms). Lazy as
+      built moves the time, it does not save it.
+- [ ] Before it can pay: owed pages that in-place copies reach either not
+      owed at all (write those back as before, owe the rest), or filled
+      in one pass per submission (one protection change per run of pages,
+      not per page and alias). Count first how many of the ~3,100 owed
+      pages in-place ranges ever reach.
 - [ ] Copies in video memory: bring back only pages owed that are
       touched, not every marked page each submission (bring-back MB a
       frame down by the share never touched).
