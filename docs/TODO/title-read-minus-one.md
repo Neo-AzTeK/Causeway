@@ -102,3 +102,19 @@ stops.
       a tiled-heap address still showing a page the title uses for CPU
       objects again. The report now names mappings a page-mapping copy
       made (map-1, with `VICTORY_PROBE_PAGE_MAPPINGS=1`).
+- [ ] Not the BVH programs: far-1 (store probe on the refit, bounds, leaf
+      and copy passes) logged no far store. map-1, map-2 (page-mapping
+      probe): the title's page-mapping copies map single pool pages
+      ("constant" ranges of one page) and unmap ranges, destinations
+      0x50b400000..0x7b1c60000.
+- [ ] Caught in the act (watch-1, no stop; the byte watch now keeps the
+      pages written last): compute 28918b71 (8 user dwords, dispatches of
+      6..1838 groups) wrote in place through the page table at
+      0x526d37000.. over CPU objects the title keeps at 0x126d37000
+      (-16 GiB, the same physical page): a table of functions, pointers to
+      0x1_26d3xxxx and a hash became floats and zeros. It also reaches many
+      reserved, uncommitted pages in 0x534..0x687 (tiled-heap addresses
+      with no page: dropped). Either it computes addresses the console
+      does not, or the tiled-heap page there should not show that physical
+      page. Next: its program (watch-2 dumps it) and where its stores'
+      addresses come from.
