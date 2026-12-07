@@ -124,18 +124,32 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU; emulated mesh calls left waiting are recorded first
+/// (`crate::draw::State::flush_mesh`).
 #[cfg(windows)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_as(this, false, f);
+    with_state_as(this, (false, true), f);
 }
 
 /// [`with_state`] for a draw or dispatch (counted apart in diagnostics).
 pub(crate) fn with_draw_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_as(this, true, f);
+    with_state_as(this, (true, true), f);
 }
 
-fn with_state_as(this: This, draw: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// [`with_state`] for what records nothing into the host list (the title's
+/// root arguments, pipeline, heaps, buffers): waiting emulated mesh calls
+/// keep waiting, bound later with the state they were made with.
+pub(crate) fn with_setter_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_as(this, (false, false), f);
+}
+
+/// [`with_draw_state`] for indirect calls, which record waiting emulated
+/// mesh calls themselves unless they are one (`crate::draw::State::execute_indirect`).
+fn with_indirect_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_as(this, (true, false), f);
+}
+
+fn with_state_as(this: This, (draw, flush): (bool, bool), f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
@@ -146,12 +160,26 @@ fn with_state_as(this: This, draw: bool, f: impl FnOnce(&crate::host::HostList, 
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     let locked = started.elapsed();
+    if flush {
+        state.flush_mesh(list);
+    }
     f(list, &mut state);
     drop(state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started.elapsed(), locked, draw);
     #[cfg(not(feature = "diagnostics"))]
     let _ = draw;
+}
+
+/// [`host_list`], with the list's waiting emulated mesh calls recorded
+/// first: for title commands recorded straight into the host list.
+#[cfg(windows)]
+fn flushed<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list(this)?;
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh(list);
+    Some(list)
 }
 
 /// The host list behind a title list, if there is a host GPU.
@@ -293,7 +321,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
+    if let Some(host) = flushed(this) {
         host.close();
     }
     S_OK
@@ -404,7 +432,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = flushed(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -481,7 +509,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = flushed(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
@@ -507,7 +535,7 @@ fn refused_copy(to: u32, from: u32) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
-        let Some(list) = host_list(this) else {
+        let Some(list) = flushed(this) else {
             return;
         };
         if let (Some(to), Some(from)) = (
@@ -616,7 +644,7 @@ extern "system" fn copy_texture_region(
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
-            (host_list(this), unsafe { dst.as_ref() }, unsafe {
+            (flushed(this), unsafe { dst.as_ref() }, unsafe {
                 src.as_ref()
             })
         else {
@@ -967,7 +995,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = flushed(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1037,7 +1065,7 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+        let (Some(list), Some(record)) = (flushed(this), crate::descriptor::rtv_record(handle))
         else {
             return;
         };
@@ -1117,7 +1145,7 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+        let (Some(list), Some(record)) = (flushed(this), crate::descriptor::dsv_record(handle))
         else {
             return;
         };
@@ -1176,7 +1204,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = flushed(this)
         && dst != 0
         && src != 0
     {
@@ -1248,7 +1276,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
         if first || seen.is_multiple_of(4096) {
             let mut shaders = String::new();
             #[cfg(windows)]
-            with_state(this, |_, state| shaders = state.pipeline_name());
+            with_setter_state(this, |_, state| shaders = state.pipeline_name());
             tracing::info!(x, y, z, flags = format_args!("{flags:#x}"), seen, shaders = %shaders, "probe: DispatchX");
         }
     }
@@ -1330,7 +1358,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_setter_state(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1358,7 +1386,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     #[cfg(not(feature = "diagnostics"))]
     let _ = (flags, control, address, size);
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
+    if let Some(list) = flushed(this) {
         list.order_shader_writes("sync (the title's, as one on every shader write)");
     }
     #[cfg(not(windows))]
@@ -1487,7 +1515,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, host_list, with_draw_state, with_state};
+    use super::{This, flushed, with_draw_state, with_setter_state, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -1502,35 +1530,35 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_setter_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        if let Some(list) = host_list(this) {
+        if let Some(list) = flushed(this) {
             crate::draw::viewports(list, items(viewports, count));
         }
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        if let Some(list) = host_list(this) {
+        if let Some(list) = flushed(this) {
             crate::draw::scissors(list, items(rects, count));
         }
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        if let Some(list) = host_list(this) {
+        if let Some(list) = flushed(this) {
             // SAFETY: the title passes four floats or null.
             crate::draw::blend_factor(list, unsafe { factor.as_ref() });
         }
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        if let Some(list) = host_list(this) {
+        if let Some(list) = flushed(this) {
             crate::draw::stencil_ref(list, reference);
         }
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_setter_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource,
     /// values, rectangle count, rectangles)`.
@@ -1567,13 +1595,13 @@ mod state {
         });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_setter_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_setter_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_setter_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1581,7 +1609,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_setter_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -1590,7 +1618,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        with_setter_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -1601,20 +1629,20 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        with_setter_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        with_setter_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        with_setter_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_setter_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1622,7 +1650,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        with_setter_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -1786,7 +1814,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_draw_state(this, |list, s| {
+        with_indirect_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -1851,7 +1879,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// (`HostList::note_memory_wait`).
 fn note_wait(this: This, address: u64, comparison: u32, reference: u64, bytes: usize) {
     #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(list) = host_list(this) {
+    if let Some(list) = flushed(this) {
         list.note_memory_wait(address, comparison, reference, bytes);
     }
     #[cfg(not(all(windows, feature = "diagnostics")))]
@@ -1866,7 +1894,7 @@ fn note_wait(this: This, address: u64, comparison: u32, reference: u64, bytes: u
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(windows)]
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = flushed(this)
     {
         list.order_shader_writes("barrier-groups (the title's, as one on every shader write)");
     }
@@ -1896,7 +1924,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     #[cfg(windows)]
-    if let Some(list) = host_list(this) {
+    if let Some(list) = flushed(this) {
         list.defer_write(address as *mut u8, what, bytes);
         return;
     }

@@ -15,9 +15,15 @@
 //! next runs (lists never run at once); a change to that needs one per
 //! list in flight.
 //!
-//! shortcut: one compute-to-graphics drain per chunk (about one per mesh
-//! draw); batch the compute passes of consecutive mesh draws if frames show
-//! the drains. 64 MiB of video memory, made on the first emulated draw.
+//! Indirect mesh calls run in batches ([`run_batch`]): the calls a list
+//! makes one after the other wait in its draw state
+//! (`crate::draw::State::flush_mesh`) until it records anything else, then
+//! their compute passes run together and their draws after, the scratch
+//! taken in turn. One by one, each cost two switches between the card's
+//! compute and draw work and two waits for the scratch: about a third of a
+//! world frame's GPU time went to the emulated mesh passes.
+//! shortcut: direct mesh dispatches still run one by one, a drain per
+//! chunk. 64 MiB of video memory, made on the first emulated draw.
 //! shortcut: an indirect call's records run in one scratch, not in chunks:
 //! groups past what it holds (4,228 for 128 vertices of 7 elements and 128
 //! triangles) run empty; the GPU counts them ([`Scratch::lost`]) and the
@@ -106,7 +112,7 @@ fn make() -> windows::core::Result<Scratch> {
         .ok_or_else(windows::core::Error::empty)?;
     let commands = buffer(
         D3D12_HEAP_TYPE_DEFAULT,
-        u64::from(DRAWS_AT + RECORDS * DRAW_RECORD),
+        u64::from(CURSOR_AT + 16),
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COMMON,
     )?;
@@ -142,6 +148,10 @@ pub(crate) const DISPATCH_RECORD: u32 = 36;
 pub(crate) const DRAW_RECORD: u32 = 44;
 /// Where the draw records start in the commands buffer.
 pub(crate) const DRAWS_AT: u32 = RECORDS * DISPATCH_RECORD;
+/// Where, in the commands buffer, the scratch bytes taken so far sit: the
+/// converters of one batch ([`run_batch`]) take the scratch one after the
+/// other from there.
+pub(crate) const CURSOR_AT: u32 = DRAWS_AT + RECORDS * DRAW_RECORD;
 
 /// Turns mesh dispatch records into the compute pass's dispatch records
 /// and the draw pass's draw records. One lane walks the records in order,
@@ -151,16 +161,20 @@ pub(crate) const DRAWS_AT: u32 = RECORDS * DISPATCH_RECORD;
 /// runs before it: record `r`'s groups take the scratch from where record
 /// `r - 1`'s end (its vertices, then its triangles); a record whose groups
 /// do not fit, past the budget or past the count, runs empty. The title's
-/// records are read, not written.
+/// records are read, not written. Its records go from slot `first_slot` of
+/// the commands buffer; `chained`: the scratch is taken from where the
+/// batch's converter before left it (the cursor word), not from its start.
+/// `capacity` is in bytes.
 #[cfg(windows)]
 const CONVERT: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=15, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5)"
 cbuffer Call : register(b0) {
     uint stride; uint records; uint counted; uint vertex_bytes;
     uint index_bytes; uint capacity; uint primitives; uint scratch_lo;
     uint scratch_hi; uint bases_lo; uint bases_hi; uint draws_at;
     // `crate::indirect`'s: no list budget (`VICTORY_OFF=budget`).
     uint unbounded;
+    uint first_slot; uint chained;
 };
 // Read as words: Wine's HLSL compiler has no Load or InterlockedAdd method
 // on a read-write byte address buffer (stores it has).
@@ -171,6 +185,8 @@ RWByteAddressBuffer commands : register(u2);
 RWStructuredBuffer<uint> lost : register(u3);
 // The list's indirect work so far (`crate::indirect`'s budget word).
 RWStructuredBuffer<uint> budget : register(u4);
+// Scratch bytes the batch's converters took so far.
+RWStructuredBuffer<uint> cursor : register(u5);
 static const uint BUDGET = 1u << 27;
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -180,7 +196,9 @@ void main() {
         n = min(count[0], records);
     }
     uint left = unbounded != 0 ? BUDGET : BUDGET - min(budget[0], BUDGET);
-    uint used = 0;
+    // Scratch bytes taken, and what one group takes.
+    uint used = chained != 0 ? cursor[0] : 0;
+    uint group = vertex_bytes + index_bytes;
     uint past = 0;
     for (uint r = 0; r < records; r++) {
         uint at3 = r * (stride / 4);
@@ -194,25 +212,26 @@ void main() {
         } else {
             left -= x * 128;
         }
-        if (x > capacity - used) {
+        if (used > capacity || x > (capacity - used) / group) {
             past += x;
             x = 0;
         }
-        uint vertices = scratch_lo + used * (vertex_bytes + index_bytes);
+        uint vertices = scratch_lo + used;
         uint vertices_hi = scratch_hi + (vertices < scratch_lo ? 1 : 0);
         uint indices = vertices + x * vertex_bytes;
         uint indices_hi = vertices_hi + (indices < vertices ? 1 : 0);
-        uint at = r * 36;
+        uint at = (first_slot + r) * 36;
         commands.Store4(at, uint4(vertices, vertices_hi, indices, indices_hi));
         commands.Store4(at + 16, uint4(bases_lo, bases_hi, x, 1));
         commands.Store(at + 32, 1);
-        at = draws_at + r * 44;
+        at = draws_at + (first_slot + r) * 44;
         commands.Store4(at, uint4(vertices, vertices_hi, indices, indices_hi));
         // R32_UINT is DXGI format 42.
         commands.Store4(at + 16, uint4(x * index_bytes, 42, x * primitives * 3, 1));
         commands.Store3(at + 32, uint3(0, 0, 0));
-        used += x;
+        used += x * group;
     }
+    cursor[0] = used;
     if (past != 0) {
         uint before;
         InterlockedAdd(lost[0], past, before);
@@ -282,18 +301,20 @@ pub(crate) fn converter_code() -> Option<Vec<u8>> {
 
 /// Records, in `list`, the conversion of `records` mesh dispatch records
 /// `stride` bytes apart at host address `args` (unordered access), their
-/// count at `count` if given (likewise), into the commands buffer, left as
-/// indirect arguments; the records are bounded and charged to the list's
-/// budget as they are read ([`CONVERT`]). `layout`: vertex bytes and
-/// triangles per group, groups the scratch holds. Replaces the list's
-/// compute root signature and pipeline. False without the converter or the
-/// list's budget.
+/// count at `count` if given (likewise), into the commands buffer from
+/// record slot `first_slot`; the records are bounded and charged to the
+/// list's budget as they are read ([`CONVERT`]). `layout`: vertex bytes and
+/// triangles per group, scratch bytes there are; `chained`: the scratch is
+/// taken from where the converter before left it. The commands buffer is
+/// in unordered access, and stays so. Replaces the list's compute root
+/// signature and pipeline. False without the converter or the list's
+/// budget.
 #[cfg(windows)]
-pub(crate) fn convert(
+fn convert(
     list: &crate::host::HostList,
     scratch: &Scratch,
     (args, count): (u64, Option<u64>),
-    (stride, records): (u32, u32),
+    (stride, records, first_slot, chained): (u32, u32, u32, bool),
     (vertex_bytes, primitives, capacity): (u32, u32, u32),
 ) -> bool {
     let (Some(c), Some(budget)) = (converter(), list.budget()) else {
@@ -301,7 +322,9 @@ pub(crate) fn convert(
     };
     let l = &list.list;
     // SAFETY: live buffers.
-    let (base, bases) = unsafe { (scratch.buffer.GetGPUVirtualAddress(), scratch.bases.GetGPUVirtualAddress()) };
+    let (base, bases, commands) = unsafe {
+        (scratch.buffer.GetGPUVirtualAddress(), scratch.bases.GetGPUVirtualAddress(), scratch.commands.GetGPUVirtualAddress())
+    };
     let constants = [
         stride,
         records,
@@ -316,6 +339,8 @@ pub(crate) fn convert(
         (bases >> 32) as u32,
         DRAWS_AT,
         u32::from(!crate::switch::kept("budget")),
+        first_slot,
+        u32::from(chained),
     ];
     // SAFETY: an open list; our root signature, pipeline and buffers, and
     // title buffers' host copies the caller's list holds.
@@ -325,20 +350,11 @@ pub(crate) fn convert(
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(1, args);
         l.SetComputeRootUnorderedAccessView(2, count.unwrap_or(args));
-        l.SetComputeRootUnorderedAccessView(3, scratch.commands.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, commands);
         l.SetComputeRootUnorderedAccessView(4, scratch.lost.0.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, budget);
-        // Earlier shader writes (the title's record passes) first.
-        l.ResourceBarrier(&[
-            crate::indirect::uav_barrier(),
-            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.SetComputeRootUnorderedAccessView(6, commands + u64::from(CURSOR_AT));
         l.Dispatch(1, 1, 1);
-        l.ResourceBarrier(&[crate::host::transition(
-            &scratch.commands,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        )]);
     }
     true
 }
@@ -485,8 +501,8 @@ pub(crate) fn run_direct(
 }
 
 /// Records indirect mesh dispatches: `max` records `stride` bytes apart at
-/// host address `args` (unordered access; bounded by [`convert`]), their count at
-/// `count` if given, become dispatch and draw records ([`convert`]); then
+/// host address `args` (unordered access; bounded by [`convert`]), their
+/// count at `count` if given, become dispatch and draw records ([`convert`]); then
 /// `bind(true)` binds the compute pass, which runs the dispatches, and
 /// `bind(false)` the draw pass, which runs the draws (`signatures`:
 /// [`signatures`]). Replaces the list's compute pipeline; its topology is a
@@ -501,60 +517,128 @@ pub(crate) fn run_indirect(
     (stride, max): (u32, u32),
     mut bind: impl FnMut(bool) -> bool,
 ) -> Result<(), &'static str> {
+    let one = Indirect { layout, signatures: (dispatches, draws), args: (args, count), records: (stride, max) };
+    run_batch(list, scratch, &[one], |_, compute| bind(compute)).remove(0)
+}
+
+/// One indirect mesh call of a batch ([`run_batch`]), as [`run_indirect`]
+/// takes it.
+#[cfg(windows)]
+pub(crate) struct Indirect<'a> {
+    pub(crate) layout: &'a Layout,
+    pub(crate) signatures: (&'a ID3D12CommandSignature, &'a ID3D12CommandSignature),
+    pub(crate) args: (u64, Option<u64>),
+    pub(crate) records: (u32, u32),
+}
+
+/// Record slots a call of at most `max` records takes in the commands
+/// buffer (at most [`RECORDS`]; more run empty).
+pub(crate) fn slots(max: u32) -> u32 {
+    max.min(RECORDS)
+}
+
+/// Records indirect mesh calls as [`run_indirect`] does one, all of them at
+/// once: their conversions one after the other, each taking the scratch
+/// from where the one before left it and record slots of its own; then
+/// every compute pass (`bind(i, true)` binds call `i`'s), with no barrier
+/// between them; then every draw (`bind(i, false)`). The card switches
+/// between its compute and draw work and waits for the scratch twice a
+/// batch, not twice a call (a frame has thousands of emulated mesh calls in
+/// runs of tens to hundreds). The calls' slots together are at most
+/// [`RECORDS`] (the caller's to keep); groups past the scratch run empty
+/// and are counted ([`Scratch::lost`]). Each call's result as
+/// [`run_indirect`]'s.
+#[cfg(windows)]
+pub(crate) fn run_batch(
+    list: &crate::host::HostList,
+    scratch: &Scratch,
+    calls: &[Indirect],
+    mut bind: impl FnMut(usize, bool) -> bool,
+) -> Vec<Result<(), &'static str>> {
     list.gpu_op();
-    let records = max.min(RECORDS);
-    if max > records {
+    if calls.iter().any(|c| c.records.1 > RECORDS) {
         static PAST: std::sync::Once = std::sync::Once::new();
-        PAST.call_once(|| tracing::warn!(max, "indirect mesh dispatches past 4,096 records run empty"));
+        PAST.call_once(|| tracing::warn!("indirect mesh dispatches past 4,096 records run empty"));
     }
-    let capacity = groups_per_chunk(layout.stride, layout.max_vertices, layout.max_primitives);
     note_lost(scratch);
-    let per_group = (layout.stride * layout.max_vertices, layout.max_primitives, capacity);
-    if !convert(list, scratch, (args, count), (stride, records), per_group) {
-        return Err("no mesh record converter");
-    }
     let l = &list.list;
-    let computed = bind(true);
-    let drawn = computed && {
+    // SAFETY: an open list and our live buffer. Earlier shader writes (the
+    // title's record passes) first.
+    unsafe {
+        l.ResourceBarrier(&[
+            crate::indirect::uav_barrier(),
+            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+    }
+    let mut results: Vec<Result<(), &'static str>> = Vec::with_capacity(calls.len());
+    let mut first: Vec<u32> = Vec::with_capacity(calls.len());
+    let mut slot = 0;
+    for (i, c) in calls.iter().enumerate() {
+        let (stride, max) = c.records;
+        let records = slots(max);
+        let per_group = c.layout.stride * c.layout.max_vertices + c.layout.max_primitives * 12;
+        let capacity = groups_per_chunk(c.layout.stride, c.layout.max_vertices, c.layout.max_primitives) * per_group;
+        let layout = (c.layout.stride * c.layout.max_vertices, c.layout.max_primitives, capacity);
+        if i > 0 {
+            // The cursor and the budget word the one before wrote.
+            // SAFETY: an open list.
+            unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+        }
+        let converted = slot + records <= RECORDS && convert(list, scratch, c.args, (stride, records, slot, i > 0), layout);
+        results.push(if converted { Ok(()) } else { Err("no mesh record converter") });
+        first.push(slot);
+        slot += records;
+    }
+    // SAFETY: an open list and our live buffers.
+    unsafe {
+        l.ResourceBarrier(&[
+            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+            crate::host::transition(&scratch.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+    }
+    for (i, c) in calls.iter().enumerate() {
+        if results[i].is_err() {
+            continue;
+        }
+        if !bind(i, true) {
+            results[i] = Err("compute pass not bound");
+            continue;
+        }
+        let records = slots(c.records.1);
+        #[cfg(feature = "diagnostics")]
+        list.note_mesh_work(&format!("indirect compute, {records} records"));
         // SAFETY: an open list with the compute pass bound; our buffers
         // live for good.
+        unsafe { l.ExecuteIndirect(c.signatures.0, records, &scratch.commands, u64::from(first[i] * DISPATCH_RECORD), None, 0) };
+    }
+    // SAFETY: as above.
+    unsafe { l.ResourceBarrier(&[crate::host::transition(&scratch.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ)]) };
+    for (i, c) in calls.iter().enumerate() {
+        if results[i].is_err() {
+            continue;
+        }
+        if !bind(i, false) {
+            results[i] = Err("draw pass not bound");
+            continue;
+        }
+        let records = slots(c.records.1);
+        // SAFETY: an open list with the draw pass bound; our buffers live
+        // for good.
         unsafe {
-            l.ResourceBarrier(&[crate::host::transition(
-                &scratch.buffer,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             #[cfg(feature = "diagnostics")]
-            list.note_mesh_work(&format!("indirect compute, {records} records"));
-            l.ExecuteIndirect(dispatches, records, &scratch.commands, 0, None, 0);
-            l.ResourceBarrier(&[crate::host::transition(&scratch.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ)]);
+            list.note_mesh_work(&format!("indirect draw, {records} records"));
+            l.ExecuteIndirect(c.signatures.1, records, &scratch.commands, u64::from(DRAWS_AT + first[i] * DRAW_RECORD), None, 0);
         }
-        let ready = bind(false);
-        // SAFETY: as above, with the draw pass bound when `ready`.
-        unsafe {
-            if ready {
-                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                #[cfg(feature = "diagnostics")]
-                list.note_mesh_work(&format!("indirect draw, {records} records"));
-                l.ExecuteIndirect(draws, records, &scratch.commands, u64::from(DRAWS_AT), None, 0);
-            }
-            l.ResourceBarrier(&[crate::host::transition(&scratch.buffer, READ, D3D12_RESOURCE_STATE_COMMON)]);
-        }
-        ready
-    };
-    // SAFETY: an open list and our live buffer.
+    }
+    // SAFETY: an open list and our live buffers.
     unsafe {
-        l.ResourceBarrier(&[crate::host::transition(
-            &scratch.commands,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            D3D12_RESOURCE_STATE_COMMON,
-        )]);
+        l.ResourceBarrier(&[
+            crate::host::transition(&scratch.buffer, READ, D3D12_RESOURCE_STATE_COMMON),
+            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+        ]);
     }
-    match (computed, drawn) {
-        (false, _) => Err("compute pass not bound"),
-        (true, false) => Err("draw pass not bound"),
-        (true, true) => Ok(()),
-    }
+    results
 }
 
 /// Logs the groups indirect calls lost past the scratch, each time the
@@ -596,7 +680,7 @@ pub(crate) fn chunks(groups: u32, per_chunk: u32) -> impl Iterator<Item = (u32, 
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn outside(constants: &[u32], args: u64, count: u64, commands: u64, lost: u64, budget: Option<u64>) -> Vec<String> {
     let word = |i: usize| u64::from(constants.get(i).copied().unwrap_or(0));
-    let (stride, records, counted, draws_at) = (word(0), word(1), word(2), word(11));
+    let (stride, records, counted, draws_at, first_slot) = (word(0), word(1), word(2), word(11), word(13));
     let mut bad = Vec::new();
     if records > 0 {
         let end = ((records - 1) * (stride / 4) + 1) * 4;
@@ -609,7 +693,7 @@ pub(crate) fn outside(constants: &[u32], args: u64, count: u64, commands: u64, l
     if counted != 0 && count < 4 {
         bad.push(format!("the count word is past its buffer's end ({count:#x} bytes)"));
     }
-    for (what, end) in [("dispatch", records * 36), ("draw", draws_at + records * 44)] {
+    for (what, end) in [("dispatch", (first_slot + records) * 36), ("draw", draws_at + (first_slot + records) * 44)] {
         if records > 0 && end > commands {
             bad.push(format!("its {what} commands reach {end:#x}, past the commands' end ({commands:#x})"));
         }
@@ -1090,6 +1174,53 @@ pub(crate) mod gpu_tests {
         let after = unsafe { (scratch.lost.1 as *const u32).read_volatile() };
         assert_eq!(after - before, 2, "groups counted as lost");
         eprintln!("indirect emulated mesh dispatches drew ({})", host.caps.adapter.name);
+    }
+
+    /// A batch of two indirect calls: the second's records take the slots
+    /// after the first's, and its groups the scratch from where the first's
+    /// ended; every texel is drawn.
+    #[test]
+    fn indirect_mesh_batch_takes_scratch_and_slots_in_turn() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU");
+            return;
+        };
+        let scratch = scratch().expect("mesh scratch");
+        let p = passes(host);
+        let signatures = signatures(&host.device, (&p.compute.0, p.layout.compute), (&p.draw.0, p.layout.draw)).unwrap();
+        let (args, data) = host.shared_buffer(64).unwrap();
+        // First call: 1 and 2 groups; second: 1 group.
+        let records = [[1u32, 1, 1], [2, 1, 1], [1, 1, 1]];
+        // SAFETY: our mapped buffer, written before the list runs.
+        unsafe {
+            let words = data.cast::<u32>();
+            for (i, w) in records.iter().flatten().enumerate() {
+                words.add(i).write_volatile(*w);
+            }
+        }
+        let (rt, heap, list) = target(host);
+        // SAFETY: a live buffer.
+        let gpu = unsafe { args.GetGPUVirtualAddress() };
+        let call = |at: u64, n: u32| Indirect { layout: &p.layout, signatures: (&signatures.0, &signatures.1), args: (gpu + at, None), records: (12, n) };
+        let results = {
+            let mut bind = binder(&list, &p, &heap);
+            run_batch(&list, scratch, &[call(0, 2), call(24, 1)], |_, compute| bind(compute))
+        };
+        assert_eq!(results, vec![Ok(()), Ok(())]);
+        let (lit, commands) = finish(host, list, &rt, (&scratch.commands, 0, u64::from(DRAWS_AT + 3 * DRAW_RECORD)));
+        assert!(lit.iter().all(|&l| l), "{} of 256 texels drawn", lit.iter().filter(|&&l| l).count());
+        // SAFETY: a live buffer.
+        let base = unsafe { scratch.buffer.GetGPUVirtualAddress() };
+        let group = u64::from(LANES * p.layout.stride + LANES * 12);
+        let address = |at: usize| u64::from(commands[at]) | u64::from(commands[at + 1]) << 32;
+        for (r, (groups, first)) in [(1, 0), (2, 1), (1, 3)].into_iter().enumerate() {
+            let at = r * DISPATCH_RECORD as usize / 4;
+            assert_eq!(address(at), base + first * group, "slot {r}: vertices");
+            assert_eq!(commands[at + 6], groups, "slot {r}: groups");
+            let at = (DRAWS_AT + r as u32 * DRAW_RECORD) as usize / 4;
+            assert_eq!(address(at), base + first * group, "slot {r}: drawn vertices");
+        }
     }
 
     /// The converter bounds records as the clamp would: a record of more

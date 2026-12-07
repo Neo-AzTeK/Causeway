@@ -161,7 +161,24 @@ pub(crate) struct State {
     table_cache: TableCache,
     /// Per-list cache of `read_through_table` calls: `(slot, table_addr, n)` -> `table_gen`.
     read_table_cache: std::collections::HashMap<(u8, u64, u32), u64>,
+    /// Emulated indirect mesh calls waiting to run together
+    /// ([`State::flush_mesh`]).
+    mesh_queue: Vec<MeshCall>,
 }
+
+/// An emulated indirect mesh call left for [`State::flush_mesh`]: the
+/// title state its passes bind with, and its records.
+struct MeshCall {
+    pipeline: usize,
+    heaps: [usize; 2],
+    graphics: Vec<Root>,
+    args: (u64, Option<u64>),
+    records: (u32, u32),
+}
+
+/// Most emulated mesh calls run together: their groups share the scratch
+/// (`crate::mesh::run_batch`).
+const MESH_BATCH: usize = 64;
 
 impl Drop for State {
     fn drop(&mut self) {
@@ -2942,6 +2959,22 @@ impl State {
             not_run("no mesh scratch, scratch parameters or indirect signatures");
             return false;
         };
+        if crate::switch::kept("mesh_batch") {
+            // Run with the calls after it, up to the next other command
+            // (`State::flush_mesh`).
+            let slots: u32 = self.mesh_queue.iter().map(|c| crate::mesh::slots(c.records.1)).sum();
+            if self.mesh_queue.len() >= MESH_BATCH || slots + crate::mesh::slots(max) > crate::mesh::RECORDS {
+                self.flush_mesh(list);
+            }
+            self.mesh_queue.push(MeshCall {
+                pipeline: self.pipeline,
+                heaps: self.heaps,
+                graphics: self.graphics.clone(),
+                args: (args, count),
+                records: (stride, max),
+            });
+            return true;
+        }
         let ran = crate::mesh::run_indirect(
             list,
             scratch,
@@ -2956,6 +2989,53 @@ impl State {
         }
         self.set_topology(list, self.topology);
         ran.is_ok()
+    }
+
+    /// Runs the emulated indirect mesh calls left waiting
+    /// ([`State::execute_mesh_emulated`]) as one batch
+    /// (`crate::mesh::run_batch`), each pass bound with the title state of
+    /// its call. Called before anything else is recorded into the list.
+    pub(crate) fn flush_mesh(&mut self, list: &HostList) {
+        if self.mesh_queue.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut self.mesh_queue);
+        let Some(scratch) = crate::mesh::scratch() else {
+            return;
+        };
+        let live = (self.pipeline, self.heaps, std::mem::take(&mut self.graphics));
+        let mut found = Vec::with_capacity(queue.len());
+        for (i, q) in queue.iter().enumerate() {
+            self.pipeline = q.pipeline;
+            let e = crate::pipeline::host_pipeline(q.pipeline as This).and_then(|p| p.emulated.as_deref());
+            match (e, e.and_then(|e| self.mesh_layout(e)), e.and_then(|e| e.signatures.as_ref())) {
+                (Some(e), Some(layout), Some(signatures)) => found.push((i, e, layout, signatures)),
+                _ => not_run("no mesh scratch parameters or indirect signatures"),
+            }
+        }
+        let calls: Vec<crate::mesh::Indirect> = found
+            .iter()
+            .map(|(i, _, layout, (dispatches, draws))| crate::mesh::Indirect {
+                layout,
+                signatures: (dispatches, draws),
+                args: queue[*i].args,
+                records: queue[*i].records,
+            })
+            .collect();
+        let results = crate::mesh::run_batch(list, scratch, &calls, |k, compute| {
+            let (i, e, ..) = found[k];
+            let q = &queue[i];
+            (self.pipeline, self.heaps) = (q.pipeline, q.heaps);
+            self.graphics.clone_from(&q.graphics);
+            self.bind_mesh_pass(list, e, compute)
+        });
+        for e in results.into_iter().filter_map(Result::err) {
+            not_run_unless_named(e);
+        }
+        (self.pipeline, self.heaps, self.graphics) = live;
+        // The converters bound a compute pipeline of their own.
+        (self.host_pipeline, self.host_roots[1]) = (0, 0);
+        self.set_topology(list, self.topology);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -4016,6 +4096,13 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // Waiting emulated mesh calls run before anything else is recorded
+        // (`list::with_indirect_state`); another one joins them.
+        let joins = kind == MESH
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.emulated.is_some());
+        if !joins {
+            self.flush_mesh(list);
+        }
         // As done: nothing is wrong with the call.
         #[cfg(feature = "diagnostics")]
         if kind != DISPATCH && crate::budget::skip_draw(None) {
