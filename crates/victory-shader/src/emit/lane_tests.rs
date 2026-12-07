@@ -823,14 +823,18 @@ fn a_wave64_prefix_sum_of_the_bvh_builder_runs_on_two_waves_of_32() {
         (0x3614_0083u32, (|l: u32| l & 3) as fn(u32) -> u32), // v_and_b32 v10, 3, v0
         (0x7E14_0300, |l| l),                                // v_mov_b32 v10, v0
     ] {
-        let counts: Vec<u32> = (0..64).map(f).collect();
-        let before: Vec<u32> = (0..64).map(|l| counts[..l].iter().sum()).collect();
-        let sum: u32 = counts.iter().sum();
-        // v8 = v2, the sum before the lane; v8 = s27, the total.
-        for (tail, want) in [(0x7E10_0302u32, before), (0x7E10_021B, vec![sum; 64])] {
-            let body = [&[count][..], &total, &scan, &[tail]].concat();
-            if let Some(got) = on_waves_of_32(&body, 64) {
-                assert_eq!(got, want, "{count:#x} {tail:#x}");
+        // Whole groups, and last groups of a dispatch counted in threads:
+        // lanes past the count add nothing.
+        for threads in [64u32, 50, 40, 33, 32, 20] {
+            let counts: Vec<u32> = (0..threads).map(f).collect();
+            let before: Vec<u32> = (0..threads as usize).map(|l| counts[..l].iter().sum()).collect();
+            let sum: u32 = counts.iter().sum();
+            // v8 = v2, the sum before the lane; v8 = s27, the total.
+            for (tail, want) in [(0x7E10_0302u32, before), (0x7E10_021B, vec![sum; threads as usize])] {
+                let body = [&[count][..], &total, &scan, &[tail]].concat();
+                if let Some(got) = on_waves_of_32(&body, threads) {
+                    assert_eq!(got, want, "{threads} threads, {count:#x} {tail:#x}");
+                }
             }
         }
     }
