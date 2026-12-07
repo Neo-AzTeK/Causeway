@@ -140,3 +140,17 @@ stops.
       0x7a7000000/0x7a7800000 (+0x400000 each). The page-mappings line was
       only on the in-place path; the copy-back warning now logs it too.
       Next: watch-4 with the same probes.
+- [ ] watch-4 (no stop): the pool view and the tiled heap are 16 GiB apart
+      (pool 0x2xx, tiled 0x6xx; in watch-2 0x1xx and 0x5xx), each page
+      mapped there by a page-mapping copy. One physical page went pool
+      0x2533d0000 -> tiled 0x6533d0000 -> tiled 0x693680000 (copies) and
+      then to 0x3916d0000 by the title's own mapping 16 s before: a page
+      the title reuses after the tiled heap showed it. Physical pages are
+      never reused across allocations here (each allocation a new
+      section), so the reuse is the title's own. Compute 28918b71 again
+      reached reserved tiled-heap pages scattered over 0x541..0x561: its
+      parent-link stores go to s9 + ((child << 3 & ~63) - s10) >> 4 &
+      0x0ffffffc, so scattered addresses mean child pointers (read from
+      what an earlier pass wrote) or arguments that are not the console's.
+      Next: watch-5 logs each dispatch's argument table
+      (`VICTORY_PROBE_COUNT`, `table ...`).
