@@ -43,13 +43,31 @@ porting into Causeway. Its runs and notes stay on the developer's machine.
   showing its streaming tile heap full (`--stream-budget 2000`, used to the
   last MB) and thousands of streaming requests queued. Try a bigger budget.
 
+- 2026-12-07, what is left to port for speed (larp main at its 4.5.1
+  release): its preparing is fast through the title hooks above, which this
+  project does not do; their generic form here is `card-keeps-writes`.
+  Descriptor staging (step 1 below) was measured here instead: slots get
+  the view they held before under 1% of the time (`frame-100ms`, run
+  same-1), so it saves nothing. Its f16 narrowing is the integer one main
+  had before the host conversion. Of its recent speed commits, buffer
+  objects sent once a submission is already ours (refreshes merged per
+  submission, unchanged ones skipped), AVX2 diffing we have in the
+  copy-back; the rest are index widths and borrowed range lists, with no
+  numbers.
+- larp on the GTX 1070 (Windows, built from source): no D3D12 device
+  without its runtime package's `D3D12\D3D12Core.dll` (Agility SDK 1.620,
+  error 0x887E0003, also with `LARP_AGILITY=0`), then the title's ray
+  tracing helper fails its first root signature and the process ends. Its
+  docs list Pascal as unsupported (DXR 1.1, mesh shaders). Owner: skip the
+  run. Its network module refuses every connection that is not loopback,
+  so the title's crash reporter cannot upload.
+
 ## Next
 
 1. Owner decision (2026-12-06): shelve the native Vulkan backend, keep the
    D3D12 + vkd3d-proton path, and port larp's generic pieces one at a time.
-   First: its descriptor staging (one host view per distinct record, per-draw
-   slot lists), rewritten as our own code on a short branch, with tests and
-   before/after heap-sync numbers.
+   Its descriptor staging was measured instead and saves nothing here
+   (above); nothing else generic is left to port for speed.
 2. larp runs: try `--stream-budget 2500`; find what stalls for 20 s.
 3. Port our `ACCC`/FSPX support into larp-shader, so the title's own
    upscaler path works without PC DLLs. That is a natural upstream PR.
