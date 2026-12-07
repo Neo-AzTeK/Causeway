@@ -2082,6 +2082,22 @@ pub(crate) fn holder(at: u64) -> String {
     if out.is_empty() { "nothing".into() } else { out.join(", ") }
 }
 
+/// Whether a copy of `size` bytes made now skips title memory used in
+/// place for a copy of its own: made for shaders' writes ([`for_writes`])
+/// and going to video memory (`crate::vramcopy::places_written`). The card
+/// stores into section memory tens of times slower than into video memory
+/// (`docs/TODO/frame-100ms.md`); its pages take the copy's place in the
+/// page table where it holds them whole (`crate::memory`).
+fn copy_for_writes(size: u64) -> bool {
+    #[cfg(feature = "diagnostics")]
+    return WRITE_USE.get() && crate::vramcopy::places_written(size);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = size;
+        false
+    }
+}
+
 /// Section views the GPU uses in place, by start: one copy serves every
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
@@ -2199,7 +2215,9 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        if let Some(shadow) = in_place(key.0, len) {
+        if !copy_for_writes(len.next_multiple_of(1 << 16))
+            && let Some(shadow) = in_place(key.0, len)
+        {
             entry.shadow = Some(shadow.clone());
             changed();
             return Some(shadow);
@@ -2417,7 +2435,9 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());
     }
-    if let Some(shadow) = in_place(address, end - address) {
+    if !copy_for_writes(len)
+        && let Some(shadow) = in_place(address, end - address)
+    {
         return Some(shadow);
     }
     let (buffer, data, upload) = host_copy(len)?;
