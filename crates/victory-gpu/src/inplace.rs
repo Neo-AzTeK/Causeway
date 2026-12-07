@@ -795,11 +795,14 @@ pub(crate) fn lend<'a>(
         let _viewing = crate::watch::Timed::new(crate::copystat::C::LendViewsUs);
         // `page` shows another page now, so a view holding the old one is
         // at another address: one pass over the views for all of them.
+        // Nothing wanted (most submissions): the views are left unread.
         let mut shown: Vec<Vec<u64>> = vec![Vec::new(); wanted.len()];
-        for (&base, v) in &s.views {
-            for ((_, w), shown) in wanted.iter().zip(&mut shown) {
-                if w.section == v.section && v.offset <= w.offset && w.offset < v.offset + v.len {
-                    shown.push(base + (w.offset - v.offset));
+        if !wanted.is_empty() {
+            for (&base, v) in &s.views {
+                for ((_, w), shown) in wanted.iter().zip(&mut shown) {
+                    if w.section == v.section && v.offset <= w.offset && w.offset < v.offset + v.len {
+                        shown.push(base + (w.offset - v.offset));
+                    }
                 }
             }
         }
