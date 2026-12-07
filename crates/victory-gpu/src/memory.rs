@@ -580,6 +580,22 @@ pub(crate) mod miss_probe {
             code_word = format_args!("{:+#x}", code as i64 - from as i64),
             "{what}: a store beside a pointer into code (a CPU object?) (probe)"
         );
+        // How the page came to be shown at both addresses: what each shows
+        // and when it was mapped there (the first lines only).
+        if LINES.load(Ordering::Relaxed) <= 8 {
+            let page = at / 0x10000 * 0x10000;
+            let elsewhere: Vec<String> = crate::watch::try_shown_elsewhere(page as usize)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| format!("{o:#x}: {}", crate::inplace::physical(o as u64).unwrap_or_default()))
+                .collect();
+            tracing::warn!(
+                page = format_args!("{page:#x}"),
+                here = crate::inplace::physical(page).unwrap_or_default(),
+                elsewhere = elsewhere.join(" | "),
+                "a store beside a pointer into code: the page's mappings (probe)"
+            );
+        }
     }
 
     /// Dispatches of `program` in one list missed `pages` (title

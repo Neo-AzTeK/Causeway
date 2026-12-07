@@ -118,3 +118,18 @@ stops.
       does not, or the tiled-heap page there should not show that physical
       page. Next: its program (watch-2 dumps it) and where its stores'
       addresses come from.
+- [ ] watch-2 (stopped: read -1 at +0x50a8109, a lookup through a table of
+      packed 16-bit words). Compute 28918b71 (dumped with
+      `VICTORY_DUMP_SHADERS`) is a BVH builder pass, one of
+      `XboxBvhBuilder.dll`'s run-time programs: each thread writes a
+      128-byte box node at B + s8 + thread*128 and its children's parent
+      links, B, s8 from the title's arguments. So its node stores go where
+      the title asks; the fault is that the tiled-heap page there
+      (0x526d37000) shows the physical page the title uses for CPU objects
+      at 0x126d37000, which on the console it cannot. In watch-2's report
+      another program, compute 5279ae36, wrote four object pages whole
+      through a third address of theirs (0xa5e3x0000, a linear view of
+      physical pages) 29 s before the stop. Next: how such a page came to
+      be shown at both addresses (the store-beside-code line now logs the
+      page's mappings: when, and whether a page-mapping copy made them):
+      a mapping the console has undone or never made.
