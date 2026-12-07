@@ -51,3 +51,20 @@ stops.
       page-table store at a wrong address. Next: runs with
       `VICTORY_PROBE_MISSES=1` until one stops; the trail then names the
       program that wrote the object's page.
+- [ ] crash-5..8 (three with `VICTORY_PROBE_MISSES=1`) ran clean; the
+      byte-by-byte watch of in-place pages shown elsewhere engaged only
+      once found through the section map (crash-9: 1024 pages, its cap,
+      within a second of world entry) and logged no store beside code.
+- [ ] crash-9: read -1 at +0x108665: a virtual call through an object
+      whose first word is junk (0x4877_c1db_d0a1_c2b2, freed memory read
+      as an object). The stack words point into page 0x39fcb0000, CPU
+      objects the title writes there; its physical page is also mapped at
+      0x79fcb0000, held by a host copy (0x79fc00000+0x400000), and 27 s
+      before the stop copy-back through the page table wrote that page
+      back whole from the copy (`Shadow::copy_back_page` writes all of a
+      page where it differs, taking every difference for the GPU's).
+      Lead: a stale host copy written back over newer title bytes (a
+      pointer brought back to freed memory; merge-1's old float and
+      crash-4's stray word fit too). Copy-back through the page table now
+      records the runs it changed and logs runs beside a pointer into
+      code, with their bytes.
