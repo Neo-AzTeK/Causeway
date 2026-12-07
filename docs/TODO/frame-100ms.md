@@ -323,6 +323,21 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       each): 590 -> 584 ms, and the picture 55 -> 42 dB (the GTX 1070
       does not round as the console either). Not a lever; instruction
       count alone does not set a program's time.
+      f842 alone (extract `wrec42-f842` of 98:1731, its frame's longest,
+      1.3 ms there): 1.11 ms in `sim`, 0.98 with the host's conversion
+      (outputs equal on this dispatch). A tiled f16 matrix product: 8
+      groups of 16x16 (8 of the card's 15 SMs busy, 8 warps each), 4
+      steps of 64 along the shared side, each a loop of 16 whose body is
+      one DXIL block of ~12,600 instructions (~250 console ones: 32 LDS
+      reads, 64 f32 FMAs, 448 half-to-float conversions, the rest
+      narrowing and packing); ~6,000 with the host's conversion, yet
+      only 12% faster. ~25,000 cycles an iteration at 2 warps a
+      scheduler: issue would explain it if DXIL counted the card's
+      instructions, which it does not (conversions run at a fraction of
+      the ALU rate on Pascal, the driver folds integer chains). The
+      console would take ~20 us for it. What sets such programs' time
+      needs the card's own code (SASS) or registers per program
+      (Nsight 2025.4, below); without them, variants timed in `sim`.
       No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
       Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
       Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
