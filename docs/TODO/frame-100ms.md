@@ -363,6 +363,16 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       the page table (a dependent load before each access), the shape
       latency hurts most. Groups of 32 threads cap any program at 32
       warps an SM (half the card) whatever its registers.
+      The page table is not their cost (2026-12-07): each access walks
+      two levels (`lower/memory.rs`: level 1, the two-dword entry, the
+      null entry, then the heap descriptor), ~60% of these programs'
+      raw loads (f22a 500 of 818, b58e and 3592 916 of ~1,650). A timing
+      probe walking every access twice, the second after the first
+      (an always-false compare on the first's block feeding the second's
+      address: results unchanged), whole-frame `--compare` on wrec-42,
+      10 loops each: 596 -> 603 ms (+6.5), picture within the loops'
+      spread. One walk costs ~6 ms of the frame over every program
+      that reads title memory: not a lever.
       No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
       Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
       Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
