@@ -529,7 +529,7 @@ pub(crate) mod miss_probe {
         let lo = from.saturating_sub(BESIDE) & !7;
         let hi = (to + BESIDE).min(old.len()) & !7;
         let word = |w: usize| u64::from_le_bytes(old[w..w + 8].try_into().unwrap_or_default());
-        let Some(code) = (lo..hi).step_by(8).find(|&w| in_image(word(w))) else {
+        let Some(code) = (lo..hi).step_by(8).find(|&w| crate::trail::in_image(word(w))) else {
             return;
         };
         if LINES.fetch_add(1, Ordering::Relaxed) >= 64 {
@@ -544,20 +544,6 @@ pub(crate) mod miss_probe {
             code_word = format_args!("{:+#x}", code as i64 - from as i64),
             "{what}: a store beside a pointer into code (a CPU object?) (probe)"
         );
-    }
-
-    /// Whether `word` points into a loaded image.
-    fn in_image(word: u64) -> bool {
-        use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
-        // Canonical user addresses above the low 4 GiB only: small numbers
-        // and floats in a high half are not pointers.
-        if !(0x1_0000_0000..0x8000_0000_0000).contains(&word) {
-            return false;
-        }
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a query of our own address space into a local.
-        let got = unsafe { VirtualQuery(word as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-        got != 0 && info.Type == MEM_IMAGE
     }
 
     /// Dispatches of `program` in one list missed `pages` (title
@@ -693,11 +679,11 @@ pub(crate) mod miss_probe {
         /// float in a high half and small numbers are not.
         #[test]
         fn pointers_into_code_are_told_from_data() {
-            assert!(super::in_image(super::in_image as fn(u64) -> bool as usize as u64));
+            assert!(crate::trail::in_image(crate::trail::in_image as fn(u64) -> bool as usize as u64));
             let heap = Box::new(0u64);
-            assert!(!super::in_image(&*heap as *const u64 as u64));
-            assert!(!super::in_image(0x4409_8000_0000_0123));
-            assert!(!super::in_image(0x0000_ec75_0000_0000_u64 >> 32));
+            assert!(!crate::trail::in_image(&*heap as *const u64 as u64));
+            assert!(!crate::trail::in_image(0x4409_8000_0000_0123));
+            assert!(!crate::trail::in_image(0x0000_ec75_0000_0000_u64 >> 32));
         }
     }
 }

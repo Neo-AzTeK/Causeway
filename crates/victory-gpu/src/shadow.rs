@@ -503,9 +503,9 @@ impl Shadow {
         }
         {
             let _writing = crate::watch::gpu_writing(from, n);
-            crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
             #[cfg(feature = "diagnostics")]
-            crate::trail::wrote(from, n, "written back (memory page table)", Some((self.start, self.len)));
+            crate::trail::copied_back(from, &title, host, "written back (memory page table)", (self.start, self.len));
+            crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
         }
         // Our write is not the title's: the copy holds the page as it is.
         if let Some(t) = &self.tracked {

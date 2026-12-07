@@ -251,6 +251,68 @@ fn own_empty_bounds(at: usize, gpu: &[u8], old: &[u8]) -> Vec<usize> {
     hits
 }
 
+/// Copy-back of a page wrote `now` over title memory `title` at `at`: each
+/// run of bytes it changed goes into the trail as `what` (at most 32), and
+/// a run within 64 bytes of a pointer into a loaded image (a CPU object's
+/// table of functions, which GPU work does not write beside) is logged with
+/// its bytes before and after (at most 64 lines). Returns the bytes changed.
+pub(crate) fn copied_back(at: usize, title: &[u8], now: &[u8], what: &'static str, copy: (u64, u64)) -> usize {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    const BESIDE: usize = 64;
+    let n = title.len().min(now.len());
+    let (mut k, mut runs, mut changed) = (0, 0, 0);
+    while k < n {
+        if title[k] == now[k] {
+            k += 1;
+            continue;
+        }
+        let from = k;
+        while k < n && title[k] != now[k] {
+            k += 1;
+        }
+        changed += k - from;
+        if runs < 32 {
+            wrote(at + from, k - from, what, Some(copy));
+        }
+        runs += 1;
+        if LINES.load(Ordering::Relaxed) >= 64 {
+            continue;
+        }
+        let (lo, hi) = (from.saturating_sub(BESIDE) & !7, (k + BESIDE).min(n) & !7);
+        let word = |w: usize| u64::from_le_bytes(title[w..w + 8].try_into().unwrap_or_default());
+        let Some(code) = (lo..hi).step_by(8).find(|&w| in_image(word(w))) else { continue };
+        if LINES.fetch_add(1, Ordering::Relaxed) >= 64 {
+            continue;
+        }
+        let shown = |b: &[u8]| b.iter().take(16).map(|x| format!("{x:02x}")).collect::<String>();
+        tracing::warn!(
+            address = format_args!("{:#x}", at + from),
+            len = k - from,
+            before = shown(&title[from..k]),
+            after = shown(&now[from..k]),
+            code_word = format_args!("{:+#x}", code as i64 - from as i64),
+            copy = format_args!("{:#x}+{:#x}", copy.0, copy.1),
+            "{what}: bytes beside a pointer into code (a CPU object?) (probe)"
+        );
+    }
+    changed
+}
+
+/// Whether `word` points into a loaded image.
+pub(crate) fn in_image(word: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // Canonical user addresses above the low 4 GiB only: small numbers
+    // and floats in a high half are not pointers.
+    if !(0x1_0000_0000..0x8000_0000_0000).contains(&word) {
+        return false;
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of our own address space into a local.
+    let got = unsafe { VirtualQuery(word as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    got != 0 && info.Type == MEM_IMAGE
+}
+
 /// Copy-backs (`VICTORY_PROBE_EMPTY_BOUNDS`): `gpu` is what a host copy of
 /// title memory at `at` holds after a submission, `old` what it held
 /// before. Empty bounds among the quadwords the GPU changed are its own
