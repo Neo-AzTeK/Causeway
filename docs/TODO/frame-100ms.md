@@ -306,6 +306,14 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       (`VICTORY_READ_MARKS=0`) change no program of this frame. Perfect
       overlap of preparing with the card would give about max(preparing,
       GPU) + copy-back, ~750-850 ms: the card's own time decides the goal.
+      Not the bus nor video memory (2026-12-07, `nvidia-smi dmon -s tu`
+      each second beside a settled world, run pcie-1, frames ~900 ms,
+      GPU ~500): PCIe in ~0.8 GB/s and out ~0.3 GB/s on average (under
+      1 GB a frame; NVML samples short windows, so single seconds swing
+      0-2.5 GB/s), the memory controller ~2% busy while kernels run
+      ~50-60% of the time. The card spends its time in the programs'
+      instructions, or stalls it cannot hide at their occupancy (H6.4
+      in `docs/memory.md`).
       No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
       Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
       Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
