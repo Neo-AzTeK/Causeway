@@ -1557,9 +1557,7 @@ mod state {
         }
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        if let Some(list) = flushed(this) {
-            crate::draw::stencil_ref(list, reference);
-        }
+        with_setter_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_setter_state(this, |_, s| s.set_heaps(items(heaps, count)));

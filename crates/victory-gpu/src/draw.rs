@@ -164,6 +164,10 @@ pub(crate) struct State {
     /// Emulated indirect mesh calls waiting to run together
     /// ([`State::flush_mesh`]).
     mesh_queue: Vec<MeshCall>,
+    /// The title's stencil reference (0 at the list's start, as the
+    /// host's): kept with each waiting mesh call, so setting it does not
+    /// end their batch ([`State::set_stencil_ref`]).
+    stencil_ref: u32,
 }
 
 /// An emulated indirect mesh call left for [`State::flush_mesh`]: the
@@ -172,6 +176,7 @@ struct MeshCall {
     pipeline: usize,
     heaps: [usize; 2],
     graphics: Vec<Root>,
+    stencil_ref: u32,
     args: (u64, Option<u64>),
     records: (u32, u32),
 }
@@ -2978,6 +2983,7 @@ impl State {
                 pipeline: self.pipeline,
                 heaps: self.heaps,
                 graphics: self.graphics.clone(),
+                stencil_ref: self.stencil_ref,
                 args: (args, count),
                 records: (stride, max),
             });
@@ -3038,15 +3044,29 @@ impl State {
             let q = &queue[i];
             (self.pipeline, self.heaps) = (q.pipeline, q.heaps);
             self.graphics.clone_from(&q.graphics);
+            if !compute {
+                stencil_ref(list, q.stencil_ref);
+            }
             self.bind_mesh_pass(list, e, compute)
         });
         for e in results.into_iter().filter_map(Result::err) {
             not_run_unless_named(e);
         }
         (self.pipeline, self.heaps, self.graphics) = live;
+        stencil_ref(list, self.stencil_ref);
         // The converters bound a compute pipeline of their own.
         (self.host_pipeline, self.host_roots[1]) = (0, 0);
         self.set_topology(list, self.topology);
+    }
+
+    /// The title sets the stencil reference: recorded now, or, while
+    /// emulated mesh calls wait, with them and after them
+    /// ([`State::flush_mesh`]).
+    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        self.stencil_ref = reference;
+        if self.mesh_queue.is_empty() {
+            stencil_ref(list, reference);
+        }
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
