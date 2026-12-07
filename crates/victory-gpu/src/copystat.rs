@@ -180,6 +180,10 @@ pub(crate) enum C {
     /// remap).
     OwedPages,
     OwedFilled,
+    /// Of those, filled by a title thread's fault: reading the page,
+    /// writing it (the rest: our own code taking the page).
+    OwedFilledRead,
+    OwedFilledWrite,
     /// Pages a disk load left without bytes, filled through a view of ours
     /// of their section before they open, and filled once open (memory no
     /// such view shows).
@@ -297,6 +301,12 @@ static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+/// A counter's value now (tests: other tests only add to it).
+#[cfg(test)]
+pub(crate) fn count(c: C) -> u64 {
+    COUNT[c as usize].load(Relaxed)
 }
 
 /// Page faults (every thread's) while each timer ran ([`crate::watch::Timed`]),
@@ -692,7 +702,7 @@ pub(crate) fn log(frames: f64) {
         "copy-back per frame: {:.1} MB in pieces the GPU changed; compare {:.1} ms, title reads \
          {:.1} ms, merges {:.1} ms, title writes {:.1} ms (declared: guards opened {:.1}, copied {:.1}, closed {:.1}; \
          marked pages: guards opened {:.1}, put {:.1}, notes {:.1}), \
-         watch {:.1} ms; owed {:.0} pages, {:.0} filled; load fills {:.1} beside, {:.1} once open",
+         watch {:.1} ms; owed {:.0} pages, {:.0} filled ({:.0} by title reads, {:.0} by title writes); load fills {:.1} beside, {:.1} once open",
         mb(c[C::BackDiffBytes as usize]),
         ms(c[C::BackCompareUs as usize]),
         ms(c[C::BackReadUs as usize]),
@@ -707,6 +717,8 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::BackWatchUs as usize]),
         c[C::OwedPages as usize],
         c[C::OwedFilled as usize],
+        c[C::OwedFilledRead as usize],
+        c[C::OwedFilledWrite as usize],
         c[C::FillsBeside as usize],
         c[C::FillsInPlace as usize],
     );

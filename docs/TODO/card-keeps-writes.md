@@ -1,0 +1,46 @@
+# card-keeps-writes
+
+status: open (task of `frame-100ms`, 2026-12-07)
+
+**Idea:** what shaders write stays where they wrote it; title memory gets
+it only when the CPU touches the page. Today every submission writes back
+every page shaders marked (copy-back ~80 ms of a ~1 s world frame, and
+copies in video memory bring their writes back first, ~110-120 MB a
+frame), on the guess that the CPU may read any of it.
+
+**Why it may work:** a sibling fork of the same upstream
+(github.com/iceboerg00/larp-amd, `crates/larp-gpu/src/heapfeed.rs`) keeps
+the title's graphics heap in one buffer on the card, sends up only the
+ranges the title says it wrote, and never brings the card's writes back.
+It learns the ranges from hooks in the title's own code, which this
+project does not do (no title-specific lists). The generic form here:
+pages shaders wrote are left without access, owing the copy's bytes, and
+the first CPU access fills them. That is `VICTORY_LAZY_BACK`
+(`shadow::LazyBack`, `watch::title_memory_owed`), built and off.
+
+**What is known:** H0.3 (`docs/memory.md`, `memory-probes.md`): one run
+with `VICTORY_LAZY_BACK=probe` on the laptop, an unstable scene, filled
+about three quarters of the pages owed. Not measured on the GTX 1070 in
+a stable world. A fill there counts every cause alike: a CPU read (needs
+the GPU's bytes), a CPU write (needs them only for the bytes it leaves),
+and our own code taking the page (an unmap, another copy of the same
+page, a load's bytes).
+
+## Steps, each with what it must show
+
+- [ ] Split the probe's fills by cause: the title reading, the title
+      writing, our own code. Copy-back line, per frame.
+- [ ] One world run with `VICTORY_LAZY_BACK=probe` (DRED off, ASYNC and
+      OVERLAP on, warm cache): pages owed and filled per frame by cause.
+      Go on only if the title's reads fill well under half the pages owed
+      (each fill is a fault and a copy on a title thread; a fault costs
+      ~5-20 us, a page's write-back much less once batched).
+- [ ] `VICTORY_LAZY_BACK=1` against the same commit off, two runs a side:
+      copy-back ms, frame, no crash, hang or picture difference in the
+      saved frames.
+- [ ] Copies in video memory: bring back only pages owed that are
+      touched, not every marked page each submission (bring-back MB a
+      frame down by the share never touched).
+
+**Done when:** copy-back's share of the frame is down by at least half in
+a merge gate, with no regression.

@@ -189,6 +189,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       out of memory: a 1 GB section). In wrec-41 the three small sections
       in video memory took it off the top list. aaf7 is ~2% of the card's
       frame: left for the long tail.
+      Binding on the title's threads (2026-12-07): ~12,000 binds a frame
+      take ~800-1,100 ms of their CPU (~70 us each, nearly all "tables").
+      Stack dumps (stacks-bind-1, 2 of 6 dumps): six or seven recording
+      threads wait on locks (`make_slot`, `descriptor::mirror`,
+      `Viewed::set`, `serve_textures`) while the submitter detiles inside
+      `bindless::uploads`, which holds each heap's slots lock. Split
+      (b5e444cc: uploads hold a lock of their own, `forget` waits for it,
+      `set` does not): uplock-run2 against inplace-run2 within noise
+      (frame 1,027 against 980, GPU 588 against 537), binds unchanged
+      (~65-75 us each). Reverted. Next for binding: time `tables`' parts
+      (`host.mirror`, `read_through_table`, fresh tables) rather than
+      guess from two dumps.
       Also measured, dropped again: page marks loaded before their atomic
       (3b90 25.1 -> 25.3 ms), as before. Retranslating with containers
       copied from wrec-35 makes caa7 303 ms and 2891 86 ms against

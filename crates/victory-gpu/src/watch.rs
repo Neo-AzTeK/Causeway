@@ -471,6 +471,17 @@ fn set_protection(page: usize, protection: u32) -> bool {
     unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, protection, &mut old) != 0 }
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The access a title thread's fault being handled on this thread
+    /// made (`ExceptionInformation[0]`): fills it causes are counted by it.
+    static FAULT_KIND: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(feature = "diagnostics")]
+const READ_FAULT: usize = 0;
+#[cfg(feature = "diagnostics")]
+const WRITE_FAULT: usize = 1;
+
 /// Fills page `page`, which a disk load left without bytes and whose entry
 /// was just taken out of `lazy`, from that load, leaving it read-write.
 /// Addresses showing the same physical page (`alias_of`) left without
@@ -490,6 +501,11 @@ fn fill_from(g: &mut Guards, page: usize, entry: crate::lazy::Page, read: Option
     #[cfg(feature = "diagnostics")]
     if entry.gpu_written() {
         crate::copystat::add(crate::copystat::C::OwedFilled, 1);
+        match FAULT_KIND.get() {
+            Some(READ_FAULT) => crate::copystat::add(crate::copystat::C::OwedFilledRead, 1),
+            Some(WRITE_FAULT) => crate::copystat::add(crate::copystat::C::OwedFilledWrite, 1),
+            _ => {}
+        }
     }
     // invariant(a_fill_reads_its_bytes_before_the_page_opens): the bytes
     // are read before the page opens: once it is read-write the title's
@@ -2048,7 +2064,12 @@ pub(crate) fn install() {
         let _timed = Timed::new(crate::copystat::C::HandlerUs);
         // Any access to a page a disk load left without bytes fills it; a
         // write then faults again on the guard as any other.
-        if lazy_seen && fill_unlocked(at / PAGE) {
+        #[cfg(feature = "diagnostics")]
+        FAULT_KIND.set(Some(r.ExceptionInformation[0]));
+        let filled = lazy_seen && fill_unlocked(at / PAGE);
+        #[cfg(feature = "diagnostics")]
+        FAULT_KIND.set(None);
+        if filled {
             crate::ledger::add(crate::ledger::Owner::LazyFaults, PAGE as i64);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -2575,6 +2596,32 @@ pub(crate) mod tests {
         fn copy(&self) -> Option<usize> {
             Some(self.1)
         }
+    }
+
+    /// A title thread reading an owed page fills it, and the fill is counted
+    /// as the title's read; one writing an owed page, as its write.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn owed_fills_are_counted_by_the_access() {
+        use crate::copystat::{C, count};
+        let p = pool(2);
+        let owner = track(p, 2 * PAGE, true).expect("pool memory is tracked");
+        assert_eq!(owner.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        let bytes: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8 ^ 0x3c).collect();
+        let load = crate::lazy::Load::new(Box::new(Wrote(bytes.clone(), 1)));
+        assert!(title_memory_owed(&load, p, PAGE, 0, &owner));
+        assert!(title_memory_owed(&load, p + PAGE, PAGE, PAGE, &owner));
+        let (reads, writes) = (count(C::OwedFilledRead), count(C::OwedFilledWrite));
+        // SAFETY: pool memory, owed: the read faults and the handler fills it.
+        let got = unsafe { std::ptr::read_volatile((p + 8) as *const u8) };
+        assert_eq!(got, bytes[8]);
+        assert!(count(C::OwedFilledRead) > reads, "a title read filled it");
+        // SAFETY: as above, a write.
+        unsafe { std::ptr::write_volatile((p + PAGE + 8) as *mut u8, 0xee) };
+        assert!(count(C::OwedFilledWrite) > writes, "a title write filled it");
+        // SAFETY: as above, now open.
+        let kept = unsafe { std::ptr::read_volatile((p + PAGE + 9) as *const u8) };
+        assert_eq!(kept, bytes[PAGE + 9], "the write landed on the copy's bytes");
     }
 
     /// Lazy copy-back: a page left owing a copy's bytes stays taken for that
