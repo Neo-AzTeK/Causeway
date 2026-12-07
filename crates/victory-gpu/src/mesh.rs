@@ -162,9 +162,10 @@ pub(crate) const CURSOR_AT: u32 = DRAWS_AT + RECORDS * DRAW_RECORD;
 /// `r - 1`'s end (its vertices, then its triangles); a record whose groups
 /// do not fit, past the budget or past the count, runs empty. The title's
 /// records are read, not written. Its records go from slot `first_slot` of
-/// the commands buffer; `chained`: the scratch is taken from where the
-/// batch's converter before left it (the cursor word), not from its start.
-/// `capacity` is in bytes.
+/// the commands buffer; `chained`: the scratch is taken after what the
+/// batch's converters before took (the cursor word), not from its start.
+/// `capacity` is in bytes. Converters of one batch run at once: the
+/// scratch is taken and the budget charged by atomics.
 #[cfg(windows)]
 const CONVERT: &str = r#"
 #define RS "RootConstants(num32BitConstants=15, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5)"
@@ -195,26 +196,45 @@ void main() {
     if (counted != 0) {
         n = min(count[0], records);
     }
-    uint left = unbounded != 0 ? BUDGET : BUDGET - min(budget[0], BUDGET);
-    // Scratch bytes taken, and what one group takes.
-    uint used = chained != 0 ? cursor[0] : 0;
     uint group = vertex_bytes + index_bytes;
+    // The batch's first converter starts the scratch; the others, run
+    // after it with no barrier between them (`run_batch`), take theirs and
+    // charge the budget by atomics, in any order.
+    if (chained == 0) {
+        cursor[0] = 0;
+    }
+    bool spent = unbounded == 0 && budget[0] >= BUDGET;
     uint past = 0;
     for (uint r = 0; r < records; r++) {
         uint at3 = r * (stride / 4);
         // One-dimensional: the other two counts mean nothing (`crate::indirect`).
-        uint x = r < n ? min(args[at3], 65535u) : 0;
-        if (x * 128 > left) {
-            // The first record that does not fit takes what is left, so
-            // those after it run empty too.
-            x = 0;
-            left = 0;
-        } else {
-            left -= x * 128;
+        uint x = r < n && !spent ? min(args[at3], 65535u) : 0;
+        if (x != 0 && unbounded == 0) {
+            uint before;
+            InterlockedAdd(budget[0], x * 128, before);
+            if (before >= BUDGET || x * 128 > BUDGET - before) {
+                // The first record that does not fit runs empty, and those
+                // after it too.
+                x = 0;
+                spent = true;
+                InterlockedMax(budget[0], BUDGET);
+            }
         }
-        if (used > capacity || x > (capacity - used) / group) {
-            past += x;
-            x = 0;
+        // Scratch bytes taken before this record's.
+        uint used = cursor[0];
+        [allow_uav_condition]
+        while (x != 0) {
+            if (used > capacity || x > (capacity - used) / group) {
+                past += x;
+                x = 0;
+                break;
+            }
+            uint seen;
+            InterlockedCompareExchange(cursor[0], used, used + x * group, seen);
+            if (seen == used) {
+                break;
+            }
+            used = seen;
         }
         uint vertices = scratch_lo + used;
         uint vertices_hi = scratch_hi + (vertices < scratch_lo ? 1 : 0);
@@ -229,15 +249,10 @@ void main() {
         // R32_UINT is DXGI format 42.
         commands.Store4(at + 16, uint4(x * index_bytes, 42, x * primitives * 3, 1));
         commands.Store3(at + 32, uint3(0, 0, 0));
-        used += x * group;
     }
-    cursor[0] = used;
     if (past != 0) {
         uint before;
         InterlockedAdd(lost[0], past, before);
-    }
-    if (unbounded == 0) {
-        budget[0] = BUDGET - left;
     }
 }
 "#;
@@ -305,7 +320,7 @@ pub(crate) fn converter_code() -> Option<Vec<u8>> {
 /// record slot `first_slot`; the records are bounded and charged to the
 /// list's budget as they are read ([`CONVERT`]). `layout`: vertex bytes and
 /// triangles per group, scratch bytes there are; `chained`: the scratch is
-/// taken from where the converter before left it. The commands buffer is
+/// taken after what the batch's converters before took. The commands buffer is
 /// in unordered access, and stays so. Replaces the list's compute root
 /// signature and pipeline. False without the converter or the list's
 /// budget.
@@ -538,8 +553,8 @@ pub(crate) fn slots(max: u32) -> u32 {
 }
 
 /// Records indirect mesh calls as [`run_indirect`] does one, all of them at
-/// once: their conversions one after the other, each taking the scratch
-/// from where the one before left it and record slots of its own; then
+/// once: their conversions, the first starting the scratch, the others
+/// after it at once, each taking scratch and record slots of its own; then
 /// every compute pass (`bind(i, true)` binds call `i`'s), with no barrier
 /// between them; then every draw (`bind(i, false)`). The card switches
 /// between its compute and draw work and waits for the scratch twice a
@@ -579,8 +594,9 @@ pub(crate) fn run_batch(
         let per_group = c.layout.stride * c.layout.max_vertices + c.layout.max_primitives * 12;
         let capacity = groups_per_chunk(c.layout.stride, c.layout.max_vertices, c.layout.max_primitives) * per_group;
         let layout = (c.layout.stride * c.layout.max_vertices, c.layout.max_primitives, capacity);
-        if i > 0 {
-            // The cursor and the budget word the one before wrote.
+        if i == 1 {
+            // The cursor the first one started; the others take the scratch
+            // and charge the budget by atomics, in any order ([`CONVERT`]).
             // SAFETY: an open list.
             unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
         }
@@ -1176,9 +1192,10 @@ pub(crate) mod gpu_tests {
         eprintln!("indirect emulated mesh dispatches drew ({})", host.caps.adapter.name);
     }
 
-    /// A batch of two indirect calls: the second's records take the slots
-    /// after the first's, and its groups the scratch from where the first's
-    /// ended; every texel is drawn.
+    /// A batch of three indirect calls: each takes the record slots after
+    /// the one before; the first's groups take the scratch from its start,
+    /// the others' (converted at once, in any order) the rest, without
+    /// overlapping; every texel is drawn.
     #[test]
     fn indirect_mesh_batch_takes_scratch_and_slots_in_turn() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1205,21 +1222,29 @@ pub(crate) mod gpu_tests {
         let call = |at: u64, n: u32| Indirect { layout: &p.layout, signatures: (&signatures.0, &signatures.1), args: (gpu + at, None), records: (12, n) };
         let results = {
             let mut bind = binder(&list, &p, &heap);
-            run_batch(&list, scratch, &[call(0, 2), call(24, 1)], |_, compute| bind(compute))
+            run_batch(&list, scratch, &[call(0, 2), call(24, 1), call(0, 1)], |_, compute| bind(compute))
         };
-        assert_eq!(results, vec![Ok(()), Ok(())]);
-        let (lit, commands) = finish(host, list, &rt, (&scratch.commands, 0, u64::from(DRAWS_AT + 3 * DRAW_RECORD)));
+        assert_eq!(results, vec![Ok(()), Ok(()), Ok(())]);
+        let (lit, commands) = finish(host, list, &rt, (&scratch.commands, 0, u64::from(DRAWS_AT + 4 * DRAW_RECORD)));
         assert!(lit.iter().all(|&l| l), "{} of 256 texels drawn", lit.iter().filter(|&&l| l).count());
         // SAFETY: a live buffer.
         let base = unsafe { scratch.buffer.GetGPUVirtualAddress() };
         let group = u64::from(LANES * p.layout.stride + LANES * 12);
         let address = |at: usize| u64::from(commands[at]) | u64::from(commands[at + 1]) << 32;
-        for (r, (groups, first)) in [(1, 0), (2, 1), (1, 3)].into_iter().enumerate() {
+        for (r, (groups, first)) in [(1, 0), (2, 1)].into_iter().enumerate() {
             let at = r * DISPATCH_RECORD as usize / 4;
             assert_eq!(address(at), base + first * group, "slot {r}: vertices");
             assert_eq!(commands[at + 6], groups, "slot {r}: groups");
             let at = (DRAWS_AT + r as u32 * DRAW_RECORD) as usize / 4;
             assert_eq!(address(at), base + first * group, "slot {r}: drawn vertices");
+        }
+        // The second and third calls' one group each: groups 3 and 4 of
+        // the scratch, one each.
+        let mut rest: Vec<u64> = (2..4).map(|r| (address(r * DISPATCH_RECORD as usize / 4) - base) / group).collect();
+        rest.sort_unstable();
+        assert_eq!(rest, [3, 4], "the unordered converters' scratch");
+        for r in 2..4 {
+            assert_eq!(commands[r * DISPATCH_RECORD as usize / 4 + 6], 1, "slot {r}: groups");
         }
     }
 
