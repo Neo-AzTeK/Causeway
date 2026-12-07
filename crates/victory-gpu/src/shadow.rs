@@ -1789,7 +1789,7 @@ pub(crate) fn take_reads() -> Vec<u32> {
 /// tell the dwords shaders changed (the copy's bytes differ from those)
 /// from the dwords only title memory changed since (the copy's are as it
 /// took them): a copy-back writing the latter undoes title writes it did
-/// not see. Kept for at most [`KEPT`] pages.
+/// not see. Kept for the [`KEPT`] pages taken last.
 #[cfg(feature = "diagnostics")]
 mod stale_back {
     use std::collections::HashMap;
@@ -1798,11 +1798,16 @@ mod stale_back {
 
     use super::PAGE;
 
-    const KEPT: usize = 512;
+    const KEPT: usize = 1024;
 
     type Id = (usize, usize);
 
+    /// Pages a copy-back put stale dwords on.
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+
     static TAKEN: Mutex<Option<HashMap<Id, Vec<u8>>>> = Mutex::new(None);
+    /// The kept pages, the one taken longest ago first.
+    static ORDER: Mutex<std::collections::VecDeque<Id>> = Mutex::new(std::collections::VecDeque::new());
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1828,11 +1833,17 @@ mod stale_back {
             m.remove(&id);
             return;
         }
+        // Full: the page taken longest ago goes.
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() >= KEPT && !m.contains_key(&id) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(KEPT, "stale write-backs (probe): pages kept full"));
-            return;
+            while let Some(old) = order.pop_front() {
+                if m.remove(&old).is_some() {
+                    break;
+                }
+            }
         }
+        order.retain(|&o| o != id);
+        order.push_back(id);
         m.insert(id, bytes);
     }
 
@@ -1840,10 +1851,14 @@ mod stale_back {
     /// would put that shaders did not change but title memory did since the
     /// copy took the page.
     pub(super) fn check(id: Id, page: usize, title: &[u8], host: &[u8], copy: (u64, u64)) {
-        static PAGES: AtomicU64 = AtomicU64::new(0);
         static LINES: AtomicU64 = AtomicU64::new(0);
+        static CHECKED: AtomicU64 = AtomicU64::new(0);
         let m = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(taken) = m.as_ref().and_then(|m| m.get(&id)) else { return };
+        let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if checked.is_power_of_two() {
+            tracing::info!(checked, stale_pages = PAGES.load(Ordering::Relaxed), "stale write-backs (probe): copy-backs checked");
+        }
         let (mut stale, mut gpu, mut first) = (0usize, 0usize, None);
         let n = PAGE.min(title.len()).min(host.len()).min(taken.len());
         for k in (0..n / 4 * 4).step_by(4) {
