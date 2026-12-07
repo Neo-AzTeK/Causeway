@@ -28,13 +28,20 @@ page, a load's bytes).
 
 ## Steps, each with what it must show
 
-- [ ] Split the probe's fills by cause: the title reading, the title
-      writing, our own code. Copy-back line, per frame.
-- [ ] One world run with `VICTORY_LAZY_BACK=probe` (DRED off, ASYNC and
+- [x] Split the probe's fills by cause: the title reading, the title
+      writing, our own code. Copy-back line, per frame (5a7eafdb).
+- [x] One world run with `VICTORY_LAZY_BACK=probe` (DRED off, ASYNC and
       OVERLAP on, warm cache): pages owed and filled per frame by cause.
       Go on only if the title's reads fill well under half the pages owed
       (each fill is a fault and a copy on a title thread; a fault costs
       ~5-20 us, a page's write-back much less once batched).
+      lazyprobe-1 (8 world lines, then a hang, cause not known yet): owed
+      ~1,600-3,100 pages a frame, filled ~250-450 (~15%), of them by the
+      title's reads 3-20 and its writes 6-16 (under 1% each); the rest by
+      our own code. The title barely touches what shaders wrote.
+      lazyprobe-2 (21 world lines, no hang): the same over 18 frames,
+      owed ~1,500-4,700, filled ~15%, title reads 1-19, title writes
+      5-17 a frame. The hang of lazyprobe-1 did not come again.
 - [ ] `VICTORY_LAZY_BACK=1` against the same commit off, two runs a side:
       copy-back ms, frame, no crash, hang or picture difference in the
       saved frames.
