@@ -2838,24 +2838,35 @@ pub(crate) fn near(va: u64) -> String {
 /// (`host != old`) into `title` where the title has not changed them too,
 /// and makes `host` equal to `title`. Whether `title` changed.
 fn merge_gpu(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
-    // By 8 bytes: most of a piece the GPU did not write is equal in `host`
-    // and `old`, and takes `title` whole; the branchy per-byte loop below
-    // runs only in words that differ.
-    let mut changed = false;
+    // By 8 bytes, without branches: a byte the GPU changed (`host` differs
+    // from `old`) takes the copy's, the others keep the title's, as
+    // [`merge_bytes`] does byte by byte. The GPU writes whole runs, so most
+    // words of a piece it wrote differ, and a branch per byte there cost
+    // ~20-60 ms a frame of copy-back (`docs/TODO/card-keeps-writes.md`).
+    let mut changed = 0u64;
     let words = title.len() / 8 * 8;
     let (tw, tr) = title.split_at_mut(words);
     let (hw, hr) = host.split_at_mut(words);
     let (ow, or) = old.split_at(words);
     let (tw, hw, ow) = (tw.as_chunks_mut::<8>().0, hw.as_chunks_mut::<8>().0, ow.as_chunks::<8>().0);
     for ((t, h), o) in tw.iter_mut().zip(hw.iter_mut()).zip(ow.iter()) {
-        if h == o {
-            *h = *t;
-        } else {
-            changed |= merge_bytes(t, h, o);
-        }
+        let (tv, hv, ov) = (u64::from_ne_bytes(*t), u64::from_ne_bytes(*h), u64::from_ne_bytes(*o));
+        let gpu = nonzero_bytes(hv ^ ov);
+        let merged = (hv & gpu) | (tv & !gpu);
+        changed |= merged ^ tv;
+        *t = merged.to_ne_bytes();
+        *h = *t;
     }
-    changed |= merge_bytes(tr, hr, or);
-    changed
+    merge_bytes(tr, hr, or) || changed != 0
+}
+
+/// 0xff in each byte of `x` that is not zero, 0 in the others.
+fn nonzero_bytes(x: u64) -> u64 {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    // The top bit of each byte: set by its own top bit, or by a carry from
+    // its low seven bits (which cannot cross into the next byte).
+    let top = (((x & LOW) + LOW) | x) & !LOW;
+    (top >> 7) * 0xff
 }
 
 fn merge_bytes(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
@@ -3612,8 +3623,13 @@ pub(crate) mod tests {
     /// that are not multiples of 8 too.
     #[test]
     fn word_merge_matches_bytes() {
-        for n in [0, 1, 7, 8, 9, 100, 4099] {
-            let (t, h, o) = sample(n, n as u32 + 1);
+        for n in [0, 1, 7, 8, 9, 100, 4099, 65536] {
+            let (t, mut h, o) = sample(n, n as u32 + 1);
+            // And runs the GPU wrote whole, some bytes of them to what
+            // they held.
+            for (i, b) in h.iter_mut().enumerate().skip(n / 3).take(n / 3) {
+                *b = if i % 5 == 0 { o[i] } else { b.wrapping_add(3) };
+            }
             let (mut t1, mut h1, o1) = (t.clone(), h.clone(), o.clone());
             let (mut t2, mut h2, o2) = (t, h, o);
             assert_eq!(merge_gpu(&mut t1, &mut h1, &o1), merge_gpu_bytes(&mut t2, &mut h2, &o2));
@@ -3634,6 +3650,20 @@ pub(crate) mod tests {
             at.elapsed()
         };
         println!("per byte {:?}, per word {:?} for 64 MiB", time(merge_gpu_bytes), time(merge_gpu));
+        // Pieces the GPU wrote in runs: most of their words differ.
+        let (t, mut h, o) = sample(n, 9);
+        for run in h.chunks_mut(4096).step_by(2) {
+            for b in run.iter_mut() {
+                *b = b.wrapping_add(1);
+            }
+        }
+        let time = |f: fn(&mut [u8], &mut [u8], &[u8]) -> bool| {
+            let (mut t, mut h, o) = (t.clone(), h.clone(), o.clone());
+            let at = std::time::Instant::now();
+            f(&mut t, &mut h, &o);
+            at.elapsed()
+        };
+        println!("GPU runs: per byte {:?}, per word {:?} for 64 MiB", time(merge_gpu_bytes), time(merge_gpu));
     }
 
     /// The GPU's bytes reach title memory unless the title changed them too,

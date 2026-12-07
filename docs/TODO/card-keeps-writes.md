@@ -55,6 +55,16 @@ page, a load's bytes).
       Copy-back figures of those runs are of the first world lines only
       (the same there off, probe and on: ~40-48 MB compared, ~20-25 ms
       merges), not judged.
+      lazyon-3 (the deadlock fixed): no hang; the title read -1 after 11
+      world lines (`title-read-minus-one`, at another address than
+      stacks-bind-1's on unchanged code: not known whether lazy caused
+      it). Copy-back line by line about as the probe run's: ~20-115 MB
+      compared, merges ~10-60 ms. Most of copy-back is the declared
+      ranges' compare and merge, which lazy copy-back leaves alone; it
+      saves the marked pages' part (~20 ms a frame).
+- [x] The declared ranges' merge without a branch per byte (the GPU
+      writes whole runs, so most words of a piece it wrote differ):
+      64 MiB of such pieces 27.6 -> 7.6 ms (`merge_speed`, release).
 - [ ] Copies in video memory: bring back only pages owed that are
       touched, not every marked page each submission (bring-back MB a
       frame down by the share never touched).
