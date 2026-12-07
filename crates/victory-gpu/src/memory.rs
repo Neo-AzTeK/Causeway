@@ -405,6 +405,9 @@ pub(crate) mod miss_probe {
                 let (block, page) = (entry / super::BLOCK, entry % super::BLOCK);
                 let Some(&l1) = l.blocks.get(block).filter(|_| block != 0) else { continue };
                 match l.owner.get(entry).copied().flatten() {
+                    Some(super::Holder::Copy(k)) if l.copies.get(k).is_some_and(|c| !c.is_in_place()) => {
+                        host_copy_written(l1 << 28 | page << 16, program);
+                    }
                     Some(super::Holder::Copy(k)) => {
                         if let Some(copy) = l.copies.get(k).filter(|c| c.is_in_place()) {
                             let at = l1 << 28 | page << 16;
@@ -423,6 +426,56 @@ pub(crate) mod miss_probe {
                 }
             }
         }
+    }
+
+    /// Programs whose page-table writes marked each page of a host copy, the
+    /// latest few, with when: a copy-back that puts bytes beside a pointer
+    /// into code names them (`crate::trail::copied_back`).
+    static HOST_WRITERS: Mutex<Option<std::collections::HashMap<usize, Vec<Wrote>>>> = Mutex::new(None);
+
+    /// When a program marked a page, and the program.
+    type Wrote = (std::time::Instant, std::sync::Arc<str>);
+
+    /// Programs kept per page, and pages at most (then all are forgotten).
+    const WRITERS_KEPT: usize = 4;
+    const WRITER_PAGES: usize = 1 << 16;
+
+    fn host_copy_written(at: usize, program: &str) {
+        let mut g = HOST_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(Default::default);
+        if map.len() >= WRITER_PAGES {
+            map.clear();
+        }
+        let v = map.entry(at).or_default();
+        let now = std::time::Instant::now();
+        if let Some(last) = v.last_mut().filter(|(_, p)| &**p == program) {
+            last.0 = now;
+            return;
+        }
+        if v.len() >= WRITERS_KEPT {
+            v.remove(0);
+        }
+        v.push((now, program.into()));
+    }
+
+    /// The programs that wrote host-copy page `page` through the page table
+    /// last, newest first, with how long ago; empty where none is known or
+    /// another thread holds the list.
+    pub(crate) fn host_copy_writers(page: usize) -> String {
+        let Ok(g) = HOST_WRITERS.try_lock() else {
+            return String::new();
+        };
+        let now = std::time::Instant::now();
+        g.as_ref()
+            .and_then(|m| m.get(&page))
+            .map(|v| {
+                v.iter()
+                    .rev()
+                    .map(|(t, p)| format!("{p} {:.1}s ago", now.duration_since(*t).as_secs_f64()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
     }
 
     /// Section pages written in place last, that the title also shows at

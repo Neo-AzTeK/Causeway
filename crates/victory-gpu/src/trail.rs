@@ -314,6 +314,7 @@ pub(crate) fn copied_back(at: usize, title: &[u8], now: &[u8], what: &'static st
                 page = format_args!("{page:#x}"),
                 here = crate::inplace::physical(page as u64).unwrap_or_default(),
                 elsewhere = elsewhere.join(" | "),
+                writers = crate::memory::miss_probe::host_copy_writers(page),
                 "bytes beside a pointer into code: the page's mappings (probe)"
             );
         }
