@@ -14,18 +14,19 @@ Live state: `docs/TODO/`.
 A world frame, median over world lines. Update this table after a measured run
 (`cargo xtask smoke --quiet`; how to read it: `docs/memory.md`).
 
-Measured 2026-12-05, `main` 756b398, Series S settings, GTX 1070, warm
-caches pre-built, quiet machine, 24 steady world lines of a 300 s run. Goal:
-under 100 ms (`docs/TODO/frame-100ms.md`).
+Measured 2026-12-07, `main` with in-place lending's views pass skipped,
+Series S settings, GTX 1070, warm caches pre-built, quiet machine, 23 steady
+world lines of a 300 s run (`VICTORY_ASYNC=1`). Goal: under 100 ms
+(`docs/TODO/frame-100ms.md`).
 
 | Part | ms per frame |
 |------|-------------:|
-| **Frame** | **~1,770** |
-| Preparing (submitting thread) | ~310 |
-| GPU | ~1,360 |
-| Copy-back | ~60 |
+| **Frame** | **~800** |
+| Preparing (submitting thread) | ~205 |
+| GPU | ~490 |
+| Copy-back | ~65 |
 
-The host waits for the GPU after each of ~30 submissions, so a frame is about
+The host waits for the GPU after each of ~22 submissions, so a frame is about
 preparing + GPU + copy-back. Dropped work makes each part smaller than a full
 frame would be.
 
