@@ -225,3 +225,22 @@ stops.
       stale pages in another 4 MiB copy (0x96bc00000, shown nowhere else).
       Next: the miss probe now names the programs whose page-table writes
       marked the page (`writers=` on the mappings line).
+- [ ] putrace-3 (no stop), putrace-4 (no stop; two copy-back runs beside
+      code), putrace-5 (no stop; one). The writer probe names the program
+      both times: the BVH box-node pass, 0.0-0.1 s before, through the
+      page table into a host copy (putrace-4: 0x532334380, putrace-5:
+      0x5480aada8; values like parent links). putrace-5's node probe (now
+      as many nodes as the dispatch's threads): 11 of 7512 dispatches laid
+      down box nodes whose children are floats (0x46efe00c, 0xc6c55ffd:
+      bounds, not node pointers), and their parent-link stores reach up to
+      256 MiB above the view (frame 1537, BVH 0x53d100100, links to
+      0x5404..0x547; the event's page 0x5480a0000 is in reach). The
+      program forms addresses as the console does (32-bit offset added
+      unsigned to the root view, `raw_view`), so its inputs (the level
+      below, read through the page table) are not the console's. 7 of the
+      11 are views held twice (an in-place copy of 0x53d100000+0x20000 and
+      the host copy of 0x53d000000+0x400000 in video memory, which takes
+      the page table), 4 by a host copy alone. Next: the same count with
+      ASYNC=0 and no OVERLAP (sync-4): gone means submissions overlapping
+      (a refresh for the next submission over undeclared page-table
+      writes of the one running).
