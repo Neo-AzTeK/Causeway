@@ -486,13 +486,16 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
+            let mapped = || match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
                 2 => map(at, 0, len),
                 3 => true,
                 _ => false,
             };
+            #[cfg(feature = "diagnostics")]
+            let mapped = || crate::inplace::history::by_copy(mapped);
+            ok &= mapped();
             at += len;
         }
     }

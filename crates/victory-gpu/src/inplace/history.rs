@@ -17,6 +17,22 @@ struct Mapped {
     len: u64,
     at: u64,
     when: Instant,
+    /// Mapped by one of the title's page-mapping copies (its tiled heap,
+    /// `crate::queue`), not by its own mapping of physical pages.
+    by_copy: bool,
+}
+
+thread_local! {
+    /// Set while this thread runs a page-mapping copy ([`by_copy`]).
+    static BY_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mappings made while `f` runs are noted as a page-mapping copy's.
+pub(crate) fn by_copy<T>(f: impl FnOnce() -> T) -> T {
+    BY_COPY.set(true);
+    let out = f();
+    BY_COPY.set(false);
+    out
 }
 
 /// An in-place buffer placed in a section: title addresses `[start, start
@@ -48,7 +64,7 @@ fn push<T>(list: &Mutex<Vec<T>>, kept: usize, item: T) {
 
 /// The runtime mapped `[at, at + len)` from `offset` of `section`.
 pub(super) fn mapped(at: u64, len: u64, section: usize, offset: u64) {
-    push(&MAPPED, MAPPED_KEPT, Mapped { section, offset, len, at, when: Instant::now() });
+    push(&MAPPED, MAPPED_KEPT, Mapped { section, offset, len, at, when: Instant::now(), by_copy: BY_COPY.get() });
 }
 
 /// `copy` was made in place; noted where it lies in a section.
@@ -101,7 +117,10 @@ pub(super) fn note(at: u64, now: Option<Option<(usize, u64)>>, page_size: u64) -
             .rev()
             .filter(|m| m.section == section && m.offset <= offset && offset < m.offset + m.len)
             .take(6)
-            .map(|m| format!("{:#x} {:.1}s ago", m.at + (offset - m.offset), ago(m.when)))
+            .map(|m| {
+                let how = if m.by_copy { " by a page-mapping copy" } else { "" };
+                format!("{:#x} {:.1}s ago{how}", m.at + (offset - m.offset), ago(m.when))
+            })
             .collect();
         let buffers: Vec<String> = placed
             .iter()
