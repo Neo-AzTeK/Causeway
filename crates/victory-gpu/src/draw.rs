@@ -2032,7 +2032,12 @@ impl State {
         static NODES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let nodes = (*NODES.get_or_init(|| crate::switch::on("VICTORY_PROBE_BVH_NODES")))
             .then(|| (views.first().map(|v| v.0), constants.first().filter(|c| c.len() >= 3).cloned()))
-            .and_then(|(view, c)| Some(bvh_nodes(view?, c?, groups[0])));
+            .and_then(|(view, c)| {
+                // Threads where the counts are threads: slots past them are
+                // never written.
+                let nodes = self.thread_totals.map_or(u64::from(groups[0]) * 64, |t| u64::from(t[0]));
+                Some(bvh_nodes(view?, c?, nodes))
+            });
         let who = match indirect {
             None => format!("{} groups {groups:?} frame {} constants {constants:x?}", stage.shader.hash, crate::queue::presented() + 1),
             Some((at, _)) => format!(
@@ -3140,7 +3145,7 @@ fn parse_follows(spec: &str) -> Vec<Follow> {
 /// those outside the copy holding the BVH, and the first few with the
 /// parent-link address each sends a store to (diagnostics).
 #[cfg(feature = "diagnostics")]
-fn bvh_nodes(view: u64, c: Vec<u32>, groups: u32) -> impl Fn() -> String + Send + 'static {
+fn bvh_nodes(view: u64, c: Vec<u32>, nodes: u64) -> impl Fn() -> String + Send + 'static {
     move || {
         let (node_offset, link_offset, box_base) = (u64::from(c[0]), c[1], c[2]);
         let first = view + node_offset;
@@ -3148,11 +3153,11 @@ fn bvh_nodes(view: u64, c: Vec<u32>, groups: u32) -> impl Fn() -> String + Send 
             return format!("nodes at {first:#x}: no copy holds them");
         };
         let (start, len) = copy.range();
-        let nodes = (u64::from(groups) * 64).min(8192);
+        let nodes = nodes.min(8192);
         let (mut boxes, mut outside, mut shown) = (0u32, 0u32, Vec::new());
         for k in (0..nodes).step_by(2) {
             let at = first + k * 128;
-            let Some(b) = copy.peek_bytes(at, 256) else { break };
+            let Some(b) = copy.peek_bytes(at, if k + 1 < nodes { 256 } else { 128 }) else { break };
             for (n, node) in b.chunks(128).enumerate() {
                 for w in node[..16].chunks(4) {
                     let child = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
