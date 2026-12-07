@@ -77,6 +77,18 @@ pub(crate) fn wanted() -> bool {
     mode().on
 }
 
+/// Whether a copy of `size` bytes made for shaders' writes goes to video
+/// memory if made now ([`twin`] with `written`): placement on and room in
+/// the budget.
+pub(crate) fn places_written(size: u64) -> bool {
+    #[cfg(test)]
+    if tests::TWIN_HERE.get() {
+        return true;
+    }
+    let mode = mode();
+    mode.places(size, true) && (mode.force || crate::vram::room_for_copy(size))
+}
+
 /// A buffer of `size` bytes in video memory that shaders read and write,
 /// for a copy whose system buffer is as large; none when placement is off,
 /// the copy is under its least size and not made for shaders' writes

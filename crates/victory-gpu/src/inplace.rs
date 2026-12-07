@@ -2561,6 +2561,36 @@ pub(crate) mod tests {
         assert!(unmap(at));
     }
 
+    /// A buffer first used for shaders' writes, where video memory takes
+    /// its copy: a copy of its own there, not the view in place, whose
+    /// memory the card stores into slowly; read, it is used in place.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_buffer_made_for_writes_is_copied_to_video_memory() {
+        let _tables = crate::memory::tests::tables();
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU");
+            return;
+        }
+        let len = 2 * MIB;
+        let at = view(len);
+        let buffer = (at + 0x1000) as u64;
+        FORM.set(Some(ExistingHeaps::Whole));
+        crate::vramcopy::tests::TWIN_HERE.set(true);
+        crate::shadow::register(0x1a_5eef, buffer, 0x2000);
+        let copy = crate::shadow::for_writes(|| crate::shadow::find(buffer, 16)).expect("a copy");
+        let read = crate::shadow::find((at + MIB) as u64, 16).expect("loose memory of the view");
+        crate::vramcopy::tests::TWIN_HERE.set(false);
+        FORM.set(None);
+        assert!(!copy.in_place(), "written: a copy of its own");
+        assert_eq!(copy.range(), (buffer, 0x2000));
+        assert!(read.in_place(), "read: the view in place");
+        crate::shadow::unregister(0x1a_5eef, buffer);
+        crate::shadow::let_go(at as u64, len as u64);
+        drop((copy, read));
+        assert!(unmap_once_retired(at), "the view unmaps once its copy let go");
+    }
+
     /// Which sections this device opens whole: prints each kind's answer
     /// (a probe, run by hand with `--ignored --nocapture`).
     #[test]

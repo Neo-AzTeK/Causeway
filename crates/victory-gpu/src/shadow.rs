@@ -2277,6 +2277,48 @@ pub(crate) fn holder(at: u64) -> String {
     if out.is_empty() { "nothing".into() } else { out.join(", ") }
 }
 
+/// Whether a copy of `size` bytes made now skips title memory used in
+/// place for a copy of its own: made for shaders' writes ([`for_writes`])
+/// and going to video memory (`crate::vramcopy::places_written`), within
+/// `VICTORY_WRITE_COPIES_MB` MiB of such copies in all (0, the default:
+/// none). The card stores into section memory tens of times slower than
+/// into video memory (`docs/TODO/frame-100ms.md`); its pages take the
+/// copy's place in the page table where it holds them whole
+/// (`crate::memory`). Uncapped, such copies went far past a full budget
+/// and pushed the textures shaders read out.
+// shortcut: the cap counts copies made, not those still held: ring
+// positions made afresh each frame use it up, and nothing gives it back.
+fn copy_for_writes(size: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    if !WRITE_USE.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if crate::vramcopy::tests::TWIN_HERE.get() {
+        return true;
+    }
+    let cap = write_copies_cap();
+    let mut was = TAKEN.load(Relaxed);
+    loop {
+        if was + size > cap || !crate::vramcopy::places_written(size) {
+            return false;
+        }
+        match TAKEN.compare_exchange(was, was + size, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(now) => was = now,
+        }
+    }
+}
+
+/// `VICTORY_WRITE_COPIES_MB` in bytes ([`copy_for_writes`]).
+fn write_copies_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_WRITE_COPIES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
 /// Section views the GPU uses in place, by start: one copy serves every
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
@@ -2458,7 +2500,9 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        if let Some(shadow) = in_place(key.0, len) {
+        if !copy_for_writes(len.next_multiple_of(1 << 16))
+            && let Some(shadow) = in_place(key.0, len)
+        {
             // Not in place where a host copy holds it whole already.
             let shadow = held.unwrap_or(shadow);
             entry.shadow = Some(shadow.clone());
@@ -2707,7 +2751,9 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     if let Some(shadow) = map.get(&(start, len)) {
         return Some(shadow.clone());
     }
-    if let Some(shadow) = in_place(address, end - address) {
+    if !copy_for_writes(len)
+        && let Some(shadow) = in_place(address, end - address)
+    {
         // Not in place where a host copy holds the range whole already
         // (see [`holding_whole`]): another window's, or a buffer's.
         let host = |s: &Arc<Shadow>| s.in_place.is_none() && s.start <= address && end <= s.start + s.len;
