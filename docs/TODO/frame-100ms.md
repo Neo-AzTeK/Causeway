@@ -377,3 +377,21 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       disk. Next: split a page's time into file read, decode (compressed
       loads decode whole) and our own steps.
 - [ ] Preparing: `frame-preparing-cost`.
+- [ ] Recording (2026-12-07, GTX 1070, DRED off): the title's threads spend
+      ~700-800 ms of CPU a frame in our layer on ~9,000 draws and
+      dispatches (~84 us each), beside the card today but a floor once the
+      card is fast; its memory traffic also slows the card (above). Of
+      bind (~650 ms), `State::tables` ~600 ms: table entries ~115,000 a
+      frame ~430 ms, fresh tables ~150 ms. Entries waited 170-290 ms a
+      frame for the heap's made-slot lock (one per heap, every recording
+      thread). Slots made from the record they hold are now read without
+      it (`HostHeap::ready`, ~55,000 a frame), and table stamps are
+      atomics (the slots step 60-90 -> 3 ms; merge gate gate-tables1:
+      tables 643 against 685 ms a frame, frame within noise, no
+      regression). Left under the lock a
+      frame: ~35,000 slots made (the title writes new view records every
+      frame; ~160 ms held, ~4.5 us each), ~25,000 table slots past the
+      host's and ~22,000 of released views. Next: make the descriptor
+      outside the lock, or keep host descriptors by the record's words
+      across generations (`recording-cost` step 3, views created per
+      frame).
