@@ -244,3 +244,22 @@ stops.
       ASYNC=0 and no OVERLAP (sync-4): gone means submissions overlapping
       (a refresh for the next submission over undeclared page-table
       writes of the one running).
+- [x] sync-4 (ASYNC=0, no OVERLAP; no stop): 34 dispatches with float
+      children, 10 copy-backs beside code, so not submissions
+      overlapping. Their parent links were the very addresses copy-back
+      put beside code pointers (0x73ce3fcfc, 0x73ce43d44: frame 1483, BVH
+      held by an in-place copy of 0x739600000+0x10000 and the window
+      0x739400000+0x400000). Cause: two memories for one page. Small
+      section views were opened in place; an access spanning two of them
+      made a 4 MiB loose window over them all (onecopy-2's probe: 16
+      logged), and the page table gave the window those pages, so a BVH
+      pass writing through a view in place and the next reading by
+      address (the window) saw different bytes: box nodes from stale
+      memory, floats as children, links over CPU objects. Fixed: the page
+      table ranks copies (`memory::Kind`): a loose window yields pages
+      used in place, a buffer's own copy still takes them; and a buffer
+      or loose range that a host copy already holds whole takes it rather
+      than opening in place. onecopy-3 (sequential): 0 copy-backs beside
+      code, the bursts of float children gone (the 1-3 left are mostly the
+      probe reading the window, not the copy the GPU used). Next: crash
+      runs in the usual setup (ASYNC=1, OVERLAP=1), then the merge gate.
