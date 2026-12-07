@@ -792,7 +792,7 @@ pub(crate) fn lend<'a>(
         #[cfg(feature = "diagnostics")]
         drop(walking);
         #[cfg(feature = "diagnostics")]
-        let viewing = crate::watch::Timed::new(crate::copystat::C::LendViewsUs);
+        let _viewing = crate::watch::Timed::new(crate::copystat::C::LendViewsUs);
         // `page` shows another page now, so a view holding the old one is
         // at another address: one pass over the views for all of them.
         let mut shown: Vec<Vec<u64>> = vec![Vec::new(); wanted.len()];
