@@ -481,6 +481,8 @@ extern "system" fn copy_page_mappings(
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         #[cfg(feature = "diagnostics")]
         mapping_probe::batch(b.destination, ranges);
+        #[cfg(feature = "diagnostics")]
+        mapping_probe::sources(b.destination, ranges, pool, pool_pages);
         let mut at = b.destination;
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
@@ -572,6 +574,52 @@ mod mapping_probe {
             t.flags |= flags;
             t.flagged += u64::from(flags != 0);
         });
+    }
+
+    /// Where the pool pages a batch maps lie against its destinations: the
+    /// first few calls' pools and ranges logged, and a tally of constant
+    /// ranges by the distance from source page to destination.
+    pub(super) fn sources(destination: u64, ranges: &[PageRange], pool: u64, pool_pages: u32) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SHOWN: AtomicU32 = AtomicU32::new(0);
+        static BY_DISTANCE: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        if !on() {
+            return;
+        }
+        let mut at = destination;
+        let mut shown = Vec::new();
+        let mut by = BY_DISTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        for r in ranges {
+            let source = pool + u64::from(r.start) * PAGE;
+            if r.kind == 1 {
+                let d = at as i64 - source as i64;
+                if let Some(e) = by.iter_mut().find(|e| e.0 == d) {
+                    e.1 += 1;
+                } else if by.len() < 64 {
+                    by.push((d, 1));
+                }
+            }
+            if shown.len() < 6 {
+                shown.push(format!("kind {} {}x at {at:#x} from {source:#x}", r.kind, r.count));
+            }
+            if r.kind != 3 {
+                at += u64::from(r.count) * PAGE;
+            }
+        }
+        if SHOWN.fetch_add(1, Ordering::Relaxed) < 12 {
+            tracing::info!(
+                pool = format_args!("{pool:#x}+{:#x}", u64::from(pool_pages) * PAGE),
+                "page mappings (probe): a batch: {}",
+                shown.join("; ")
+            );
+        }
+        if SEEN.fetch_add(1, Ordering::Relaxed) % 512 == 511 {
+            let mut top = by.clone();
+            top.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let top: Vec<String> = top.iter().take(8).map(|(d, n)| format!("{d:+#x}: {n}")).collect();
+            tracing::info!("page mappings (probe): constant ranges by destination minus source: {}", top.join(", "));
+        }
     }
 
     pub(super) fn batch(destination: u64, ranges: &[PageRange]) {
