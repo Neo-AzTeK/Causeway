@@ -177,9 +177,63 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     by_fault: false,
 });
 
+thread_local! {
+    /// Guard locks this thread holds now: a tracker dropped meanwhile (the
+    /// last owner of a copy, from code under the lock) is let go by the
+    /// next taker of the lock ([`LATE`]), not by waiting on itself.
+    static HOLDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Trackers dropped while their thread held the guard lock: start, end and
+/// their pages' holder, let go by the next [`guards`].
+static LATE: Mutex<Vec<(usize, usize, Arc<Changed>)>> = Mutex::new(Vec::new());
+static ANY_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The guard lock just taken: this thread holds it, and trackers let go
+/// late are let go now.
+fn taken(g: &mut Guards) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    HOLDING.set(HOLDING.get() + 1);
+    while ANY_LATE.load(Acquire) {
+        ANY_LATE.store(false, Release);
+        let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
+        for (start, end, changed) in &late {
+            let_go(g, *start, *end, changed);
+        }
+    }
+}
+
 #[cfg(not(feature = "diagnostics"))]
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+fn guards() -> Held {
+    let mut held = Held(Some(GUARDS.lock().unwrap_or_else(|e| e.into_inner())));
+    taken(&mut held);
+    held
+}
+
+#[cfg(not(feature = "diagnostics"))]
+struct Held(Option<std::sync::MutexGuard<'static, Guards>>);
+
+#[cfg(not(feature = "diagnostics"))]
+impl std::ops::Deref for Held {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        self.0.as_ref().expect("held until dropped")
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Guards {
+        self.0.as_mut().expect("held until dropped")
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl Drop for Held {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        HOLDING.set(HOLDING.get() - 1);
+    }
 }
 
 
@@ -190,7 +244,9 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 fn guards() -> Held {
     let line = std::panic::Location::caller().line();
     let guard = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
-    Held(Some(guard), std::time::Instant::now(), line)
+    let mut held = Held(Some(guard), std::time::Instant::now(), line);
+    taken(&mut held);
+    held
 }
 
 #[cfg(feature = "diagnostics")]
@@ -227,6 +283,7 @@ impl Drop for Held {
         use std::sync::atomic::Ordering::Relaxed;
         let us = self.1.elapsed().as_micros() as u64;
         drop(self.0.take());
+        HOLDING.set(HOLDING.get() - 1);
         let line = u64::from(self.2);
         if let Some(slot) = HELD.iter().find(|s| {
             s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok()
@@ -422,21 +479,36 @@ fn runtime_memory(at: usize, views: bool) -> bool {
 impl Drop for Tracked {
     /// Pages no tracker holds any more get write access back, so that the
     /// guard set never names memory freed and allocated again.
+    ///
+    /// Dropped by a thread holding the guard lock (a copy's last owner let
+    /// go under it: a page's entry, a load), the next taker of the lock
+    /// does it: asking for the lock here would wait forever.
     fn drop(&mut self) {
+        if HOLDING.get() > 0 {
+            LATE.lock().unwrap_or_else(|e| e.into_inner()).push((self.start, self.end, self.changed.clone()));
+            ANY_LATE.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
         let mut g = guards();
-        let mut free = Vec::new();
-        for page in self.start / PAGE..self.end.div_ceil(PAGE) {
-            if let Some(holders) = g.holders.get_mut(&page) {
-                holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
-                if holders.is_empty() {
-                    g.holders.remove(&page);
-                    free.push(page);
-                }
+        let_go(&mut g, self.start, self.end, &self.changed);
+    }
+}
+
+/// A tracker of `[start, end)` holding pages through `changed` let them go:
+/// pages no tracker holds any more get write access back.
+fn let_go(g: &mut Guards, start: usize, end: usize, changed: &Arc<Changed>) {
+    let mut free = Vec::new();
+    for page in start / PAGE..end.div_ceil(PAGE) {
+        if let Some(holders) = g.holders.get_mut(&page) {
+            holders.retain(|c| !Arc::ptr_eq(c, changed));
+            if holders.is_empty() {
+                g.holders.remove(&page);
+                free.push(page);
             }
         }
-        for page in free {
-            open(&mut g, page);
-        }
+    }
+    for page in free {
+        open(g, page);
     }
 }
 
@@ -2596,6 +2668,29 @@ pub(crate) mod tests {
         fn copy(&self) -> Option<usize> {
             Some(self.1)
         }
+    }
+
+    /// A tracker dropped by a thread holding the guard lock (a copy's last
+    /// owner let go under it) does not wait on itself: the next taker of
+    /// the lock lets its pages go.
+    #[test]
+    fn a_tracker_dropped_under_the_guard_lock_is_let_go_after() {
+        let p = pool(1);
+        let t = track(p, PAGE, true).expect("pool memory is tracked");
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert!(guards().holders.contains_key(&(p / PAGE)), "the tracker holds its page");
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let g = guards();
+            drop(t);
+            drop(g);
+            let _ = sent.send(());
+        });
+        assert!(
+            got.recv_timeout(std::time::Duration::from_secs(60)).is_ok(),
+            "dropped under the lock without waiting on itself"
+        );
+        assert!(!guards().holders.contains_key(&(p / PAGE)), "the next taker let the page go");
     }
 
     /// A title thread reading an owed page fills it, and the fill is counted

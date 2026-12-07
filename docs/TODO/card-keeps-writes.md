@@ -42,9 +42,19 @@ page, a load's bytes).
       lazyprobe-2 (21 world lines, no hang): the same over 18 frames,
       owed ~1,500-4,700, filled ~15%, title reads 1-19, title writes
       5-17 a frame. The hang of lazyprobe-1 did not come again.
-- [ ] `VICTORY_LAZY_BACK=1` against the same commit off, two runs a side:
+- [~] `VICTORY_LAZY_BACK=1` against the same commit off, two runs a side:
       copy-back ms, frame, no crash, hang or picture difference in the
       saved frames.
+      lazyon-1 and lazyon-2 hung after 10-12 world lines (and lazyprobe-1):
+      a thread under the watch's guard lock let go the last owner of a
+      copy (an owed page's load holds its copy; the diagnostics trail kept
+      loads alive and pushed one out under the lock), whose tracker asked
+      for the same lock (stacks of lazyon-2: `fill_unlocked` ->
+      `trail::step` -> `Tracked::drop`). Fixed: trackers dropped under the
+      lock are let go by its next taker; the trail holds loads weakly.
+      Copy-back figures of those runs are of the first world lines only
+      (the same there off, probe and on: ~40-48 MB compared, ~20-25 ms
+      merges), not judged.
 - [ ] Copies in video memory: bring back only pages owed that are
       touched, not every marked page each submission (bring-back MB a
       frame down by the share never touched).

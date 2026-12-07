@@ -9,7 +9,7 @@
 //! pointer came from.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::lazy::Load;
 use crate::watch::PAGE;
@@ -22,7 +22,10 @@ struct Step {
     at: f32,
     what: &'static str,
     /// The load and where in it the page starts, where the step names one.
-    load: Option<(Arc<Load>, usize)>,
+    /// Not kept alive by the trail: a step pushed out must never drop a
+    /// load, whose copy's drop takes the watch's lock, which callers of
+    /// [`step`] may hold.
+    load: Option<(Weak<Load>, usize)>,
 }
 
 static TRAIL: Mutex<Option<HashMap<usize, Vec<Step>>>> = Mutex::new(None);
@@ -49,7 +52,7 @@ pub(crate) fn step(page: usize, what: &'static str, load: Option<(&Arc<Load>, us
         Step {
             at,
             what,
-            load: load.map(|(l, o)| (l.clone(), o)),
+            load: load.map(|(l, o)| (Arc::downgrade(l), o)),
         },
     );
 }
@@ -356,12 +359,16 @@ fn loaded(at: u64) -> Option<String> {
                     "{:.1}s ago {} (load {} +{o:#x})",
                     now - s.at,
                     s.what,
-                    l.name()
+                    l.upgrade().map_or_else(|| "gone".to_string(), |l| l.name())
                 ),
                 None => format!("{:.1}s ago {}", now - s.at, s.what),
             })
             .collect();
-        let load = steps.iter().rev().find_map(|s| s.load.clone());
+        let load = steps
+            .iter()
+            .rev()
+            .find_map(|s| s.load.as_ref())
+            .and_then(|(l, o)| Some((l.upgrade()?, *o)));
         (text.join("; "), load)
     };
     let mut out = format!("page {:#x}: {steps}", page * PAGE);
