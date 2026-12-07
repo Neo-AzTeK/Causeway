@@ -1976,7 +1976,9 @@ impl State {
     /// loops over a count it reads from memory got a sane count
     /// (`docs/memory.md`, H6.2). Words in hex. An indirect dispatch
     /// (`indirect`: its records' title address and bytes) also logs its
-    /// records as title memory and as the host copy the GPU read them from.
+    /// records as title memory and as the host copy the GPU read them from,
+    /// and the first 96 bytes at the address the first two root constants
+    /// hold (a table of arguments some programs load).
     #[cfg(feature = "diagnostics")]
     fn probe_count(&self, list: &HostList, groups: [u32; 3], indirect: Option<(u64, u64)>, count: Option<u64>, compute: bool) {
         static SPEC: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
@@ -2011,6 +2013,14 @@ impl State {
                 _ => {}
             }
         }
+        // A program that loads its arguments from a table its first two
+        // root constants point at (a 40-bit address, as `s_and_b32 s3, s1,
+        // 0xff` keeps it): the table's first 96 bytes, title memory when
+        // recorded.
+        let table = constants.first().filter(|c| c.len() >= 2).and_then(|c| {
+            let at = u64::from(c[0]) | (u64::from(c[1] & 0xff) << 32);
+            (at != 0).then(|| (at, head(at, 96)))
+        });
         let who = match indirect {
             None => format!("{} groups {groups:?} frame {} constants {constants:x?}", stage.shader.hash, crate::queue::presented() + 1),
             Some((at, _)) => format!(
@@ -2032,6 +2042,9 @@ impl State {
         list.defer_after(move || {
             let mut text = who.clone();
             use std::fmt::Write as _;
+            if let Some((at, recorded)) = &table {
+                let _ = write!(text, " | table {at:#x} recorded {recorded:x?}");
+            }
             if let Some((at, len, recorded)) = &records {
                 let len = (*len).clamp(16, 256) / 4 * 4;
                 // What ExecuteIndirect read: the host copy holding the records.
