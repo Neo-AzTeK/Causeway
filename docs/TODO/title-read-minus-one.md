@@ -90,3 +90,15 @@ stops.
       first kept; nothing we track wrote the page. Next: the same runs with
       `VICTORY_ASYNC=0` (do the stops need title threads running while we
       copy?).
+- [ ] `VICTORY_ASYNC=0`: sync-1, sync-2 clean, sync-3 stopped (read of
+      uncommitted 0x3_0000_74a5 at +0x4faff0a, a tree teardown as crash-9):
+      the stops do not need title threads running during copy-back. The
+      object (0x38cc63030, model data: names, small indices) holds the
+      bad word at +8; its physical page is also mapped at 0x78cc60000
+      (+16 GiB, both 9.2 s before), an in-place buffer is open there, and
+      5.7 s before the stop a shader wrote that page through the page
+      table: the shape of crash-4. The +16 GiB addresses may be the
+      title's tiled heap (`CopyPageMappingsBatchX` maps pool pages there):
+      a tiled-heap address still showing a page the title uses for CPU
+      objects again. The report now names mappings a page-mapping copy
+      made (map-1, with `VICTORY_PROBE_PAGE_MAPPINGS=1`).
