@@ -173,6 +173,22 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       addresses moving from run to run. Such a move needs the budget kept
       and a key that survives runs (the buffer's place in its section, not
       its address).
+      Tried and reverted (d27b08dc, 05e76847; 2026-12-07): no list, the
+      choice made as the copy is made: a copy made for shaders' writes
+      (`for_writes`) skips the in-place view where video memory has room
+      (`vramcopy::twin`'s budget check). With loose windows too
+      (wfirst-run1): 705 copies in video memory (2,484 MB) against 512
+      (1,394), 7,987 MB of a 7,422 MB budget; steady GPU 884 against 537 ms
+      (regression; the budget check counts lowered host textures as room,
+      so such copies push textures out). Title buffers only (wfirst-run2):
+      the title's known breakpoint (`title-crash-breakpoint`) after one
+      steady line, GPU 680. And in wrec-42 aaf7's 26 MB target (#12316,
+      R16 views at 1 MiB) with its 311 MB heap in video memory: aaf7 16
+      against 14 ms, unchanged; its slow stores land elsewhere (its
+      0.8 MB targets #45352/#22895 sit in a heap whose move ran the replay
+      out of memory: a 1 GB section). In wrec-41 the three small sections
+      in video memory took it off the top list. aaf7 is ~2% of the card's
+      frame: left for the long tail.
       Also measured, dropped again: page marks loaded before their atomic
       (3b90 25.1 -> 25.3 ms), as before. Retranslating with containers
       copied from wrec-35 makes caa7 303 ms and 2891 86 ms against
