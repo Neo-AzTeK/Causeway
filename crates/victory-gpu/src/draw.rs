@@ -2959,6 +2959,14 @@ impl State {
             not_run("no mesh scratch, scratch parameters or indirect signatures");
             return false;
         };
+        // Timing probe: what the emulated mesh path costs the frame.
+        #[cfg(feature = "diagnostics")]
+        {
+            static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *NONE.get_or_init(|| std::env::var("VICTORY_PROBE_NO_MESH").is_ok_and(|v| v.trim() == "1")) {
+                return true;
+            }
+        }
         if crate::switch::kept("mesh_batch") {
             // Run with the calls after it, up to the next other command
             // (`State::flush_mesh`).
