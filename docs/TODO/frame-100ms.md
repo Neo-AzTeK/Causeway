@@ -338,6 +338,31 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       console would take ~20 us for it. What sets such programs' time
       needs the card's own code (SASS) or registers per program
       (Nsight 2025.4, below); without them, variants timed in `sim`.
+      Registers of the frame's 19 costliest title programs (2026-12-07,
+      Nsight 2025.4 attached to the whole-frame replay of wrec-42, Linked
+      Programs filtered `pipeline <pso>`; extracts of each one's longest
+      command in `E:/Causeway-tools/extracts/wrec42-top`). ms a frame,
+      registers, host group, shared bytes, groups of the longest call;
+      warps an SM at most on Pascal (64K registers, 32 groups, 64 warps):
+      f22a 40 / 128 / 32 / 2.8K / indirect: 16 (25%); c42a 34 / 27 /
+      32 / 0 / 128: 32 (the group cap); f842 17 / 80 / 16x16 / 16K / 8;
+      aaf7 13 / 31 / 64 / 0 / 74; 82a2 11 / 72 / 32 / 3.5K / 921: 28;
+      e457 10 / 72 / 8x8 / 5.9K / 1; 0709 9 / 80 / 8x8 / 7.9K / 1; 5552
+      8 / 96 / 32 / 3.5K / 780: 21; 904e 6 / 72 / 32 / 3.5K / 815: 28;
+      b58e 5.5 / 128 / 32 / 5.4K / indirect: 16; 5b6e 5 / 128 / 32 /
+      4K / 2; caa7 5 / 56 / 64 / 5.4K / 1; 72f5 5 / 32 / 64 / 0 / 1110;
+      3592 4.4 / 128 / 8x4 / 5.4K / indirect: 16; 8f9e 4.4 / 64 / 32 /
+      2.5K / 822: 32; the emulated mesh programs (824d, b7a8, 7972, bcf6,
+      f0db) 31-64 in groups of 128. None at the 255 cap (be6c's spill
+      is not the rule); a few dozen programs of the frame are, all small
+      in time. Two shapes carry the top: (1) single-group or few-group
+      calls (e457, 0709, caa7, 5b6e, f842: ~47 ms), one SM working
+      through one group's serial path; (2) the BVH-shaped programs on
+      root signature 22932 (f22a, b58e, 3592: ~50 ms, with c42a ~84)
+      at 128 registers, 25% occupancy, reading title memory through
+      the page table (a dependent load before each access), the shape
+      latency hurts most. Groups of 32 threads cap any program at 32
+      warps an SM (half the card) whatever its registers.
       No NVIDIA tool gives per-dispatch throughputs on this card (Pascal):
       Nsight Compute is CUDA only, Systems has no Pascal GPU metrics,
       Graphics 2026.x counts Volta and later, and Graphics 2025.4's Frame
