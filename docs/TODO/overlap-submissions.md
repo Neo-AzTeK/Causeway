@@ -138,7 +138,9 @@ over the running one's own pages.
 
 On a release build (2026-12-08, one 300 s run, the default otherwise):
 1167 ms median against 783 for the default, the steady lines 733 against
-650. No gain on the build players run either.
+650. No gain on the build players run either. Again with heaps synced
+beside the running submission (2026-12-08, release-overlap1, one 300 s
+run): steady lines 841 ms against main's 700-764 the same day. Off stays.
 
 ## Next
 
