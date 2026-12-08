@@ -10,6 +10,12 @@ Nothing from the game, or derived from it, enters the repo: no files, dumps,
 disassembly, screenshots or snapshots. No new exception without the owner's
 decision. `cargo xtask policy` enforces it (`docs/assets.md`).
 
+Allowed by the owner's decision (2026-12-08): title-specific optimizations
+of one build of the executable, that is, load-time patches (where, what bytes
+are expected there, what we put in their place) and our own replacements of
+title functions, written or recompiled by us. Each is checked against the
+build it was made for and stays off on any other (`docs/assets.md`).
+
 The console GDK's documentation is under NDA: never copy, quote or summarise
 it into the repository, commits or PRs; describe what code follows in your own
 words.

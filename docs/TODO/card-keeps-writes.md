@@ -13,7 +13,8 @@ frame), on the guess that the CPU may read any of it.
 the title's graphics heap in one buffer on the card, sends up only the
 ranges the title says it wrote, and never brings the card's writes back.
 It learns the ranges from hooks in the title's own code, which this
-project does not do (no title-specific lists). The generic form here:
+project did not do then (title-specific patches are allowed since
+2026-12-08, `docs/assets.md`). The generic form here:
 pages shaders wrote are left without access, owing the copy's bytes, and
 the first CPU access fills them. That is `VICTORY_LAZY_BACK`
 (`shadow::LazyBack`, `watch::title_memory_owed`), built and off.
