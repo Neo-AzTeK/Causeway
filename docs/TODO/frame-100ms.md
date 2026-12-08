@@ -611,3 +611,11 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       threads). Its lock still waits ~50-60 ms: writers (buffers
       registered and released, copies made, `let_go` walking every
       buffer) hold it; not timed apart.
+- [x] Buffer refresh checks (2026-12-08): ~165,000 stale checks a frame,
+      timed apart at ~20 ms (diagnostics, timer per check). A lock-free
+      pre-check (the changed set's first and past-last page beside its
+      count, `Tracked::any_changed` skipping the lock outside them):
+      the last batch 35 and 34 ms against 30 ms on main (diag-bounds2/3
+      against diag-main, 180 s), preparing alike. Most of the timed
+      ~20 ms was the timer, or the asked ranges fall inside the bounds;
+      not kept. The 0x800 (GPU-only) memory gets none of these checks.

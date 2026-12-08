@@ -82,6 +82,11 @@ page, a load's bytes).
       ~370 filled a frame, preparing 259 ms (255 without it): the fills
       land on other pages each frame (memory that moves, such as rings of
       per-frame buffers), so learning by page does not reach them.
+- [x] Release build, 300 s, three runs (2026-12-08, release-lazyback,
+      -lazyback2, -lazyback3b): no crash, hang or device removal; frame
+      750-800 ms (steady lines) against main's 670-800, copy-back 43-50
+      against 60-70 ms. Safe on this scene, still no frame gain: stays
+      off until the fills below are cheap.
 - [ ] Before it can pay: know at owe time that an in-place copy covers
       the page (an index of in-place ranges by page), or fill in one pass
       per submission (one protection change per run of pages, not per page
