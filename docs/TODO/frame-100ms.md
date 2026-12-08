@@ -110,7 +110,9 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       lane climbs the tree with an atomic counter and coherent loads per
       node, so it waits on memory. What our translation adds is small, by
       timing-only hacks against the same frame (loop spread ~20 ms):
-      page marks loaded before their atomic: no change (dropped);
+      page marks loaded before their atomic: no change (dropped; again
+      2026-12-07, wrec-42 whole frame +0.05 ms, and it broke the
+      store-to-count handshake tests);
       one page walk per root view instead of per lane: frame -45 ms, the
       BVH copy program c42a 142 -> 113 ms, the rest unchanged; no UAV
       fences on top: nothing more; no page marks at all on top: frame
@@ -430,6 +432,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       fewer), groups of 8x8, 32 and 1 threads. Why a program is slow is
       left to our own measures: one command alone (`replay --extract`,
       `victory sim`) against variants of it.
+      Float forms (2026-12-08, after longroad's NVIDIA forms): the
+      console's max/min, median and legacy product as the host's bare
+      operations (inexact, timing only) take wrec-42 601 -> 574 ms. The
+      exact share is not a lever: the GTX 1070's own FMax/FMin give the
+      console's results on every edge case (signed zeros, denormals;
+      checked against the model tables on the card, WARP's differ), and
+      with them, plus the median of a value and two constants as a clamp
+      and the legacy product by a constant of size at least 1 as a plain
+      one plus +0 (both exact on the card and WARP), the frame moved
+      -5.9, +8.4 and (order reversed) -4.4 ms: within the loops' spread.
+      The rest of the 27 ms is the median's NaN rule and the product's
+      zero test on values, which have no cheaper exact form. Dropped.
       Our own passes in the detailed run: argument clamps 28.7 ms (4,675
       commands), mesh records 13.3 (3,535), detiling 12.4 (594). The two
       longest single commands are indirect dispatches: be6c (214:349,
