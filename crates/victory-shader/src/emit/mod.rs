@@ -393,10 +393,19 @@ pub fn no_lockstep() -> bool {
 /// traversal ends at its root and the program shades as if nothing were
 /// hit (ray-traced shadowing and occlusion gone), and the node tests'
 /// emulation costs nothing. Anything else, or unset, keeps the console's
-/// result. Part of the translation, so the shader cache keys on it.
+/// result. Part of the translation, so the shader cache keys on it. A
+/// runner that reads the setting from its own configuration sets it first
+/// ([`set_ray_tracing`]).
 pub fn no_rays() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RAY_TRACING").is_ok_and(|v| v.trim() == "off"))
+    *NO_RAYS.get_or_init(|| std::env::var("VICTORY_RAY_TRACING").is_ok_and(|v| v.trim() == "off"))
+}
+
+static NO_RAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets the ray tracing setting ([`no_rays`]) before anything translates;
+/// false where it was read already (a later call changes nothing).
+pub fn set_ray_tracing(on: bool) -> bool {
+    NO_RAYS.set(!on).is_ok()
 }
 
 /// `VICTORY_PROBE_EXCHANGE_BARRIERS` (diagnostics builds): how many of the

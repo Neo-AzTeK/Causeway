@@ -24,3 +24,10 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+[quality]
+# Each setting trades picture for speed; unset, full quality.
+# Ray tracing: false makes every ray miss: no ray-traced shadowing, and the
+# ray emulation, costly on cards without ray-tracing hardware, is skipped.
+# env: VICTORY_RAY_TRACING=off
+# ray_tracing = false

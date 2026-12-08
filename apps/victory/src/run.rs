@@ -56,6 +56,11 @@ pub fn run(
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     victory_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
+    // Before anything translates: the shader cache keys on it.
+    victory_shader::emit::set_ray_tracing(cfg.ray_tracing);
+    if !cfg.ray_tracing {
+        tracing::info!("ray tracing off (quality setting)");
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

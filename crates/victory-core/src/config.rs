@@ -26,6 +26,9 @@ pub struct Config {
     /// The user's copy of AMD FidelityFX for PC (the folder with its
     /// upscaler DLL), which replaces a title's console build.
     pub fidelityfx_dir: Option<PathBuf>,
+    /// Quality setting: the title's ray tracing runs (`VICTORY_RAY_TRACING`,
+    /// `off` or anything else; else `[quality].ray_tracing`; on by default).
+    pub ray_tracing: bool,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -35,6 +38,15 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    #[serde(default)]
+    quality: FileQuality,
+}
+
+/// Quality settings; each unset one at full quality.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuality {
+    ray_tracing: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,11 +87,12 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        Self::resolve(parsed.paths, parsed.quality, source, |k| std::env::var_os(k))
     }
 
     fn resolve(
         file: FilePaths,
+        quality: FileQuality,
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
@@ -102,6 +115,10 @@ impl Config {
             data_dir,
             test_titles,
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            ray_tracing: match env("VICTORY_RAY_TRACING") {
+                Some(v) => v.to_str().is_none_or(|v| v.trim() != "off"),
+                None => quality.ray_tracing.unwrap_or(true),
+            },
             source,
         })
     }
@@ -163,7 +180,7 @@ mod tests {
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("from-env"));
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, FileQuality::default(), None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
     }
@@ -175,7 +192,7 @@ mod tests {
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, FileQuality::default(), None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
 
@@ -186,7 +203,7 @@ mod tests {
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, FileQuality::default(), None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
 
@@ -195,7 +212,7 @@ mod tests {
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
         let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, FileQuality::default(), None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
             vec![PathBuf::from("first"), PathBuf::from("second")]
@@ -211,6 +228,23 @@ mod tests {
             explicit_config_path(set),
             Some(PathBuf::from("custom.toml"))
         );
+    }
+
+    #[test]
+    fn ray_tracing_is_on_unless_the_file_or_environment_turns_it_off() {
+        let none = |_: &str| None;
+        let cfg = Config::resolve(FilePaths::default(), FileQuality::default(), None, none).unwrap();
+        assert!(cfg.ray_tracing);
+        let off = FileQuality { ray_tracing: Some(false) };
+        let cfg = Config::resolve(FilePaths::default(), off, None, none).unwrap();
+        assert!(!cfg.ray_tracing);
+        let env = |k: &str| (k == "VICTORY_RAY_TRACING").then(|| OsString::from("off"));
+        let cfg = Config::resolve(FilePaths::default(), FileQuality::default(), None, env).unwrap();
+        assert!(!cfg.ray_tracing);
+        let on = |k: &str| (k == "VICTORY_RAY_TRACING").then(|| OsString::from("on"));
+        let off = FileQuality { ray_tracing: Some(false) };
+        let cfg = Config::resolve(FilePaths::default(), off, None, on).unwrap();
+        assert!(cfg.ray_tracing, "the environment wins over the file");
     }
 
     #[test]
