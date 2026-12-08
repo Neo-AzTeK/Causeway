@@ -2833,6 +2833,48 @@ fn f16_narrowing_rounds_to_nearest_even_on_ties_and_edges() {
     })]));
 }
 
+/// A 16-bit result read again by the next 16-bit operation: directly,
+/// after a pack that swaps its halves and after a permute that moves them,
+/// and widened by `v_cvt_f32_f16`. The read takes the half's exact f32 noted
+/// at the narrowing (`Lower::wide16`), which must be the value its bits
+/// widen to: infinities from overflow, denormal halves, both zeros, NaNs.
+#[test]
+fn f16_results_read_again_widen_exactly() {
+    let ins = half_pairs();
+    let (lo, hi) = (|x: u32| x & 0xFFFF, |x: u32| x >> 16);
+    let mul = |a: u32, b: u32| to_f16(h(a) * h(b), false);
+    let add = |a: u32, b: u32| to_f16(h(a) + h(b), false);
+    let pk_mul = vop3p(0x10, 6, [v(1), v(2), 0], 0, 3, [0, 0]);
+    let pk_add = vop3p(0x0F, 5, [v(7), v(3), 0], 0, 3, [0, 0]);
+    let direct = [pk_mul.as_slice(), &vop3p(0x0F, 5, [v(6), v(3), 0], 0, 3, [0, 0])].concat();
+    // v_pack_b32_f16 v7, v6, v6 with op_sel 1: the halves swapped.
+    let packed = [pk_mul.as_slice(), &vop3(0x311, 7, [v(6), v(6), 0], M { opsel: 1, ..NONE }), &pk_add].concat();
+    // v_perm_b32 v7, v6, v6, 0x01000302: the halves swapped.
+    let permuted = [pk_mul.as_slice(), &vop3(0x344, 7, [v(6), v(6), 255], NONE), &[0x0100_0302], &pk_add].concat();
+    let straight = move |i: [u32; 4]| {
+        let m = mul(lo(i[0]), lo(i[1])) | mul(hi(i[0]), hi(i[1])) << 16;
+        vec![add(lo(m), lo(i[2])) | add(hi(m), hi(i[2])) << 16]
+    };
+    let swapped = move |i: [u32; 4]| {
+        let m = mul(lo(i[0]), lo(i[1])) | mul(hi(i[0]), hi(i[1])) << 16;
+        vec![add(hi(m), lo(i[2])) | add(lo(m), hi(i[2])) << 16]
+    };
+    let halves = Kind::Halves { ulps: 0 };
+    let mut xs: Vec<u32> = F32_EDGES.to_vec();
+    xs.extend([0x3380_0000, 0x3300_0001, 0x477F_F000, 0x477F_EFFF, 0x7F80_0001, 0x7FBF_E000, 0x7FC0_2001]);
+    let both: Vec<u32> = xs.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect();
+    // v_cvt_f16_f32 v6, v1; v_cvt_f32_f16 v5, v6
+    let widened = probe([vop1(0x0A, 6, v(1)), vop1(0x0B, 5, v(6))], unary(&both), F32, |i| {
+        vec![from_f16(to_f16(f64::from(fl(ftz(i[0]))), false)).to_bits()]
+    });
+    assert_clean(check(&[
+        probe(direct, ins.clone(), halves, straight),
+        probe(packed, ins.clone(), halves, swapped),
+        probe(permuted, ins, halves, swapped),
+        widened,
+    ]));
+}
+
 /// f16 arithmetic gives the same bits on every host: the f32 intermediate
 /// of an add or multiply of halves is exact or rounds innocuously, and the
 /// narrowing is on the bits. Guards against the hosts' own narrowing,

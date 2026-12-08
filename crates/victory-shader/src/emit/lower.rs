@@ -29,6 +29,7 @@ mod gather;
 mod memory;
 mod probe;
 mod uniform;
+mod f16;
 
 type Why = &'static str;
 
@@ -347,6 +348,13 @@ struct Lower<'a> {
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: HashMap<Value, V>,
+    /// The exact f32 of half `high` of a VGPR value, where a nearest-even
+    /// f16 result put it there ([`Lower::narrow16`]) and moves, packs and
+    /// half-moving permutes carried it ([`Lower::carry_wide`]): a 16-bit
+    /// read takes it in place of widening the bits again.
+    wide16: HashMap<(Value, bool), V>,
+    /// The last nearest-even narrowing: its f16 bits and their exact f32.
+    last_narrow: Option<(V, V)>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -971,6 +979,8 @@ impl<'a> Lower<'a> {
             resource_uses: std::cell::OnceCell::new(),
             floats: HashMap::new(),
             low16: HashMap::new(),
+            wide16: HashMap::new(),
+            last_narrow: None,
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -2874,134 +2884,6 @@ impl<'a> Lower<'a> {
             46,
             &[a, b, c],
         )
-    }
-
-    /// `f` as an f16 in the low bits, rounded as the program's MODE says at
-    /// this point: toward zero where it set that for 16-bit results (the
-    /// title does around its 16-bit interpolation), else to nearest even
-    /// ([`Self::f16_nearest_even`]); f32 denormals read as zero; on the
-    /// bits, where the host's own conversion rounds as it likes (toward zero
-    /// on the RX 6700 XT and WARP).
-    // shortcut: rounding toward +-infinity, or a mode not known at this
-    // point (paths that set it differently join), rounds to nearest even.
-    fn narrow16(&mut self, f: V) -> V {
-        if self.mode16 != Some(3) {
-            return self.f16_nearest_even(f);
-        }
-        let c = self.cur;
-        let x = self.as_int(f);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = self.s.m.bin(c, Bin::LShr, rebased, k13);
-        let (inf, big) = (k(self, 0x7C00), k(self, 0x7BFF));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let den = self.s.m.bin(c, Bin::LShr, mant, s);
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        // A NaN keeps the top of its payload, quieted (as the RX 6700 XT,
-        // RDNA2 like the console, converts).
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
-    }
-
-    /// `f` as an f16 in the low bits, rounded to nearest even, as the
-    /// console. `|f|` is rounded in f32 to the step of halves at its size
-    /// (`(|f| + c) - c`, `c` 2^13 times its power of two, at least 2^-14's:
-    /// the denormal halves' step), which an f32 add rounds to nearest even;
-    /// the host's conversion of that value, a half exactly, is exact however
-    /// the host rounds. Past the largest half's midpoint to infinity (65520)
-    /// the result is infinity; a NaN keeps the top of its payload, quieted
-    /// (as the RX 6700 XT, RDNA2 like the console, converts); f32 denormals
-    /// give zero.
-    fn f16_nearest_even(&mut self, f: V) -> V {
-        let c = self.cur;
-        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let x = self.as_int(f);
-        let (abs_mask, exponent) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
-        let abs_bits = self.s.m.bin(c, Bin::And, x, abs_mask);
-        let a = self.s.m.cast(c, Cast::Bitcast, abs_bits, f32t);
-        // c = 2^13 * max(2^e, 2^-14): the exponent field plus 13.
-        let e = self.s.m.bin(c, Bin::And, x, exponent);
-        let least = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, e, least);
-        let e = self.s.m.select(c, small, least, e);
-        let k13 = k(self, 13 << 23);
-        let magic = self.s.m.bin(c, Bin::Add, e, k13);
-        let magic = self.s.m.cast(c, Cast::Bitcast, magic, f32t);
-        let up = self.s.m.bin(c, Bin::Add, a, magic);
-        let rounded = self.s.m.bin(c, Bin::Sub, up, magic);
-        let h = self
-            .s
-            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[rounded]);
-        let low15 = k(self, 0x7FFF);
-        let r = self.s.m.bin(c, Bin::And, h, low15);
-        // From the midpoint between the largest half and 65536 on: infinity.
-        let (midpoint, inf) = (self.s.m.f32(65520f32.to_bits()), k(self, 0x7C00));
-        let over = self.s.m.cmp(c, pred::OGE, a, midpoint);
-        let r = self.s.m.select(c, over, inf, r);
-        // A NaN keeps the top of its payload, quieted.
-        let is_nan = self.s.m.cmp(c, pred::IUGT, abs_bits, exponent);
-        let k13 = k(self, 13);
-        let payload = self.s.m.bin(c, Bin::LShr, abs_bits, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        let (k16, sign_bit) = (k(self, 16), k(self, 0x8000));
-        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
-        let sign = self.s.m.bin(c, Bin::And, sign, sign_bit);
-        self.s.m.bin(c, Bin::Or, r, sign)
-    }
-
-    /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
-    /// conversion, one step back toward zero where it rounded away (which
-    /// also turns an overflow to infinity into the largest finite half).
-    fn f16_toward_zero(&mut self, f: V) -> V {
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let h = self
-            .s
-            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-        let back = self
-            .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
-        let (fa, ba) = (self.unary(6, f), self.unary(6, back));
-        // Ordered: never for NaN.
-        let away = self.s.m.cmp(c, pred::OGT, ba, fa);
-        let one = self.s.m.i32(1);
-        let stepped = self.s.m.bin(c, Bin::Sub, h, one);
-        self.s.m.select(c, away, stepped, h)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -6236,6 +6118,9 @@ impl<'a> Lower<'a> {
             self.src0 = Some(x);
         }
         let r = self.valu_op(inst, guard);
+        if r.is_ok() && self.src0.is_none() {
+            self.carry_wide(inst, guard);
+        }
         self.src0 = None;
         r
     }
@@ -7423,11 +7308,15 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let h = self.half_src(inst, k)?;
-        let f32t = self.s.t.f32;
-        let mut f = self
-            .s
-            .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        let mut f = match self.half_wide(inst, k) {
+            Some(w) => w,
+            None => {
+                let h = self.half_src(inst, k)?;
+                let f32t = self.s.t.f32;
+                self.s
+                    .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+            }
+        };
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -7461,6 +7350,7 @@ impl<'a> Lower<'a> {
                 _ => return Err("an SDWA destination of a 16-bit operation"),
             }
         }
+        let wide = self.wide_of_narrow(x);
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) if keep => o,
@@ -7478,6 +7368,14 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Or, o, x)
         };
         self.write_placed(inst, Reg::V(reg), r, guard);
+        self.note_wide(inst, reg, high, wide, guard);
+        if keep {
+            let kept = self.wide_of(inst, reg, !high);
+            self.note_wide(inst, reg, !high, kept, None);
+        } else {
+            let zero = self.s.m.f32(0);
+            self.note_wide(inst, reg, !high, Some(zero), guard);
+        }
         Ok(())
     }
 
@@ -7891,9 +7789,35 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let mut wides = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
+                // The half this source reads, where its exact f32 is noted.
+                let wide = if !float || self.src0.is_some() && k == 0 {
+                    None
+                } else if op == "fmac_f16" {
+                    let reg = if k == 2 { v.dst } else { v.src.get(k).copied() };
+                    match reg {
+                        Some(Operand::Vector { reg, .. }) => self.wide_of(inst, reg, high),
+                        _ => None,
+                    }
+                } else {
+                    let sel = if high { v.opsel_hi } else { v.opsel } >> k & 1 != 0;
+                    match v.src.get(k) {
+                        Some(&Operand::Vector { reg, .. }) => self.wide_of(inst, reg, sel),
+                        _ => None,
+                    }
+                };
+                if let Some(mut f) = wide {
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let z = self.s.m.f32(0x8000_0000);
+                        f = self.s.m.bin(c, Bin::Sub, z, f);
+                    }
+                    xs.push(f);
+                    continue;
+                }
                 let h = if op == "fmac_f16" {
                     self.fmac_half(inst, k, high)?
                 } else {
@@ -7925,8 +7849,11 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.narrow16(f)
+                let h = self.narrow16(f);
+                wides.push(self.wide_of_narrow(h));
+                h
             } else {
+                wides.push(None);
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
                     let t = l.s.m.bin(c, Bin::Shl, x, k16);
@@ -7982,6 +7909,11 @@ impl<'a> Lower<'a> {
             return Err("a packed result outside a VGPR");
         };
         self.write(inst, Reg::V(reg), r, guard);
+        if v.sdwa.is_none() {
+            for (high, wide) in [false, true].into_iter().zip(wides) {
+                self.note_wide(inst, reg, high, wide, guard);
+            }
+        }
         Ok(())
     }
 
