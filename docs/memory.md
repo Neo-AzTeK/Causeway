@@ -42,7 +42,11 @@ Settled:
   In the world (2026-12-08, run classes-1, 60-frame windows): of ~76,000
   64 KiB pages tracked a frame, ~25,000 are 0x800 memory, written by no one
   in the window but a few disk loads (no CPU, no GPU writes). Tracking them
-  only through their loads is the single-home model's first saving.
+  only through their loads looked like the model's first saving; timed
+  apart (run classes-2, probe branch not kept), no buffer refresh check
+  falls on a copy wholly in that memory (0 of ~165,000 a frame, which take
+  ~20 ms in all): it reaches the GPU otherwise (textures), and leaving it
+  to its loads saves nothing on that path.
 - **H0.4:** the streaming volume is real: the title keeps loading in a still
   scene and reloads what it dropped, to other places. **H0.5** refuted: our
   memory answers never change during a run. **H0.6** (its streaming follows
