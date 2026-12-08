@@ -11,6 +11,54 @@ with native Vulkan 1.3+ (`Caps::vulkan_native` -> `BackendKind::VulkanNative`)
 to eliminate per-frame view creation, software page-table rewrites, and shadow
 buffer copies.
 
+## Reopened for the GTX 1070 (2026-12-08, owner)
+
+Asked after D3D12 trimming ran out (`frame-100ms.md`: release ~690 ms,
+card ~440, preparing ~155, copy-back ~60). On this machine the title runs
+on NVIDIA's own D3D12 driver: no vkd3d-proton in the path to remove, and
+D3D12 and Vulkan share the driver's shader compiler.
+
+What the 1070's Vulkan driver (1.4.312) gives, read with `vulkaninfo`:
+subgroups of 32 only (`requiredSubgroupSize` 64 impossible, as in D3D12);
+`shaderFloat16` false (RTE f16 rounding is there but needs f16 types, so
+no cheaper narrowing than `f16_nearest_even`); no mesh shaders; ray
+tracing pipelines but no ray queries; `descriptorBuffer` true;
+`sparseAddressSpaceSize` and `maxBufferSize` 2^40.
+
+Unit tests on the 1070 (`VICTORY_VULKAN=1 cargo test -p victory-gpu --lib
+vk::`):
+- The dispatch tests passed raw buffer addresses, but the emitter reads a
+  title address as an offset into the title space (base in push constants
+  16 and 17; offset 0 and the next page are the sinks): rewritten on one
+  host buffer as the title space; `dispatches_direct_spirv_bda_shader`'s
+  dispatch and the batch test pass.
+- The title space itself cannot be made here: a sparse buffer of 2^40
+  bytes fails with `ERROR_OUT_OF_DEVICE_MEMORY` (2^39 is made). Title
+  addresses would need to fit 39 bits, or two buffers.
+- `executes_wave64_loop_smem_lds_and_atomic_shader` reads 0 from lane 1
+  on: the SPIR-V emitter has no wave64 on 32-lane subgroups (the DXIL
+  backend's lockstep pairs, `emit/lockstep.rs`).
+
+How far the path is from a title frame: the SPIR-V emitter is ~5,200 lines
+beside the DXIL backend's ~17,000 (`emit/lower*`, bitcode), without its
+wave64 pairs, f16 narrowing, page-table walks or the title-specific fixes;
+146 of 164 compute programs of run vkr-5 had no SPIR-V (CFG); graphics,
+copies, clears, indirect execution, mesh emulation and ray tracing are
+not on the Vulkan path yet (above). Estimate: months before one world
+frame, before any speed can be measured.
+
+What it could save at most: the card's ~440 ms is the programs' own
+instructions (`frame-100ms.md`), the same emulation on either API with
+the same compiler, so not that. On the CPU side, title memory imported in
+place exists on D3D12 already (`inplace.rs`, `OpenExistingHeapFromAddress`);
+buffers read by address instead of views would remove buffer slot making
+(heaps synced: ~5 ms left serial since the early sync) and part of the
+page-table rewrites (~16-25 ms). Refreshes and copy-back exist because
+the card's memory is not the title's, on either API. So at most a few tens
+of ms of ~690: no path to 30 fps on this card.
+
+- [ ] Owner: continue (months, gain bounded as above) or set aside again.
+
 ## Pillars
 
 1. **Full GFX10 -> SPIR-V coverage (`crates/victory-shader/src/emit/spirv.rs`)** — `in progress`

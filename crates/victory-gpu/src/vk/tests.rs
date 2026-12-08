@@ -17,6 +17,49 @@ fn context() -> Option<VkContext> {
     VkContext::new()
 }
 
+/// Title memory for a dispatch test: the emitted SPIR-V reads a title
+/// address as an offset into one buffer whose device address is push
+/// constants 16 and 17 (the sparse buffer in a run); offset 0 and the page
+/// after it are the sink invalid accesses go to.
+struct TitleSpace {
+    buf: VkBdaBuffer,
+}
+
+impl TitleSpace {
+    const SIZE: u64 = 64 << 10;
+
+    fn new(ctx: &VkContext) -> Self {
+        let buf = ctx.alloc_host_bda_buffer(Self::SIZE).expect("title space");
+        assert!(ctx.write_buffer(&buf, &vec![0u8; Self::SIZE as usize]));
+        Self { buf }
+    }
+
+    /// Push constants with the space's base in dwords 16 and 17.
+    fn push(&self) -> [u32; 18] {
+        let mut push = [0u32; 18];
+        push[16] = self.buf.bda as u32;
+        push[17] = (self.buf.bda >> 32) as u32;
+        push
+    }
+
+    fn write(&self, ctx: &VkContext, at: u64, data: &[u8]) {
+        let mut all = vec![0u8; Self::SIZE as usize];
+        assert!(ctx.read_buffer(&self.buf, &mut all));
+        all[at as usize..at as usize + data.len()].copy_from_slice(data);
+        assert!(ctx.write_buffer(&self.buf, &all));
+    }
+
+    fn word(&self, ctx: &VkContext, at: u64) -> u32 {
+        let mut all = vec![0u8; Self::SIZE as usize];
+        assert!(ctx.read_buffer(&self.buf, &mut all));
+        u32::from_le_bytes(all[at as usize..at as usize + 4].try_into().unwrap())
+    }
+
+    fn free(self, ctx: &VkContext) {
+        ctx.free_buffer(self.buf);
+    }
+}
+
 #[test]
 fn native_vulkan_dispatches_direct_spirv_bda_shader() {
     let Some(ctx) = context() else {
@@ -41,29 +84,21 @@ fn native_vulkan_dispatches_direct_spirv_bda_shader() {
     let prog = victory_shader::ir::build(&code, false, 16).expect("valid SSA IR");
     let spv = victory_shader::emit::spirv::emit_compute_bda(&prog, [64, 1, 1]).expect("valid SPIR-V");
 
-    let src = ctx.alloc_host_bda_buffer(256).expect("src BDA buffer");
-    let dst = ctx.alloc_host_bda_buffer(256).expect("dst BDA buffer");
-    let input: Vec<u32> = (0..64).map(|i| 100 + i).collect();
-    let input_bytes: Vec<u8> = input.iter().flat_map(|x| x.to_le_bytes()).collect();
-    assert!(ctx.write_buffer(&src, &input_bytes));
-    assert!(ctx.write_buffer(&dst, &[0u8; 256]));
+    let space = TitleSpace::new(&ctx);
+    let (src, dst) = (0x2000u64, 0x3000u64);
+    let input: Vec<u8> = (0..64u32).flat_map(|i| (100 + i).to_le_bytes()).collect();
+    space.write(&ctx, src, &input);
 
-    let mut push = [0u32; 16];
-    push[0] = src.bda as u32;
-    push[1] = (src.bda >> 32) as u32;
-    push[2] = dst.bda as u32;
-    push[3] = (dst.bda >> 32) as u32;
+    let mut push = space.push();
+    push[0] = src as u32;
+    push[2] = dst as u32;
 
     assert!(ctx.dispatch_spirv_bda(&spv.words, &push, [1, 1, 1]));
 
-    let mut out_bytes = [0u8; 256];
-    assert!(ctx.read_buffer(&dst, &mut out_bytes));
     for i in 0..64 {
-        let got = u32::from_le_bytes(out_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        assert_eq!(got, 101 + i as u32, "lane {i} mismatch");
+        assert_eq!(space.word(&ctx, dst + i * 4), 101 + i as u32, "lane {i} mismatch");
     }
-    ctx.free_buffer(src);
-    ctx.free_buffer(dst);
+    space.free(&ctx);
 
     // Also exercise the 2^40 native Vulkan sparse buffer if supported.
     if ctx.caps.sparse_residency_buffer {
@@ -110,37 +145,22 @@ fn native_vulkan_executes_wave64_loop_smem_lds_and_atomic_shader() {
     let prog = victory_shader::ir::build(&code, true, 16).expect("valid wave64 SSA IR");
     let spv = victory_shader::emit::spirv::emit_compute_bda(&prog, [64, 1, 1]).expect("valid SPIR-V");
 
-    let dst = ctx.alloc_host_bda_buffer(256).expect("dst BDA buffer");
-    let counter = ctx.alloc_host_bda_buffer(16).expect("counter BDA buffer");
-    let params = ctx.alloc_host_bda_buffer(16).expect("params BDA buffer");
-    assert!(ctx.write_buffer(&dst, &[0u8; 256]));
-    assert!(ctx.write_buffer(&counter, &[0u8; 16]));
-    assert!(ctx.write_buffer(&params, &5u32.to_le_bytes()));
+    let space = TitleSpace::new(&ctx);
+    let (dst, counter, params) = (0x2000u64, 0x3000u64, 0x3100u64);
+    space.write(&ctx, params, &5u32.to_le_bytes());
 
-    let mut push = [0u32; 16];
-    push[0] = dst.bda as u32;
-    push[1] = (dst.bda >> 32) as u32;
-    push[2] = counter.bda as u32;
-    push[3] = (counter.bda >> 32) as u32;
-    push[4] = params.bda as u32;
-    push[5] = (params.bda >> 32) as u32;
+    let mut push = space.push();
+    push[0] = dst as u32;
+    push[2] = counter as u32;
+    push[4] = params as u32;
 
     assert!(ctx.dispatch_spirv_bda_with_subgroup(&spv.words, &push, [1, 1, 1], spv.required_subgroup_size));
 
-    let mut out_dst = [0u8; 256];
-    let mut out_cnt = [0u8; 16];
-    assert!(ctx.read_buffer(&dst, &mut out_dst));
-    assert!(ctx.read_buffer(&counter, &mut out_cnt));
     for i in 0..64 {
-        let got = u32::from_le_bytes(out_dst[i * 4..i * 4 + 4].try_into().unwrap());
-        assert_eq!(got, 5 * i as u32, "lane {i} loop+LDS result mismatch");
+        assert_eq!(space.word(&ctx, dst + i * 4), 5 * i as u32, "lane {i} loop+LDS result mismatch");
     }
-    let total = u32::from_le_bytes(out_cnt[0..4].try_into().unwrap());
-    assert_eq!(total, 5 * (63 * 64 / 2), "global_atomic_add sum mismatch");
-
-    ctx.free_buffer(dst);
-    ctx.free_buffer(counter);
-    ctx.free_buffer(params);
+    assert_eq!(space.word(&ctx, counter), 5 * (63 * 64 / 2), "global_atomic_add sum mismatch");
+    space.free(&ctx);
 }
 
 #[test]
@@ -189,25 +209,17 @@ fn native_vulkan_batches_dispatches_and_allocates_descriptor_buffer() {
     let prog = victory_shader::ir::build(&code, true, 8).expect("valid IR");
     let spv = victory_shader::emit::spirv::emit_compute_bda(&prog, [1, 1, 1]).expect("SPIR-V");
 
-    let b1 = ctx.alloc_host_bda_buffer(16).expect("b1");
-    let b2 = ctx.alloc_host_bda_buffer(16).expect("b2");
-    assert!(ctx.write_buffer(&b1, &[0u8; 16]));
-    assert!(ctx.write_buffer(&b2, &[0u8; 16]));
-
+    let space = TitleSpace::new(&ctx);
     let key = [0x42u8; 32];
     let mut batch = ctx.begin_batch().expect("begin_batch");
-    let mut p1 = [0u32; 18];
-    p1[0] = b1.bda as u32;
-    p1[1] = (b1.bda >> 32) as u32;
-    let mut p2 = [0u32; 18];
-    p2[0] = b2.bda as u32;
-    p2[1] = (b2.bda >> 32) as u32;
+    let mut p1 = space.push();
+    p1[0] = 0x2000;
+    let mut p2 = space.push();
+    p2[0] = 0x3000;
     assert!(batch.dispatch_bda(key, &spv.words, &p1, [1, 1, 1], spv.required_subgroup_size));
     assert!(batch.dispatch_bda(key, &spv.words, &p2, [1, 1, 1], spv.required_subgroup_size));
     assert!(batch.submit_and_wait());
-
-    ctx.free_buffer(b1);
-    ctx.free_buffer(b2);
+    space.free(&ctx);
 }
 
 #[test]
