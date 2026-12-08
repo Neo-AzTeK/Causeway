@@ -702,6 +702,7 @@ dependencies = [
  "miniz_oxide",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
@@ -767,6 +768,7 @@ dependencies = [
  "blake3",
  "miniz_oxide",
  "thiserror",
+ "victory-core",
  "windows",
  "windows-sys",
 ]

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+victory-core.workspace = true
 miniz_oxide.workspace = true
 
 [build-dependencies]
