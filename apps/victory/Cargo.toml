@@ -31,6 +31,9 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# `VICTORY_KEYS` only: a release build `cargo xtask smoke --exe-victory`
+# can drive past the menus, to time what players run.
+scripted-keys = ["victory-hle/scripted-keys"]
 
 [lints]
 workspace = true

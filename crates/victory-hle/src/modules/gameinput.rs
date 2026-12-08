@@ -112,7 +112,7 @@ trait Source: Send {
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// Scripted diagnostic keys (`VICTORY_KEYS`), independent of focus.
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(any(test, feature = "scripted-keys"))]
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
@@ -159,7 +159,7 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 /// Combines `extra` (from `VICTORY_KEYS`) onto `base` (a physical host pad).
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(any(test, feature = "scripted-keys"))]
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -174,7 +174,7 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
 
 /// Applies `scripted` keys to the first connected host pad, so `VICTORY_KEYS`
 /// works even when an XInput or virtual controller disables `FALLBACK`.
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(any(test, feature = "scripted-keys"))]
 fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
@@ -452,12 +452,12 @@ impl Hub {
         let (pads, keys) = {
             let mut source = lock(&self.source);
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            #[cfg(any(test, feature = "diagnostics"))]
+            #[cfg(any(test, feature = "scripted-keys"))]
             {
                 let scripted = source.scripted_keys();
                 merge_scripted(&mut pads, &scripted);
             }
-            #[cfg(not(any(test, feature = "diagnostics")))]
+            #[cfg(not(any(test, feature = "scripted-keys")))]
             let _ = &mut pads;
             (pads, source.keys())
         };
@@ -1222,9 +1222,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "scripted-keys")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
+            #[cfg(not(feature = "scripted-keys"))]
             let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
@@ -1239,13 +1239,13 @@ mod host {
             down.into_iter().map(key_state).collect()
         }
 
-        #[cfg(any(test, feature = "diagnostics"))]
+        #[cfg(any(test, feature = "scripted-keys"))]
         fn scripted_keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "scripted-keys")]
             {
                 scripted().into_iter().map(key_state).collect()
             }
-            #[cfg(not(feature = "diagnostics"))]
+            #[cfg(not(feature = "scripted-keys"))]
             {
                 Vec::new()
             }
@@ -1267,7 +1267,7 @@ mod host {
     /// every 4 s). A key is a letter, a digit, or `Enter`, `Esc`, `Tab`,
     /// `Back`, `Up`, `Down`, `Left`, `Right` (the stand-in pad's table
     /// maps them to buttons and sticks).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "scripted-keys")]
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<Scripted>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1287,7 +1287,7 @@ mod host {
         down
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(any(test, feature = "scripted-keys"))]
     struct Scripted {
         held: std::ops::Range<Duration>,
         /// Pressed briefly every so often, not held throughout.
@@ -1296,11 +1296,11 @@ mod host {
     }
 
     /// How long a scripted press lasts.
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(any(test, feature = "scripted-keys"))]
     const PRESS: Duration = Duration::from_millis(200);
 
     /// The entries of a `VICTORY_KEYS` list; malformed ones are skipped.
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(any(test, feature = "scripted-keys"))]
     fn parse_script(list: &str) -> Vec<Scripted> {
         let seconds = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
         let entry = |entry: &str| {
@@ -1334,7 +1334,7 @@ mod host {
     }
 
     /// The keys down `now` after input started, each once.
-    #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg(any(test, feature = "scripted-keys"))]
     fn scripted_at(keys: &[Scripted], now: Duration) -> Vec<u8> {
         let mut down: Vec<u8> = keys
             .iter()
