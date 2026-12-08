@@ -1,6 +1,7 @@
 # Native Vulkan Renderer (Bypass D3D12 / vkd3d-proton)
 
-status: shelved (2026-12-06, owner): the native Vulkan backend is set aside;
+status: shelved (2026-12-06, owner; again 2026-12-08 for the GTX 1070, see
+"Reopened for the GTX 1070"): the native Vulkan backend is set aside;
 work goes to the D3D12 + vkd3d-proton path (see `larp-eval.md`). Reopen if a
 profile shows vkd3d-proton or pipeline compiling taking a large share of the
 frame, if the heap cap or null slots need a direct Vulkan path, or for an APU
@@ -57,7 +58,7 @@ page-table rewrites (~16-25 ms). Refreshes and copy-back exist because
 the card's memory is not the title's, on either API. So at most a few tens
 of ms of ~690: no path to 30 fps on this card.
 
-- [ ] Owner: continue (months, gain bounded as above) or set aside again.
+Owner (2026-12-08): set aside again, on these findings.
 
 ## Pillars
 
