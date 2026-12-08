@@ -660,3 +660,11 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       wrec-44 replay 674.6 ms; without the clamps' commands 675.4; without
       the barrier before a clamp that follows a lone indirect call (1,178
       of them, a timing edit) 674.4: neither costs anything now.
+      Detiling changed rows only (2026-12-08): a subresource changed in
+      part was filled, detiled and copied whole (~600 MB a log interval for
+      ~170 MB changed). Now only the runs of rows its changed bytes reach:
+      filled bytes ~70% -> ~22% of the uploaded textures' size (147 MB for
+      123 MB changed; rows1, diagnostics). Release gate: one run hit the
+      image+0x4f28e0f crash after 6 lines (`title-read-minus-one`), two
+      reruns 700.0 and 699.9 ms (GPU 438 both) against 690-842 (GPU
+      431-497): no regression.
