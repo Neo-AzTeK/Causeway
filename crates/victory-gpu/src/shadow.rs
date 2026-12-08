@@ -574,8 +574,14 @@ impl Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         crate::ledger::add(crate::ledger::Owner::BufferCopies, len as i64);
+        #[cfg(feature = "diagnostics")]
+        let at = std::time::Instant::now();
         let tracked = crate::watch::track(start as usize, len as usize, true);
+        #[cfg(feature = "diagnostics")]
+        let (at, _) = (std::time::Instant::now(), crate::copystat::part(crate::copystat::PART_NEW_TRACK, at.elapsed().as_nanos() as u64));
         let marks = tracked.as_ref().and_then(|_| marks().take(pages(start, len)));
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::part(crate::copystat::PART_NEW_MARKS, at.elapsed().as_nanos() as u64);
         let shadow = Arc::new(Shadow {
             buffer,
             data,

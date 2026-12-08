@@ -473,7 +473,11 @@ pub(crate) const PART_BUFFERS_WAIT: usize = 14;
 /// (`Shadow::new`: its watch and marks), nanoseconds.
 pub(crate) const PART_EXACT_PLACE: usize = 15;
 pub(crate) const PART_EXACT_NEW: usize = 16;
-static PARTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// Of making any copy (`Shadow::new`): its watch (`watch::track`), and its
+/// marks, nanoseconds.
+pub(crate) const PART_NEW_TRACK: usize = 17;
+pub(crate) const PART_NEW_MARKS: usize = 18;
+static PARTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 pub(crate) fn part(i: usize, n: u64) {
     PARTS[i].fetch_add(n, Relaxed);
@@ -1050,10 +1054,10 @@ pub(crate) fn log(frames: f64) {
         refresh[1] / 1e6,
         clamp[1] / 1e6
     );
-    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held, buffers_wait, place, new] =
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
+    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held, buffers_wait, place, new, track, marks] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms (placing {:.1}, made {:.1}); waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms, for the title buffers' lock (all) {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
+        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms (placing {:.1}, made {:.1}; copies made, all: watch {:.1}, marks {:.1}); waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms, for the title buffers' lock (all) {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
         mk / 1e6,
         viewed / 1e6,
         keep / 1e6,
@@ -1061,6 +1065,8 @@ pub(crate) fn log(frames: f64) {
         exact / 1e6,
         place / 1e6,
         new / 1e6,
+        track / 1e6,
+        marks / 1e6,
         views_wait / 1e6,
         made_wait / 1e6,
         buffers_wait / 1e6,
