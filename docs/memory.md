@@ -70,8 +70,9 @@ Settled:
 
 Open, each with its test:
 
-- **H0.3 (design):** the CPU rarely reads what the GPU writes. Guard a sample
-  of pages after copy-back against reads; count faults per buffer.
+- **H0.3 (design), confirmed** (2026-12-08, `VICTORY_LAZY_BACK=probe`, run
+  lazyprobe-1): of ~2,500 pages shaders write a world frame, the title's
+  CPU touches ~27 after copy-back (~10 reads, ~17 writes), about 1%.
 - **H1.1 (impl):** 64 KiB pages magnify small writes. Compare a copied page
   with its old bytes in 64-byte pieces.
 - **H1.3 (design):** one title page lives in several host copies (buffer,
