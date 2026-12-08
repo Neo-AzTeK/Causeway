@@ -477,6 +477,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       ms on main, 379-460 at 1, 406-487 at 3; the same sharpness in the
       captures). The console build sizes its scene by its own rules, not
       by these values: not a quality lever.
+      wrec-44 by command (2026-12-08, `--timing detailed`): our passes
+      lead the list (detiling 39.6 ms in 2,092 commands, recorded before
+      changed rows; mesh records 19.2 in 4,482; argument clamps 9.7 in
+      1,320), then 5552 27.7, f842 19.2, 82a2 16.0, f6e4 16.0, mesh 9b1c
+      15.9, f22a 15.2; c42a is out of the top 20. Timestamps between
+      commands overstate short ones: plain replays (5 loops each; the card
+      over budget, 4.2 GB restored from files a loop, `--compare` out of
+      memory) gave 686 and 784 ms for two runs of the frame as recorded and
+      698 without detiling (within them); without the mesh records the card
+      is lost (draws read stale records). Every costly title program runs
+      on the drawing queue (the compute queue has 7 lists a frame): the
+      console's async compute overlap is no lever here.
       Series S (`--console series-s`, 2026-12-08, one 300 s release run):
       743 ms against main's ~700-730, GPU 463. Both consoles make the same
       upscaler context, render 1280x720 to 1920x1080 output (the world's
