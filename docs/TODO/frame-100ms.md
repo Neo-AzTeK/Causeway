@@ -501,7 +501,10 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       between the two). Live (VICTORY_SKIP_PIPELINES, rays off) both runs
       crashed in the world's first lines (title reads of -1 and of an
       unmapped address): the title's CPU reads what the builder writes.
-      Dropped; aaf7 is next to judge on more scenes.
+      Dropped. aaf7 on two more scenes: diner -26 ms, wrec-39 -4 ms; it
+      shades the characters (wrec-39: the player's shirt, 36 dB between
+      the two pictures). Not worth a quality setting: no costly program
+      but the ray-traced ones is cheap to lose.
       Float forms (2026-12-08, after longroad's NVIDIA forms): the
       console's max/min, median and legacy product as the host's bare
       operations (inexact, timing only) take wrec-42 601 -> 574 ms. The
