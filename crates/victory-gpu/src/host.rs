@@ -2072,6 +2072,14 @@ impl Host {
             crate::overlap::begin(busy, &lists)
         };
         if !early {
+            // Descriptors the title copied into its heaps itself, mirrored
+            // beside the running submission; what reached the heaps while
+            // waiting (copy-back included) is synced after the wait.
+            if ours && self.flight.lock().unwrap_or_else(|e| e.into_inner()).busy {
+                #[cfg(feature = "diagnostics")]
+                let _syncing = crate::watch::Timed::new(crate::copystat::C::SyncHeapsEarlyUs);
+                crate::descriptor::sync_heaps(false);
+            }
             self.wait_landed();
         }
         #[allow(unused_mut)]
@@ -2094,7 +2102,7 @@ impl Host {
         // heaps' views are brought up to date below.
         #[cfg(feature = "diagnostics")]
         let syncing = crate::watch::Timed::new(crate::copystat::C::SyncHeapsUs);
-        crate::descriptor::sync_heaps();
+        crate::descriptor::sync_heaps(true);
         #[cfg(feature = "diagnostics")]
         drop(syncing);
         // Textures heap-indexing shaders may read, uploaded first by a list

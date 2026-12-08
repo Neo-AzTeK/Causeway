@@ -203,8 +203,15 @@ fn changed_subranges(base: usize, len: usize, prev: Option<&[u64; 16]>, cur: &[u
 /// world 1,300-14,400 slots a frame, against a few hundred views made by
 /// calls). Called before each submission: shaders take descriptors from the
 /// heap at indices in their data, where a slot never mirrored reads nothing.
+///
+/// `let_go`: also make again the slots over in-place copies a remap let go.
+/// Without it the sync may run while a submission is still on the GPU: the
+/// title rewrites no slot work it submitted still reads (it waits for that
+/// work's fence first, as on the console), as with the slots its own
+/// threads make by call, while a let-go slot may be one the running work
+/// reads.
 #[cfg(windows)]
-pub(crate) fn sync_heaps() {
+pub(crate) fn sync_heaps(let_go: bool) {
     let mut page_buf = [0u8; 65536];
     let forget_gen = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
     // Held throughout: a heap is not dropped while its slots are made.
@@ -218,7 +225,7 @@ pub(crate) fn sync_heaps() {
         let step = u64::from(step);
         // Slots over in-place copies a remap let go: made again, wherever
         // their page lies, also in heaps whose writes are not tracked.
-        let remade = host.remake_let_go(|index| start + u64::from(index) * step);
+        let remade = if let_go { host.remake_let_go(|index| start + u64::from(index) * step) } else { 0 };
         #[cfg(feature = "diagnostics")]
         if remade > 0 {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1018,7 +1025,7 @@ mod tests {
             // (our handler opens it).
             unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot as *mut u8, 16) };
             assert!(!host.made(5));
-            sync_heaps();
+            sync_heaps(true);
             assert!(host.made(5), "made at the sync");
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);

@@ -190,6 +190,9 @@ pub(crate) enum C {
     /// lock (title threads hold it too).
     SyncOwnMade,
     SyncMadeWaitUs,
+    /// Title heaps mirrored beside the running submission, before the wait
+    /// for it (not part of preparing's serial path).
+    SyncHeapsEarlyUs,
     /// Refresh batches: time bringing ranges up to date where no shader
     /// writes, and under ranges shaders write.
     UpdateFreeUs,
@@ -834,6 +837,7 @@ pub(crate) fn log(frames: f64) {
             ("journal", c[C::JournalUs as usize]),
         ];
         crate::descriptor::log_syncs(frames);
+        tracing::info!("heaps synced beside the running submission per frame: {:.1} ms", ms(c[C::SyncHeapsEarlyUs as usize]));
         tracing::info!(
             "title-memory steps per frame: every buffer {:.1} ms, missed covered {:.1} ms, {:.0} page-table rewrites in {:.1} ms (copies and their views {:.1} ms, sections shown {:.1} ms, placing {:.1} ms, table written {:.1} ms, {:.0} dwords), {:.0} copies added in {:.1} ms",
             ms(c[C::MemEagerUs as usize]),
