@@ -388,6 +388,17 @@ pub fn no_lockstep() -> bool {
     })
 }
 
+/// `VICTORY_RAY_TRACING=off`, a quality setting: every
+/// `image_bvh*_intersect_ray` misses without reading its node, so a
+/// traversal ends at its root and the program shades as if nothing were
+/// hit (ray-traced shadowing and occlusion gone), and the node tests'
+/// emulation costs nothing. Anything else, or unset, keeps the console's
+/// result. Part of the translation, so the shader cache keys on it.
+pub fn no_rays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RAY_TRACING").is_ok_and(|v| v.trim() == "off"))
+}
+
 /// `VICTORY_PROBE_EXCHANGE_BARRIERS` (diagnostics builds): how many of the
 /// two barriers an exchange between host waves keeps (`lower::exchange`),
 /// 2 when unset. 1 drops the one after the reads, 0 both: the exchanges then

@@ -84,6 +84,10 @@ fn key(translator: &str, encoding: &[u8], limit: u32, switches: [bool; 3], excha
     if exchange_barriers != 2 {
         h.update(&[exchange_barriers]);
     }
+    // Likewise only a quality setting's value away from its default.
+    if victory_shader::emit::no_rays() {
+        h.update(b"no rays");
+    }
     *h.finalize().as_bytes()
 }
 

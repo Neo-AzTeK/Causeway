@@ -8,6 +8,14 @@ stops.
 
 **How sure:** seven holes fixed; what is left is problem 20.
 
+## 2026-12-08
+
+- [ ] The breakpoint (0x80000003 at +0x3bf4) again, five minutes in, on
+      `claude/bvh-branch` (`E:/Causeway-tools/gate-bvh1/claude_bvh-branch`),
+      the branch whose next two runs ended in `list-close-efail`; main clean
+      twice. Lead as in crash-4: what a BVH program computes reaching a
+      write.
+
 ## 2026-12-07
 
 - [ ] Again in streaks: on `claude/overlap` (ASYNC, OVERLAP, DRED off)

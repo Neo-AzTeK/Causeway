@@ -432,6 +432,40 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       fewer), groups of 8x8, 32 and 1 threads. Why a program is slow is
       left to our own measures: one command alone (`replay --extract`,
       `victory sim`) against variants of it.
+      f22a (2026-12-08, wrec-42, ~40 ms, one indirect dispatch) is a
+      ray-traced pass: its loops walk a BVH with an LDS stack, each step an
+      `image_bvh64_intersect_ray` (RDNA2 hardware, emulated in
+      `lower/bvh.rs`). Loops cut at 32 passes (`VICTORY_SHADER_LOOP_LIMIT`,
+      f22a only): frame 592 -> 538 ms, picture broken (rays cut short), so
+      the traversal is its time. Branch `claude/bvh-branch`: each node runs
+      the box or the triangle test, not both; f16 boxes widened only for
+      box16 nodes; a box32 node's tail read through its first page's
+      lookup (one walk a node). Frame -4.2, then -1.9, then all three -4.8
+      ms (612 -> 608): the emulation's arithmetic and its walks are not what
+      holds it; a step is a chain of dependent reads (stack, walk, node) at
+      25% occupancy. Dropped after its gate (2026-12-08, gate-bvh1): its
+      three runs stopped early (the title-read-minus-one breakpoint, then
+      twice list-close-efail a minute into the world) while main ran clean
+      twice the same way. Cause not found (the forms read as the old ones;
+      the BVH tests pass), and -4.8 ms is not worth finding it.
+      Ray tracing off (2026-12-08, `VICTORY_RAY_TRACING=off`, every ray
+      node test misses): wrec-42 593 -> 518 ms on the card (-75). The
+      picture changes hard (14 dB): the interior loses its ray-traced
+      shadowing and brightens; against the reference (refcmp, t036) the
+      room is +3.0 stops with rays and +4.0 without, so the rays darken it
+      the right way. A quality setting worth ~75 ms, with a large look
+      change; now the setting `VICTORY_RAY_TRACING=off` (full by default).
+      The ray-traced work is four submissions: 108 ms with rays, 34 ms
+      without. A ray budget (2026-12-08: each ray tests at most n nodes,
+      then misses; per-thread counter kept in a private global and reset
+      when the ray's origin or direction changes) is no cheaper mode:
+      n = 64 saves nothing (PSNR 37.5 dB against the presented picture);
+      32 saves ~5 ms and its picture swings 15-37 dB between loops; 16
+      saves ~17 ms at 14-16 dB; 8 and 4 save 54 and 71 ms at 14 dB, the
+      rays-off picture. The rays need more than 32 nodes to find their
+      hits; cutting them anywhere earlier is rays off. Dropped (not kept
+      as a setting). A cheaper ray costs less per node test, not fewer
+      nodes.
       Float forms (2026-12-08, after longroad's NVIDIA forms): the
       console's max/min, median and legacy product as the host's bare
       operations (inexact, timing only) take wrec-42 601 -> 574 ms. The

@@ -12,6 +12,19 @@ emulated mesh calls were batched, one after (2026-12-07, a few seconds into
 the world, with the batching and the title buffers' read/write lock in;
 the same code had run a 300 s gate without it). Gate runs since show none.
 
+## 2026-12-08
+
+- [ ] Twice in a row on one translation change (`claude/bvh-branch`: the
+      BVH node test as a box or a triangle form, one page walk a node),
+      about a minute into the world, prebuilt and not, in
+      `E:/Causeway-tools/gate-bvh1/bvh-rerun` and `bvh-rerun2`; main ran
+      clean twice the same way (`main-baseline`, `main-control`). A shader
+      change that only alters what a program computes moved the odds, so
+      the refused command may follow from what a program wrote (an
+      indirect argument, a count) rather than from our recording. The
+      change was dropped; it can be brought back from that branch to
+      reproduce this on demand.
+
 ## Next
 
 - [ ] On WARP, Close fails with E_FAIL only for a list closed twice or an

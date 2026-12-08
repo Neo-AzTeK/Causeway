@@ -59,6 +59,8 @@ are in `%LOCALAPPDATA%\victory\data`. Optional:
 - `VICTORY_FIDELITYFX_DIR` points at the
   [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)'s
   `Kits/FidelityFX/signedbin` to use its PC upscaler (Series S mode).
+- `VICTORY_RAY_TRACING=off` trades the ray-traced shadowing for speed.
+  Default: on.
 
 ## Controls
 
