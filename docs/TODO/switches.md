@@ -19,5 +19,6 @@ Not a ranked problem.
       the steady lines 650 -> 767. No gain; stays off.
 - [x] `VICTORY_COPY_QUEUE=1`, the same way: 783 -> 933 ms (median), the
       steady lines 650 -> 700. No gain; stays off. Of the six, none beat
-      the default on a release build; the baseline was one run, so
-      gains under ~15% would not show.
+      the default on a release build. A second default run gave 867 ms
+      (steady 767): the default spans 783-867, so lazy-back is equal and
+      the rest are no better; gains under ~10% would not show.

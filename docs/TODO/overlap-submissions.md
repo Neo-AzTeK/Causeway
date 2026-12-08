@@ -136,6 +136,10 @@ starts (both sheets have them; steady yard frames alike). So the copy-level
 rule was not what held the probe's ~100 ms back: the steps that stop are
 over the running one's own pages.
 
+On a release build (2026-12-08, one 300 s run, the default otherwise):
+1167 ms median against 783 for the default, the steady lines 733 against
+650. No gain on the build players run either.
+
 ## Next
 
 1. Done: per-submission snapshot state (above). No frame gain.
