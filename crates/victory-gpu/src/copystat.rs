@@ -576,6 +576,18 @@ pub(crate) fn mesh_flush(at: &'static std::panic::Location<'static>, calls: u64)
     e.1 += calls;
 }
 
+/// Commit checks (`crate::texture::committed`) by the line that asked:
+/// (nanoseconds, calls).
+static COMMIT_CHECKS: Mutex<Option<Ended>> = Mutex::new(None);
+
+/// A commit check asked at `at` took `ns`.
+pub(crate) fn commit_check(at: &'static std::panic::Location<'static>, ns: u64) {
+    let mut map = COMMIT_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.get_or_insert_with(HashMap::new).entry((at.file(), at.line())).or_default();
+    e.0 += ns;
+    e.1 += 1;
+}
+
 pub(crate) fn snapshot(start: u64, len: u64, bytes: u64) {
     *SNAPSHOTS
         .lock()
@@ -1117,6 +1129,18 @@ pub(crate) fn log(frames: f64) {
         calls as f64 / frames,
         ended.join(", ")
     );
+    let mut checks: Vec<_> =
+        COMMIT_CHECKS.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten().collect();
+    checks.sort_by_key(|&(_, (ns, _))| std::cmp::Reverse(ns));
+    let checks: Vec<String> = checks
+        .iter()
+        .take(8)
+        .map(|((file, line), (ns, n))| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {:.1} ms ({:.0} calls)", *ns as f64 / 1e6 / frames, *n as f64 / frames)
+        })
+        .collect();
+    tracing::info!("  commit checks per frame by caller: {}", checks.join(", "));
     tracing::info!(
         "refresh batches per frame: {:.0} flushes, {:.0} invalidations; {:.0} refreshes of unchanged          ranges skipped, {:.0} run in {:.1} ms; {:.0} shader-write ranges scanned in {:.1} ms",
         c[C::BatchFlushes as usize],
