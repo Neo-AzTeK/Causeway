@@ -460,9 +460,7 @@ fn written_runs(page: usize, parts: Option<u16>) -> Vec<(usize, usize)> {
 /// pool, or (with `views`) a view or a placeholder (anything but plain
 /// committed memory).
 fn runtime_memory(at: usize, views: bool) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        GetWriteWatch, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
-    };
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
     let page = at & !(4096 - 1);
     #[cfg(feature = "diagnostics")]
     let asked = std::time::Instant::now();
@@ -486,15 +484,72 @@ fn runtime_memory(at: usize, views: bool) -> bool {
     if watched || !views {
         return watched;
     }
+    let answer = by_allocation(page).unwrap_or_else(|| by_query(page));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_TRACK_QUERY, asked.elapsed().as_nanos() as u64);
+    answer
+}
+
+/// [`runtime_memory`]'s answer for a page not write-watched, from what
+/// `VirtualQuery` says of it.
+fn by_query(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::part(crate::copystat::PART_TRACK_QUERY, asked.elapsed().as_nanos() as u64);
     // Title memory the card driver shows is committed private memory to
     // the host, and a view all the same.
     n != 0 && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !crate::um::holds(page))
+}
+
+/// [`runtime_memory`]'s answer for a page not write-watched, from its
+/// allocation alone where that settles it: a mapped view, or private memory
+/// all committed (the card driver's pools: title memory) or none. None
+/// otherwise, or if the system cannot say: `VirtualQuery` then, which walks
+/// the region's pages to size it (~100 us a call in the title's views).
+fn by_allocation(page: usize) -> Option<bool> {
+    use windows_sys::Win32::System::Memory::{MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PRIVATE: u32 = 1;
+    const MAPPED_DATA_FILE: u32 = 1 << 1;
+    const MAPPED_PAGE_FILE: u32 = 1 << 3;
+    /// Flags of plain private memory: private, 64 KiB pages.
+    const PLAIN: u32 = PRIVATE | 1 << 7;
+    // Room for the fields later systems add after the ones described.
+    #[repr(C)]
+    struct Info(WIN32_MEMORY_REGION_INFORMATION, [usize; 4]);
+    // SAFETY: plain data filled in by the query.
+    let mut info: Info = unsafe { std::mem::zeroed() };
+    let mut written = 0usize;
+    // SAFETY: the out buffer is `size_of::<Info>()` bytes.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            page as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of::<Info>(),
+            &mut written,
+        )
+    } != 0;
+    if !ok || written < size_of::<WIN32_MEMORY_REGION_INFORMATION>() {
+        return None;
+    }
+    // SAFETY: the union's flags word.
+    let flags = unsafe { info.0.Anonymous.Flags };
+    let (region, commit) = (info.0.RegionSize, info.0.CommitSize);
+    if flags & PRIVATE == 0 && flags & (MAPPED_DATA_FILE | MAPPED_PAGE_FILE) != 0 {
+        return Some(true);
+    }
+    if flags & !PLAIN != 0 || region == 0 {
+        return None;
+    }
+    match commit {
+        0 => Some(true),
+        c if c == region => Some(crate::um::holds(page)),
+        _ => None,
+    }
 }
 
 impl Drop for Tracked {
@@ -3201,6 +3256,50 @@ pub(crate) mod tests {
         assert!(t.take(p, p + 3 * PAGE).is_empty());
         drop(t);
         free(p);
+    }
+
+    /// Where the allocation settles [`runtime_memory`]'s answer, it is
+    /// what `VirtualQuery` says: a mapped view, private memory reserved,
+    /// all committed, or committed in part (left to the query).
+    #[test]
+    fn allocations_answer_as_the_query_does() {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: plain reservations, commits and a mapping of our own.
+        unsafe {
+            let reserved = VirtualAlloc(std::ptr::null(), 1 << 30, MEM_RESERVE, PAGE_READWRITE) as usize;
+            let some = VirtualAlloc(std::ptr::null(), 1 << 24, MEM_RESERVE, PAGE_READWRITE) as usize;
+            VirtualAlloc((some + (1 << 20)) as *const _, 1 << 16, MEM_COMMIT, PAGE_READWRITE);
+            let all = VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            let section = windows_sys::Win32::System::Memory::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                1,
+                0,
+                std::ptr::null(),
+            );
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 1 << 32).Value as usize;
+            assert!(reserved != 0 && some != 0 && all != 0 && view != 0);
+            let heap = vec![0u8; 1 << 20];
+            for (what, at, settled) in [
+                ("reserved", reserved + (1 << 29), true),
+                ("committed in part", some, false),
+                ("all committed", all + 4096, true),
+                ("a view", view + (1 << 31), true),
+                ("the heap", heap.as_ptr() as usize & !4095, false),
+            ] {
+                let fast = super::by_allocation(at);
+                assert_eq!(fast.is_some(), settled, "{what}: {fast:?}");
+                if let Some(answer) = fast {
+                    assert_eq!(answer, super::by_query(at), "{what}");
+                }
+            }
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            windows_sys::Win32::Foundation::CloseHandle(section);
+            for at in [reserved, some, all] {
+                VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 
     /// [`Tracked::any_changed`] says whether a take would return anything.
