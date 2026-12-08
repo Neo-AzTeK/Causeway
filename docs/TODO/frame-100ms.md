@@ -473,6 +473,14 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       ms on main, 379-460 at 1, 406-487 at 3; the same sharpness in the
       captures). The console build sizes its scene by its own rules, not
       by these values: not a quality lever.
+      Release builds (what players run; 2026-12-08, 300 s world runs,
+      `cargo build --release -p victory --features scripted-keys`) had
+      no copies in video memory: `vramcopy` was diagnostics-only, and
+      every copy shaders use sat in system memory. With it in every
+      build the release world frame went 1500 -> 917 ms (median of 21
+      lines; the steady last eight 1234 -> 733, GPU 950 -> 458). Measure
+      speed on release builds from here: diagnostics numbers carry their
+      instrumentation.
       Float forms (2026-12-08, after longroad's NVIDIA forms): the
       console's max/min, median and legacy product as the host's bare
       operations (inexact, timing only) take wrec-42 601 -> 574 ms. The

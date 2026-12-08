@@ -3947,7 +3947,6 @@ pub(crate) mod tests {
         assert!(!WRITE_USE.get(), "taken back after");
     }
 
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn shader_writes_in_video_memory_reach_title_memory() {
         video_memory_writes_back(Batch::None);
@@ -3955,7 +3954,6 @@ pub(crate) mod tests {
 
     /// The same, brought back in one list before the copy-backs
     /// ([`bring_back_due`]): they then fetch nothing again.
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn shader_writes_in_video_memory_come_back_in_one_list() {
         video_memory_writes_back(Batch::Due);
@@ -3963,14 +3961,12 @@ pub(crate) mod tests {
 
     /// Pages written through the page table, brought back together before
     /// their copy-backs ([`bring_back_pages`]).
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn page_table_writes_in_video_memory_come_back_in_one_list() {
         video_memory_writes_back(Batch::Pages);
     }
 
     /// How [`video_memory_writes_back`] brings the GPU's bytes back.
-    #[cfg(feature = "diagnostics")]
     enum Batch {
         /// Each copy-back fetches its own.
         None,
@@ -3980,7 +3976,6 @@ pub(crate) mod tests {
         Pages,
     }
 
-    #[cfg(feature = "diagnostics")]
     fn video_memory_writes_back(batch: Batch) {
         use windows::Win32::Graphics::Direct3D12::*;
         // Its fetches run lists on the host queue, and its copy-back batch
