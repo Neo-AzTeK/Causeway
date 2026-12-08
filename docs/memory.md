@@ -39,6 +39,10 @@ Settled:
   sit at addresses the title maps itself). The console bits the title gives
   its own memory calls do: virtual memory with protection bit 0x800 is never
   written after allocation. The big GPU heap needs per-buffer classes.
+  In the world (2026-12-08, run classes-1, 60-frame windows): of ~76,000
+  64 KiB pages tracked a frame, ~25,000 are 0x800 memory, written by no one
+  in the window but a few disk loads (no CPU, no GPU writes). Tracking them
+  only through their loads is the single-home model's first saving.
 - **H0.4:** the streaming volume is real: the title keeps loading in a still
   scene and reloads what it dropped, to other places. **H0.5** refuted: our
   memory answers never change during a run. **H0.6** (its streaming follows
