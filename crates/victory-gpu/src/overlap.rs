@@ -18,8 +18,7 @@
 //! - snapshot a range over those pages (a copy keeps each submission's
 //!   snapshot and declared ranges apart, `Shadow::writing`, but the bytes
 //!   there are not final until the running one is done);
-//! - copy title memory over those pages (`Step::Copy`, `Step::Fill`), or
-//!   run work whose memory is unknown (`Step::Run`);
+//! - copy title memory over those pages (`Step::Copy`, `Step::Fill`);
 //! - read a texture's memory over those pages.
 //!
 //! Everything after the steps (in-place lending, residency, mark

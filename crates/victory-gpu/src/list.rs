@@ -1212,15 +1212,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        // A buffer copy's step: its copy reports unmapped pages (zeros
+        // read, nothing written from the first one on) instead of asking
+        // the kernel about both ranges first, which cost tens of ms a frame.
+        list.defer_copy(dst as *mut u8, src as *const u8, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
