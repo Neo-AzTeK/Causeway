@@ -38,6 +38,17 @@ status: open
       slots (placed buffer views and their copy lookup), not the lock;
       slot contents repeat under 1% (views are interned by content), so
       only making them faster or off the submit thread is left.
+      Page faults while preparing (2026-12-08, ws1, diagnostics,
+      `VICTORY_COPY_WORKING_SET=1`): ~13,000-16,000 a frame (every
+      thread's); refreshes reading title memory ~3,000-5,800 and writing
+      copies ~2,300-3,100. Title pages out of the working set: ~2,300-6,100
+      never seen in it (the title wrote them through another mapping),
+      ~230-1,100 trimmed since an earlier refresh: first touches, not the
+      32 GB machine's memory pressure. Prefetching a refresh's source
+      ranges in one call would save at most a few ms: not tried.
+      Syncing heaps before waiting for the running submission (the title
+      rewrites no slot running work reads) needs a second sync after the
+      wait for what copy-back writes: not tried.
 
 - [ ] Indirect calls: um-4 records about 2,800 a frame at about 2 ms each
       (5.5 s summed over title threads, binding included). The copystat
