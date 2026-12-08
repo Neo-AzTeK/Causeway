@@ -46,9 +46,18 @@ status: open
       ~230-1,100 trimmed since an earlier refresh: first touches, not the
       32 GB machine's memory pressure. Prefetching a refresh's source
       ranges in one call would save at most a few ms: not tried.
-      Syncing heaps before waiting for the running submission (the title
-      rewrites no slot running work reads) needs a second sync after the
-      wait for what copy-back writes: not tried.
+      Heaps synced beside the running submission (2026-12-08): the title
+      rewrites no slot running work reads, so the submit thread syncs the
+      written pages every 4 ms while it waits (slots over let-go copies
+      only after the wait), then once more after it. One sync before the
+      wait left ~25 ms after it (the title's threads write most heap pages
+      while the GPU runs); synced through the wait, ~5 ms is left on the
+      serial path and ~55-65 ms runs beside the GPU (~30% more slots made:
+      pages caught half rewritten are made again). Release gate, five runs
+      against four of main the same day (alternating pairs for the last
+      four): preparing median 155 against 181 ms, frame 692 against 716,
+      within the spread; no new crash (one branch run stopped at the known
+      +0x4e8b4be, one main run at `list-close-efail`). Merged.
 
 - [ ] Indirect calls: um-4 records about 2,800 a frame at about 2 ms each
       (5.5 s summed over title threads, binding included). The copystat

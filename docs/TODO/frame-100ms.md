@@ -477,6 +477,10 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       ms on main, 379-460 at 1, 406-487 at 3; the same sharpness in the
       captures). The console build sizes its scene by its own rules, not
       by these values: not a quality lever.
+      Series S (`--console series-s`, 2026-12-08, one 300 s release run):
+      743 ms against main's ~700-730, GPU 463. Both consoles make the same
+      upscaler context, render 1280x720 to 1920x1080 output (the world's
+      scene size does not follow the console model here): not a lever.
       Release builds (what players run; 2026-12-08, 300 s world runs,
       `cargo build --release -p victory --features scripted-keys`) had
       no copies in video memory: `vramcopy` was diagnostics-only, and
