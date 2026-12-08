@@ -1610,8 +1610,12 @@ fn split_committed(mut pages: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
 fn query(at: u64) -> (u64, u64, bool) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut info = MEMORY_BASIC_INFORMATION::default();
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
     // SAFETY: a query of our own address space into a local.
     let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_QUERY_MISSED, asked.elapsed().as_nanos() as u64);
     if got == 0 || info.RegionSize == 0 {
         return (at, at + 1, false);
     }

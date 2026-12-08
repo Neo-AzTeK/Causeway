@@ -481,7 +481,12 @@ pub(crate) const PART_NEW_MARKS: usize = 18;
 /// (`GetWriteWatch`), and what it is (`VirtualQuery`), nanoseconds.
 pub(crate) const PART_TRACK_WATCHED: usize = 19;
 pub(crate) const PART_TRACK_QUERY: usize = 20;
-static PARTS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+/// Other `VirtualQuery` users that may run each frame: title copies'
+/// commit checks (`texture::committed`), and the page-table misses'
+/// regions (`memory::query`), nanoseconds.
+pub(crate) const PART_QUERY_COMMITTED: usize = 21;
+pub(crate) const PART_QUERY_MISSED: usize = 22;
+static PARTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 pub(crate) fn part(i: usize, n: u64) {
     PARTS[i].fetch_add(n, Relaxed);
@@ -1058,10 +1063,10 @@ pub(crate) fn log(frames: f64) {
         refresh[1] / 1e6,
         clamp[1] / 1e6
     );
-    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held, buffers_wait, place, new, track, marks, watched, query] =
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
+    let [mk, viewed, keep, for_view, exact_n, exact, views_wait, made_wait, ready, done, made_now, past, none, held, buffers_wait, place, new, track, marks, watched, query, committed, missed] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22].map(|i| PARTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms (placing {:.1}, made {:.1}; copies made, all: watch {:.1} (watched {:.1}, query {:.1}), marks {:.1}); waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms, for the title buffers' lock (all) {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
+        "  placed buffer parts per frame: make {:.1} ms, bindless {:.1} ms, keep {:.1} ms; for_view (all) {:.1} ms, view copies made {exact_n:.0} in {:.1} ms (placing {:.1}, made {:.1}; copies made, all: watch {:.1} (watched {:.1}, query {:.1}), marks {:.1}; commit checks {:.1}, missed regions {:.1}); waiting for the view list's lock {:.1} ms, for heaps' made-slot locks {:.1} ms, for the title buffers' lock (all) {:.1} ms; slots read ready without it {ready:.0}, under the lock {done:.0} made already, {made_now:.0} made ({:.1} ms held), {past:.0} past the host's, {none:.0} no view",
         mk / 1e6,
         viewed / 1e6,
         keep / 1e6,
@@ -1073,6 +1078,8 @@ pub(crate) fn log(frames: f64) {
         watched / 1e6,
         query / 1e6,
         marks / 1e6,
+        committed / 1e6,
+        missed / 1e6,
         views_wait / 1e6,
         made_wait / 1e6,
         buffers_wait / 1e6,

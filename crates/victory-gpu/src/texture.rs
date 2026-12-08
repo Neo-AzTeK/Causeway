@@ -1506,6 +1506,12 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let _timed = crate::copystat::OnDrop(move || {
+        crate::copystat::part(crate::copystat::PART_QUERY_COMMITTED, asked.elapsed().as_nanos() as u64)
+    });
     let mut p = at as usize;
     let Some(end) = p.checked_add(len) else {
         return false;
