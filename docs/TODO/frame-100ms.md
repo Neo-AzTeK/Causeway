@@ -390,6 +390,22 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       path is kept for round-toward-zero only. Left: e457 at 0.124 ms
       against 0.059 with the bare conversion (the correction's adds and
       selects).
+      Widths kept (2026-12-08): these programs are chains of
+      `v_pk_mul_f16`, `v_pk_fma_f16` and `v_add_f16` through
+      `v_pack_b32_f16` and `v_perm_b32`, each result narrowed and widened
+      again by the next. The narrowing now also gives the half's exact f32
+      (`lower/f16.rs`, `wide16`), carried per VGPR half through moves,
+      packs and half-moving permutes, and 16-bit reads take it. `sim
+      --repeat 50`, outputs equal: 0709 0.097 -> 0.067 ms, e457 0.103 ->
+      0.073, f842 0.281 -> 0.121. wrec-34 by pipeline (`--timing
+      detailed`, one loop each): f842 -5.4, e457 -2.1, 0709 -2.1 ms; 421
+      of its programs changed; the whole frame within the loops' spread
+      (`--compare`, 10 loops), the picture too. Release gate, three pairs
+      alternating: 783/901/780 against 741/900/792 ms (an afternoon of
+      slower runs, both sides); one branch run stopped at a title memcpy
+      reading memory never committed (`title-read-minus-one`'s shape)
+      while its new pipelines were still being made, the other three
+      clean, main's three clean. Merged.
       Registers of the frame's 19 costliest title programs (2026-12-07,
       Nsight 2025.4 attached to the whole-frame replay of wrec-42, Linked
       Programs filtered `pipeline <pso>`; extracts of each one's longest
