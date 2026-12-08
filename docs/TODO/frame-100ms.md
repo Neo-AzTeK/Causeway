@@ -485,6 +485,12 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       lines; the steady last eight 1234 -> 733, GPU 950 -> 458). Measure
       speed on release builds from here: diagnostics numbers carry their
       instrumentation.
+      Detiling (our costliest program in w44, 38.8 ms in 2,092
+      dispatches): elements of 8 and 16 bytes (compressed blocks) moved
+      a thread an element in one load and store, not a thread a dword
+      reading both tables for each (2026-12-08). Release run 934 ms
+      median against the default's 783-867: within the spread; a replay
+      plays the recorded dispatches, so it cannot time our own shader.
       Float forms (2026-12-08, after longroad's NVIDIA forms): the
       console's max/min, median and legacy product as the host's bare
       operations (inexact, timing only) take wrec-42 601 -> 574 ms. The

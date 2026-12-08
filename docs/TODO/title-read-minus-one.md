@@ -306,3 +306,11 @@ stops.
       alone. Merged into main and pushed. Next: when it crashes again,
       the writer of the alias page (MISSES probe) and an A/B with
       VICTORY_WRITE_WATCH=0.
+- [ ] A neighbour (2026-12-08, release build of branch claude/detile-wide,
+      E:/Causeway-tools/gate-bvh1/release-detile): access violation at
+      image+0x4f28df1 reading 0x500035c0 (unmapped), a minute into the
+      world. The same site read -1 on 2026-11-29 (notes/mark-load-2).
+      The branch only changes our detiling shader (host textures, no
+      title memory); its rerun was clean, so an intermittent of this
+      family: the title follows a pointer it read from memory that a
+      GPU pass or copy-back left wrong.
