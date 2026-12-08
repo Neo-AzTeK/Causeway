@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use super::edit::{self, Clamp, RESULTS};
+use crate::pipeline::host::COUNTED;
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
 use super::tweak::{self, Tweaks};
@@ -1563,12 +1564,26 @@ impl Player {
             _ => None,
         };
         let (recorded_kept, given_kept) = (&recorded_kept, given_kept.as_ref());
-        // The file of a folder's shader for a pipeline's blob, if it has one.
-        let given = |p: &wire::Pipeline, i: u32| -> Option<PathBuf> {
+        // The file of a folder's shader for a pipeline's blob, if it has one:
+        // `counted`, the program's form for dispatches counted in threads.
+        let given = |p: &wire::Pipeline, i: u32, counted: bool| -> Option<PathBuf> {
             let dir = shaders?;
             let own = || self.frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
             let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
-            Some(dir.join(format!("{hash}.dxil"))).filter(|f| f.exists())
+            let form = if counted { ".counted" } else { "" };
+            Some(dir.join(format!("{hash}{form}.dxil"))).filter(|f| f.exists())
+        };
+        // The forms a pipeline tries, in order. A capture whose names say
+        // which pipelines are counted ([`COUNTED`]) gives each its own; in
+        // one made before they did, the counted form is tried first: a
+        // pipeline of the other form has the smaller root constants, which
+        // the counted form's larger ones do not fit, and takes the plain one.
+        let says = self.frame.pipelines.iter().any(|p| p.name.ends_with(COUNTED));
+        let forms = |p: &wire::Pipeline| -> &[bool] {
+            match (says, p.name.ends_with(COUNTED)) {
+                (false, _) => &[true, false],
+                (true, counted) => if counted { &[true] } else { &[false] },
+            }
         };
         let next = AtomicUsize::new(0);
         type Made = std::result::Result<ID3D12PipelineState, String>;
@@ -1591,14 +1606,26 @@ impl Player {
                             Some(bytes)
                         };
                         let root = |id: u32| roots.get(&id).cloned();
-                        let swaps = parts.iter().any(|part| matches!(part, wire::Part::Code { blob, .. } if given(p, *blob).is_some()));
                         let name = windows::core::HSTRING::from(format!("pipeline {id}"));
-                        let into = if swaps { given_kept } else { Some(recorded_kept) };
-                        let library = into.and_then(|k| Some((k.library.as_ref()?, &name, &k.stored, times)));
-                        let mut m = super::pso::make(&device, parts, root, |i| {
-                            given(p, i).and_then(|f| std::fs::read(f).ok()).or_else(|| recorded(i))
-                        }, library);
-                        if swaps && m.is_err() {
+                        let mut swaps = false;
+                        let mut m = Err(String::new());
+                        for &counted in forms(p) {
+                            if !parts.iter().any(|part| matches!(part, wire::Part::Code { blob, .. } if given(p, *blob, counted).is_some())) {
+                                continue;
+                            }
+                            swaps = true;
+                            let library = given_kept.and_then(|k| Some((k.library.as_ref()?, &name, &k.stored, times)));
+                            m = super::pso::make(&device, parts, root, |i| {
+                                given(p, i, counted).and_then(|f| std::fs::read(f).ok()).or_else(|| recorded(i))
+                            }, library);
+                            if m.is_ok() {
+                                break;
+                            }
+                        }
+                        if !swaps {
+                            let library = recorded_kept.library.as_ref().map(|l| (l, &name, &recorded_kept.stored, times));
+                            m = super::pso::make(&device, parts, root, recorded, library);
+                        } else if m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
                             m = super::pso::make(&device, parts, root, recorded, None);

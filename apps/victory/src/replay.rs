@@ -1003,6 +1003,16 @@ fn translate_shaders(
                         }
                         Err(e) => println!("{stage} {hash}: {e}"),
                     }
+                    // A compute program's form for dispatches counted in
+                    // threads, which the runtime makes beside the plain one
+                    // (`--shaders` swaps it in for those pipelines).
+                    if stage == "compute" {
+                        let counted = victory_shader::emit::Options { thread_totals: true, ..options };
+                        match victory_shader::emit::translate_with(&bytes, counted) {
+                            Ok(t) => drop(std::fs::write(into.join(format!("{hash}.counted.dxil")), &t.dxil)),
+                            Err(e) => println!("{stage} {hash} counted: {e}"),
+                        }
+                    }
                 }
             });
         }

@@ -409,6 +409,13 @@ pub(crate) struct EmulatedMesh {
     pub(crate) signatures: Option<(ID3D12CommandSignature, ID3D12CommandSignature)>,
 }
 
+
+/// The end of a compute pipeline's name, as the frame recorder keeps it,
+/// where it is a program's translation for dispatches counted in threads
+/// (bounded by the launched totals): `replay --retranslate` makes that form
+/// too and `--shaders` swaps it in for these pipelines.
+pub(crate) const COUNTED: &str = "counted in threads";
+
 /// Which host pipeline [`HostPipeline::build`] makes of a title pipeline.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass<'a> {
@@ -990,7 +997,12 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, counted = pass == Pass::Counted, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            // The frame recorder tells the two translations of a program
+            // apart by this name (`replay --shaders`).
+            crate::host::name(&pso, || match pass {
+                Pass::Counted => format!("{shaders:?} {}", COUNTED),
+                _ => format!("{shaders:?}"),
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
