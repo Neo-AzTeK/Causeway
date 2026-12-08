@@ -47,11 +47,23 @@ RWByteAddressBuffer Linear : register(u0);
 [RootSignature(SIGNATURE)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint row = Tiled.Load(Rows + (id.z * Height + id.y) * 4);
+    uint at = Out + id.z * SlicePitch + id.y * Pitch;
+    if (ElementDwords == 4u || ElementDwords == 2u) {
+        // A thread an element (the dispatch is sized so): one load and
+        // one store of its dwords, which lie together.
+        if (id.x * ElementDwords >= RowDwords) return;
+        uint from = row + Tiled.Load(Columns + id.x * 4);
+        if (ElementDwords == 4u) {
+            Linear.Store4(at + id.x * 16, Tiled.Load4(from));
+        } else {
+            Linear.Store2(at + id.x * 8, Tiled.Load2(from));
+        }
+        return;
+    }
     if (id.x >= RowDwords) return;
     uint column = Tiled.Load(Columns + (id.x / ElementDwords) * 4);
-    uint row = Tiled.Load(Rows + (id.z * Height + id.y) * 4);
-    Linear.Store(Out + id.z * SlicePitch + id.y * Pitch + id.x * 4,
-        Tiled.Load(row + column + (id.x % ElementDwords) * 4));
+    Linear.Store(at + id.x * 4, Tiled.Load(row + column + (id.x % ElementDwords) * 4));
 }
 "#;
 
@@ -77,11 +89,23 @@ ByteAddressBuffer Tables : register(t1);
 [RootSignature(SIGNATURE)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint row = Tables.Load(Rows + (id.z * Height + id.y) * 4);
+    uint at = Out + id.z * SlicePitch + id.y * Pitch;
+    if (ElementDwords == 4u || ElementDwords == 2u) {
+        // A thread an element (the dispatch is sized so): one load and
+        // one store of its dwords, which lie together.
+        if (id.x * ElementDwords >= RowDwords) return;
+        uint from = row + Tables.Load(Columns + id.x * 4);
+        if (ElementDwords == 4u) {
+            Linear.Store4(at + id.x * 16, Tiled.Load4(from));
+        } else {
+            Linear.Store2(at + id.x * 8, Tiled.Load2(from));
+        }
+        return;
+    }
     if (id.x >= RowDwords) return;
     uint column = Tables.Load(Columns + (id.x / ElementDwords) * 4);
-    uint row = Tables.Load(Rows + (id.z * Height + id.y) * 4);
-    Linear.Store(Out + id.z * SlicePitch + id.y * Pitch + id.x * 4,
-        Tiled.Load(row + column + (id.x % ElementDwords) * 4));
+    Linear.Store(at + id.x * 4, Tiled.Load(row + column + (id.x % ElementDwords) * 4));
 }
 "#;
 
@@ -534,7 +558,8 @@ impl Plan {
                     columns,
                     row_table,
                 ],
-                groups: [dwords.div_ceil(64), t.height, t.depth],
+                // A thread a dword, or an element of 2 or 4 dwords (`SOURCE`).
+                groups: [if !small && matches!(element, 8 | 16) { t.width } else { dwords }.div_ceil(64), t.height, t.depth],
                 span,
             });
         }
@@ -974,6 +999,14 @@ mod tests {
     #[test]
     fn tiled_bytes_read_where_they_lie_detile_as_filled_ones_do() {
         gpu_detile_as_the_cpu(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT, 4, 64, 64);
+    }
+
+    /// The same for elements of 8 and 16 bytes, which a thread moves whole.
+    #[test]
+    fn wide_elements_detile_on_the_gpu_as_the_cpu_does() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+        gpu_detile_as_the_cpu(DXGI_FORMAT_R32G32_UINT, 8, 70, 33);
+        gpu_detile_as_the_cpu(DXGI_FORMAT_R32G32B32A32_UINT, 16, 65, 20);
     }
 
     /// The same for elements of 1 and 2 bytes, rows not a whole number of
