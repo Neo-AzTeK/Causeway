@@ -54,6 +54,16 @@ the same code had run a 300 s gate without it). Gate runs since show none.
       it. Rays off only makes the BVH node test return a miss without
       reading the node (`emit/lower/bvh.rs`); what the title then records
       differently is the lead.
+- [ ] What hides it (2026-12-09, diagnostics, rays off, 240 s): with
+      `VICTORY_D3D12_DRED=1` (a marker before every command) 0 of 5 runs
+      failed; with `VICTORY_D3D12_DRED=0 VICTORY_LIST_NOTES=1` the first run
+      failed at once (`rays-off-nomark1`); with the debug layer added, 0 of 2
+      (its only complaint: our timing queries resolved unwritten, a separate
+      matter). The failed list (13 commands) ended on two direct emulated
+      mesh chunks (`mesh.rs` `run_direct`: compute 4 groups, draw 4 groups),
+      after a draw, an 80x45 dispatch, a mesh call and four indirect draws.
+      Next: in that setup, turn one suspect off at a time (direct mesh
+      chunks through the indirect path; a closing barrier) and count runs.
 - [x] The failure now names the closing site (`#[track_caller]`), the list
       and the thread, and whether a submission was left running; a
       diagnostics build with `VICTORY_D3D12_DRED=1` also logs the list's
