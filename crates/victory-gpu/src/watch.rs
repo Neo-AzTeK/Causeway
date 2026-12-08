@@ -504,41 +504,20 @@ fn by_query(page: usize) -> bool {
 }
 
 /// [`runtime_memory`]'s answer for a page not write-watched, from its
-/// allocation alone where that settles it: a mapped view, or private memory
-/// all committed (the card driver's pools: title memory) or none. None
-/// otherwise, or if the system cannot say: `VirtualQuery` then, which walks
-/// the region's pages to size it (~100 us a call in the title's views).
+/// allocation alone ([`region_info`]) where that settles it: a mapped view,
+/// or private memory all committed (the card driver's pools: title memory)
+/// or none. None otherwise, or if the system cannot say: `VirtualQuery`
+/// then.
 fn by_allocation(page: usize) -> Option<bool> {
-    use windows_sys::Win32::System::Memory::{MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const PRIVATE: u32 = 1;
     const MAPPED_DATA_FILE: u32 = 1 << 1;
     const MAPPED_PAGE_FILE: u32 = 1 << 3;
     /// Flags of plain private memory: private, 64 KiB pages.
     const PLAIN: u32 = PRIVATE | 1 << 7;
-    // Room for the fields later systems add after the ones described.
-    #[repr(C)]
-    struct Info(WIN32_MEMORY_REGION_INFORMATION, [usize; 4]);
-    // SAFETY: plain data filled in by the query.
-    let mut info: Info = unsafe { std::mem::zeroed() };
-    let mut written = 0usize;
-    // SAFETY: the out buffer is `size_of::<Info>()` bytes.
-    let ok = unsafe {
-        QueryVirtualMemoryInformation(
-            GetCurrentProcess(),
-            page as *const _,
-            MemoryRegionInfo,
-            (&raw mut info).cast(),
-            size_of::<Info>(),
-            &mut written,
-        )
-    } != 0;
-    if !ok || written < size_of::<WIN32_MEMORY_REGION_INFORMATION>() {
-        return None;
-    }
+    let info = region_info(page)?;
     // SAFETY: the union's flags word.
-    let flags = unsafe { info.0.Anonymous.Flags };
-    let (region, commit) = (info.0.RegionSize, info.0.CommitSize);
+    let flags = unsafe { info.Anonymous.Flags };
+    let (region, commit) = (info.RegionSize, info.CommitSize);
     if flags & PRIVATE == 0 && flags & (MAPPED_DATA_FILE | MAPPED_PAGE_FILE) != 0 {
         return Some(true);
     }
@@ -1679,11 +1658,11 @@ impl Tracked {
     }
 }
 
-/// The end of the allocation holding `at`, and whether it is private
-/// memory (not a view), without `VirtualQuery`, which walks every page to
-/// the end of a region: 10 us per MiB of a committed view, 60 ms for a
-/// page of the runtime's 5.5 GiB pool view. `None` if not answered.
-fn allocation(at: usize) -> Option<(usize, bool)> {
+/// What the system records of the allocation holding `at` (flags, sizes),
+/// without `VirtualQuery`, which walks every page to the end of a region:
+/// 10 us per MiB of a committed view, 60 ms for a page of the runtime's
+/// 5.5 GiB pool view. `None` if not answered.
+fn region_info(at: usize) -> Option<windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION> {
     use windows_sys::Win32::System::Memory::{
         MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
     };
@@ -1700,10 +1679,17 @@ fn allocation(at: usize) -> Option<(usize, bool)> {
             std::ptr::null_mut(),
         )
     } != 0;
+    ok.then_some(info)
+}
+
+/// The end of the allocation holding `at`, and whether it is private
+/// memory (not a view) ([`region_info`]).
+fn allocation(at: usize) -> Option<(usize, bool)> {
+    let info = region_info(at)?;
     // SAFETY: plain flags.
     let private = unsafe { info.Anonymous.Flags } & 1 != 0;
     let end = (info.AllocationBase as usize).saturating_add(info.RegionSize);
-    (ok && end > at).then_some((end, private))
+    (end > at).then_some((end, private))
 }
 
 /// Of pages `[first, last)`, the runs `[a, b)` holding plain committed
