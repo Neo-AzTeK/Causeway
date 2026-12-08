@@ -652,3 +652,11 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       733-767, no crash in three runs: no regression, no gain. One
       diagnostics run crashed once on a title read of never-committed
       memory at a new site (image+0xc3a70e, 7 lines into the world).
+      Barriers and clamps (wrec-45, recorded from main: replays on the
+      GTX 1070 run out of memory as recorded and lose the card without
+      restoring, so timed on wrec-44): of ~4,300 unordered-access
+      barriers a frame ~3,200 are the argument clamps' (one before, one
+      after each of ~1,650); the mesh path's are ~300 since its batches.
+      wrec-44 replay 674.6 ms; without the clamps' commands 675.4; without
+      the barrier before a clamp that follows a lone indirect call (1,178
+      of them, a timing edit) 674.4: neither costs anything now.
