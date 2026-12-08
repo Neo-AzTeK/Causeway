@@ -3259,8 +3259,8 @@ pub(crate) mod tests {
     }
 
     /// Where the allocation settles [`runtime_memory`]'s answer, it is
-    /// what `VirtualQuery` says: a mapped view, private memory reserved,
-    /// all committed, or committed in part (left to the query).
+    /// what `VirtualQuery` says: a mapped view, private memory reserved or
+    /// all committed; committed in part is left to the query.
     #[test]
     fn allocations_answer_as_the_query_does() {
         use windows_sys::Win32::System::Memory::*;
@@ -3282,14 +3282,17 @@ pub(crate) mod tests {
             assert!(reserved != 0 && some != 0 && all != 0 && view != 0);
             let heap = vec![0u8; 1 << 20];
             for (what, at, settled) in [
-                ("reserved", reserved + (1 << 29), true),
-                ("committed in part", some, false),
-                ("all committed", all + 4096, true),
-                ("a view", view + (1 << 31), true),
-                ("the heap", heap.as_ptr() as usize & !4095, false),
+                ("reserved", reserved + (1 << 29), Some(true)),
+                ("committed in part", some, Some(false)),
+                ("all committed", all + 4096, Some(true)),
+                ("a view", view + (1 << 31), Some(true)),
+                // The allocator's own: settled or not, as it allocated.
+                ("the heap", heap.as_ptr() as usize & !4095, None),
             ] {
                 let fast = super::by_allocation(at);
-                assert_eq!(fast.is_some(), settled, "{what}: {fast:?}");
+                if let Some(settled) = settled {
+                    assert_eq!(fast.is_some(), settled, "{what}: {fast:?}");
+                }
                 if let Some(answer) = fast {
                     assert_eq!(answer, super::by_query(at), "{what}");
                 }

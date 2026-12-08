@@ -314,3 +314,7 @@ stops.
       title memory); its rerun was clean, so an intermittent of this
       family: the title follows a pointer it read from memory that a
       GPU pass or copy-back left wrong.
+      Again (2026-12-08, release build of claude/exact-split, `runtime_memory`
+      answered from the allocation record): image+0x4f28e0f reading
+      0x50000e28 (unmapped) after 6 world lines (gate-bvh1/release-by-alloc);
+      two reruns clean. Two of ~18 release runs that day.

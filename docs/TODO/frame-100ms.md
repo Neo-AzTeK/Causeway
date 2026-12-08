@@ -630,3 +630,16 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       against diag-main, 180 s), preparing alike. Most of the timed
       ~20 ms was the timer, or the asked ranges fall inside the bounds;
       not kept. The 0x800 (GPU-only) memory gets none of these checks.
+- [x] Copies of single views (2026-12-08, `shadow::exact`, ~300 a
+      frame at ~115 us each, ~35-40 ms): timed apart (runs exact-split1,
+      -2, track-query1), placing the buffer ~10 us, the rest the new
+      copy's watch, and of it `VirtualQuery` in `watch::runtime_memory`
+      (~100 us a call: it sizes the region by walking the title's views'
+      pages). The guard lock was not it (queuing registration changed
+      nothing; reverted). Now the allocation's record answers where it
+      settles it (`QueryVirtualMemoryInformation`, ~0.3 us; a view,
+      private memory reserved or all committed), the query the rest:
+      view copies ~40 -> ~5 ms a frame (by-alloc1, diagnostics). Release
+      gate: one run hit the image+0x4f28e0f crash (`title-read-minus-one`
+      family) after 6 lines, two reruns clean at 792 and 800 ms, preparing
+      193 and 171: no regression; the gain is under the runs' spread.
