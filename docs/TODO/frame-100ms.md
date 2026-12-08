@@ -466,6 +466,13 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       hits; cutting them anywhere earlier is rays off. Dropped (not kept
       as a setting). A cheaper ray costs less per node test, not fewer
       nodes.
+      The title's own settings file (`storage/settings/settings.xml` in the
+      run's data folder; 2026-12-08, one 300 s world run each against two
+      of main): `graphicsQualityPreset` 0 -> 1 and `fsrQuality` 2 -> 1 or
+      3 left the frame within the runs' spread (window shot, GPU 305-440
+      ms on main, 379-460 at 1, 406-487 at 3; the same sharpness in the
+      captures). The console build sizes its scene by its own rules, not
+      by these values: not a quality lever.
       Float forms (2026-12-08, after longroad's NVIDIA forms): the
       console's max/min, median and legacy product as the host's bare
       operations (inexact, timing only) take wrec-42 601 -> 574 ms. The
