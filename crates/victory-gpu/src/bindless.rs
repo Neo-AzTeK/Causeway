@@ -52,8 +52,9 @@ struct Inner {
     ranges: BTreeMap<Range, (u32, Arc<Shadow>)>,
     textures: BTreeMap<usize, u32>,
     /// `ranges` merged per copy and kind ([`Viewed::ranges`]), while no
-    /// range is added or dropped: every list running heap shaders asks.
-    hulls: Option<Vec<Hull>>,
+    /// copy's hull moves: every list running heap shaders asks, and the
+    /// title's slot rewrites mostly add and drop ranges inside a hull.
+    hulls: Option<Arc<Vec<Hull>>>,
     /// Per copy and kind (unordered access): the copy, and how many ranges
     /// start and end at each offset, so that the hulls are made from the
     /// copies, not from every range (the title rewrites slots between most
@@ -64,6 +65,11 @@ struct Inner {
 
 /// A copy, and the counts of its ranges' starts and ends.
 type Ends = (Arc<Shadow>, BTreeMap<u64, u32>, BTreeMap<u64, u32>);
+
+/// A copy's hull: its ranges' first start and last end (none without any).
+fn hull_of(ends: &Ends) -> (Option<u64>, Option<u64>) {
+    (ends.1.keys().next().copied(), ends.2.keys().next_back().copied())
+}
 
 /// One more (`add`) or one fewer of `at` in `counts`.
 fn tally(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
@@ -98,13 +104,16 @@ impl Inner {
                 }
                 // A range came or went: its copy's hull may change.
                 if (was == 0) != (now == 0) {
-                    self.hulls = None;
                     let ends = self
                         .ends
                         .entry((key.0, key.3))
                         .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
+                    let before = hull_of(ends);
                     tally(&mut ends.1, key.1, now > 0);
                     tally(&mut ends.2, key.2, now > 0);
+                    if hull_of(ends) != before {
+                        self.hulls = None;
+                    }
                     if ends.1.is_empty() {
                         self.ends.remove(&(key.0, key.3));
                     }
@@ -187,15 +196,16 @@ impl Viewed {
     /// shaders writing through the heap's views may write.
     pub(crate) fn unordered(&self) -> Vec<(usize, usize)> {
         self.ranges()
-            .into_iter()
+            .iter()
             .filter(|h| h.3)
-            .map(|(_, from, len, _)| (from as usize, (from + len) as usize))
+            .map(|&(_, from, len, _)| (from as usize, (from + len) as usize))
             .collect()
     }
 
     /// The buffer ranges views reach, merged per host copy and kind
-    /// (shader resource, unordered access): copy, start, bytes.
-    fn ranges(&self) -> Vec<Hull> {
+    /// (shader resource, unordered access): copy, start, bytes. Shared, not
+    /// copied: each list running heap shaders asks for all of them.
+    fn ranges(&self) -> Arc<Vec<Hull>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hulls) = &inner.hulls {
             return hulls.clone();
@@ -205,14 +215,16 @@ impl Viewed {
         let _walk = crate::watch::Timed::new(crate::copystat::C::HeapWalkUs);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::HeapWalks, 1);
-        let hulls: Vec<Hull> = inner
-            .ends
-            .iter()
-            .filter_map(|(&(_, uav), (shadow, starts, ends))| {
-                let (&from, &to) = (starts.keys().next()?, ends.keys().next_back()?);
-                Some((shadow.clone(), from, to - from, uav))
-            })
-            .collect();
+        let hulls: Arc<Vec<Hull>> = Arc::new(
+            inner
+                .ends
+                .iter()
+                .filter_map(|(&(_, uav), (shadow, starts, ends))| {
+                    let (&from, &to) = (starts.keys().next()?, ends.keys().next_back()?);
+                    Some((shadow.clone(), from, to - from, uav))
+                })
+                .collect(),
+        );
         inner.hulls = Some(hulls.clone());
         hulls
     }
@@ -545,12 +557,12 @@ impl Drop for Uploads {
 /// (about 1 GB of them in the world) cost seconds per frame; the upgrade
 /// is shaders marking the pages they write (as `crate::memory` does).
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    for (shadow, address, len, _) in viewed.ranges() {
+    for (shadow, address, len, _) in viewed.ranges().iter() {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::HeapRanges, 1);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::HeapRangeBytes, len);
-        add(&shadow, address as usize, len as usize);
+        crate::copystat::add(crate::copystat::C::HeapRangeBytes, *len);
+        add(shadow, *address as usize, *len as usize);
     }
 }
 
@@ -895,7 +907,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     const LINEAR: u32 = 0x100;
 
     /// A copy's hull is its live ranges' first start to last end, kept as
-    /// slots come and go; a copy no slot views any more has none.
+    /// slots come and go (made again only when one moves); a copy no slot
+    /// views any more has none.
     #[test]
     fn hulls_follow_the_ranges() {
         let memory = vec![0u8; 0x1000];
@@ -928,6 +941,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         set(1, Some((0x800, 0x200)));
         set(2, Some((0x100, 0x100)));
         assert_eq!(hull(), [(0x100, 0x900)]);
+        // Ranges coming and going inside the hull leave it, shared as it was.
+        let shared = viewed.ranges();
+        set(3, Some((0x400, 0x100)));
+        set(3, None);
+        assert!(Arc::ptr_eq(&shared, &viewed.ranges()), "a range inside the hull keeps it");
+        set(3, Some((0x900, 0x200)));
+        assert_eq!(hull(), [(0x100, 0xa00)], "a range past the end moves it");
+        set(3, None);
         set(1, None);
         assert_eq!(hull(), [(0x100, 0x100)], "the far range gone");
         set(0, None);
