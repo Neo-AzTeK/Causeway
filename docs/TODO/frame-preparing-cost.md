@@ -31,6 +31,13 @@ status: open
       ~28 ms (~344,000 slots checked, ~31,000 made), GPU writes ~24 ms. The
       copy stats' "refreshes … MB" (~12.5 GB a frame) sums the ranges asked
       for, not bytes copied: ~5,400 refreshes run, in ~28 ms.
+      Heaps synced, split (2026-12-08, sync-split1, diagnostics, 180 s):
+      of ~35,000 slots made a frame, the submit thread's syncs make
+      ~7,000 in ~34 ms (~5 us each) and wait for the made-slot lock
+      1-4 ms of it; title threads make the rest. The cost is making the
+      slots (placed buffer views and their copy lookup), not the lock;
+      slot contents repeat under 1% (views are interned by content), so
+      only making them faster or off the submit thread is left.
 
 - [ ] Indirect calls: um-4 records about 2,800 a frame at about 2 ms each
       (5.5 s summed over title threads, binding included). The copystat
