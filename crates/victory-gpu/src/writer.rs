@@ -10,6 +10,8 @@
 //! per block; a later write to another block faults again. The block opened
 //! before the latest stays open, so a write across a block boundary goes
 //! through.
+//! `VICTORY_WRITER_RANGE=<start>,<len>` (hex) watches one address range, once
+//! the title reserves memory holding its start.
 //! `VICTORY_WRITER_STRIDE=<stride>,...` (hex) watches the same way the title
 //! memory that buffer views of structures of those sizes read.
 //!
@@ -94,6 +96,27 @@ fn lengths() -> &'static [usize] {
 fn strides() -> &'static [usize] {
     static STRIDES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
     STRIDES.get_or_init(|| numbers("VICTORY_WRITER_STRIDE"))
+}
+
+/// `VICTORY_WRITER_RANGE=<start>,<len>` (hex): one address range watched like
+/// a buffer, for memory no buffer of a known length covers.
+fn range() -> Option<(usize, usize)> {
+    static RANGE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| match numbers("VICTORY_WRITER_RANGE")[..] {
+        [start, len, ..] if len != 0 => Some((start, len)),
+        _ => None,
+    })
+}
+
+/// The title reserved `[start, end)`: watched if it holds the start of the
+/// range asked for (`VICTORY_WRITER_RANGE`). Its pages are committed later;
+/// the thread that looks again once a second closes them as they come.
+pub(crate) fn reserved(start: usize, end: usize) {
+    if let Some((at, len)) = range()
+        && (start..end).contains(&at)
+    {
+        watch(at, len);
+    }
 }
 
 /// A title buffer exists at `start` (`len` bytes): watched if its length is
@@ -369,6 +392,13 @@ fn allocation(at: usize) -> Option<usize> {
 /// Quadwords on the stack from `rsp` that point into executable memory of
 /// the allocation at `base`, nearest first.
 fn returns(rsp: usize, base: usize) -> [usize; 8] {
+    let own = returns_in(rsp, base, true);
+    // A library routine (a fill, a copy) has its callers elsewhere: then the
+    // executable addresses of other allocations, logged with their own.
+    if own[0] == 0 { returns_in(rsp, base, false) } else { own }
+}
+
+fn returns_in(rsp: usize, base: usize, same: bool) -> [usize; 8] {
     use windows_sys::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
         VirtualQuery,
@@ -387,7 +417,7 @@ fn returns(rsp: usize, base: usize) -> [usize; 8] {
             break;
         }
         let v = value as usize;
-        if v < base || v - base > 1 << 30 {
+        if same && (v < base || v - base > 1 << 30) || !same && v < 0x10000 {
             continue;
         }
         // SAFETY: plain data filled in by the query.
@@ -395,7 +425,7 @@ fn returns(rsp: usize, base: usize) -> [usize; 8] {
         // SAFETY: a valid out pointer of the right size.
         let ok = unsafe { VirtualQuery(v as *const _, &mut info, size_of_val(&info)) } != 0;
         let exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-        if ok && info.AllocationBase as usize == base && info.Protect & exec != 0 {
+        if ok && (info.AllocationBase as usize == base) == same && info.Protect & exec != 0 {
             out[n] = v;
             n += 1;
             if n == out.len() {
@@ -423,7 +453,15 @@ fn log() {
         let rel = |v: usize| {
             if r.base != 0 && v >= r.base { format!("+{:#x}", v - r.base) } else { format!("{v:#x}") }
         };
-        let stack: Vec<String> = r.stack.iter().filter(|&&v| v != 0).map(|&v| rel(v)).collect();
+        let stack: Vec<String> = r
+            .stack
+            .iter()
+            .filter(|&&v| v != 0)
+            .map(|&v| match allocation(v) {
+                Some(b) if b != r.base => format!("{b:#x}+{:#x}", v - b),
+                _ => rel(v),
+            })
+            .collect();
         let regs: Vec<String> = (0..(r.faults.min(SAMPLES) as usize))
             .map(|k| {
                 let names = [

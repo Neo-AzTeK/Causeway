@@ -96,6 +96,23 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let at = virtual_alloc(base, size, kind, flags, protect);
+    // A reservation, made where we chose or where the title asked (a part of
+    // a placeholder it split too): the diagnostics' writer watch looks at it.
+    #[cfg(feature = "diagnostics")]
+    if !at.is_null() {
+        victory_gpu::announce::reservation_made(at as usize..at as usize + size);
+    }
+    at
+}
+
+fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
     let original_protect = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {

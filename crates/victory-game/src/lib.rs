@@ -4,6 +4,7 @@
 //! is defined in docs/assets.md.
 
 pub mod cityhash;
+pub mod hooks;
 pub mod patches;
 pub mod pipelines;
 pub mod sgd5;
