@@ -161,7 +161,21 @@ struct Subresource {
     groups: [u32; 3],
     /// The tiled bytes it reads lie in this range (others may too).
     span: (usize, usize),
+    /// Of a row's tiled bytes, from its row table entry: where the first
+    /// lies and where the last ends.
+    columns: (usize, usize),
+    /// Texel rows a row of elements stands for (a block's height); 0 where
+    /// the subresource is detiled whole only (several slices, or rows its
+    /// footprint does not divide evenly).
+    block_rows: u32,
 }
+
+/// Rows of untouched elements a run of changed ones takes in rather than
+/// end ([`Plan::runs`]).
+const GAP: u32 = 8;
+/// Runs a subresource is detiled in at most; past it, one from its first
+/// changed row to its last.
+const RUNS: usize = 8;
 
 /// Buffers kept for the next conversion, up to this many bytes of each kind.
 const IDLE: u64 = 128 << 20;
@@ -547,7 +561,11 @@ impl Plan {
             if small && t.width >= 1 << 30 {
                 return None;
             }
+            let rows_per = f.Height / t.height.max(1);
+            let block_rows = if t.depth == 1 && t.height > 0 && f.Height == rows_per * t.height { rows_per } else { 0 };
             subresources.push(Subresource {
+                columns: (low(&t.columns), high(&t.columns) + element.max(4) as usize),
+                block_rows,
                 constants: [
                     dwords,
                     t.height,
@@ -637,20 +655,38 @@ impl Plan {
         let (Some(host), Some(converter)) = (host(), converter) else {
             return false;
         };
-        let chosen: Vec<usize> = (0..self.subresources.len())
+        // In order, joined where they meet ([`Plan::runs`] looks them up).
+        let dirty: Option<Vec<(usize, usize)>> = dirty.map(|d| {
+            let mut d = d.to_vec();
+            d.sort_unstable();
+            d.dedup_by(|next, kept| {
+                let joined = next.0 <= kept.1;
+                if joined {
+                    kept.1 = kept.1.max(next.1);
+                }
+                joined
+            });
+            d
+        });
+        // The subresources to detile, each with the runs of its rows.
+        let chosen: Vec<(usize, Vec<(u32, u32)>)> = (0..self.subresources.len())
             .filter(|&i| {
                 let (a, b) = self.subresources[i].span;
                 !crate::texture::is_kept(kept, i)
-                    && dirty.is_none_or(|d| d.iter().any(|&(from, to)| from < b && a < to))
+                    && dirty.as_ref().is_none_or(|d| d.iter().any(|&(from, to)| from < b && a < to))
             })
+            .map(|i| (i, self.runs(i, dirty.as_deref())))
+            .filter(|(_, runs)| !runs.is_empty())
             .collect();
         if chosen.is_empty() {
             crate::list::ensure_state(list, resource, if on.is_some() { COMMON } else { COPY_DEST });
             return true;
         }
-        // The ranges to read: the chosen spans, merged.
-        let mut ranges: Vec<(usize, usize)> =
-            chosen.iter().map(|&i| self.subresources[i].span).collect();
+        // The ranges to read: the chosen runs' spans, merged.
+        let mut ranges: Vec<(usize, usize)> = chosen
+            .iter()
+            .flat_map(|(i, runs)| runs.iter().map(|&run| self.run_span(*i, run)))
+            .collect();
         ranges.sort_unstable();
         ranges.dedup_by(|next, kept| {
             let joined = next.0 <= kept.1;
@@ -729,15 +765,21 @@ impl Plan {
                 }
             }
             l.SetComputeRootUnorderedAccessView(2, output_va);
-            for &i in &chosen {
-                let s = &self.subresources[i];
-                let mut constants = s.constants;
-                // The tables' offsets, from their own buffer's start.
-                constants[6] -= (self.tiled - tables_at) as u32;
-                constants[7] -= (self.tiled - tables_at) as u32;
-                l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                let [x, y, z] = s.groups;
-                l.Dispatch(x, y, z);
+            for (i, runs) in &chosen {
+                let s = &self.subresources[*i];
+                for &(from, to) in runs {
+                    let mut constants = s.constants;
+                    // The tables' offsets, from their own buffer's start.
+                    constants[6] -= (self.tiled - tables_at) as u32;
+                    constants[7] -= (self.tiled - tables_at) as u32;
+                    // A run starts its output and its row table at its
+                    // first row.
+                    constants[3] += from * constants[4];
+                    constants[7] += from * 4;
+                    l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                    let [x, _, z] = s.groups;
+                    l.Dispatch(x, to - from, z);
+                }
             }
             l.ResourceBarrier(&[crate::host::transition(
                 &output,
@@ -758,14 +800,14 @@ impl Plan {
         } else {
             crate::list::ensure_state(list, resource, COPY_DEST);
         }
-        for &i in &chosen {
-            let footprint = &footprints[i];
+        for (i, runs) in &chosen {
+            let footprint = &footprints[*i];
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: i as u32,
+                    SubresourceIndex: *i as u32,
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -776,8 +818,22 @@ impl Plan {
                     PlacedFootprint: *footprint,
                 },
             };
-            // SAFETY: an open list; both locations name live resources.
-            unsafe { l.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            let s = &self.subresources[*i];
+            let f = footprint.Footprint;
+            for &(top, bottom) in runs {
+                // A run of rows: the texel rows its blocks stand for, the
+                // last one to the footprint's end as a whole copy goes.
+                let rows = if (top, bottom) == (0, s.constants[1]) {
+                    None
+                } else {
+                    let end = if bottom == s.constants[1] { f.Height } else { bottom * s.block_rows };
+                    Some(D3D12_BOX { left: 0, top: top * s.block_rows, front: 0, right: f.Width, bottom: end, back: f.Depth })
+                };
+                let y = rows.map_or(0, |b| b.top);
+                // SAFETY: an open list; both locations name live resources;
+                // the box lies inside the footprint.
+                unsafe { l.CopyTextureRegion(&to, 0, y, 0, &from, rows.as_ref().map(|b| b as *const _)) };
+            }
         }
         if on.is_some() {
             // SAFETY: as above.
@@ -790,6 +846,57 @@ impl Plan {
             };
         }
         true
+    }
+}
+
+impl Plan {
+    /// The runs of rows `[from, to)` of subresource `i` to detile: those
+    /// whose tiled bytes reach a range of `dirty` (in order, apart), joined
+    /// over gaps of up to [`GAP`] rows; all of them where `dirty` is `None`
+    /// or the subresource is detiled whole only. None where no row's bytes
+    /// changed.
+    fn runs(&self, i: usize, dirty: Option<&[(usize, usize)]>) -> Vec<(u32, u32)> {
+        let s = &self.subresources[i];
+        let height = s.constants[1];
+        let whole = vec![(0, height)];
+        let Some(dirty) = dirty.filter(|_| s.block_rows != 0) else {
+            return whole;
+        };
+        let at = (s.constants[7] as usize).wrapping_sub(self.tiled) / 4;
+        let Some(rows) = self.tables.get(at..at.saturating_add(height as usize)) else {
+            return whole;
+        };
+        let (low, high) = s.columns;
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (y, &row) in (0u32..).zip(rows) {
+            let (a, b) = (row as usize + low, row as usize + high);
+            let k = dirty.partition_point(|&(_, end)| end <= a);
+            if !dirty.get(k).is_some_and(|&(start, _)| start < b) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if y <= run.1 + GAP => run.1 = y + 1,
+                _ => runs.push((y, y + 1)),
+            }
+        }
+        if runs.len() > RUNS {
+            runs = vec![(runs[0].0, runs[runs.len() - 1].1)];
+        }
+        runs
+    }
+
+    /// The tiled bytes rows `[from, to)` of subresource `i` read lie in
+    /// this range (others may too).
+    fn run_span(&self, i: usize, (from, to): (u32, u32)) -> (usize, usize) {
+        let s = &self.subresources[i];
+        if (from, to) == (0, s.constants[1]) {
+            return s.span;
+        }
+        let at = (s.constants[7] as usize).wrapping_sub(self.tiled) / 4;
+        let rows = &self.tables[at + from as usize..at + to as usize];
+        let low = rows.iter().copied().min().unwrap_or(0) as usize;
+        let high = rows.iter().copied().max().unwrap_or(0) as usize;
+        (low + s.columns.0, (high + s.columns.1).min(self.tiled))
     }
 }
 
@@ -1017,6 +1124,132 @@ mod tests {
         gpu_detile_as_the_cpu(DXGI_FORMAT_R8_UINT, 1, 62, 40);
         gpu_detile_as_the_cpu(DXGI_FORMAT_R16_UINT, 2, 61, 33);
         gpu_detile_as_the_cpu(DXGI_FORMAT_R8_UINT, 1, 256, 128);
+    }
+
+    /// A texture detiled whole, then with a few of its tiled bytes changed:
+    /// only the rows those bytes reach are filled, detiled and copied, and
+    /// the texture ends as the CPU detiles the new bytes.
+    #[test]
+    fn changed_rows_detile_alone() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+        changed_rows_as_the_cpu(DXGI_FORMAT_R32_UINT, 4, 256, 256);
+        changed_rows_as_the_cpu(DXGI_FORMAT_R32G32B32A32_UINT, 16, 200, 300);
+    }
+
+    fn changed_rows_as_the_cpu(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, element: u32, w: u32, h: u32) {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let Some(host) = super::host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        if super::converter().is_none() {
+            println!("skipped: no detiling shader");
+            return;
+        }
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips: 1,
+            element_bytes: element,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D,
+        })
+        .unwrap();
+        let before: Vec<u8> = (0..layout.size as u32 / 4).flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()).collect();
+        // A page's worth of bytes in the middle changes.
+        let middle = (before.len() / 2) & !0xfff;
+        let changed = (middle, middle + 0x1000);
+        let mut after = before.clone();
+        for b in &mut after[changed.0..changed.1] {
+            *b = !*b;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()];
+        let (mut rows, mut total) = ([0u32], 0u64);
+        // SAFETY: outputs for one subresource.
+        unsafe { host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)) };
+        let plan = super::Plan::new(&layout, &footprints, &rows, 1, total).expect("a GPU plan");
+        let pitch = footprints[0].Footprint.RowPitch as usize;
+        let made = |heap: D3D12_HEAP_TYPE, d: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| {
+            let mut r: Option<ID3D12Resource> = None;
+            let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, d, state, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        let texture = made(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COPY_DEST);
+        let back_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let back = made(D3D12_HEAP_TYPE_READBACK, &back_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+        let mut filled = 0;
+        for (tiled, dirty) in [(&before, None), (&after, Some(vec![changed]))] {
+            filled = 0;
+            let list = host.new_list().unwrap();
+            let recorded = plan.record(&list, std::ptr::null(), &texture, &footprints, dirty.as_deref(), 0, None, None, |to, ranges| {
+                for &(a, b) in ranges {
+                    filled += b - a;
+                    // SAFETY: the upload buffer holds the layout's bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(tiled[a..b].as_ptr(), to.add(a), b - a) };
+                }
+            });
+            assert!(recorded);
+            list.close();
+            host.execute(&[&list]);
+            host.settle();
+        }
+        assert!(filled < before.len() / 2, "{format:?}: {filled} of {} bytes filled for a page changed", before.len());
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; live resources in the states named.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprints[0] },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.gpu_op();
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        list.close();
+        host.execute(&[&list]);
+        host.settle();
+        let mut got = std::ptr::null_mut();
+        // SAFETY: a read-back buffer the GPU finished writing.
+        unsafe { back.Map(0, None, Some(&mut got)) }.unwrap();
+        // SAFETY: the mapping holds `total` bytes.
+        let got = unsafe { std::slice::from_raw_parts(got.cast::<u8>(), total as usize) }.to_vec();
+        let mut expected = vec![0u8; total as usize];
+        layout.detile(&after, 0, 0, &mut expected, pitch, pitch * h as usize).unwrap();
+        let row = w as usize * element as usize;
+        let rows_of = |b: &[u8]| (0..h as usize).flat_map(|y| b[y * pitch..][..row].to_vec()).collect::<Vec<u8>>();
+        assert_eq!(rows_of(&got), rows_of(&expected), "{format:?} {w}x{h}: as the CPU detiles the changed bytes");
     }
 
     fn gpu_detile_as_the_cpu(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, element: u32, w: u32, h: u32) {
