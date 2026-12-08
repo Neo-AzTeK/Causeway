@@ -129,6 +129,13 @@ pub(crate) struct HostHeap {
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
+// Diagnostics: this thread is making the slots a sync found changed
+// ([`HostHeap::sync`]), for its own counters.
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
@@ -1188,6 +1195,10 @@ impl HostHeap {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         crate::copystat::part(crate::copystat::PART_MADE_WAIT, asked.elapsed().as_nanos() as u64);
+        #[cfg(feature = "diagnostics")]
+        if IN_SYNC.get() {
+            crate::copystat::add(crate::copystat::C::SyncMadeWaitUs, asked.elapsed().as_micros() as u64);
+        }
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -1245,6 +1256,10 @@ impl HostHeap {
             tests::MADE.with(|n| n.set(n.get() + 1));
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SyncMade, 1);
+            #[cfg(feature = "diagnostics")]
+            if IN_SYNC.get() {
+                crate::copystat::add(crate::copystat::C::SyncOwnMade, 1);
+            }
             #[cfg(feature = "diagnostics")]
             let making = (std::time::Instant::now(), view.kind(!for_draw && is_placed_texture(&view)));
             self.set_stride(slot, Some(&view));
@@ -1449,9 +1464,13 @@ impl HostHeap {
         drop(scanning);
         #[cfg(feature = "diagnostics")]
         let _making = crate::watch::Timed::new(crate::copystat::C::SyncMakeUs);
+        #[cfg(feature = "diagnostics")]
+        IN_SYNC.set(true);
         for index in changed {
             self.mirror(index, handle(index), false);
         }
+        #[cfg(feature = "diagnostics")]
+        IN_SYNC.set(false);
     }
 
     /// Makes postponed slots ([`HostHeap::mirror`]) for shaders that pick
