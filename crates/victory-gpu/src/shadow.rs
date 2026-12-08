@@ -2989,6 +2989,8 @@ fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Placed on a block of a view-copy heap: a buffer of its own cost 0.15
     // ms (0.56 in the world), ~58 per world frame (GTX 1070, run pcost-1).
     let placed = (len <= BLOCK).then(placed_buffer).flatten();
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_EXACT_PLACE, started.elapsed().as_nanos() as u64);
     let (buffer, data, block) = match placed {
         Some((buffer, data, block)) => {
             // Zeros where an older copy's bytes are, up to what views reach
@@ -3006,7 +3008,11 @@ fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // A new copy takes every page (or the whole of untracked memory) at
     // its first refresh.
+    #[cfg(feature = "diagnostics")]
+    let making = std::time::Instant::now();
     let shadow = Shadow::new(buffer, data, (address, len), false, block, (false, false));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_EXACT_NEW, making.elapsed().as_nanos() as u64);
     map.insert((address, len), Arc::downgrade(&shadow));
     #[cfg(feature = "diagnostics")]
     {
