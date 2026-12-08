@@ -487,6 +487,8 @@ fn runtime_memory(at: usize, views: bool) -> bool {
         GetWriteWatch, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     let page = at & !(4096 - 1);
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
     let (mut found, mut count, mut granularity) = (0usize, 1usize, 0u32);
     // SAFETY: room for one answer; no reset, so nothing changes.
     let watched = unsafe {
@@ -499,6 +501,11 @@ fn runtime_memory(at: usize, views: bool) -> bool {
             &mut granularity,
         )
     } == 0;
+    #[cfg(feature = "diagnostics")]
+    let asked = {
+        crate::copystat::part(crate::copystat::PART_TRACK_WATCHED, asked.elapsed().as_nanos() as u64);
+        std::time::Instant::now()
+    };
     if watched || !views {
         return watched;
     }
@@ -506,6 +513,8 @@ fn runtime_memory(at: usize, views: bool) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::part(crate::copystat::PART_TRACK_QUERY, asked.elapsed().as_nanos() as u64);
     // Title memory the card driver shows is committed private memory to
     // the host, and a view all the same.
     n != 0 && !(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && !crate::um::holds(page))
