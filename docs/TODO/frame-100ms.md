@@ -406,6 +406,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       reading memory never committed (`title-read-minus-one`'s shape)
       while its new pipelines were still being made, the other three
       clean, main's three clean. Merged.
+      Left after it (2026-12-08, wrec-34's top 45 programs, `dxc
+      -dumpbin` of the retranslation): the widenings that remain read
+      halves from memory (d16 loads, LDS round trips, `v_fma_mix_f32`
+      scaling loaded halves), with no f32 to keep; keeping the f32 of
+      16-bit float d16 buffer loads changed no program of the scene (not
+      kept). By time, float math is ~7% of the programs' DXIL (82a2:
+      50,749 instructions for 10,308 console ones, its float ops one to
+      one); the rest is selects (9%, legacy products and guards), integer
+      address math and compares, which the driver folds (legacy products
+      and float forms: above). Integer products are no lever either (82a2:
+      697 of 1,109 by powers of two, 367 by other constants, 45 of two
+      values).
       Registers of the frame's 19 costliest title programs (2026-12-07,
       Nsight 2025.4 attached to the whole-frame replay of wrec-42, Linked
       Programs filtered `pipeline <pso>`; extracts of each one's longest
