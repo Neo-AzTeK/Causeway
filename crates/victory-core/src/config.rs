@@ -29,6 +29,10 @@ pub struct Config {
     /// Quality setting: the title's ray tracing runs (`VICTORY_RAY_TRACING`,
     /// `off` or anything else; else `[quality].ray_tracing`; on by default).
     pub ray_tracing: bool,
+    /// Quality setting: the title renders at this scale of its output size
+    /// with its own upscaler (`VICTORY_RENDER_SCALE`, else
+    /// `[quality].render_scale`; unset, the title's choice).
+    pub render_scale: Option<f32>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -47,6 +51,7 @@ struct FileConfig {
 #[serde(deny_unknown_fields)]
 struct FileQuality {
     ray_tracing: Option<bool>,
+    render_scale: Option<f32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -118,6 +123,14 @@ impl Config {
             ray_tracing: match env("VICTORY_RAY_TRACING") {
                 Some(v) => v.to_str().is_none_or(|v| v.trim() != "off"),
                 None => quality.ray_tracing.unwrap_or(true),
+            },
+            render_scale: match env("VICTORY_RENDER_SCALE").filter(|v| !v.is_empty()) {
+                Some(v) => Some(
+                    v.to_str()
+                        .and_then(|v| v.trim().parse().ok())
+                        .context("VICTORY_RENDER_SCALE: expected a number such as 0.5")?,
+                ),
+                None => quality.render_scale,
             },
             source,
         })
@@ -235,16 +248,32 @@ mod tests {
         let none = |_: &str| None;
         let cfg = Config::resolve(FilePaths::default(), FileQuality::default(), None, none).unwrap();
         assert!(cfg.ray_tracing);
-        let off = FileQuality { ray_tracing: Some(false) };
+        let off = FileQuality { ray_tracing: Some(false), ..Default::default() };
         let cfg = Config::resolve(FilePaths::default(), off, None, none).unwrap();
         assert!(!cfg.ray_tracing);
         let env = |k: &str| (k == "VICTORY_RAY_TRACING").then(|| OsString::from("off"));
         let cfg = Config::resolve(FilePaths::default(), FileQuality::default(), None, env).unwrap();
         assert!(!cfg.ray_tracing);
         let on = |k: &str| (k == "VICTORY_RAY_TRACING").then(|| OsString::from("on"));
-        let off = FileQuality { ray_tracing: Some(false) };
+        let off = FileQuality { ray_tracing: Some(false), ..Default::default() };
         let cfg = Config::resolve(FilePaths::default(), off, None, on).unwrap();
         assert!(cfg.ray_tracing, "the environment wins over the file");
+    }
+
+    #[test]
+    fn render_scale_comes_from_the_environment_or_the_file() {
+        let none = |_: &str| None;
+        let cfg = Config::resolve(FilePaths::default(), FileQuality::default(), None, none).unwrap();
+        assert_eq!(cfg.render_scale, None);
+        let file = FileQuality { render_scale: Some(0.75), ..Default::default() };
+        let cfg = Config::resolve(FilePaths::default(), file, None, none).unwrap();
+        assert_eq!(cfg.render_scale, Some(0.75));
+        let env = |k: &str| (k == "VICTORY_RENDER_SCALE").then(|| OsString::from("0.5"));
+        let file = FileQuality { render_scale: Some(0.75), ..Default::default() };
+        let cfg = Config::resolve(FilePaths::default(), file, None, env).unwrap();
+        assert_eq!(cfg.render_scale, Some(0.5));
+        let bad = |k: &str| (k == "VICTORY_RENDER_SCALE").then(|| OsString::from("half"));
+        assert!(Config::resolve(FilePaths::default(), FileQuality::default(), None, bad).is_err());
     }
 
     #[test]

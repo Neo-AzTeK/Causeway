@@ -67,7 +67,8 @@ pub fn run(
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    match victory_game::identify(&hash) {
+    let known = victory_game::identify(&hash);
+    match known {
         Some(build) => {
             println!("build          {} ({hash})", build.label);
             if execute {
@@ -179,6 +180,7 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    patch_title(&image, known, &cfg);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -199,6 +201,36 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(code)
+}
+
+/// The changes to the title's code its settings ask for (`[quality]`,
+/// `docs/assets.md`), before any of it runs; a line each on standard output.
+#[cfg(windows)]
+fn patch_title(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+    cfg: &victory_core::Config,
+) {
+    let Some(scale) = cfg.render_scale else {
+        return;
+    };
+    let Some(patches) = build.and_then(|b| victory_game::patches::render_scale(b, scale)) else {
+        let range = victory_game::patches::RENDER_SCALES;
+        println!(
+            "render scale   {scale} not applied: a build without its sites, or a scale outside {} to {}",
+            range.start(),
+            range.end()
+        );
+        return;
+    };
+    let (base, size) = (image.base(), image.info().size_of_image as usize);
+    for p in patches {
+        // SAFETY: the image stays mapped and none of its code has run.
+        let done = unsafe { victory_loader::patch::write(base, size, p.site.at, p.site.bytes, &p.code) };
+        let at = format!("{:#x}", p.site.at);
+        tracing::info!(site = %at, what = p.site.what, value = %p.value, ?done, "title patch");
+        println!("patch          {} ({}) at title+{at}: {done:?}", p.site.what, p.value);
+    }
 }
 
 #[cfg(windows)]

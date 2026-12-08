@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod crash;
+pub mod patch;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

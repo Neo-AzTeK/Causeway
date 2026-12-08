@@ -31,3 +31,7 @@ test_titles = []
 # ray emulation, costly on cards without ray-tracing hardware, is skipped.
 # env: VICTORY_RAY_TRACING=off
 # ray_tracing = false
+# Render scale: the title renders at this share of its output size (0.5 to
+# 1.0; its own choice is 2/3) with its own upscaler. Known builds only.
+# env: VICTORY_RENDER_SCALE
+# render_scale = 0.5
