@@ -189,11 +189,25 @@ thread_local! {
 static LATE: Mutex<Vec<(usize, usize, Arc<Changed>)>> = Mutex::new(Vec::new());
 static ANY_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The guard lock just taken: this thread holds it, and trackers let go
-/// late are let go now.
+/// Trackers made since the guard lock was last taken: their pages and
+/// holder, registered by the next [`guards`] ([`track`] does not wait for
+/// the lock, which other work holds for milliseconds).
+static EARLY: Mutex<Vec<(std::ops::Range<usize>, Arc<Changed>)>> = Mutex::new(Vec::new());
+static ANY_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The guard lock just taken: this thread holds it, trackers made since
+/// are registered, and trackers let go late are let go now (after: one
+/// made and dropped meanwhile is registered first).
 fn taken(g: &mut Guards) {
     use std::sync::atomic::Ordering::{Acquire, Release};
     HOLDING.set(HOLDING.get() + 1);
+    if ANY_EARLY.load(Acquire) {
+        ANY_EARLY.store(false, Release);
+        let early = std::mem::take(&mut *EARLY.lock().unwrap_or_else(|e| e.into_inner()));
+        for (pages, changed) in early {
+            hold(g, pages, &changed);
+        }
+    }
     while ANY_LATE.load(Acquire) {
         ANY_LATE.store(false, Release);
         let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -354,7 +368,21 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
         AtomicUsize::new(pages.len()),
         Mutex::default(),
     ));
-    let mut g = guards();
+    // Every page starts changed, so nothing the guards would see is missed
+    // before the next taker of their lock registers it ([`taken`]).
+    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    early.push((pages, changed.clone()));
+    ANY_EARLY.store(true, std::sync::atomic::Ordering::Release);
+    drop(early);
+    Some(Tracked {
+        start,
+        end,
+        changed,
+    })
+}
+
+/// A new tracker's pages are held by it ([`track`], [`taken`]).
+fn hold(g: &mut Guards, pages: std::ops::Range<usize>, changed: &Arc<Changed>) {
     for page in pages {
         // Its first bytes: all of them.
         if write_watch() {
@@ -362,11 +390,6 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
         }
         g.holders.entry(page).or_default().push(changed.clone());
     }
-    Some(Tracked {
-        start,
-        end,
-        changed,
-    })
 }
 
 /// [`runtime_memory`] with views: memory the title may reach, not ours.
