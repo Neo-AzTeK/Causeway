@@ -43,6 +43,17 @@ the same code had run a 300 s gate without it). Gate runs since show none.
       in the failure message, ran clean (`close-who1`, `close-who2`): all
       three failures came from the first exe. Pipelines made during play
       (about 1,400 to 1,600 a run) do not tell the runs apart.
+- [ ] Ray tracing off is what brings it out (2026-12-08 evening, release,
+      240 s): rays off, 9 of 14 runs ended on it (main, the LDS branch, a
+      counting-hooks branch alike; once a device removal instead), rays on
+      3 of 3 clean (`close-rayson1`, `main-rayson1`, `main-rayson2`).
+      Waiting for each submission (`VICTORY_ASYNC=0`) did not avoid it (one
+      clean, one failed, one removal). Diagnostics builds with rays off ran
+      clean three times, so their timing hides it. Rays off saves ~200 ms
+      a frame (clean runs 600-716 ms against 850-916): fixing this is worth
+      it. Rays off only makes the BVH node test return a miss without
+      reading the node (`emit/lower/bvh.rs`); what the title then records
+      differently is the lead.
 - [x] The failure now names the closing site (`#[track_caller]`), the list
       and the thread, and whether a submission was left running; a
       diagnostics build with `VICTORY_D3D12_DRED=1` also logs the list's
