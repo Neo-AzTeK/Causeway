@@ -2072,13 +2072,23 @@ impl Host {
             crate::overlap::begin(busy, &lists)
         };
         if !early {
-            // Descriptors the title copied into its heaps itself, mirrored
-            // beside the running submission; what reached the heaps while
-            // waiting (copy-back included) is synced after the wait.
-            if ours && self.flight.lock().unwrap_or_else(|e| e.into_inner()).busy {
-                #[cfg(feature = "diagnostics")]
-                let _syncing = crate::watch::Timed::new(crate::copystat::C::SyncHeapsEarlyUs);
-                crate::descriptor::sync_heaps(false);
+            // Descriptors the title copies into its heaps itself (its
+            // threads go on recording while the GPU runs), mirrored beside
+            // the running submission every few ms until it lands; what
+            // reached the heaps since (copy-back included) is synced after.
+            if ours {
+                // Held as a wait for the GPU, which this is.
+                let _held = self.flight.lock().unwrap_or_else(|e| e.into_inner()).busy.then(crate::pause::hold);
+                loop {
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        let _syncing = crate::watch::Timed::new(crate::copystat::C::SyncHeapsEarlyUs);
+                        crate::descriptor::sync_heaps(false);
+                    }
+                    if self.landed_within(std::time::Duration::from_millis(4)) {
+                        break;
+                    }
+                }
             }
             self.wait_landed();
         }
@@ -2844,6 +2854,17 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// Whether no submission is left running, waiting up to `limit` for
+    /// the running one to land.
+    fn landed_within(&self, limit: std::time::Duration) -> bool {
+        let flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !flight.busy {
+            return true;
+        }
+        let (flight, _) = self.landed.wait_timeout(flight, limit).unwrap_or_else(|e| e.into_inner());
+        !flight.busy
     }
 
     /// `settle` without running held-back lists: inside a submission.
