@@ -491,6 +491,17 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       reading both tables for each (2026-12-08). Release run 934 ms
       median against the default's 783-867: within the spread; a replay
       plays the recorded dispatches, so it cannot time our own shader.
+      Programs left out of wrec-42 one at a time (2026-12-08, replay
+      `--compare --skip-shader`, the card over its memory budget so times
+      are rough): 5552 (BVH refit) -76 ms at the rays-off picture (14 dB);
+      aaf7 -16 ms at 55 dB, within the loops' own 50-62 dB; f6e4 -6.5;
+      0709, 82a2, e457, f842 and mesh 9b1c within noise. With rays off,
+      also leaving out the BVH builder's 5552, c42a and 3df6: 508 -> 474
+      ms, faces lit evenly instead of the rays-off dark smear (30 dB
+      between the two). Live (VICTORY_SKIP_PIPELINES, rays off) both runs
+      crashed in the world's first lines (title reads of -1 and of an
+      unmapped address): the title's CPU reads what the builder writes.
+      Dropped; aaf7 is next to judge on more scenes.
       Float forms (2026-12-08, after longroad's NVIDIA forms): the
       console's max/min, median and legacy product as the host's bare
       operations (inexact, timing only) take wrec-42 601 -> 574 ms. The
