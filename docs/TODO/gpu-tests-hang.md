@@ -24,6 +24,10 @@ status: open
       what is written; 2^38 works). Nothing outside the probe uses
       `reserved_address_space` yet; before the reserved-buffer memory model
       does, its limit must come from a measure, not from the caps bits.
+      The title's addresses need less (2026-12-08, world run main-control,
+      every title address its log names): 0x5_0000_0000 to 0xb_ffff_ffff,
+      under 2^36. A buffer of 2^38 from address 0, which the 1070 holds,
+      covers them; the span the model takes can be 2^38 where 2^40 fails.
 - [ ] Run the `victory-gpu` tests with the new shader changes.
 - [ ] Under Wine (vkd3d-proton, radv), on `main` at 9accf0d too: the
       `victory-gpu` lib suite run in parallel loses the device ("The CS has
