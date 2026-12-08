@@ -491,6 +491,17 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       reading both tables for each (2026-12-08). Release run 934 ms
       median against the default's 783-867: within the spread; a replay
       plays the recorded dispatches, so it cannot time our own shader.
+      One dispatch a texture instead of one a subresource (2026-12-08,
+      wrec-42 `--timing detailed`: detiling 70.6 ms in 6,323 dispatches,
+      most in runs of 5-16 behind one barrier, 3,590 under 5 us; each
+      subresource a record the group found by binary search): 300
+      textures of 256x256 with 9 mips in one list, 20.5 ms against 14.2
+      ms for main (median of 7, release, by-hand timing test). Dispatches
+      back to back with no barrier between them already overlap on the
+      card; the per-thread record lookup costs more than they did. The
+      detailed timing overstates short commands (a timestamp between
+      each keeps them apart). Not kept. The test's bytes come from an
+      upload heap (~7.5 GB/s of texels): detiling is the bus's time.
       Programs left out of wrec-42 one at a time (2026-12-08, replay
       `--compare --skip-shader`, the card over its memory budget so times
       are rough): 5552 (BVH refit) -76 ms at the rays-off picture (14 dB);
