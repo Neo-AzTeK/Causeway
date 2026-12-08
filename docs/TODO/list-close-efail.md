@@ -25,6 +25,35 @@ the same code had run a 300 s gate without it). Gate runs since show none.
       change was dropped; it can be brought back from that branch to
       reproduce this on demand.
 
+- [ ] With ray tracing off (`[quality] ray_tracing = false`) and a warm
+      shader cache, three release runs in three ended on it 15 to 30 s
+      into the world, once the full scene drew (about 9,300 draws a frame):
+      `gate-bvh1/scale-base1`, `scale-050a` (render scale 0.5 on top),
+      `close-nobatch1` (`VICTORY_OFF=mesh_batch`, so not the mesh batches).
+      Not a device removal: `GetDeviceRemovedReason` was clean. A cold-cache
+      rays-off run that never drew the full scene (`rays-off-setting1`) and
+      a diagnostics run under the debug layer (`close-dbg1`, full scene,
+      240 s) ran clean. Rays off only makes the BVH node test return a miss
+      without reading the node, the same kind of change as the BVH branch
+      above: the title's processor reads what programs wrote and records
+      other work. The same release build and cache with rays on ran the
+      full scene clean for 240 s (`close-rayson1`); so did rays off with
+      submissions waited (`VICTORY_ASYNC=0`, `close-sync1`). Then two more
+      rays-off release runs, from a rebuild whose release code differs only
+      in the failure message, ran clean (`close-who1`, `close-who2`): all
+      three failures came from the first exe. Pipelines made during play
+      (about 1,400 to 1,600 a run) do not tell the runs apart.
+- [x] The failure now names the closing site (`#[track_caller]`), the list
+      and the thread, and whether a submission was left running; a
+      diagnostics build with `VICTORY_D3D12_DRED=1` also logs the list's
+      last 40 noted commands.
+- [ ] The debug layer run (`close-dbg1`) names errors in our recording,
+      perhaps unrelated: an unnamed buffer first used as a vertex or
+      constant buffer, then transitioned from UAV; a 1280x720 depth texture
+      transitioned between depth and shader-read states out of order across
+      lists; depth twins transitioned from UAV while in copy source; a
+      render target format in slot 1 that does not match the pipeline's.
+
 ## Next
 
 - [ ] On WARP, Close fails with E_FAIL only for a list closed twice or an

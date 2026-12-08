@@ -1407,8 +1407,9 @@ impl Bracket {
     }
 
     /// `n` stamp lists, recorded afresh; list `last`, the last sent,
-    /// resolves them all.
-    fn record(&self, device: &ID3D12Device, n: usize, last: usize) -> Option<Vec<ID3D12CommandList>> {
+    /// resolves the first `sent` of them (the ones sent: a query resolved
+    /// before it is ever written is an error).
+    fn record(&self, device: &ID3D12Device, n: usize, last: usize, sent: usize) -> Option<Vec<ID3D12CommandList>> {
         if n >= UPLOAD_PARTS as usize {
             return None;
         }
@@ -1436,7 +1437,7 @@ impl Bracket {
                 list.Reset(allocator, None).ok()?;
                 list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, k as u32);
                 if k == last {
-                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, n as u32, &self.back, 0);
+                    list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, sent.min(n) as u32, &self.back, 0);
                     let at = u64::from(UPLOAD_PARTS) * 8;
                     let parts = STAMPS - UPLOAD_PARTS;
                     list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, UPLOAD_PARTS, parts, &self.back, at);
@@ -1650,6 +1651,10 @@ type Note = (String, Option<(u64, u64)>);
 
 type States =
     std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+
+/// Notes a list that does not close logs, its last ones.
+#[cfg(feature = "diagnostics")]
+const LAST_NOTES: usize = 40;
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
@@ -2455,7 +2460,12 @@ impl Host {
         let bracket = (!leave && !each)
             .then(|| Bracket::get(&self.device))
             .flatten()
-            .and_then(|b| Some((b, b.record(&self.device, groups.len() + 3, groups.len())?)));
+            .and_then(|b| {
+                // The two stamps around the other queues' work are sent only
+                // with work queued there.
+                let sent = if queued { groups.len() + 3 } else { groups.len() + 1 };
+                Some((b, b.record(&self.device, groups.len() + 3, groups.len(), sent)?))
+            });
         #[cfg(feature = "diagnostics")]
         let stamps: Vec<[Option<ID3D12CommandList>; 1]> = bracket
             .iter()
@@ -3458,6 +3468,7 @@ impl HostList {
             || node_is_list(None, ansi.as_deref(), &pointers, &name)
     }
 
+    #[track_caller]
     pub(crate) fn close(&self) {
         #[cfg(feature = "diagnostics")]
         if timing()
@@ -3473,8 +3484,24 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // The commands noted last (`VICTORY_D3D12_DRED=1`): the refused
+            // one is among them unless it went unnoted.
+            #[cfg(feature = "diagnostics")]
+            {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                let from = notes.len().saturating_sub(LAST_NOTES);
+                for (k, (what, _)) in notes.iter().enumerate().skip(from) {
+                    tracing::error!(list = self.id, command = k, of = notes.len(), "{what}");
+                }
+            }
+            // Who closed it, and whether a submission was left running
+            // meanwhile (`VICTORY_ASYNC`).
+            let running = host().map(|h| h.flight.lock().unwrap_or_else(|e| e.into_inner()).busy);
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid                  (list {}, closed at {} on thread {:?}, a submission left running: {running:?})",
+                self.id,
+                std::panic::Location::caller(),
+                std::thread::current().name().unwrap_or("unnamed"),
             ));
         }
     }
