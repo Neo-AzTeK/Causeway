@@ -114,7 +114,7 @@ mod vklock;
 pub mod vk;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod vram;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod vramcopy;
 #[cfg(windows)]
 mod watch;
@@ -130,13 +130,10 @@ pub use inplace::{release as title_memory_release, title_memory_section, title_m
 
 /// Keeps, in `file` (beside the pipeline cache), the title memory ranges of
 /// copies shaders were seen writing in system memory, so that a later run
-/// makes those copies in video memory (diagnostics builds: `vramcopy`).
+/// makes those copies in video memory (`vramcopy`).
 #[cfg(windows)]
 pub fn use_written_copies(file: std::path::PathBuf) {
-    #[cfg(feature = "diagnostics")]
     vramcopy::use_written_list(file);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = file;
 }
 
 /// Reads title memory at `src` into `dst` without faulting: false if a page

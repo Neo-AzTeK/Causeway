@@ -1,4 +1,4 @@
-//! Host copies of title buffers in video memory (`VICTORY_PROBE_VRAM_COPIES`,
+//! Host copies of title buffers in video memory (`VICTORY_VRAM_COPIES`,
 //! default `large`: copies of 16 MiB and more, and copies made for shaders'
 //! writes, `crate::shadow::for_writes`), so shaders do not reach them in
 //! system memory over the bus (`docs/memory.md`, H6.1 and step 2;
@@ -25,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// Where copies go, read once from `VICTORY_PROBE_VRAM_COPIES`.
+/// Where copies go, read once from `VICTORY_VRAM_COPIES`.
 #[derive(Clone, Copy)]
 struct Mode {
     /// Copies get a buffer in video memory at all.
@@ -52,7 +52,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let large = Mode { on: true, force: false, least: 16 << 20, written: true };
         let off = Mode { on: false, force: false, least: 0, written: false };
-        match std::env::var("VICTORY_PROBE_VRAM_COPIES").as_deref() {
+        match std::env::var("VICTORY_VRAM_COPIES").as_deref() {
             Ok("0") => off,
             Ok("size") => Mode { written: false, ..large },
             Ok("1") => Mode { least: 0, ..large },
@@ -72,6 +72,7 @@ impl Mode {
 }
 
 /// Whether copies go in video memory.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn wanted() -> bool {
     mode().on
 }
@@ -446,6 +447,7 @@ static COPIED: AtomicU64 = AtomicU64::new(0);
 
 /// Logs the bytes copied to video memory and brought back per frame over
 /// `frames`.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn log(frames: f64) {
     let bytes = COPIED.swap(0, Relaxed);
     let back = FETCHED.each_ref().map(|f| f.swap(0, Relaxed));

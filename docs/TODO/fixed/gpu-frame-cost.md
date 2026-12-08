@@ -13,7 +13,7 @@ hypotheses of `docs/memory.md` and the problems that name programs
 ## Done
 
 - [x] Smaller loose windows so more copies fit video memory: dropped. With
-      video-memory copies (`VICTORY_PROBE_VRAM_COPIES=1`) nine tenths of the
+      video-memory copies (`VICTORY_VRAM_COPIES=1`) nine tenths of the
       4 MiB windows' bytes sit in video memory already. On one build, 1 MiB
       windows nearly halved those bytes but nearly doubled preparing and
       multiplied bring-back waits by six, and that run crashed once (a title

@@ -67,7 +67,7 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       snapshot state): ~30-65 ms a frame prepared ahead, the frame within
       noise; most early preparations stop at a step over the running
       one's own pages.
-- [x] Copies in video memory (`VICTORY_PROBE_VRAM_COPIES=1`, same pairing):
+- [x] Copies in video memory (`VICTORY_VRAM_COPIES=1`, same pairing):
       frame unchanged now (a third off on 2026-11-29); GPU a little lower,
       copy-back and preparing higher. Stays a probe.
 - [x] Where one frame's GPU time goes, on the card alone (scene wrec-35,
@@ -81,7 +81,7 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       unchanged frame; one at a time or in pairs the replay's spread
       between loads, ~100 ms, hides it). The CPU finds each changed two or
       three times a frame and shaders write them too, so on the card they
-      cost uploads and bring-backs. `VICTORY_PROBE_VRAM_COPIES=large` puts
+      cost uploads and bring-backs. `VICTORY_VRAM_COPIES=large` puts
       only those on the card: one 300 s run against default, GPU 1,279
       against 1,363 ms, frame 1,733 against 1,768 (within noise), transfers
       a half and waits a fifth of `=1`'s. A second pair (its `large` side
@@ -244,7 +244,7 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       `--shaders` folder holding only the programs under test.
 - [ ] Copies made for shaders' writes (root UAVs, unordered views) go to
       video memory whatever their size (2026-12-06, the default;
-      `VICTORY_PROBE_VRAM_COPIES=size` for the size rule alone), and
+      `VICTORY_VRAM_COPIES=size` for the size rule alone), and
       page-table writes there come back in one list per list. Merge gate
       against main: GPU 994 against 1,138 ms (improvement), frame 1,367
       against 1,566 (within noise). It catches a part: by the run's end

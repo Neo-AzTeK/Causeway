@@ -2360,15 +2360,10 @@ impl Host {
                 group_runs.truncate(start + 1);
             }
         }
-        // First, with the probe on: what the refreshes wrote, to the copies
-        // in video memory (`crate::vramcopy`).
-        #[cfg(feature = "diagnostics")]
+        // First: what the refreshes wrote, to the copies in video memory
+        // (`crate::vramcopy`).
         let to_video = [crate::vramcopy::list(&self.device)];
-        #[cfg(feature = "diagnostics")]
         let lead = usize::from(to_video[0].is_some());
-        #[cfg(not(feature = "diagnostics"))]
-        let lead = 0;
-        #[cfg(feature = "diagnostics")]
         if lead > 0 {
             groups.insert(0, &to_video);
         }
@@ -2988,7 +2983,6 @@ impl Host {
             .filter(|b| !b.3)
             .map(|(s, a, n, _)| (s.clone(), *a, *n))
             .collect();
-        #[cfg(feature = "diagnostics")]
         crate::vramcopy::begin_back();
         let marked = crate::shadow::take_marks(&withheld);
         #[cfg(feature = "diagnostics")]
