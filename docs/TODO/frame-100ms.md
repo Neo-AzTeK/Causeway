@@ -60,6 +60,9 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       since the next submission is still prepared only once the last is
       done. Overlap needs H7.1 itself: preparing while the GPU runs, which
       the code's one-submission-at-a-time users forbid today (`host.rs`).
+      Default on since 2026-12-08 (`VICTORY_ASYNC=0` turns it off): every
+      gate since 2026-12-06 ran with it, and a release-build pair (300 s
+      each) gave 783 ms against 867 off, within the runs' spread.
       Measured and planned in `overlap-submissions` (2026-12-06): ~100 ms a
       frame overlapped up to the first step over the running submission's
       writes; at most the whole preparing (~240 ms) beyond. Built

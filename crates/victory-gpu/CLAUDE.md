@@ -4,7 +4,7 @@
   while the GPU runs: `Shadow::copy_back` must write back only the bytes
   shaders changed.
 - `host.rs` runs one submission at a time, completed before the next is
-  prepared; it waits for each unless `VICTORY_ASYNC=1` leaves the title's
+  prepared; by default (`VICTORY_ASYNC=0` waits for each) it leaves the title's
   running (`Host::execute_title`, completed on the completer thread). Keep
   the order: copy-back first, then bottom-of-pipe writes, then the title's
   queue fence signals; anything reusing what a submission names calls

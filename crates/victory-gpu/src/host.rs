@@ -2,8 +2,8 @@
 //! window to present on.
 //!
 //! shortcut: one submission at a time, completed before the next is
-//! prepared. By default each is waited for, so the title's CPU and the GPU
-//! never overlap; with `VICTORY_ASYNC=1` a title thread goes on once its
+//! prepared. With `VICTORY_ASYNC=0` each is waited for, so the title's CPU
+//! and the GPU never overlap; by default a title thread goes on once its
 //! submission is queued, and a completer thread completes it
 //! (`Host::execute_title`). Either way the order holds: copy-back first,
 //! then the bottom-of-pipe writes, then
@@ -157,13 +157,15 @@ fn merges() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_MERGE").is_ok_and(|v| v == "1"))
 }
 
-/// `VICTORY_ASYNC=1`: the title's submissions are left running and
-/// completed on the completer thread (`Host::execute_title`). Off by
-/// default: preparing reads title memory later than the console's GPU
-/// would, an A/B by dumps first.
+/// The title's submissions are left running and completed on the
+/// completer thread (`Host::execute_title`); `VICTORY_ASYNC=0` waits for
+/// each instead. On by default: the gates and world runs judge this way
+/// (`docs/TODO/frame-100ms.md`).
 fn leaves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ASYNC").is_ok_and(|v| v == "1"))
+    // Tests wait for each unless the variable is set: they read what a
+    // submission wrote right after it.
+    *ON.get_or_init(|| std::env::var("VICTORY_ASYNC").map_or(!cfg!(test), |v| v.trim() != "0"))
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -1977,7 +1979,7 @@ impl Host {
         self.submit(runs, false);
     }
 
-    /// Runs the title's closed lists; with `VICTORY_ASYNC=1` it returns once
+    /// Runs the title's closed lists; by default (`VICTORY_ASYNC`) it returns once
     /// they are submitted and their completion (copy-back, bottom-of-pipe
     /// writes, then the title's queue fence signals given meanwhile, in that
     /// order) runs on the completer thread when the GPU is done.
