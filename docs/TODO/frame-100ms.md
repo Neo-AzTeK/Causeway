@@ -643,3 +643,12 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       gate: one run hit the image+0x4f28e0f crash (`title-read-minus-one`
       family) after 6 lines, two reruns clean at 792 and 800 ms, preparing
       193 and 171: no regression; the gain is under the runs' spread.
+      Commit checks (`texture::committed`, ~25-45 ms a frame in
+      diagnostics): timed by the line that asked, nearly all of it is
+      `draw::describe` (diagnostics only), so release builds never paid it.
+      Title memory-to-memory copies now record buffer copies' step (the
+      guarded copy, no kernel query first; lazy pages are copied where the
+      check skipped the copy). Release gate: 774, 842 and 690 ms against
+      733-767, no crash in three runs: no regression, no gain. One
+      diagnostics run crashed once on a title read of never-committed
+      memory at a new site (image+0xc3a70e, 7 lines into the world).
