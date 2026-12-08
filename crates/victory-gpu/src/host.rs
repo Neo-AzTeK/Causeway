@@ -1656,6 +1656,15 @@ type States =
 #[cfg(feature = "diagnostics")]
 const LAST_NOTES: usize = 40;
 
+/// `VICTORY_LIST_NOTES=1` (diagnostics builds): lists keep the notes of
+/// what was recorded into them, as with device-removed data, without its
+/// markers, which change the command stream the driver sees.
+#[cfg(feature = "diagnostics")]
+fn notes_without_markers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_NOTES"))
+}
+
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
 pub(crate) fn dred_on() -> bool {
@@ -3809,7 +3818,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if dred_on() {
+        if dred_on() || notes_without_markers() {
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len();
             if timing()
                 && let Some(host) = host()
@@ -3824,11 +3833,13 @@ impl HostList {
             traced(&what);
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list
-                    .SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred_on() {
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list
+                        .SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

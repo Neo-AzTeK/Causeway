@@ -52,6 +52,7 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_D3D12_DEBUG=1` | host debug layer |
 | `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
 | `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight; on by default in smoke runs, it formats a note per draw (about 1.5x the draw cost): `--env VICTORY_D3D12_DRED=0` for timing runs |
+| `VICTORY_LIST_NOTES=1` | lists keep the notes of what was recorded into them, as with `VICTORY_D3D12_DRED=1` but without its markers or device-removed data (which change what the driver is given); a list that does not close logs its last 40 |
 | `VICTORY_IN_PLACE=0` or `=1` | default: the GPU uses title memory from physical-page sections in place, no host copies (log "section opened for the GPU in place"). `=0` copies all of it; `=1` also opens other views by address, which crashed the title in a world run (warning "refuses the unmap") |
 | `VICTORY_LAZY_LOADS=0` | default: DirectStorage loads leave whole 64 KiB pages unfilled and guarded, filled from the file on first access (`crate::lazy`, `watch`; line "memory: private ..."). `=0` writes every load |
 | `VICTORY_FILL_BESIDE=0` | default: a page of a section view a load left unfilled gets its bytes through a view of ours before it opens (`inplace::write_beside`; line "copy-back per frame: ... load fills"). `=0` opens it first and fills it then, as before (a thread touching it meanwhile reads it unfilled, its writes copied over) |
