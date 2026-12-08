@@ -27,6 +27,18 @@ to reach multi-FPS.
    - *Attempted:* Importing 4 KiB-aligned host allocations (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`) through Wine's `vulkan-1.dll` (`winevulkan`).
    - *Why it failed:* Host RADV supports it (`0x1000` alignment), but Wine's `win32u_vkCreateBuffer` rejects handle type `0x80` (`Unsupported handle types 0x80`). Zero-copy host-pointer import must either live on the Linux side (`tools/linux-bridge`) or use unified `TitleVmm` backing instead of `Shadow` copies.
 
+5. **Rendering at half the output size (`[quality] render_scale = 0.5`)**
+   - *Attempted:* The title's own upscaler at 0.5 of its output instead of
+     2/3 (`victory_game::patches`), ray tracing off, release, 240 s
+     (`gate-bvh1/scale-050b` against `close-who2`, 2026-12-08).
+   - *Why it failed:* 650 ms a world frame (422 on the card) against 600
+     (301); one earlier pair, ended early by a crash, gave 747 against
+     1033. Runs of one setting ranged from 600 to 1033 ms that day, so a
+     small gain hides in that, but not a large one: the card's time goes to
+     work that does not shrink with the pixels drawn (compute passes, our
+     copies). The picture is correct, only coarser (`scale-050-pics`). The
+     setting stays, off by default, for cards where pixels cost.
+
 ## Structural Frame-Budget Math
 
 Wall-clock frame time is bounded by the sequential critical path on the submit
