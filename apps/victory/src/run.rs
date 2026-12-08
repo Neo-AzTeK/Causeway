@@ -57,7 +57,9 @@ pub fn run(
     // when the host's FidelityFX serves.
     victory_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     // Before anything translates: the shader cache keys on it.
-    victory_shader::emit::set_ray_tracing(cfg.ray_tracing);
+    if !victory_shader::emit::set_ray_tracing(cfg.ray_tracing) {
+        tracing::warn!("the ray tracing setting was read before the configuration: [quality] not applied");
+    }
     if !cfg.ray_tracing {
         tracing::info!("ray tracing off (quality setting)");
     }
