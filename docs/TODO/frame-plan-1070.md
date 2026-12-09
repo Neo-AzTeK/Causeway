@@ -227,6 +227,19 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    dispatch-only compute records save ~2.5 us on ~3,400 compute calls
    plus ~20 us on ~100 batches: ~10 ms a frame, not 17. The rest of the
    ~90 ms is the mesh programs' own work.
+   Built (`mesh::run_batch`, one-record calls; `VICTORY_OFF=mesh_only`
+   for the old records): the program adds byte offsets from dwords 1-2 of
+   `t1` to its scratch addresses, the CPU binds the views to the scratch's
+   start and `t1` to the slot's entry the converter writes. Live release,
+   same exe, interleaved on/off, runs `mo-on1..6` / `mo-off1..6` in
+   `gate-bvh1` (240 s then 300 s): GPU medians on 213, 210, 223, 187, 208
+   (mean 208), off 228, 180, 214, 233 (mean 214): ~6 ms less, inside one
+   run's ~15 ms spread but in line with the probe. Diagnostics timing
+   (`mo-kind-on/off`): indirect compute 43 against 110 ms a frame
+   (inflated by the timestamps; the direction holds). Pictures right.
+   Failures: off3, off5, mo-kind-off at `victory-image` +0x4e8b4be (main's
+   known crash); on5 lost the device 80 s in (3 of 212 runs here did, one
+   on main). Unchecked: a replay of a frame recorded with it.
 
 ## The ceiling
 
