@@ -213,6 +213,17 @@ a guess until its measure runs.
   measure: translation-level switches cannot alternate yet (one pipeline
   per program); a second pipeline per program, picked per draw, would
   make every translation probe measurable in one run.
+  Closed (2026-12-09 night): built on branch `claude/alternate-translations`
+  (`VICTORY_ALTERNATE=f16_exact`: a second pipeline per program from the
+  probed translation, stored in the pipeline library, picked per draw).
+  Four in-run measures, GPU exact against host conversion: 164/156,
+  150/181, 179/163, 160/106 (the last 20 frames, a crash): no steady sign,
+  and every run still made 400-750 pipelines in its world, because the
+  pre-build skips a program whose first pipeline is stored and so never
+  makes the second (`apps/victory/src/prebuild.rs`, "already in the
+  library"). Fix that first if translation probes come back; on this card
+  no other is planned (I2 is for 64-wide waves; the GTX 1070 runs 32).
+  The host conversion is not console-exact anyway: not worth a setting.
 - I2. **Whole-wave sections** (`emit/wave.rs`): wave64 programs on 32-lane
   hardware pay groupshared round trips for cross-lane work; count them per
   program, keep the costly ones only where the program needs wave64
@@ -278,3 +289,13 @@ Native mesh shaders, native 16-bit math, fast async compute: a newer NVIDIA
 card has them, and the same build runs several times faster there
 (`gpus.md`). The native Vulkan renderer stays shelved on this card
 (`native-vulkan-renderer.md`: at most a few tens of ms here).
+
+## Residency priority (2026-12-09)
+
+larp's fix for cards under 10 GB (their issue 4650): video-memory copies of
+shaders' writes at high residency priority (`VICTORY_RESIDENCY_HIGH=1`,
+branch `claude/alternate-translations`). Release, last eight windows: frame
+434, 434, 400 on against 422, 433 off; GPU 208, 212, 178 against 204, 218.
+No gain on the stable scene (still ~0.4 GB over budget either way); larp's
+collapse showed while driving, minutes on, which this scene does not do.
+Parked.
