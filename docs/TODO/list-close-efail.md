@@ -54,6 +54,15 @@ the same code had run a 300 s gate without it). Gate runs since show none.
       it. Rays off only makes the BVH node test return a miss without
       reading the node (`emit/lower/bvh.rs`); what the title then records
       differently is the lead.
+- [x] Cause (2026-12-09): a mesh call while its emulated pipeline was
+      still being made found no ready pipeline (`pipeline::host_pipeline`,
+      `make::ready`), took the native branch, and `prepare_for` then bound
+      the pipeline, ready by then: `DispatchMesh` on a host without mesh
+      shaders spoils the list. Both failed lists with notes held a native
+      `mesh 1`. Fixed in `draw.rs` (only a bound native mesh pipeline takes
+      `DispatchMesh`); in the no-marker setup 4 of 4 runs clean (`fix1`-`fix4`)
+      against 3 of 6 failed. Compile timing explains why markers, the debug
+      layer and ray tracing changed its rate.
 - [ ] What hides it (2026-12-09, diagnostics, rays off, 240 s): with
       `VICTORY_D3D12_DRED=1` (a marker before every command) 0 of 5 runs
       failed; with `VICTORY_D3D12_DRED=0 VICTORY_LIST_NOTES=1` the first run
