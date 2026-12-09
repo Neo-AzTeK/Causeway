@@ -88,12 +88,16 @@ every frame.
    frame, into 6 targets. The pixel program reads, per pixel, views of
    title memory (placed buffers of 960,000 and 998,400 elements, of 2044,
    7392, 23856) and a 47 MB buffer. With everything copied (`serial-ip0`)
-   they cost ~1.6 ms a draw against 26-103 in place: reads of in-place
-   title memory (system memory) cross the bus per pixel, the read side of
-   b22a's stores. Next: which of those views are in place, and a copy in
-   video memory for buffer views draws read heavily, kept up to date by
-   the write watch (a GPU writer of the same memory in the submission makes
-   it stale: only memory no view writes). `victory sim` only to check a change
+   they cost ~1.6 ms a draw against 26-103 in place. Not the reads: the
+   notes' placement probe (`draw-notes2`) shows every buffer view they read
+   is a copy in video memory already (one 2048-element view in system
+   memory, none in place). The run with everything copied lost the
+   interior window's glass and wire mesh, so these draws (thousands of
+   small instanced pieces, 6 targets) likely drew little there: they cost
+   what they draw. Next, fidelity tools only: which pixels they cover
+   (`replay --pixel` on a frame with them) and how many times (overdraw,
+   discard defeating early depth); then a cheaper equivalent if one keeps
+   the picture. `victory sim` only to check a change
    keeps the output; the gain from a live A/B.
 
 Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
