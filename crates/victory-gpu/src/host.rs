@@ -1719,6 +1719,14 @@ fn timing() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
 }
 
+/// `VICTORY_GPU_TIMING_SERIAL=1` (with `VICTORY_GPU_TIMING`): a UAV barrier
+/// before each stamp, so a command is timed alone ([`HostList::note`]).
+#[cfg(feature = "diagnostics")]
+fn serial_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING_SERIAL"))
+}
+
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
@@ -3823,6 +3831,23 @@ impl HostList {
             if timing()
                 && let Some(host) = host()
             {
+                // A stamp does not wait for the work before it: commands
+                // with no barrier between them run together, and the next
+                // one past a barrier takes their tail. Serial timing makes
+                // every stamp wait (the frame slows, each command's time is
+                // its own).
+                // SAFETY: the list's own type.
+                if serial_timing() && matches!(unsafe { self.list.GetType() }, D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                    let all = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                        },
+                    };
+                    // SAFETY: an open list; a UAV barrier of every resource.
+                    unsafe { self.list.ResourceBarrier(&[all]) };
+                }
                 self.stamps.lock().unwrap_or_else(|e| e.into_inner()).stamp(
                     &host.device,
                     &self.list,
