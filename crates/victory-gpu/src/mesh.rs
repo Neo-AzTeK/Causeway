@@ -726,6 +726,14 @@ pub(crate) fn run_batch(
             #[cfg(feature = "diagnostics")]
             list.note_mesh_work(&format!("indirect draw, {records} records"));
             l.ExecuteIndirect(c.signatures.1, records, &scratch.commands, u64::from(DRAWS_AT + first[i] * DRAW_RECORD), None, 0);
+            // Timing probe (`VICTORY_OFF=probe_mesh_draw_once`, or
+            // alternated): each call is drawn twice (blended targets come
+            // out wrong), so the frame's difference is what the mesh draws
+            // cost.
+            #[cfg(feature = "diagnostics")]
+            if !crate::switch::kept("probe_mesh_draw_once") {
+                l.ExecuteIndirect(c.signatures.1, records, &scratch.commands, u64::from(DRAWS_AT + first[i] * DRAW_RECORD), None, 0);
+            }
         }
     }
     // SAFETY: an open list and our live buffers.
