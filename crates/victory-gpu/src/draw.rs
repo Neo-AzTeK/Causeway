@@ -2862,6 +2862,10 @@ impl State {
             ran
         } else {
             self.prepare_for(list, false, true)
+            // The pipeline may have become ready while it was bound: only a
+            // native mesh pipeline takes `DispatchMesh` (on a host without
+            // mesh shaders the call spoils the list, whose close then fails).
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.mesh && p.emulated.is_none())
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
