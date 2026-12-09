@@ -314,7 +314,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use container::{group_threads, required_waves};
+pub use container::{group_threads, required_waves, with_bitcode};
 pub use shader::{
     HEAP_SAMPLERS, MEMORY_DROPS_WRITES, MEMORY_SPACE, MEMORY_VIEWS, MESH_ELEMENT_BYTES, MESH_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_MARK_NONE,
     VIEW_MARKS, VIEW_READ_BITS, VIEW_STRIDES, VIEW_TABLE_HEADER, VIEW_WRITE_BITS, VIEW_WRITES,

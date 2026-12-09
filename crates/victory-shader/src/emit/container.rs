@@ -354,6 +354,36 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// `container` with its program's bitcode replaced by `bitcode` (the
+/// `DXIL` part's header kept, its sizes updated), hashed again; `None`
+/// when it has no `DXIL` part.
+pub fn with_bitcode(container: &[u8], bitcode: &[u8]) -> Option<Vec<u8>> {
+    let word = |at: usize| container.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let count = word(28)?;
+    let mut parts: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = word(32 + 4 * i)?;
+        let fourcc: [u8; 4] = container.get(at..at + 4)?.try_into().ok()?;
+        let size = word(at + 4)?;
+        parts.push((fourcc, container.get(at + 8..at + 8 + size)?.to_vec()));
+    }
+    let program = &mut parts.iter_mut().find(|(f, _)| f == b"DXIL")?.1;
+    // The program header: version, size in dwords, `DXIL`, its version,
+    // the bitcode's offset from that magic and its size.
+    let offset = 8 + u32::from_le_bytes(program.get(16..20)?.try_into().ok()?) as usize;
+    let mut out = program.get(..offset)?.to_vec();
+    out.extend(bitcode);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    let dwords = (out.len() / 4) as u32;
+    out[4..8].copy_from_slice(&dwords.to_le_bytes());
+    out[20..24].copy_from_slice(&(bitcode.len() as u32).to_le_bytes());
+    *program = out;
+    let parts: Vec<(&[u8; 4], &[u8])> = parts.iter().map(|(f, d)| (f, d.as_slice())).collect();
+    Some(build(&parts))
+}
+
 /// The container: parts in order, hashed.
 pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let table = 0x20 + 4 * parts.len();

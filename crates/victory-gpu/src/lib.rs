@@ -28,6 +28,8 @@ mod capture;
 pub mod console;
 #[cfg(windows)]
 mod copyqueue;
+#[cfg(windows)]
+mod dxopt;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 pub mod descriptor;

@@ -179,10 +179,20 @@ pub fn host_shader(container: &[u8], device: Device, thread_totals: bool) -> (Re
         let shader = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string())?;
         runs_here(shader, lacks)
     };
-    match CACHE.get() {
+    let (shader, hit) = match CACHE.get() {
         Some(cache) => cached(cache, build(), (options, lacks), container, translate),
         None => (translate(container), false),
-    }
+    };
+    // `VICTORY_DXOPT`: the optimizer's form, made after the cache so the
+    // cache keeps the translation.
+    #[cfg(windows)]
+    let shader = shader.map(|mut s| {
+        if let Some(d) = crate::dxopt::optimized(&s.dxil) {
+            s.dxil = d;
+        }
+        s
+    });
+    (shader, hit)
 }
 
 /// Diagnostics: whether `VICTORY_PROBE_WAVE64` names this container's
