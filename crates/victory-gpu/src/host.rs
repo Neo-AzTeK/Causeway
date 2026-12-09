@@ -2305,6 +2305,8 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         drop(lend_timer);
+        #[cfg(feature = "diagnostics")]
+        let in_place_timer = crate::watch::Timed::new(crate::copystat::C::InPlaceWrittenUs);
         // The ranges the lists' shaders write in place, each once
         // (marked written once they have run).
         let written_in_place: Vec<(u64, u64)> = runs
@@ -2374,6 +2376,8 @@ impl Host {
             .iter()
             .map(|&(at, len)| crate::trail::empty_bounds(at as usize, (len as usize).min(1 << 20)))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        drop(in_place_timer);
         // Last before the lists run: every texture they reach is raised by
         // now (`resource::residency`).
         #[cfg(feature = "diagnostics")]
@@ -2382,7 +2386,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         drop(residing);
         #[cfg(feature = "diagnostics")]
-        Self::check_memory_waits(runs);
+        {
+            let _timed = crate::watch::Timed::new(crate::copystat::C::MemoryWaitsUs);
+            Self::check_memory_waits(runs);
+        }
         let prepared = std::time::Instant::now();
         // One ExecuteCommandLists per run (with its prelude): the scheduler
         // can preempt between calls, which one 8-list call gave it no chance
@@ -2410,7 +2417,11 @@ impl Host {
         }
         // First: what the refreshes wrote, to the copies in video memory
         // (`crate::vramcopy`).
+        #[cfg(feature = "diagnostics")]
+        let video_timer = crate::watch::Timed::new(crate::copystat::C::ToVideoUs);
         let to_video = [crate::vramcopy::list(&self.device)];
+        #[cfg(feature = "diagnostics")]
+        drop(video_timer);
         let lead = usize::from(to_video[0].is_some());
         if lead > 0 {
             groups.insert(0, &to_video);

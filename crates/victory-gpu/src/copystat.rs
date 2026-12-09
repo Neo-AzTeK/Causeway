@@ -146,6 +146,11 @@ pub(crate) enum C {
     JournalUs,
     ConvertUs,
     LendUs,
+    /// Preparing, untimed before: in-place written ranges and their
+    /// probes, the memory-wait check, the list to video-memory copies.
+    InPlaceWrittenUs,
+    MemoryWaitsUs,
+    ToVideoUs,
     /// Of lending: the lists' in-place ranges collected (ranges, time), and
     /// their pages disk loads left without bytes filled (time).
     LendRanges,
@@ -835,6 +840,9 @@ pub(crate) fn log(frames: f64) {
             ("residency", c[C::ResidentUs as usize]),
             ("mark reads", c[C::MarksUs as usize]),
             ("journal", c[C::JournalUs as usize]),
+            ("in-place written", c[C::InPlaceWrittenUs as usize]),
+            ("memory waits", c[C::MemoryWaitsUs as usize]),
+            ("to video memory", c[C::ToVideoUs as usize]),
         ];
         crate::descriptor::log_syncs(frames);
         tracing::info!("heaps synced beside the running submission per frame: {:.1} ms", ms(c[C::SyncHeapsEarlyUs as usize]));
