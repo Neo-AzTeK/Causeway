@@ -176,6 +176,12 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// [`SUBMISSION_US`] since the start, never taken.
+static SUBMISSION_TOTAL_US: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -3130,6 +3136,8 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        SUBMISSION_TOTAL_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        SUBMISSION_TOTAL_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         // `VICTORY_RECORD_WHEN=slow-submission>=<ms>`.
         #[cfg(feature = "diagnostics")]
         crate::replay::when::submission(gpu.as_secs_f64() * 1e3);
@@ -5166,6 +5174,51 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// `VICTORY_ALTERNATE` ([`crate::switch::alternated`]).
+    alternate: Alternate,
+}
+
+/// Each measured frame of an alternating run, by side: ms of the frame,
+/// preparing it, waiting for the GPU.
+#[derive(Default)]
+struct Alternate {
+    frame: u64,
+    last: Option<(std::time::Instant, [u64; 2])>,
+    sides: [Vec<[f32; 3]>; 2],
+}
+
+impl Alternate {
+    /// Counts the frame that ended now and starts the next on its side.
+    fn frame(&mut self) {
+        if crate::switch::alternated().is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let totals = SUBMISSION_TOTAL_US.each_ref().map(|a| a.load(Ordering::Relaxed));
+        if let Some((at, before)) = self.last {
+            let (kept, measured) = crate::switch::alternate_side(self.frame);
+            if measured {
+                let ms = |us: u64| us as f32 / 1000.0;
+                let sample = [now.duration_since(at).as_secs_f32() * 1000.0, ms(totals[0] - before[0]), ms(totals[1] - before[1])];
+                self.sides[usize::from(!kept)].push(sample);
+            }
+            self.frame += 1;
+        }
+        self.last = Some((now, totals));
+        crate::switch::alternate_start(self.frame);
+    }
+
+    /// The line of the medians so far, if alternating.
+    fn line(&self) -> Option<String> {
+        let name = crate::switch::alternated()?;
+        let median = |side: &[[f32; 3]], k: usize| {
+            let mut v: Vec<f32> = side.iter().map(|s| s[k]).collect();
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let side = |s: &[[f32; 3]]| format!("{} frames, {:.1} ms/frame ({:.1} preparing, {:.1} on the GPU)", s.len(), median(s, 0), median(s, 1), median(s, 2));
+        Some(format!("alternating {name} (medians of measured frames): in use {}; out of use {}", side(&self.sides[0]), side(&self.sides[1])))
+    }
 }
 
 impl Meter {
@@ -5179,6 +5232,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            alternate: Alternate::default(),
         }
     }
 
@@ -5187,6 +5241,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        self.alternate.frame();
         crate::memory::log_frame();
         // `VICTORY_RECORD_WHEN=refused>=<n>` counts per frame.
         #[cfg(feature = "diagnostics")]
@@ -5251,6 +5306,9 @@ impl Meter {
                 making = crate::pipeline::making()
             );
             tracing::info!("{}", crate::ledger::line());
+            if let Some(line) = self.alternate.line() {
+                tracing::info!("{line}");
+            }
             #[cfg(feature = "diagnostics")]
             crate::ledger::census_start();
             #[cfg(feature = "diagnostics")]

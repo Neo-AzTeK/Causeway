@@ -2972,7 +2972,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         {
             static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *NONE.get_or_init(|| std::env::var("VICTORY_PROBE_NO_MESH").is_ok_and(|v| v.trim() == "1")) {
+            // Or `VICTORY_ALTERNATE=probe_mesh`, by turns.
+            if *NONE.get_or_init(|| std::env::var("VICTORY_PROBE_NO_MESH").is_ok_and(|v| v.trim() == "1"))
+                || !crate::switch::kept("probe_mesh")
+            {
                 return true;
             }
         }

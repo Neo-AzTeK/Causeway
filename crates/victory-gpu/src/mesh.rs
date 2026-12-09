@@ -558,9 +558,13 @@ pub(crate) fn run_indirect(
 /// The command signature of the dispatch-only records ([`ONLY_AT`]): the
 /// group counts alone, so it sets no root argument (on some GPUs an
 /// indirect call whose records set one costs several times a dispatch;
-/// `constprobe`). Unless `VICTORY_OFF=mesh_only`.
+/// `constprobe`). Unless `VICTORY_OFF=mesh_only` (read at each call, so
+/// `VICTORY_ALTERNATE` can take turns).
 #[cfg(windows)]
 fn dispatch_only() -> Option<&'static ID3D12CommandSignature> {
+    if !crate::switch::kept("mesh_only") {
+        return None;
+    }
     struct Signature(ID3D12CommandSignature);
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Signature {}
@@ -568,9 +572,6 @@ fn dispatch_only() -> Option<&'static ID3D12CommandSignature> {
     unsafe impl Sync for Signature {}
     static ONLY: std::sync::OnceLock<Option<Signature>> = std::sync::OnceLock::new();
     ONLY.get_or_init(|| {
-        if !crate::switch::kept("mesh_only") {
-            return None;
-        }
         let device = &crate::host::host()?.device;
         let args = [D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() }];
         let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: ONLY_RECORD, NumArgumentDescs: 1, pArgumentDescs: args.as_ptr(), NodeMask: 0 };
@@ -692,6 +693,14 @@ pub(crate) fn run_batch(
                     l.SetComputeRootUnorderedAccessView(triangles, base);
                     l.SetComputeRootShaderResourceView(first_group, commands + u64::from(ENTRIES_AT) + u64::from(first[i]) * BASE_BYTES);
                     l.ExecuteIndirect(only, 1, &scratch.commands, u64::from(ONLY_AT + first[i] * ONLY_RECORD), None, 0);
+                    // Timing probe (`VICTORY_OFF=probe_mesh_compute_once`, or
+                    // alternated): each call's groups run twice, writing
+                    // the same scratch, so the frame's difference is what
+                    // the mesh programs' compute work costs.
+                    #[cfg(feature = "diagnostics")]
+                    if !crate::switch::kept("probe_mesh_compute_once") {
+                        l.ExecuteIndirect(only, 1, &scratch.commands, u64::from(ONLY_AT + first[i] * ONLY_RECORD), None, 0);
+                    }
                 }
             }
             // SAFETY: an open list with the compute pass bound; our buffers
