@@ -680,6 +680,14 @@ pub(crate) fn run_batch(
         let records = slots(c.records.1);
         #[cfg(feature = "diagnostics")]
         list.note_mesh_work(&format!("indirect compute, {records} records"));
+        // Timing probe (`VICTORY_OFF=probe_mesh_work`, or alternated): the
+        // batch's conversions and barriers run, its compute passes and
+        // draws do not, so the frame's difference from no mesh calls at all
+        // (`probe_mesh`) is what the batches' barriers cost.
+        #[cfg(feature = "diagnostics")]
+        if !crate::switch::kept("probe_mesh_work") {
+            continue;
+        }
         match dispatch_only() {
             // One record: its views bound here, to the scratch's start and
             // the slot's entry, and a record of the group counts alone.
@@ -719,6 +727,11 @@ pub(crate) fn run_batch(
             continue;
         }
         let records = slots(c.records.1);
+        // As in the compute passes' loop.
+        #[cfg(feature = "diagnostics")]
+        if !crate::switch::kept("probe_mesh_work") {
+            continue;
+        }
         // SAFETY: an open list with the draw pass bound; our buffers live
         // for good.
         unsafe {
