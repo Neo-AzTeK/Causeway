@@ -218,6 +218,10 @@ ByteAddressBuffer first : register(t0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint base = first.Load(0);
+    // A chain of dependent loads, as a mesh program's long latency.
+    [loop] for (uint k = 0; k < CHAIN; k++) {
+        base = first.Load((base & 63) * 4) + k;
+    }
     vertices.Store(offsets.x + (id.x & 4095) * 4, base + id.x * MUL);
     triangles.Store(offsets.y + (id.x & 4095) * 4, id.x + MUL + offsets.z);
 }
@@ -241,9 +245,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             return;
         };
         let device = &host.device;
+        // `VICTORY_PROBE_CHAIN`: dependent loads each thread makes (0: none).
+        let chain = std::ffi::CString::new(std::env::var("VICTORY_PROBE_CHAIN").unwrap_or_else(|_| "0".into())).unwrap();
         let compile_small = |mul: &str| {
             let mul = std::ffi::CString::new(mul).unwrap();
-            let defines = [D3D_SHADER_MACRO { Name: s!("MUL"), Definition: PCSTR(mul.as_ptr().cast()) }, D3D_SHADER_MACRO::default()];
+            let defines = [
+                D3D_SHADER_MACRO { Name: s!("MUL"), Definition: PCSTR(mul.as_ptr().cast()) },
+                D3D_SHADER_MACRO { Name: s!("CHAIN"), Definition: PCSTR(chain.as_ptr().cast()) },
+                D3D_SHADER_MACRO::default(),
+            ];
             let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
             // SAFETY: the source, names and defines outlive the call.
             let made = unsafe {
@@ -340,7 +350,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let frequency = host.queue.GetTimestampFrequency().unwrap();
             let mut signalled = 0;
-            let cases: [(&str, u32); 5] = [
+            let cases: [(&str, u32); 6] = [
+                ("one dispatch of all the calls' groups", 5),
                 ("one-record ExecuteIndirect setting three root constants", 4),
                 ("direct dispatches, root views set before each", 0),
                 ("one-record ExecuteIndirect setting root views", 1),
@@ -357,7 +368,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                     list.SetComputeRootUnorderedAccessView(1, va_t + 65536);
                     list.SetComputeRootShaderResourceView(2, va_c);
                     list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                    if case == 3 {
+                    if case == 5 {
+                        list.SetPipelineState(&pipelines[0]);
+                        list.Dispatch(11 * CALLS, 1, 1);
+                    } else if case == 3 {
                         list.SetPipelineState(&pipelines[0]);
                         list.ExecuteIndirect(&full_sig, CALLS, &full_args, 0, None, 0);
                     } else {

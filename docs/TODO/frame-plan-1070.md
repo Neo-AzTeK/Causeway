@@ -210,6 +210,13 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    record. Saves ~2.4 us on each of ~7,000 calls, ~17 ms (~4.5%). The
    other ~25 us a call is the mesh programs' own work: their translation
    is the next question (programs db87, ef54, 6016, 8ded, cf9e).
+   With work in the calls (`VICTORY_PROBE_CHAIN=200` / `1000`, dependent
+   loads per thread): root-setting records still add ~2.6 us a call over
+   dispatch-only ones (5.6 against 3.0-3.4 us; 15.0 against 13.6), and one
+   dispatch of all the calls' groups costs about what the calls do apart
+   (3.1, 12.6 us a call): calls overlap on this card, so merging calls
+   into fewer dispatches is not a lever; the ~25 us a mesh call is its
+   program's own work.
 
 ## The ceiling
 
