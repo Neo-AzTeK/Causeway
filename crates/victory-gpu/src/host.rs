@@ -1212,6 +1212,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: Mutex<Stamps>,
+    /// With `VICTORY_PROBE_STATS`: pipeline statistics of the commands it
+    /// names.
+    #[cfg(feature = "diagnostics")]
+    stats: Mutex<StatsProbe>,
 }
 
 /// Timestamps per chunk of a list's [`Stamps`] (diagnostics).
@@ -1324,6 +1328,13 @@ impl Stamps {
 /// read-back buffer for them.
 #[cfg(feature = "diagnostics")]
 fn stamp_chunk(device: &ID3D12Device) -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
+    query_chunk(device, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, STAMPS, 8)
+}
+
+/// A query heap of `count` queries of `kind` and a read-back buffer of
+/// `size` bytes for each (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn query_chunk(device: &ID3D12Device, kind: D3D12_QUERY_HEAP_TYPE, count: u32, size: u64) -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES {
@@ -1332,7 +1343,7 @@ fn stamp_chunk(device: &ID3D12Device) -> Option<(ID3D12QueryHeap, ID3D12Resource
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(STAMPS) * 8,
+        Width: u64::from(count) * size,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -1348,8 +1359,8 @@ fn stamp_chunk(device: &ID3D12Device) -> Option<(ID3D12QueryHeap, ID3D12Resource
         device
             .CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
-                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: STAMPS,
+                    Type: kind,
+                    Count: count,
                     NodeMask: 0,
                 },
                 &mut heap,
@@ -1643,6 +1654,126 @@ fn log_by_program(frames: f64) {
             f64::from(*n) / frames
         );
     }
+    log_stats(frames);
+}
+
+/// `VICTORY_PROBE_STATS=<text>` (diagnostics, with `VICTORY_GPU_TIMING`):
+/// the commands whose note contains `<text>` (a program hash) run inside a
+/// pipeline statistics query; their sums are logged beside the GPU time by
+/// program (`GPU stats of`).
+#[cfg(feature = "diagnostics")]
+fn stats_probe() -> Option<&'static str> {
+    static PROBE: OnceLock<Option<String>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| std::env::var("VICTORY_PROBE_STATS").ok().filter(|v| !v.is_empty()))
+        .as_deref()
+}
+
+/// Queries one list records for [`stats_probe`]; commands past them go
+/// unmeasured.
+#[cfg(feature = "diagnostics")]
+const STATS_SLOTS: u32 = 256;
+
+/// A list's pipeline statistics queries (diagnostics, [`stats_probe`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct StatsProbe {
+    chunk: Option<(ID3D12QueryHeap, ID3D12Resource)>,
+    /// The query a named command runs in, until the next note.
+    open: Option<u32>,
+    used: u32,
+}
+
+/// Sums of [`StatsProbe`] queries read back: commands, then the eleven
+/// counters of `D3D12_QUERY_DATA_PIPELINE_STATISTICS` in order.
+#[cfg(feature = "diagnostics")]
+static STATS: Mutex<[u64; 12]> = Mutex::new([0; 12]);
+
+#[cfg(feature = "diagnostics")]
+impl StatsProbe {
+    const SIZE: u64 = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+
+    fn end(&mut self, list: &ID3D12GraphicsCommandList) {
+        if let (Some(k), Some((heap, _))) = (self.open.take(), &self.chunk) {
+            // SAFETY: an open list and our heap; query `k` was begun in it.
+            unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, k) };
+        }
+    }
+
+    /// At a note: the last named command's query ends, and one begins for
+    /// this command if it is named.
+    fn note(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, named: bool) {
+        self.end(list);
+        if !named || self.used >= STATS_SLOTS {
+            return;
+        }
+        if self.chunk.is_none() {
+            self.chunk = query_chunk(device, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, STATS_SLOTS, Self::SIZE);
+        }
+        if let Some((heap, _)) = &self.chunk {
+            // SAFETY: an open list and our heap; the slot is in it.
+            unsafe { list.BeginQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, self.used) };
+            self.open = Some(self.used);
+            self.used += 1;
+        }
+    }
+
+    /// At close: the last query ends and all are copied for reading.
+    fn resolve(&mut self, list: &ID3D12GraphicsCommandList) {
+        self.end(list);
+        if let (true, Some((heap, back))) = (self.used > 0, &self.chunk) {
+            // SAFETY: an open list, our heap and read-back buffer; queries
+            // `0..used` were begun and ended in it.
+            unsafe { list.ResolveQueryData(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, self.used, back, 0) };
+        }
+    }
+
+    /// After the list ran: its queries added to [`STATS`], and the list
+    /// starts again from its first query.
+    fn account(&mut self) {
+        let n = std::mem::take(&mut self.used) as usize;
+        let Some((_, back)) = self.chunk.as_ref().filter(|_| n > 0) else { return };
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: n * Self::SIZE as usize };
+        // SAFETY: a read-back buffer the finished list resolved `n`
+        // queries into.
+        unsafe {
+            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+                return;
+            }
+            let read = std::slice::from_raw_parts(data.cast::<u64>(), n * 11);
+            let mut sums = STATS.lock().unwrap_or_else(|e| e.into_inner());
+            sums[0] += n as u64;
+            for q in read.as_chunks::<11>().0 {
+                for (s, v) in sums[1..].iter_mut().zip(q) {
+                    *s += v;
+                }
+            }
+            back.Unmap(0, None);
+        }
+    }
+}
+
+/// Logs [`STATS`] per frame and per command, and starts again.
+#[cfg(feature = "diagnostics")]
+fn log_stats(frames: f64) {
+    let Some(probe) = stats_probe() else { return };
+    let s = std::mem::take(&mut *STATS.lock().unwrap_or_else(|e| e.into_inner()));
+    if s[0] == 0 || frames <= 0.0 {
+        return;
+    }
+    let names = ["vertices", "primitives", "vertex runs", "geometry runs", "geometry primitives", "clipper runs", "clipper primitives", "pixel runs", "hull runs", "domain runs", "compute runs"];
+    let per = |v: u64| (v as f64 / frames, v as f64 / s[0] as f64);
+    let rows: Vec<String> = names
+        .iter()
+        .zip(&s[1..])
+        .filter(|(_, v)| **v > 0)
+        .map(|(name, &v)| {
+            let (f, c) = per(v);
+            format!("{name} {f:.0} ({c:.0} a command)")
+        })
+        .collect();
+    tracing::info!("GPU stats of {probe}: {:.1} commands a frame; per frame: {}", s[0] as f64 / frames, rows.join(", "));
 }
 
 /// A marker's text and the host range its command reads (diagnostics).
@@ -1982,6 +2113,8 @@ impl Host {
                 targets: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                stats: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 _live: crate::ledger::Live::new(&crate::ledger::LIVE_LISTS),
             })
@@ -3474,6 +3607,7 @@ impl HostList {
         let Some(read) = stamps.read(stamps.written(notes.len())) else {
             return;
         };
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).account();
         let mut by = BY_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
         let by = by.get_or_insert_with(Default::default);
         for (i, ticks) in command_ticks(&read, notes.len()) {
@@ -3521,6 +3655,8 @@ impl HostList {
                 stamps.stamp(&host.device, &self.list, end);
             }
             stamps.resolve(&self.list, stamps.written(commands));
+            drop(stamps);
+            self.stats.lock().unwrap_or_else(|e| e.into_inner()).resolve(&self.list);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -3878,6 +4014,14 @@ impl HostList {
                 );
             }
             let what = what();
+            if timing()
+                && let Some(probe) = stats_probe()
+                && let Some(host) = host()
+                // SAFETY: the list's own type.
+                && unsafe { self.list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
+            {
+                self.stats.lock().unwrap_or_else(|e| e.into_inner()).note(&host.device, &self.list, what.contains(probe));
+            }
             traced(&what);
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             const UNICODE: u32 = 0;
