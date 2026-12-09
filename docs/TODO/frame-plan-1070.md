@@ -154,7 +154,12 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    per-command times of non-serial timing take the tail of the work
    before them (no barrier between), and serial timing (a barrier before
    each command) gave 26-103 ms for the same draws: neither isolates the
-   draw; a stats-probed draw's own time needs a barrier before it only.
+   draw. Their own time (2026-12-09, `gate-bvh1/stats-wire3`: the probe
+   now makes the commands it names wait for the work before them): 18.3
+   ms a frame for 2.2 draws (~8 ms each), of ~400-450 ms of timed
+   commands, about 4%. Not the frame's lever; closed. The card's time is
+   spread over every program (`frame-100ms.md`, "Where the card's ~430
+   ms go").
 
 ## The ceiling
 
