@@ -82,7 +82,18 @@ every frame.
    is pixels (overdraw of 54,220 instances) or the loads' memory: next, its
    pixel shader's buffers and where they live (`VICTORY_PROBE_READS`), and
    the pixels it covers (`replay --pixel` on a frame with it, fidelity
-   only). `victory sim` only to check a change
+   only).
+   Found (`draw-notes1`, `VICTORY_SLOW_NOTE_CHARS=6000`): the same programs
+   draw 52x13242 (103 ms), 10x54219 (54), 6x62507 (54), 80x2611 (26) in one
+   frame, into 6 targets. The pixel program reads, per pixel, views of
+   title memory (placed buffers of 960,000 and 998,400 elements, of 2044,
+   7392, 23856) and a 47 MB buffer. With everything copied (`serial-ip0`)
+   they cost ~1.6 ms a draw against 26-103 in place: reads of in-place
+   title memory (system memory) cross the bus per pixel, the read side of
+   b22a's stores. Next: which of those views are in place, and a copy in
+   video memory for buffer views draws read heavily, kept up to date by
+   the write watch (a GPU writer of the same memory in the submission makes
+   it stale: only memory no view writes). `victory sim` only to check a change
    keeps the output; the gain from a live A/B.
 
 Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
