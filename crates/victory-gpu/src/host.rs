@@ -3987,6 +3987,10 @@ impl HostList {
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if dred_on() || notes_without_markers() {
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let what = what();
+            // A command `VICTORY_PROBE_STATS` names waits as under serial
+            // timing: its time is its own, the others' as without the probe.
+            let probed = stats_probe().is_some_and(|p| what.contains(p));
             if timing()
                 && let Some(host) = host()
             {
@@ -3996,7 +4000,7 @@ impl HostList {
                 // every stamp wait (the frame slows, each command's time is
                 // its own).
                 // SAFETY: the list's own type.
-                if serial_timing() && matches!(unsafe { self.list.GetType() }, D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                if (serial_timing() || probed) && matches!(unsafe { self.list.GetType() }, D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE) {
                     let all = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -4013,14 +4017,13 @@ impl HostList {
                     at,
                 );
             }
-            let what = what();
             if timing()
-                && let Some(probe) = stats_probe()
+                && stats_probe().is_some()
                 && let Some(host) = host()
                 // SAFETY: the list's own type.
                 && unsafe { self.list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
             {
-                self.stats.lock().unwrap_or_else(|e| e.into_inner()).note(&host.device, &self.list, what.contains(probe));
+                self.stats.lock().unwrap_or_else(|e| e.into_inner()).note(&host.device, &self.list, probed);
             }
             traced(&what);
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
