@@ -72,8 +72,17 @@ every frame.
    instances, up to 51 ms a draw, 2.6 draws) 21.5; mesh ef54 14.9; mesh
    db87 13.1; indirect be6c 12.4 (one dispatch); b22a 12.2; 5124 11.3;
    mesh 6016 7.6. The instanced draw reads its instances from a 64 KB
-   copy (cache-sized): its vertex shader's own cost first (translated
-   instruction count, waterfalls). `victory sim` only to check a change
+   copy (cache-sized). Not caused by the write copies: off on the same
+   main (`pic-wc0`) it costs 29.8 ms a frame (one draw 55 ms). It only
+   appears in some shots of the cutscene, which runs on time, so runs at
+   different speeds see it differently: compare rankings of runs at the
+   same build and setting only, several runs. Its programs are small (the
+   console's: vertex ~310 instructions, 5 buffer and 2 image loads; pixel
+   ~820, 9 buffer loads, 4 image loads, 2 samples, no stores), so the cost
+   is pixels (overdraw of 54,220 instances) or the loads' memory: next, its
+   pixel shader's buffers and where they live (`VICTORY_PROBE_READS`), and
+   the pixels it covers (`replay --pixel` on a frame with it, fidelity
+   only). `victory sim` only to check a change
    keeps the output; the gain from a live A/B.
 
 Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
