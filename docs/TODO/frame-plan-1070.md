@@ -217,6 +217,16 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    (3.1, 12.6 us a call): calls overlap on this card, so merging calls
    into fewer dispatches is not a lever; the ~25 us a mesh call is its
    program's own work.
+   Correction (read before acting on the numbers above): this repeats
+   `frame-100ms.md` (2026-12-07): live, `VICTORY_PROBE_NO_MESH=1` took
+   the GPU from 388 to 295 ms, so the mesh path costs ~90 ms a frame (the
+   timed kinds' 145 ms are inflated: timed sums exceed the frame's GPU
+   wait); the hand-run `mesh` test `indirect_root_views_cost` found the
+   root-argument cost first (~20 us after a barrier, ~2.5 back to back),
+   and indirect draws with a root view cost as direct ones. So
+   dispatch-only compute records save ~2.5 us on ~3,400 compute calls
+   plus ~20 us on ~100 batches: ~10 ms a frame, not 17. The rest of the
+   ~90 ms is the mesh programs' own work.
 
 ## The ceiling
 
