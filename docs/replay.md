@@ -202,6 +202,13 @@ recording.
 
 ## Running it
 
+**Fidelity only (owner rule).** Replay checks what a frame draws. It is not a
+speed benchmark: its memory placement is its own, not the running title's
+(a program writing title memory in place cost about 50 us a dispatch here
+and 1.3-2.2 ms live), so its timings rank programs wrongly. Judge speed by
+live runs only: `VICTORY_GPU_TIMING_SERIAL=1` for a ranking, interleaved
+runs of both builds for a gain (`docs/debugging.md`).
+
     victory replay <folder> [--loops 5] [--timing detailed] [experiments]
 
 `<folder>` is the one given as `VICTORY_RECORD` (its last capture) or a
