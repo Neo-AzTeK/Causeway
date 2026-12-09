@@ -72,7 +72,8 @@ a guess until its measure runs.
 
 ### R3. Emulated mesh programs as vertex programs
 
-- **Attacks:** the emulated mesh path (~3,400 calls a frame: converter,
+- **Status:** dropped by its measure (below).
+- **Attacked:** the emulated mesh path (~3,400 calls a frame: converter,
   compute pass into scratch, indirect draw). Programs like db87 are a
   vertex fetch and a transform per thread with a fixed triangle pattern.
 - **Design:** where a mesh program's lanes are its vertices and its
@@ -82,8 +83,15 @@ a guess until its measure runs.
 - **Could save:** the compute pass and the scratch traffic; the alternation
   runs `alt-compute2` (compute twice) and `alt-nomesh` (no mesh) size it.
 - **Cost:** a week for the common shape; the rest keep the emulation.
-- **First measure:** those two runs; then a census of mesh programs by
-  shape (lanes as vertices, pattern triangles).
+- **Measured (2026-12-09, in-run alternation, diagnostics, world frames,
+  GPU medians):** compute twice 254.7 against once 257.0 ms: the compute
+  pass costs nothing measurable. No mesh calls 141.4 against 226.9: the
+  path costs ~85 ms, in its draws (or in what later passes do without
+  their depth). db87's ~717 draws a frame run no pixel work (pipeline
+  statistics): depth only, likely shadow maps. **R3 as designed saves
+  ~nothing; dropped.** Next: `probe_mesh_draw_once` sizes the draws' own
+  cost; if large, the draws' vertex and raster work is the question
+  (vertices fetched from scratch per vertex, culled triangles still sent).
 
 ### R4. Title memory owned by the card, read back on demand
 
