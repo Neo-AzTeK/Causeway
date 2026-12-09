@@ -299,7 +299,7 @@ pub fn title_memory_section(at: usize, len: usize, section: usize, handle: isize
     drop(s);
     // Page tables name every page a section shows, where they do ([`shown`]).
     if crate::memory::shows_sections() {
-        crate::shadow::changed();
+        crate::shadow::changed(crate::shadow::Why::Section);
     }
     #[cfg(feature = "diagnostics")]
     history::mapped(at as u64, len as u64, section, offset);
@@ -385,7 +385,7 @@ pub(crate) fn forget(at: u64, len: u64) {
     drop(own);
     drop(s);
     if gone && crate::memory::shows_sections() {
-        crate::shadow::changed();
+        crate::shadow::changed(crate::shadow::Why::Forgotten);
     }
 }
 

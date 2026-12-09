@@ -153,6 +153,16 @@ pub(crate) enum C {
     ToVideoUs,
     /// `run_deferred` whole, of which the steps are parts.
     DeferredUs,
+    /// Why title copies changed (each a page-table rewrite later), by
+    /// [`crate::shadow::Why`], in its order.
+    GenWhy0,
+    GenWhy1,
+    GenWhy2,
+    GenWhy3,
+    GenWhy4,
+    GenWhy5,
+    GenWhy6,
+    GenWhy7,
     /// Of lending: the lists' in-place ranges collected (ranges, time), and
     /// their pages disk loads left without bytes filled (time).
     LendRanges,
@@ -355,6 +365,10 @@ static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
+
+/// The counters of title copies changed, by [`crate::shadow::Why`].
+pub(crate) const GEN_WHY: [C; 8] =
+    [C::GenWhy0, C::GenWhy1, C::GenWhy2, C::GenWhy3, C::GenWhy4, C::GenWhy5, C::GenWhy6, C::GenWhy7];
 
 /// A counter's value now (tests: other tests only add to it).
 #[cfg(test)]
@@ -861,6 +875,14 @@ pub(crate) fn log(frames: f64) {
             c[C::MemTableDwords as usize],
             c[C::MemAdded as usize],
             ms(c[C::MemAddUs as usize]),
+        );
+        tracing::info!(
+            "title copies changed per frame, by cause: {}",
+            crate::shadow::Why::ALL
+                .iter()
+                .map(|w| format!("{} {:.1}", w.name(), c[GEN_WHY[*w as usize] as usize]))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         tracing::info!(
             "in-place lending per frame: {:.0} ranges collected in {:.1} ms, fills {:.1} ms, the rest (lending) {:.1} ms: {:.0} let-go uses, sections lock wait {:.1} ms, page walk {:.1} ms, views pass {:.1} ms, reading and lending {:.1} ms",

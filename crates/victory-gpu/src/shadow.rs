@@ -2196,8 +2196,45 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-pub(crate) fn changed() {
+pub(crate) fn changed(why: Why) {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::GEN_WHY[why as usize], 1);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = why;
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// What changed the title copies [`all`] lists (counted, diagnostics).
+#[derive(Clone, Copy)]
+pub(crate) enum Why {
+    Released,
+    InPlace,
+    LetGo,
+    Found,
+    Loose,
+    Section,
+    Forgotten,
+    Covered,
+}
+
+impl Why {
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const ALL: [Why; 8] =
+        [Why::Released, Why::InPlace, Why::LetGo, Why::Found, Why::Loose, Why::Section, Why::Forgotten, Why::Covered];
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Why::Released => "released",
+            Why::InPlace => "in place",
+            Why::LetGo => "let go",
+            Why::Found => "found",
+            Why::Loose => "loose",
+            Why::Section => "section",
+            Why::Forgotten => "forgotten",
+            Why::Covered => "covered",
+        }
+    }
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -2247,7 +2284,7 @@ pub(crate) fn copy_every_buffer() -> (u64, u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     if buffers().remove(&(start, resource)).is_some_and(|e| e.shadow.is_some()) {
-        changed();
+        changed(Why::Released);
     }
 }
 
@@ -2407,7 +2444,7 @@ fn in_place(at: u64, n: u64) -> Option<Arc<Shadow>> {
         "title memory used by the GPU in place"
     );
     map.insert(shadow.start, shadow.clone());
-    changed();
+    changed(Why::InPlace);
     Some(shadow)
 }
 
@@ -2449,7 +2486,7 @@ pub(crate) fn let_go(at: u64, len: u64) {
             keep
         });
         if dropped {
-            changed();
+            changed(Why::LetGo);
         }
     }
     let gone: Vec<Arc<Shadow>> = {
@@ -2470,7 +2507,7 @@ pub(crate) fn let_go(at: u64, len: u64) {
             entry.shadow = None;
         }
     }
-    changed();
+    changed(Why::LetGo);
     // Heap slots made over these copies view the section's old pages: they
     // are made again from their records before the next submission
     // (`descriptor::sync_heaps`), as the console's GPU reads a view's
@@ -2562,7 +2599,7 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
             // Not in place where a host copy holds it whole already.
             let shadow = held.unwrap_or(shadow);
             entry.shadow = Some(shadow.clone());
-            changed();
+            changed(Why::Found);
             return Some(shadow);
         }
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -2584,7 +2621,7 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
             );
         }
         entry.shadow = Some(Shadow::new(buffer, data, (key.0, len), false, None, (true, upload)));
-        changed();
+        changed(Why::Found);
     }
     entry.shadow.clone()
 }
@@ -2860,7 +2897,7 @@ fn loose(address: u64, end: u64, window: u64) -> Option<Arc<Shadow>> {
     let missed_pages = !(start.is_multiple_of(WINDOW) && len.is_multiple_of(WINDOW));
     let shadow = Shadow::new(buffer, data, (start, len), missed_pages, None, (true, upload));
     map.insert((start, len), shadow.clone());
-    changed();
+    changed(Why::Loose);
     Some(shadow)
 }
 

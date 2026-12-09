@@ -1670,7 +1670,7 @@ fn cover_missed() {
     }
     MISSES.lock().unwrap_or_else(|e| e.into_inner()).seen.extend(done);
     if !regions.is_empty() {
-        crate::shadow::changed();
+        crate::shadow::changed(crate::shadow::Why::Covered);
     }
     stats(|s| {
         s.covered += covered;
