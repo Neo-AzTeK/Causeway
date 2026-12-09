@@ -2302,6 +2302,8 @@ fn copy_for_writes(size: u64) -> bool {
     let mut was = TAKEN.load(Relaxed);
     loop {
         if was + size > cap {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!(cap_mb = cap >> 20, size, "copies for shaders' writes: cap reached, later ones stay in place"));
             return false;
         }
         if !crate::vramcopy::places_written(size) {
