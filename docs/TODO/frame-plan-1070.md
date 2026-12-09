@@ -160,6 +160,12 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    commands, about 4%. Not the frame's lever; closed. The card's time is
    spread over every program (`frame-100ms.md`, "Where the card's ~430
    ms go").
+   Rankings from `VICTORY_GPU_TIMING=1` without serial timing charge a
+   command with the unfinished work before it: compute 07f4 (a downsample
+   chain, ~410k threads, 4 gathers and 7 image stores each) ranked first
+   there at ~31 ms a frame (`stats-wire3`), and alone (`stats-07f4`, the
+   probe's wait before it) fell out of the top 15. Rank by serial timing
+   or check a candidate with `VICTORY_PROBE_STATS` before working on it.
 
 ## The ceiling
 
