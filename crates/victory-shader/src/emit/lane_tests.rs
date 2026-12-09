@@ -559,6 +559,58 @@ fn lds_bytes_lanes_race_for_keep_one_lanes_value() {
     }
 }
 
+/// Half writes to LDS of one lane at one address, two of which fill a
+/// dword: written as that dword where the address is dword-aligned (even
+/// lanes), each merged alone where it is not (odd lanes); the halves no
+/// write names keep what was there.
+#[test]
+fn lds_halves_that_fill_a_dword_write_it_whole() {
+    let body = [
+        0x3602_0081, // v_and_b32 v1, 1, v0
+        0x3402_0281, // v_lshlrev_b32 v1, 1, v1
+        0x3404_0083, // v_lshlrev_b32 v2, 3, v0
+        0x4A06_0302, // v_add_nc_u32 v3, v2, v1
+        0x7E08_02FF,
+        0xAAAA_AAAA, // v_mov_b32 v4, lit(0xaaaaaaaa)
+        0x7E0A_02FF,
+        0xBBBB_BBBB, // v_mov_b32 v5, lit(0xbbbbbbbb)
+        0xD838_0100,
+        0x0005_0402, // ds_write2_b32 v2, v4, v5 offset1:1
+        0x4A0C_00FF,
+        0x2222_1111, // v_add_nc_u32 v6, lit(0x22221111), v0
+        0x4A0E_00FF,
+        0x0000_3333, // v_add_nc_u32 v7, lit(0x3333), v0
+        0xD87C_0000,
+        0x0000_0603, // ds_write_b16 v3, v6
+        0xDA84_0002,
+        0x0000_0603, // ds_write_b16_d16_hi v3, v6 offset:2
+        0xD87C_0004,
+        0x0000_0703, // ds_write_b16 v3, v7 offset:4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0xD8DC_0100,
+        0x0800_0002, // ds_read2_b32 v[8:9], v2 offset1:1
+        0xBF8C_0000, // s_waitcnt 0
+        0xE070_1100,
+        0x800A_0910, // buffer_store_dword v9, v16, s[40:43], 0 offen offset:256
+    ];
+    let words = [&STORE_SETUP[..], &body, &STORE[..]].concat();
+    let shader = translate_group(&words, (ResourceType::Srv, 8, 0), true, 64, 1).unwrap();
+    check(&shader);
+    let dummy = [[0.0f32; 4]];
+    for (label, out) in run(&shader, &[View::Texture(1, 1, &dummy), View::RawUav(128)]) {
+        for l in 0..64u32 {
+            let (first, second) = if l % 2 == 0 {
+                (0x2222_0000 | (0x1111 + l), 0xBBBB_0000 | (0x3333 + l))
+            } else {
+                ((0x1111 + l) << 16 | 0xAAAA, (0x3333 + l) << 16 | 0x2222)
+            };
+            let got = (out[0][l as usize], out[0][64 + l as usize]);
+            assert_eq!(got, (first, second), "{label}: lane {l}");
+        }
+    }
+}
+
 #[test]
 fn wave64_lanes_that_stay_inside_32_run_on_hosts_with_waves_of_32() {
     // Each lane takes its neighbour's id, within a pair.

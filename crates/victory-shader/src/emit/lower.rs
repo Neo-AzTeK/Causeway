@@ -30,6 +30,7 @@ mod memory;
 mod probe;
 mod uniform;
 mod f16;
+mod lds16;
 
 type Why = &'static str;
 
@@ -355,6 +356,9 @@ struct Lower<'a> {
     wide16: HashMap<(Value, bool), V>,
     /// The last nearest-even narrowing: its f16 bits and their exact f32.
     last_narrow: Option<(V, V)>,
+    /// LDS half writes (block, first, last) written with the first
+    /// ([`Lower::lds_halves`]): the others write nothing themselves.
+    lds_taken: Option<(usize, usize, usize)>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -981,6 +985,7 @@ impl<'a> Lower<'a> {
             low16: HashMap::new(),
             wide16: HashMap::new(),
             last_narrow: None,
+            lds_taken: None,
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -4180,6 +4185,12 @@ impl<'a> Lower<'a> {
                     "_b16" => 16,
                     _ => return Err("an LDS write of bytes or halves"),
                 };
+                if self.lds_taken.is_some_and(|(tb, first, last)| tb == b && first < i && i <= last) {
+                    return Ok(());
+                }
+                if bits == 16 && self.lds_halves(b, i, a, guard)? {
+                    return Ok(());
+                }
                 let x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
                 let x = if rest.ends_with("_d16_hi") {
                     let k16 = self.s.m.i32(16);
@@ -4187,19 +4198,8 @@ impl<'a> Lower<'a> {
                 } else {
                     x
                 };
-                let mask = self.s.m.i32((1 << bits) - 1);
-                let x = self.s.m.bin(c, Bin::And, x, mask);
-                let sh = self.lds_shift(a, offset);
-                let set = self.s.m.bin(c, Bin::Shl, x, sh);
-                let part = self.s.m.bin(c, Bin::Shl, mask, sh);
-                let ones = self.s.m.i32(u32::MAX);
-                let keep = self.s.m.bin(c, Bin::Xor, part, ones);
-                let p = dword(self, offset);
                 let at = self.begin_guarded(guard);
-                let first = self.s.m.load(self.cur, p);
-                self.merge_field(first, keep, set, |l, block, expected, new| {
-                    l.s.m.cmpxchg(block, p, expected, new)
-                });
+                self.lds_merge(a, offset, bits, x);
                 self.end_guarded(at, &[]);
                 return Ok(());
             };
