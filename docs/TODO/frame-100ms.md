@@ -64,8 +64,14 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       misses writes) aaf7 16.9 -> 14.4, 3cf3 10.9 -> 6.2, b22a 32.5 ->
       29.6, the rest within noise. Each store reads its view's mark base
       and phase from the table again: one read per view per block would
-      save part of it. Next: the halves' exchanges in b22a (one barrier
-      per reduction of the same rows could be shared).
+      save part of it. But b22a's 28 commands take 45-60 us each in the
+      wrec-44 replay (`command-times.txt`, ~1.3 ms a frame) against ~33
+      ms live: the live totals charge a list's waits to its commands, so
+      they rank nothing either. The replay inflates the other way (mesh
+      draws ef54 0.7 ms each there, ~11 ms a frame live; only 5 draws a
+      frame are dropped live, so those draw). Neither tool ranks programs
+      on this card today; a replay inside the card's memory budget (a
+      smaller scene, or `--buffers sysmem` for the big copies) would.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
