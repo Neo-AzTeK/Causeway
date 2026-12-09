@@ -59,6 +59,18 @@ status: open
       within the spread; no new crash (one branch run stopped at the known
       +0x4e8b4be, one main run at `list-close-efail`). Merged.
 
+- [ ] Preparing split again (2026-12-09, diagnostics, `gate-bvh1/prep-parts2`,
+      after the write copies): 208-305 ms a frame in diagnostics, of which
+      the lists' deferred work 112-139 (steps 93-118: GPU writes 30, heaps
+      25, title memory 24 with two page-table rewrites in 22, copy 16;
+      about 20 ms of it untimed), last batch 29-38 (one frame 104), heap
+      texture uploads 10-15, residency 6-11, the list to video-memory
+      copies 2. The parts timed today (in-place written ranges, memory
+      waits) cost nothing. Left unattributed: ~20 ms on most frames (73
+      on one). Next: split the GPU-writes step (snapshots of written
+      copies, 180 MB a frame in ~10 ms; marks), and time run_deferred's
+      untimed ~20 ms.
+
 - [ ] Indirect calls: um-4 records about 2,800 a frame at about 2 ms each
       (5.5 s summed over title threads, binding included). The copystat
       line now splits off records refreshed and clamped (unrun): measure.
