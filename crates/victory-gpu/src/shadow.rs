@@ -2301,7 +2301,15 @@ fn copy_for_writes(size: u64) -> bool {
     let cap = write_copies_cap();
     let mut was = TAKEN.load(Relaxed);
     loop {
-        if was + size > cap || !crate::vramcopy::places_written(size) {
+        if was + size > cap {
+            return false;
+        }
+        if !crate::vramcopy::places_written(size) {
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = REFUSED.fetch_add(1, Relaxed);
+            if n.is_power_of_two() {
+                tracing::info!(refused = n + 1, size, "buffers viewed for shaders' writes left in place: no room in video memory (probe)");
+            }
             return false;
         }
         match TAKEN.compare_exchange(was, was + size, Relaxed, Relaxed) {
@@ -2481,7 +2489,13 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
                 drop(map);
                 return loose(address, end, window);
             }
-            Some((_, e)) if e.shadow.is_some() => return e.shadow.clone(),
+            // In place and viewed for shaders' writes: [`copy_for_writes`]
+            // below.
+            Some((_, e))
+                if e.shadow.as_ref().is_some_and(|s| s.in_place.is_none() || !WRITE_USE.get()) =>
+            {
+                return e.shadow.clone();
+            }
             Some(_) => {}
         }
     }
@@ -2504,6 +2518,7 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let off = entry.shadow.as_ref().is_none_or(|s| s.in_place.is_some())
         && copy_for_writes((entry.end - key.0).next_multiple_of(1 << 16));
     if off {
+        tracing::info!(start = format_args!("{:#x}", key.0), len = entry.end - key.0, "buffer viewed for shaders' writes copied (probe)");
         entry.shadow = None;
     }
     if entry.shadow.is_none() {
