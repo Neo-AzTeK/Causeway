@@ -233,6 +233,33 @@ a guess until its measure runs.
 - I9. **Root arguments per draw**: the title's programs carry up to ~60
   table parameters; count root changes per frame and skip unchanged ones.
 
+## Next (2026-12-09 evening), one session each
+
+Closed today by live measures: R2 (DXC's optimizer), R3 (as a compute
+saving), R6 (BVH base lookup). Open, in order:
+
+1. **Translation probes in-run.** Make the translation probes
+   (`VICTORY_PROBE_F16_HOST`, `VICTORY_PROBE_BVH_BASE` on their branches,
+   later I2's) fields of `victory_shader::emit::Options` instead of
+   environment globals; under `VICTORY_ALTERNATE=<probe>` make each
+   pipeline twice (`pipeline/host.rs`: compute, graphics, mesh stream
+   creation) and pick per draw where the title's pipelines are set
+   (`draw.rs`), by `switch::kept`. Done when `VICTORY_ALTERNATE=f16_host`
+   gives the `alternating` line with both sides' GPU medians in one run.
+   Then I1's answer (~15 ms or nothing) in one 300 s run.
+2. **R7, the title's own settings.** Find the title's scalability values
+   (LOD distance, shadow cascades and resolution, crowd and traffic
+   density, volumetrics, the Series S profile's choices) with
+   `title-hooks.md`'s tooling; expose each as a setting, full quality by
+   default; measure one step down with `VICTORY_ALTERNATE` where the value
+   can change at run time. The largest lever left for 30 fps on this card.
+3. **R4 then R1** (CPU side): the index of in-place ranges by page
+   (`card-keeps-writes.md`), then copies over the running submission's
+   pages done by the GPU, then preparing beside the GPU.
+4. **The mesh barriers** (~13 ms): keep the scratch and records buffers in
+   their read states between batches of one list, one barrier where two
+   are now; measure with `VICTORY_ALTERNATE`.
+
 ## Order
 
 1. Tonight's alternation runs size R3 (`alt-compute2`, `alt-nomesh`).
