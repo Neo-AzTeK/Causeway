@@ -318,3 +318,8 @@ stops.
       answered from the allocation record): image+0x4f28e0f reading
       0x50000e28 (unmapped) after 6 world lines (gate-bvh1/release-by-alloc);
       two reruns clean. Two of ~18 release runs that day.
+      Again during loading (2026-12-09, release, main defaults, before
+      the world, gate-bvh1/g5-ip-def3 and g6-wc-def1): image+0x555caaf
+      reading 0x500122d0 and image+0x555caa2 reading 0x500007c8; 2 of
+      about 10 default runs that day. One load crash with everything
+      copied (VICTORY_IN_PLACE=0, g5-ip-one2) read 0xf at image+0xf6349.

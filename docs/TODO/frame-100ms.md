@@ -130,6 +130,18 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       copied, which the reference shows and the default draws: not a
       setting to turn on, and part of its gain may be work lost. A written
       range moved off its section must keep that window.
+      Done instead: a buffer used in place that a heap view is made for
+      shaders' writes takes a copy of its own in video memory, within
+      `VICTORY_WRITE_COPIES_MB` (default 256; merged). The shared-lock fast
+      path had kept the in-place copy (the first try's no change). Live
+      serial stamps: b22a 36 to 15.5 ms; 187 buffers, 182 MB, none refused;
+      the window keeps its glass (`pic-wc3`). Release, interleaved: 423 and
+      433 ms against 478; merge gate (`g6-wc-merge` against `g6-wc-def2`):
+      444 against 472 ms, GPU 235 against 280, copy-back 52 against 42,
+      same draws. Left of b22a: views not through a title buffer (loose
+      windows, copies of single views) and slots made before stay in place.
+      Next: the same for loose windows and `exact` copies written by
+      shaders, then the copy-back of written copies (10 ms more).
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
