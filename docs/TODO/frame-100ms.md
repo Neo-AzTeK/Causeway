@@ -85,7 +85,22 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       and write marks from one lane (branch `claude/write-mark-once`, not
       merged): 603/639 and 636/633 ms against 637: a replay process lands
       anywhere in ~600-640 ms, so neither is a measured gain. An A/B on
-      a replay needs several processes, alternated.
+      a replay needs several processes, alternated. Turn by turn in one
+      process (`--compare --shaders A --shaders-b B`, 9 loops, spread
+      ~+-15 ms): read marks -0.6 ms, write marks -2.5: neither a gain.
+      Every guarded register write left unguarded (a timing-only probe,
+      not kept): 4a05 97 ms either way, so its loop is not instruction
+      bound. Placement is: wrec-32 was recorded (2026-12-03) before copies
+      went to video memory in every build (2ea9cb93), so its title buffers
+      sit in system memory. All title buffers on the card: 634 -> 395 ms;
+      only those under 16 MiB: 419 ms (4a05 97 -> 15, 1ea7 85 -> under 14);
+      #2664 (174 MB) or #2819 alone: nothing. Live, though,
+      `VICTORY_VRAM_COPIES=1` (every copy on the card within the budget)
+      against the default, interleaved, release, 240 s (`gate-bvh1/g4-vc-*`):
+      frame 500 against 500 ms, GPU 292-307 against 302-305, preparing
+      +7 ms: the live frame already has what it reads in video memory, and
+      wrec-32's ranking is of its own placement. A scene for ranking must be
+      recorded with the current runtime and fit the budget.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.

@@ -3,6 +3,11 @@
 rank: 7  
 status: on watch (2026-12-06): the three programs are small with written copies in video memory; no device removal since
 
+2026-12-09: one removal again, DXGI_ERROR_DEVICE_HUNG after 12 world lines
+(`gate-bvh1/g4-vc-def2`, release, main of that morning, rays off, defaults; five
+other runs of the same build that day were clean). No DRED in release: the
+command is not named. Watch whether it repeats.
+
 **Effect:** emulated mesh draws and the BVH builder run for seconds and trip the
 GPU timeout in about half the world runs.
 
