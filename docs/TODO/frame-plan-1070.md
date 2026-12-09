@@ -28,7 +28,12 @@ every frame.
    copy's elements (merged: live 444 and 434 ms against 483, GPU 214 and
    228 against 265, `gate-bvh1/g7-wv-*`), loose windows written by shaders,
    the cap counting copies held rather than made (it is reached in every
-   run: later written views stay in place).
+   run, during loading: later written views stay in place). Tried, not
+   merged (`claude/write-cap-held`): the cap counting copies held was
+   slower than main in both interleaved pairs (432/455 against 400/433 ms,
+   GPU +18-26: more copies made after loading), and a 512 MB cap was no
+   better than 256 (`gate-bvh1/g8-cap-*`, `g9-ch-*`). More written copies
+   cost more than they save past this point.
 2. **Copy-back only what the CPU reads.** Written copies' bytes come back
    every submission (~52 ms, +10 since step 1). Most GPU-written ranges
    (BVH, culling output, textures drawn by compute) are only read by the
@@ -37,6 +42,15 @@ every frame.
    `watch.rs`, VEH). Copy-back order rules (`victory-gpu/CLAUDE.md`) stay:
    a fault waits for the submission's completion. Expect most of the
    52 ms; risk: title threads faulting on hot pages (measure the faults).
+   The guard exists: pages disk loads left without bytes are guarded
+   without access and filled on first touch (`watch.rs`, `crate::lazy`).
+   Two more readers to cover: system calls into a guarded page fail (the
+   known `watch.rs` shortcut), and GPU work reading the same pages in place
+   later reads title memory, not the copy, so a range read in place by any
+   view must still come back at once. First measure: the bytes brought back
+   (~110-150 MB a frame, `vramcopy` probe line) split by whether any
+   in-place view covers them and whether the CPU touches them before the
+   GPU writes them again.
 3. **Under the video-memory budget.** A quality setting (off = full
    quality) that drops the top mip of the largest title textures, plus
    copies released when idle; frees ~0.5-1 GB so nothing is lowered and
