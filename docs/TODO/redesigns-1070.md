@@ -1,0 +1,189 @@
+# redesigns-1070
+
+Not a ranked problem: the redesigns and the idea list for 30 fps on the
+owner's card (GTX 1070: 8 GB, no mesh shaders, no native 16-bit math, weak
+async compute), after `frame-plan-1070.md`'s tuning. Each item says what it
+attacks, what it could save, what it costs, and the first measure that
+keeps or kills it. Every speed measure is live and in-run:
+`VICTORY_ALTERNATE=<switch>` (`docs/debugging.md`), so each item lands
+behind a `switch::kept` name read where it is used. Quality cuts are
+settings, full quality by default.
+
+## The arithmetic
+
+A world frame (release, 2026-12-09) is a sum, not a maximum: preparing
+~130 ms (CPU) + GPU ~210 + copy-back ~55 (+ waits) = ~435 ms, 2.3 fps.
+30 fps is 33 ms. Tuning one part at a time gives ~10% a day and ends near
+~300 ms (`frame-plan-1070.md`, "The ceiling"). What changes the order of
+magnitude:
+
+1. Make the frame a maximum: CPU work beside the GPU's, as the console
+   does (R1). At best ~max(185, 210) = ~210-250 ms.
+2. Make the card's work smaller: fewer instructions per program (R2, R6,
+   ideas I1-I3), less emulation (R3), less work asked of it (R7).
+3. Make the copies smaller (R4, R5), which also unblocks R1.
+
+Even all together, guesses put the 1070 at ~100-150 ms (7-10 fps) at full
+quality; 30 fps on this card needs R7's cuts on top. Every number below is
+a guess until its measure runs.
+
+## Redesigns, in order of gain over cost
+
+### R1. Frames in flight: preparing beside the GPU
+
+- **Attacks:** the sum. Today each submission is prepared, then run, then
+  copied back, then the title's fence signals (`victory-gpu/CLAUDE.md`).
+- **Known:** `overlap-submissions.md` prepared 31-65 ms ahead with no frame
+  gain: page-table writers (~3 a frame) and the title's own waits on its
+  fences block it. Those blockers are R5's and R4's work.
+- **Design:** (a) find what the title thread waits on each frame (fence
+  values it polls, which of our signals arrive late); (b) signal the title's
+  fence as soon as the pages it will read are back (R4), not after all the
+  copy-back; (c) keep the next submission's page-table and view changes off
+  the running one's (R5), so preparing need not wait for it.
+- **Could save:** up to ~150 ms (the smaller of CPU and GPU).
+- **Cost:** weeks; coherence of title memory written while the GPU runs is
+  the risk (the copy-back order rule stays).
+- **First measure:** a diagnostics line of the title's waits per frame:
+  what it waited for, how long, which of our steps ended the wait.
+
+### R2. Translated programs optimized before the driver
+
+- **Attacks:** the card's own time. `frame-100ms.md` found DXIL ~5x the
+  console's instructions; our emitter writes DXIL straight, with no
+  optimization pass (db87, a 60-instruction vertex transform, calls
+  `groupId` 11 times and loads 60 raw dwords; ef54 342 loads). The
+  driver's compiler does not merge raw-buffer loads across stores or
+  blocks, nor fold our address arithmetic.
+- **Design:** two routes, measured against each other on the census:
+  (a) DXC's `dxopt` passes (GVN, instcombine, LICM, simplifycfg, DCE) over
+  our DXIL before the driver (library: DirectXShaderCompiler, NCSA licence,
+  GPL-3.0 compatible; `dxcompiler.dll` prebuilt for
+  `x86_64-pc-windows-msvc`; the owner's call to add); (b) our own passes in
+  `emit` for the patterns that dominate: one `groupId`/handle/page-table
+  walk per block, loads of the same address merged, uniform values kept
+  scalar.
+- **Could save:** 10-30% of the GPU's ~210 ms, if the driver misses what
+  the passes find; nothing if it already does.
+- **Cost:** days for (a)'s probe, weeks for (b).
+- **First measure:** offline: the census's top 20 programs by live serial
+  time, instruction counts of the driver's output (`.cdxil`) with and
+  without the passes. Live only if counts drop by more than ~10%.
+
+### R3. Emulated mesh programs as vertex programs
+
+- **Attacks:** the emulated mesh path (~3,400 calls a frame: converter,
+  compute pass into scratch, indirect draw). Programs like db87 are a
+  vertex fetch and a transform per thread with a fixed triangle pattern.
+- **Design:** where a mesh program's lanes are its vertices and its
+  triangles come from a pattern known at translation (or from an index
+  buffer it reads), translate it to a vertex program drawn with an index
+  buffer: no compute pass, no scratch, no converter.
+- **Could save:** the compute pass and the scratch traffic; the alternation
+  runs `alt-compute2` (compute twice) and `alt-nomesh` (no mesh) size it.
+- **Cost:** a week for the common shape; the rest keep the emulation.
+- **First measure:** those two runs; then a census of mesh programs by
+  shape (lanes as vertices, pattern triangles).
+
+### R4. Title memory owned by the card, read back on demand
+
+- **Attacks:** copy-back ~55 ms and the fills that made `VICTORY_LAZY_BACK`
+  move time instead of saving it (`card-keeps-writes.md`: the title reads
+  1-20 pages a frame; the fills come from our own in-place copies).
+- **Design:** an index of in-place ranges by page (the next step
+  `card-keeps-writes.md` names) so fills are one pass per submission; pages
+  only the GPU touches never come back; the CPU's first touch of an owed
+  page faults it back.
+- **Could save:** ~20-40 ms; unblocks R1(b).
+- **First measure:** `VICTORY_LAZY_BACK` alternated once the index lands.
+
+### R5. Incremental page table and lasting views
+
+- **Attacks:** preparing (~130 ms, deferred work 112-139 in diagnostics):
+  the page table is rewritten twice a frame for hundreds of copy changes,
+  and views are made again each frame.
+- **Design:** the page table as a GPU buffer patched by the entries that
+  changed (a copy of a few dwords each); views kept by (resource, range,
+  format) across frames; both off the running submission's path (R1).
+- **Could save:** ~20-50 ms of preparing.
+- **First measure:** the per-cause copy-change counts (`copystat`, merged)
+  and the deferred work's split; then alternate.
+
+### R6. Fewer page-table walks in pointer-chasing programs
+
+- **Attacks:** every access at a computed address (pointers, BVH nodes)
+  does two dependent table loads before its own (`emit` module notes,
+  "Title memory"). The software ray walk (~75 ms) is made of these.
+- **Design:** (a) a per-thread last-page cache: compare the address's page
+  bits with the last walk's, reuse its view and base (a compare instead of
+  two loads in loops over one structure); (b) for the BVH: its buffer bound
+  as one view per dispatch when it lies in one host allocation, walked
+  without the table.
+- **Could save:** a large part of the rays' ~75 ms and of other pointer
+  programs; fidelity unchanged.
+- **Cost:** (a) days in `emit/lower.rs`; (b) a week.
+- **First measure:** the BVH program's live serial time with
+  `VICTORY_RAY_TRACING=off` alternated as a baseline; then (a) behind a
+  translation switch, the census, and two runs.
+
+### R7. The title asked for less (revertible settings)
+
+- **Attacks:** all three parts at once: fewer draws prepare, run and copy
+  back less. Title-specific patches are allowed (`title-hooks.md`).
+- **Design:** find the title's own scalability values (the Series S
+  profile's LOD distance, shadow cascades and resolution, crowd and traffic
+  density, reflection and ray quality, volumetrics) and expose each as a
+  setting; full quality by default.
+- **Could save:** the most of any item for the least work if the title has
+  them; this is how 30 fps on this card is reachable at all.
+- **Cost:** finding the values (title code reading, `title-hooks.md`
+  tooling); each setting is small after.
+- **First measure:** the draws per frame and the GPU time with LOD and
+  shadows lowered by one step, alternated.
+
+### R8. Shown frames between real ones
+
+- **What:** frame generation (FidelityFX frame generation, MIT, runs on
+  this card) doubles frames shown, not frames made; input lag grows. larp's
+  "six real, twelve shown" is this.
+- **Status:** last, and only if the owner counts shown frames toward the
+  goal; needs the title's depth and motion vectors at present time.
+
+## Idea list (smaller; each one switch and one alternating run)
+
+- I1. **16-bit math as 32-bit** (quality setting): the card has no native
+  16-bit math; exact 16-bit rounding costs conversions per operation. Keep
+  values 32-bit where the program allows, behind a setting.
+- I2. **Whole-wave sections** (`emit/wave.rs`): wave64 programs on 32-lane
+  hardware pay groupshared round trips for cross-lane work; count them per
+  program, keep the costly ones only where the program needs wave64
+  results.
+- I3. **Constants and descriptors loaded once per program**, not per use
+  (part of R2(b), measurable alone).
+- I4. **Under the video-memory budget**: ~7.8 of 7.4 GB, textures lowered
+  and made resident each frame (`frame-plan-1070.md` step 3, 11-20 ms):
+  a setting dropping the top mip of large textures.
+- I5. **Copy-back compared on the GPU**: the card marks the pages it
+  changed; the CPU copies only those (today the CPU compares).
+- I6. **Snapshots** (~180 MB, ~10 ms a frame): taken only for pages the
+  title can write during the submission (write-watch), not whole ranges.
+- I7. **Rays at half resolution or fewer per pixel** (quality setting),
+  between rays on and `VICTORY_RAY_TRACING=off`'s 75 ms.
+- I8. **Async compute** for the mesh compute and the BVH walk: weak on this
+  card (preemption); try only after R3 and R6.
+- I9. **Root arguments per draw**: the title's programs carry up to ~60
+  table parameters; count root changes per frame and skip unchanged ones.
+
+## Order
+
+1. Tonight's alternation runs size R3 (`alt-compute2`, `alt-nomesh`).
+2. Cheap measures first, in parallel offline: R2's census probe, R6(a),
+   I1's census of 16-bit conversions, R7's search for the title's values.
+3. Then the host chain R5 then R4 then R1, which only pays together.
+
+## Not on this card
+
+Native mesh shaders, native 16-bit math, fast async compute: a newer NVIDIA
+card has them, and the same build runs several times faster there
+(`gpus.md`). The native Vulkan renderer stays shelved on this card
+(`native-vulkan-renderer.md`: at most a few tens of ms here).
