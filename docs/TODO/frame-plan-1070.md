@@ -25,9 +25,10 @@ every frame.
 
 1. **Shaders' writes in video memory, complete.** Merged: buffers viewed
    for writes copied (`VICTORY_WRITE_COPIES_MB`). Next: views off their
-   copy's elements (`claude/write-copies-views`), loose windows written by
-   shaders, the cap counting copies held rather than made. Expect 10-25 ms
-   of GPU.
+   copy's elements (merged: live 444 and 434 ms against 483, GPU 214 and
+   228 against 265, `gate-bvh1/g7-wv-*`), loose windows written by shaders,
+   the cap counting copies held rather than made (it is reached in every
+   run: later written views stay in place).
 2. **Copy-back only what the CPU reads.** Written copies' bytes come back
    every submission (~52 ms, +10 since step 1). Most GPU-written ranges
    (BVH, culling output, textures drawn by compute) are only read by the

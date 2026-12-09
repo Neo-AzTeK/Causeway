@@ -7,6 +7,10 @@ status: on watch (2026-12-06): the three programs are small with written copies 
 (`gate-bvh1/g4-vc-def2`, release, main of that morning, rays off, defaults; five
 other runs of the same build that day were clean). No DRED in release: the
 command is not named. Watch whether it repeats.
+Again the same day (`gate-bvh1/g7-wv-main2`, release, main with copies for
+shaders' writes merged): the device suspended after a one-list submission
+of 44 compute programs, after 16 world lines. About 1 in 9 runs since that
+merge against 1 in 6 before it: not told apart yet; watch.
 
 **Effect:** emulated mesh draws and the BVH builder run for seconds and trip the
 GPU timeout in about half the world runs.
