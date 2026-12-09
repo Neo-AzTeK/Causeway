@@ -1686,6 +1686,9 @@ impl Player {
                         } else if m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
+                            if let Err(why) = &m {
+                                tracing::warn!("pipeline {id} {} made as recorded: the folder's shaders refused ({why})", p.name);
+                            }
                             m = super::pso::make(&device, parts, root, recorded, None);
                         } else if swaps {
                             swapped.fetch_add(1, Ordering::Relaxed);
