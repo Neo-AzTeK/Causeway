@@ -102,3 +102,8 @@ Still open:
       every `open()` and `set_protection()` call with thread, caller and
       fault stack, a log of every pool-reservation free, and the `Guards::busy`
       ranges printed at the failing assert.
+
+Seen once (2026-12-09): `watch::tests::a_tracker_dropped_under_the_guard_lock_is_let_go_after`
+failed (assert at `watch.rs` in the test) in a full `-p victory-gpu --lib`
+run and passed three runs alone. Not yet looked at: next time it fails,
+note what ran beside it.
