@@ -207,4 +207,192 @@ void main(uint3 id : SV_DispatchThreadID) {
             );
         }
     }
+
+    const SMALL: &str = r#"
+#define RS "UAV(u0), UAV(u1), SRV(t0), RootConstants(num32BitConstants=3, b0)"
+cbuffer Offsets : register(b0) { uint3 offsets; };
+RWByteAddressBuffer vertices : register(u0);
+RWByteAddressBuffer triangles : register(u1);
+ByteAddressBuffer first : register(t0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint base = first.Load(0);
+    vertices.Store(offsets.x + (id.x & 4095) * 4, base + id.x * MUL);
+    triangles.Store(offsets.y + (id.x & 4095) * 4, id.x + MUL + offsets.z);
+}
+"#;
+
+    /// Probe, run by hand: what one emulated mesh call's compute pass costs
+    /// on this host's GPU by how it is issued. Each case runs `CALLS` passes
+    /// of 11 groups of 64 (about one mesh call's threads) alternating two
+    /// pipelines, as a batch of different mesh programs does: direct
+    /// dispatches with root views set before each, one-record
+    /// `ExecuteIndirect` with a signature that sets the three root views and
+    /// dispatches (as `mesh::run_batch` does), the same with a signature
+    /// that only dispatches, and one `ExecuteIndirect` of `CALLS` records
+    /// for one pipeline.
+    #[test]
+    #[ignore = "probe run by hand: times this host's GPU"]
+    fn one_record_indirect_dispatches() {
+        const CALLS: u32 = 1000;
+        let Some(host) = crate::host::host() else {
+            println!("skipped: no host GPU");
+            return;
+        };
+        let device = &host.device;
+        let compile_small = |mul: &str| {
+            let mul = std::ffi::CString::new(mul).unwrap();
+            let defines = [D3D_SHADER_MACRO { Name: s!("MUL"), Definition: PCSTR(mul.as_ptr().cast()) }, D3D_SHADER_MACRO::default()];
+            let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+            // SAFETY: the source, names and defines outlive the call.
+            let made = unsafe {
+                D3DCompile(SMALL.as_ptr().cast(), SMALL.len(), s!("small"), Some(defines.as_ptr()), None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
+            };
+            assert!(made.is_ok(), "compile");
+            let code = code.unwrap();
+            // SAFETY: the blob's own bytes.
+            unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) }.to_vec()
+        };
+        // SAFETY: D3D12 calls on objects made here; every list is waited
+        // for before its objects are read or dropped.
+        unsafe {
+            let (a, b) = (compile_small("3"), compile_small("5"));
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &a).unwrap();
+            let pso = |bytes: &[u8]| -> ID3D12PipelineState {
+                device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            let pipelines = [pso(&a), pso(&b)];
+            let target = buffer(device, D3D12_HEAP_TYPE_DEFAULT, 1 << 20, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let constants = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let (va_t, va_c) = (target.GetGPUVirtualAddress(), constants.GetGPUVirtualAddress());
+            // Records: three root views then the group counts (36 bytes, as
+            // `mesh::DISPATCH_RECORD`), and dispatch-only records (12).
+            let full: Vec<u8> = (0..CALLS)
+                .flat_map(|_| {
+                    let mut r = Vec::with_capacity(36);
+                    for va in [va_t, va_t + 65536, va_c] {
+                        r.extend_from_slice(&va.to_le_bytes());
+                    }
+                    for v in [11u32, 1, 1] {
+                        r.extend_from_slice(&v.to_le_bytes());
+                    }
+                    r
+                })
+                .collect();
+            let constant: Vec<u8> = (0..CALLS)
+                .flat_map(|i| [(i & 15) * 256, (i & 15) * 256, 0u32, 11, 1, 1].into_iter().flat_map(u32::to_le_bytes))
+                .collect();
+            let bare: Vec<u8> = (0..CALLS).flat_map(|_| [11u32, 1, 1].into_iter().flat_map(u32::to_le_bytes)).collect();
+            let upload = |bytes: &[u8]| {
+                let b = buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes.len() as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+                b.Unmap(0, None);
+                b
+            };
+            let (full_args, bare_args, constant_args) = (upload(&full), upload(&bare), upload(&constant));
+            let signature = |args: &[D3D12_INDIRECT_ARGUMENT_DESC], stride: u32, with_root: bool| -> ID3D12CommandSignature {
+                let mut out: Option<ID3D12CommandSignature> = None;
+                device
+                    .CreateCommandSignature(
+                        &D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: args.len() as u32, pArgumentDescs: args.as_ptr(), NodeMask: 0 },
+                        if with_root { Some(&root) } else { None },
+                        &mut out,
+                    )
+                    .unwrap();
+                out.unwrap()
+            };
+            let view = |kind: D3D12_INDIRECT_ARGUMENT_TYPE, index: u32| {
+                let mut d = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
+                d.Anonymous.UnorderedAccessView.RootParameterIndex = index;
+                d
+            };
+            let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+            let full_sig = signature(
+                &[
+                    view(D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, 0),
+                    view(D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, 1),
+                    view(D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW, 2),
+                    dispatch,
+                ],
+                36,
+                true,
+            );
+            let bare_sig = signature(&[dispatch], 12, false);
+            let mut constants3 = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, ..Default::default() };
+            constants3.Anonymous.Constant = D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 3, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 3 };
+            let constant_sig = signature(&[constants3, dispatch], 24, true);
+            let stamps: ID3D12QueryHeap = {
+                let mut q: Option<ID3D12QueryHeap> = None;
+                device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut q).unwrap();
+                q.unwrap()
+            };
+            let back = buffer(device, D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let frequency = host.queue.GetTimestampFrequency().unwrap();
+            let mut signalled = 0;
+            let cases: [(&str, u32); 5] = [
+                ("one-record ExecuteIndirect setting three root constants", 4),
+                ("direct dispatches, root views set before each", 0),
+                ("one-record ExecuteIndirect setting root views", 1),
+                ("one-record ExecuteIndirect, dispatch only", 2),
+                ("one ExecuteIndirect of all records, one pipeline", 3),
+            ];
+            for (name, case) in cases {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    allocator.Reset().unwrap();
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    list.SetComputeRootSignature(&root);
+                    list.SetComputeRootUnorderedAccessView(0, va_t);
+                    list.SetComputeRootUnorderedAccessView(1, va_t + 65536);
+                    list.SetComputeRootShaderResourceView(2, va_c);
+                    list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    if case == 3 {
+                        list.SetPipelineState(&pipelines[0]);
+                        list.ExecuteIndirect(&full_sig, CALLS, &full_args, 0, None, 0);
+                    } else {
+                        for i in 0..CALLS {
+                            list.SetPipelineState(&pipelines[(i & 1) as usize]);
+                            match case {
+                                0 => {
+                                    list.SetComputeRootUnorderedAccessView(0, va_t);
+                                    list.SetComputeRootUnorderedAccessView(1, va_t + 65536);
+                                    list.SetComputeRootShaderResourceView(2, va_c);
+                                    list.Dispatch(11, 1, 1);
+                                }
+                                1 => list.ExecuteIndirect(&full_sig, 1, &full_args, u64::from(i) * 36, None, 0),
+                                4 => list.ExecuteIndirect(&constant_sig, 1, &constant_args, u64::from(i) * 24, None, 0),
+                                _ => list.ExecuteIndirect(&bare_sig, 1, &bare_args, u64::from(i) * 12, None, 0),
+                            }
+                        }
+                    }
+                    list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+                    list.Close().unwrap();
+                    host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    signalled += 1;
+                    host.queue.Signal(&fence, signalled).unwrap();
+                    while fence.GetCompletedValue() < signalled {
+                        std::thread::yield_now();
+                    }
+                    let mut read = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut read)).unwrap();
+                    let t = std::slice::from_raw_parts(read.cast::<u64>(), 2);
+                    best = best.min(t[1].saturating_sub(t[0]) as f64 * 1e3 / frequency as f64);
+                    back.Unmap(0, None);
+                }
+                println!("{name}: {best:.3} ms for {CALLS} ({:.1} us each, best of 7)", best * 1e3 / f64::from(CALLS));
+            }
+        }
+    }
 }

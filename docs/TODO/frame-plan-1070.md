@@ -192,6 +192,24 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    boundaries (conversions, compute passes, draws; diagnostics) to see
    which phase holds the time, before changing the batch (one conversion
    dispatch for the whole batch; calls of one program next to each other).
+   Measured by kind (2026-12-09, `gate-bvh1/kinds1`, `GPU by kind`, 376
+   ms of timed commands a frame): emulated mesh indirect compute passes
+   104 ms (3,482 a frame, ~30 us each), their indirect draws 18.6, direct
+   mesh passes 7.4 + 10.7, record conversions 4.2: the emulated mesh path
+   is ~145 ms, ~38% of the card's time, far more than the per-program
+   rows showed. Other dispatches 131, the title's indirect calls 86.
+   Why a call costs (`constprobe::one_record_indirect_dispatches`, run by
+   hand on the GTX 1070, 1,000 calls of 11 groups alternating two
+   pipelines): a one-record `ExecuteIndirect` whose signature sets root
+   arguments costs ~2.6 us, root views or root constants alike; one that
+   only dispatches, ~0.2 us, as a direct dispatch with root views set by
+   the CPU before it. The CPU knows each call's record slot: set it as a
+   root constant from the CPU, keep records dispatch-only (draws:
+   draw-only, a base vertex and start index into one index buffer), and
+   let the translated mesh program read its scratch offsets from its
+   record. Saves ~2.4 us on each of ~7,000 calls, ~17 ms (~4.5%). The
+   other ~25 us a call is the mesh programs' own work: their translation
+   is the next question (programs db87, ef54, 6016, 8ded, cf9e).
 
 ## The ceiling
 
