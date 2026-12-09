@@ -46,6 +46,17 @@ a guess until its measure runs.
   the risk (the copy-back order rule stays).
 - **First measure:** a diagnostics line of the title's waits per frame:
   what it waited for, how long, which of our steps ended the wait.
+- **What blocks it (2026-12-09, from `overlap-submissions.md`):** the
+  title has the next submission ready for most of the GPU's time;
+  preparing it early stops at snapshots and refreshes over pages the
+  running submission writes (the big shared ranges the world's passes
+  declare again and again), so the CPU must wait for the GPU before it
+  copies. R1 therefore means those copies done by the GPU, queued in order
+  after the running submission (copy commands, not CPU copies after a
+  wait), with title memory the GPU wrote staying on the card (R4). The
+  page-table rewrites (R5) are ~20 ms of it (2026-12-09 diagnostics: two
+  a frame, sections shown 10.6 ms, placing 5-6, copies' views 3); a memo
+  of the sections shown was tried and parked (no gain).
 
 ### R2. Translated programs optimized before the driver
 
@@ -137,6 +148,8 @@ a guess until its measure runs.
 
 ### R6. Fewer page-table walks in pointer-chasing programs
 
+- **Status:** closed by its measure (below).
+
 - **Attacks:** every access at a computed address (pointers, BVH nodes)
   does two dependent table loads before its own (`emit` module notes,
   "Title memory"). The software ray walk (~75 ms) is made of these.
@@ -151,6 +164,15 @@ a guess until its measure runs.
 - **First measure:** the BVH program's live serial time with
   `VICTORY_RAY_TRACING=off` alternated as a baseline; then (a) behind a
   translation switch, the census, and two runs.
+- **Measured (2026-12-09): (b)'s bound, no gain.** Probe
+  `VICTORY_PROBE_BVH_BASE=1` (branch `claude/bvh-base`, parked: right only
+  where a BVH lies in one host copy): the node fetch looks the table up at
+  the BVH's base, a lookup the traversal loop does not change. Release,
+  interleaved, `bvb-on/off1..3` in `gate-bvh1`: GPU medians on 232, 248,
+  211 against 233 (off1 stopped at the known +0x4e8b4be, off2 lost the
+  device: both main's path). The per-node lookups are not the rays' cost;
+  (a) would save less still. Closed with R2: the rays' ~75 ms is the
+  traversal's own work (I7 is the setting for it).
 
 ### R7. The title asked for less (revertible settings)
 
