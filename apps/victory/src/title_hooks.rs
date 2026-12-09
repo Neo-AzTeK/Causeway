@@ -37,7 +37,16 @@ pub fn install(base: usize, build: Option<&victory_game::KnownBuild>) -> usize {
     heap::set_image(*layout, base);
     let routines = heap::routines();
     let mut done = 0;
+    // `VICTORY_TITLE_HOOKS_SITES=<first>-<last>` (with `pass`): only those
+    // sites, by index, to find which detour changes what the title does.
+    let only = std::env::var("VICTORY_TITLE_HOOKS_SITES").ok().and_then(|v| {
+        let (a, b) = v.split_once('-')?;
+        Some(a.parse::<usize>().ok()?..=b.parse::<usize>().ok()?)
+    });
     for (index, site) in sites.iter().enumerate() {
+        if only.as_ref().is_some_and(|r| !r.contains(&index)) {
+            continue;
+        }
         let entry = base + site.rva;
         // SAFETY: the image is mapped, its imports are bound and no title
         // code has run yet; the prologue was checked just above.
@@ -59,6 +68,12 @@ pub fn install(base: usize, build: Option<&victory_game::KnownBuild>) -> usize {
                 return done;
             }
         }
+    }
+    // `pass`: the detours placed, passing every call on unseen, which tells
+    // the cost and effect of the detours from those of the announcements.
+    if std::env::var_os("VICTORY_TITLE_HOOKS").is_some_and(|v| v == "pass") {
+        println!("title hooks    {done} of {} placed, passing calls on", sites.len());
+        return done;
     }
     heap::all_in();
     println!("title hooks    {done} of {} hooked", sites.len());
