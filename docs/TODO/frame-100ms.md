@@ -72,6 +72,20 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       frame are dropped live, so those draw). Neither tool ranks programs
       on this card today; a replay inside the card's memory budget (a
       smaller scene, or `--buffers sysmem` for the big copies) would.
+      wrec-32 (2026-12-09, inside the budget: 8188 MB is wrec-44's) does,
+      once `--shaders` takes each old pipeline's own form (e1ab9803; before
+      it, plain programs ran counted and wrote nothing: 16.2 dB, 364 ms).
+      Main's and the recorded shaders: 634-637 ms, the same per program:
+      4a05 97 ms and 1ea7 85 (133 dispatches each, ~9 us a group of 64,
+      a loop over 80-byte records of ~1,000 console instructions: 705
+      selects, 346 compares of ~4,200 DXIL operations in its body, the
+      legacy products and guarded writes, both already judged no lever
+      above), 5552 54, 3b90 35, 4115 28. Read marks from one lane
+      (d7a675ef, merged: gate no regression, live GPU 350 against 349)
+      and write marks from one lane (branch `claude/write-mark-once`, not
+      merged): 603/639 and 636/633 ms against 637: a replay process lands
+      anywhere in ~600-640 ms, so neither is a measured gain. An A/B on
+      a replay needs several processes, alternated.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
