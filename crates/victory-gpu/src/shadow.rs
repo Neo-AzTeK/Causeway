@@ -2280,7 +2280,7 @@ pub(crate) fn holder(at: u64) -> String {
 /// Whether a copy of `size` bytes made now skips title memory used in
 /// place for a copy of its own: made for shaders' writes ([`for_writes`])
 /// and going to video memory (`crate::vramcopy::places_written`), within
-/// `VICTORY_WRITE_COPIES_MB` MiB of such copies in all (0, the default:
+/// `VICTORY_WRITE_COPIES_MB` MiB of such copies in all (default 256; 0:
 /// none). The card stores into section memory tens of times slower than
 /// into video memory (`docs/TODO/frame-100ms.md`); its pages take the
 /// copy's place in the page table where it holds them whole
@@ -2308,7 +2308,7 @@ fn copy_for_writes(size: u64) -> bool {
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let n = REFUSED.fetch_add(1, Relaxed);
             if n.is_power_of_two() {
-                tracing::info!(refused = n + 1, size, "buffers viewed for shaders' writes left in place: no room in video memory (probe)");
+                tracing::info!(refused = n + 1, size, "buffers viewed for shaders' writes left in place: no room in video memory");
             }
             return false;
         }
@@ -2323,7 +2323,7 @@ fn copy_for_writes(size: u64) -> bool {
 fn write_copies_cap() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("VICTORY_WRITE_COPIES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        std::env::var("VICTORY_WRITE_COPIES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20
     })
 }
 
@@ -2518,7 +2518,7 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     let off = entry.shadow.as_ref().is_none_or(|s| s.in_place.is_some())
         && copy_for_writes((entry.end - key.0).next_multiple_of(1 << 16));
     if off {
-        tracing::info!(start = format_args!("{:#x}", key.0), len = entry.end - key.0, "buffer viewed for shaders' writes copied (probe)");
+        tracing::debug!(start = format_args!("{:#x}", key.0), len = entry.end - key.0, "buffer viewed for shaders' writes copied");
         entry.shadow = None;
     }
     if entry.shadow.is_none() {
