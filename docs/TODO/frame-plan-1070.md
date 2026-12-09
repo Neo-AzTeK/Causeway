@@ -39,6 +39,20 @@ every frame.
   (`frame-100ms.md`). Left: coverage and overdraw, which need a capture;
   a capture of such a frame (~9.7 GB) does not finish writing in a 300 s
   run: record it with `VICTORY_RECORD_LEAVE_OUT` of what they do not read.
+  Measured live instead (2026-12-09, `VICTORY_PROBE_STATS`, run
+  `gate-bvh1/stats-wire2`, diagnostics timing): 1.8-2.6 such draws a
+  frame, 22-32 ms a frame; per draw ~100-130k vertices, ~56-118k
+  triangles, 0.6-1.2 million pixel runs (one to one and a half 720p
+  screens): not overdraw. That is ~15 ns per pixel run, ~60 times what
+  ~820 instructions cost on this card: the draws stall on memory. The
+  console program reads mostly through the scalar unit (54 scalar loads,
+  8 vector buffer loads, 6 image ops); translated, 132 `rawBufferLoad`
+  per pixel, because constant buffers reached through the heap or a table
+  are read as raw views (module notes, "Constant buffers in the heap":
+  the title aligns them to 16 bytes, host views need 256). This card has
+  no uniform datapath, so each is a per-lane load behind the load of its
+  descriptor; only `cbufferLoadLegacy` uses its constant cache. Next (step
+  6 below): constant buffers through host constant buffer views.
 
 ## Plan, in order (each measured live, interleaved, before the next)
 
@@ -120,6 +134,16 @@ every frame.
    keeps the output; the gain from a live A/B.
 
 Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
+
+6. **Constants through the constant cache.** Make a host constant buffer
+   view per heap constant buffer at its address rounded down to 256 (size
+   up to 64 KiB), with the remainder in a per-slot side table (as the
+   view-stride table), and lower uniform scalar loads of constant buffers
+   to `cbufferLoadLegacy` at row `remainder/16 + offset/16`; raw views
+   stay for per-lane and out-of-range reads. First a GPU test on this card
+   comparing a draw reading N uniform constants by raw view against by
+   constant buffer view (a probe of the lever, not a frame replay); then
+   the census, then a live interleaved A/B on the stable scene.
 
 ## The ceiling
 
