@@ -313,3 +313,20 @@ copy-back feed their own modules.
     hook it or exempt it, then the A/B.
   - Diagnostics added: every 100 frames the coverage check logs the missed
     pages by named region and tenth of its length.
+
+## Native measure (2026-12-09, GTX 1070, release, rays off, 240 s)
+
+The port is ours since 2026-12-09. Merged onto main (`claude/title-hooks`);
+the hooks place and run natively (a release build needs
+`--features scripted-keys` for smoke to pass the menus; without it every
+run waits at the title's selector, hooks or not).
+
+| run | frame | preparing | GPU | copy-back (ms, median of the last 8 lines) |
+|---|---|---|---|---|
+| hooks off (`n-hooks-off`) | 500 | 129 | 298 | 44.0 |
+| `VICTORY_TITLE_HOOKS=1 VICTORY_ANNOUNCE_ONLY=1` | 533 | 129 | 337 | 45.6 |
+| `VICTORY_TITLE_HOOKS=1` | 503 | 127 | 302 | 43.7 |
+
+No gain here: refresh copies are 32-38 ms of the 129 ms preparing, and
+announce-only only trims them (~32 against ~36). What the rest of
+preparing is on this card decides the next port step.
