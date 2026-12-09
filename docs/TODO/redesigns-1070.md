@@ -49,6 +49,8 @@ a guess until its measure runs.
 
 ### R2. Translated programs optimized before the driver
 
+- **Status:** closed by its measure (below).
+
 - **Attacks:** the card's own time. `frame-100ms.md` found DXIL ~5x the
   console's instructions; our emitter writes DXIL straight, with no
   optimization pass (db87, a 60-instruction vertex transform, calls
@@ -69,6 +71,17 @@ a guess until its measure runs.
 - **First measure:** offline: the census's top 20 programs by live serial
   time, instruction counts of the driver's output (`.cdxil`) with and
   without the passes. Live only if counts drop by more than ~10%.
+- **Measured (2026-12-09): closed, no gain.** Offline, DXC's optimizer
+  (`IDxcOptimizer` in the Windows SDK's `dxcompiler.dll`; passes mem2reg,
+  instcombine, gvn, licm, simplifycfg, dce) cut db87 904 -> 518
+  instructions (loads 68 -> 61) and ef54 5,697 -> 3,432 (loads 366 ->
+  308): repeated address arithmetic and page-table walks. Live
+  (`VICTORY_DXOPT=<dll>`, every translation optimized; release, three
+  interleaved pairs `dxo-on/off1..3` in `gate-bvh1`, no pipeline refused):
+  GPU medians on 271, 208, 220 against 211, 226, 198. The driver's
+  compiler already removes what these passes do. Route (b), our own
+  passes of the same kind, is closed with it; what is left on the GPU is
+  work the program asks for (R6, I1, I2, R7).
 
 ### R3. Emulated mesh programs as vertex programs
 

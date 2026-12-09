@@ -77,3 +77,17 @@ pub(crate) fn optimized(container: &[u8]) -> Option<Vec<u8>> {
     let bitcode = unsafe { std::slice::from_raw_parts(module.GetBufferPointer().cast::<u8>(), module.GetBufferSize()) };
     victory_shader::emit::with_bitcode(container, bitcode)
 }
+
+#[cfg(test)]
+mod tests {
+    /// By hand: `VICTORY_DXOPT=<dll> VICTORY_DXOPT_PROBE=<container file>`.
+    #[test]
+    #[ignore = "needs the compiler library and a translated program on disk"]
+    fn a_translated_program_comes_back_smaller() {
+        let path = std::env::var("VICTORY_DXOPT_PROBE").expect("VICTORY_DXOPT_PROBE");
+        let container = std::fs::read(path).unwrap();
+        let out = super::optimized(&container).expect("optimized");
+        eprintln!("{} -> {} bytes", container.len(), out.len());
+        assert!(out.len() < container.len());
+    }
+}
