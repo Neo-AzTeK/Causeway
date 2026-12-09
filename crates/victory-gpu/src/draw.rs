@@ -4469,7 +4469,11 @@ fn describe(view: Option<&View>) -> String {
             if let Some((at, len)) = range {
                 crate::capture::note_buffer(at, len);
             }
-            format!("buffer {range:?}{}", small(range))
+            #[cfg(feature = "diagnostics")]
+            let place = range.map_or("", |(at, _)| crate::shadow::placement(at));
+            #[cfg(not(feature = "diagnostics"))]
+            let place = "";
+            format!("buffer {range:?} {place}{}", small(range))
         }),
         // A buffer has no host texture: its title range, as for a shader view.
         Some(v @ View::Unordered(r, ..)) => texture(*r as This).map_or_else(
@@ -4482,15 +4486,22 @@ fn describe(view: Option<&View>) -> String {
             },
             |t| format!("uav {t}"),
         ),
-        Some(View::Placed(u, r, d)) => format!(
-            "placed uav={u} dim {} {}x{} f{} layout {:#x} at {:#x}",
-            r[0],
-            u64::from(r[4]) | u64::from(r[5]) << 32,
-            r[6],
-            r[8],
-            r[11],
-            u64::from(d[10]) | u64::from(d[11]) << 32
-        ),
+        Some(View::Placed(u, r, d)) => {
+            let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+            #[cfg(feature = "diagnostics")]
+            let place = if r[0] == 1 { crate::shadow::placement(at) } else { "" };
+            #[cfg(not(feature = "diagnostics"))]
+            let place = "";
+            format!(
+                "placed uav={u} dim {} {}x{} f{} layout {:#x} at {:#x} {place}",
+                r[0],
+                u64::from(r[4]) | u64::from(r[5]) << 32,
+                r[6],
+                r[8],
+                r[11],
+                at
+            )
+        }
         // The first four values, as a colour rectangle's constants are, read
         // through the kernel (asking `VirtualQuery` first cost milliseconds
         // per draw in the title's pools, with every draw noted).

@@ -2329,6 +2329,37 @@ fn write_copies_cap() -> u64 {
     })
 }
 
+/// Diagnostics: where the copy shaders use for title address `at` lives
+/// now, without making one: a title buffer's, an in-place view's, a loose
+/// window's. Slots made before may still show an older one.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn placement(at: u64) -> &'static str {
+    let kind = |s: &Arc<Shadow>| match (s.in_place.is_some(), s.home.is_some()) {
+        (true, _) => "in place",
+        (false, true) => "video copy",
+        (false, false) => "system copy",
+    };
+    {
+        let map = buffers_read();
+        let entry = map.range(..=(at, usize::MAX)).rev().take(64).find(|(k, e)| k.0 <= at && at < e.end);
+        if let Some((_, Entry { shadow: Some(s), .. })) = entry {
+            return kind(s);
+        }
+    }
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = open.range(..=at).next_back()
+        && at < s.start + s.len
+    {
+        return "in place";
+    }
+    drop(open);
+    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = loose.range(..=(at, u64::MAX)).rev().take(64).find(|(_, s)| s.start <= at && at < s.start + s.len) {
+        return kind(s);
+    }
+    "no copy"
+}
+
 /// Section views the GPU uses in place, by start: one copy serves every
 /// buffer and loose range in the view ([`find`], [`loose`]).
 static OPEN: Mutex<BTreeMap<u64, Arc<Shadow>>> = Mutex::new(BTreeMap::new());
