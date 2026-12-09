@@ -119,6 +119,17 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       it (the views a list's programs write, known as it binds them), or
       move a written range off the section between submissions with every
       view of it remade.
+      `VICTORY_IN_PLACE=0` (everything copied) live, release, 240 s,
+      interleaved (`gate-bvh1/g5-ip-*`): frames 473, 414, 400 ms against
+      533 (GPU 232, 180, 222 against 290); serial stamps: b22a out of the
+      top 15 (under 4.4 ms). Load-time crashes in both modes (in place off
+      1 of 4, default 1 of 2, at different addresses, before the world).
+      But the pictures (`pic-ip-off`/`pic-ip-def`, diagnostics, matched by
+      content: the cutscene runs on time, so frame numbers differ) lose
+      the interior window's frosted glass and wire mesh with everything
+      copied, which the reference shows and the default draws: not a
+      setting to turn on, and part of its gain may be work lost. A written
+      range moved off its section must keep that window.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
