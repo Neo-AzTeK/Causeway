@@ -183,6 +183,15 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    probe both put a wait before every call, undoing the batching: per-call
    times overstate this family. Its real share needs a stamp around each
    batch (`mesh::run_batch`), with no wait inside; not measured yet.
+   Non-serial timing sums to the frame's GPU time and only moves time
+   between neighbours, so the family's share holds there: emulated mesh
+   programs ~50-60 ms of ~400 (`stats-wire3`, `serial-rank1`). A batch is
+   per call three commands (a record conversion dispatch of the one
+   converter pipeline, an indirect compute pass, an indirect draw), with a
+   pipeline switch before each pass. Next: stamps at the batch's phase
+   boundaries (conversions, compute passes, draws; diagnostics) to see
+   which phase holds the time, before changing the batch (one conversion
+   dispatch for the whole batch; calls of one program next to each other).
 
 ## The ceiling
 
