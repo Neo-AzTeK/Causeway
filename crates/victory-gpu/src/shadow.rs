@@ -2498,9 +2498,17 @@ fn find_in(address: u64, len: u64, window: u64) -> Option<Arc<Shadow>> {
     };
     let held = map.get(&key)?.shadow.is_none().then(|| holding_whole(&map, key)).flatten();
     let entry = map.get_mut(&key)?;
+    // Viewed for shaders' writes: a copy of its own where the cap and video
+    // memory take it ([`copy_for_writes`]), also once used in place.
+    // shortcut: views made before keep the in-place copy until made again.
+    let off = entry.shadow.as_ref().is_none_or(|s| s.in_place.is_some())
+        && copy_for_writes((entry.end - key.0).next_multiple_of(1 << 16));
+    if off {
+        entry.shadow = None;
+    }
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        if !copy_for_writes(len.next_multiple_of(1 << 16))
+        if !off
             && let Some(shadow) = in_place(key.0, len)
         {
             // Not in place where a host copy holds it whole already.
