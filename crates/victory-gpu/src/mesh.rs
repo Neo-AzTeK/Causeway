@@ -585,6 +585,8 @@ pub(crate) fn run_batch(
             crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
     }
+    #[cfg(feature = "diagnostics")]
+    list.note_mesh_work(&format!("record conversions, {} calls", calls.len()));
     let mut results: Vec<Result<(), &'static str>> = Vec::with_capacity(calls.len());
     let mut first: Vec<u32> = Vec::with_capacity(calls.len());
     let mut slot = 0;

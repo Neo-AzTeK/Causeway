@@ -1618,6 +1618,20 @@ fn command_ticks(stamps: &[u64], commands: usize) -> Vec<(usize, u64)> {
 #[cfg(feature = "diagnostics")]
 static BY_PROGRAM: Mutex<Option<std::collections::HashMap<String, (f64, u32)>>> = Mutex::new(None);
 
+/// GPU milliseconds and commands by [`kind_key`] since the last log
+/// (diagnostics, `VICTORY_GPU_TIMING`).
+#[cfg(feature = "diagnostics")]
+static BY_KIND: Mutex<Option<std::collections::HashMap<String, (f64, u32)>>> = Mutex::new(None);
+
+/// What [`BY_KIND`] sums GPU time by: a note's text before its first
+/// number or bracket (`emulated mesh work: indirect draw`, `dispatch`),
+/// so the phases of one program's work sum apart.
+#[cfg(feature = "diagnostics")]
+fn kind_key(note: &str) -> String {
+    let end = note.find(|c: char| c == '[' || c.is_ascii_digit()).unwrap_or(note.len());
+    note[..end].trim_end_matches([' ', ',', ':', '(']).chars().take(48).collect()
+}
+
 /// What GPU time is summed by: a command's kind (its note's first word) and
 /// its note's first bracketed part (its programs, `[compute 0123…]`).
 #[cfg(feature = "diagnostics")]
@@ -1655,6 +1669,13 @@ fn log_by_program(frames: f64) {
         );
     }
     log_stats(frames);
+    if let Some(kinds) = BY_KIND.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut rows: Vec<_> = kinds.into_iter().collect();
+        rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        for (key, (ms, n)) in rows.iter().take(12) {
+            tracing::info!("GPU by kind: {:.1} ms/frame, {:.1}/frame: {key}", ms / frames, f64::from(*n) / frames);
+        }
+    }
 }
 
 /// `VICTORY_PROBE_STATS=<text>` (diagnostics, with `VICTORY_GPU_TIMING`):
@@ -3610,11 +3631,16 @@ impl HostList {
         self.stats.lock().unwrap_or_else(|e| e.into_inner()).account();
         let mut by = BY_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
         let by = by.get_or_insert_with(Default::default);
+        let mut kinds = BY_KIND.lock().unwrap_or_else(|e| e.into_inner());
+        let kinds = kinds.get_or_insert_with(Default::default);
         for (i, ticks) in command_ticks(&read, notes.len()) {
             let sum = by.entry(program_key(&notes[i].0)).or_default();
             let ms = ticks as f64 * 1e3 / frequency.max(1) as f64;
             sum.0 += ms;
             sum.1 += 1;
+            let kind = kinds.entry(kind_key(&notes[i].0)).or_default();
+            kind.0 += ms;
+            kind.1 += 1;
             // `VICTORY_RECORD_WHEN=slow-dispatch:<hash>>=<ms>`.
             crate::replay::when::timed(&notes[i].0, ms);
         }
