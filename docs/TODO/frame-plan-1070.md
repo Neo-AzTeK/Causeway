@@ -174,7 +174,15 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    5.1, 4ee6 5.0, cf43 5.0. The top 15 hold ~150 ms; emulated mesh calls
    ~61 ms of it in thousands of calls of ~10-30 us each, so per-call
    cost (their compute pass, barrier and draw) is the family to look at
-   next, measured with the probe on one mesh program at a time.
+   next.
+   Mesh db87 probed (2026-12-09, `gate-bvh1/stats-db87`): ~700 calls a
+   frame of ~700 compute threads, ~400 triangles and no pixel runs each
+   (depth only), 17-18 ms a frame, ~17 us a call. But emulated mesh calls
+   already run in batches (~3,500 calls in ~100 batches a frame, compute
+   passes together then draws, `mesh.rs` notes), and serial timing and the
+   probe both put a wait before every call, undoing the batching: per-call
+   times overstate this family. Its real share needs a stamp around each
+   batch (`mesh::run_batch`), with no wait inside; not measured yet.
 
 ## The ceiling
 
