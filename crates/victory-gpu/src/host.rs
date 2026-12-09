@@ -5178,12 +5178,17 @@ struct Meter {
     alternate: Alternate,
 }
 
-/// Each measured frame of an alternating run in the world
-/// ([`crate::capture::world`]), by side: ms of the frame, preparing it,
+/// Draws of the world's first frame (as `VICTORY_CAPTURE_WORLD` counts).
+const WORLD_DRAWS: u64 = 500;
+
+/// Each measured frame of an alternating run in the world (from the first
+/// frame of [`WORLD_DRAWS`]), by side: ms of the frame, preparing it,
 /// waiting for the GPU.
 #[derive(Default)]
 struct Alternate {
     frame: u64,
+    drawn: u64,
+    world: bool,
     last: Option<(std::time::Instant, [u64; 2])>,
     sides: [Vec<[f32; 3]>; 2],
 }
@@ -5199,7 +5204,10 @@ impl Alternate {
         if let Some((at, before)) = self.last {
             let (kept, measured) = crate::switch::alternate_side(self.frame);
             // The world's frames alone: menus' (paced) would outnumber them.
-            if measured && crate::capture::world().is_some() {
+            let drawn = crate::draw::drawn();
+            self.world |= drawn - self.drawn.min(drawn) >= WORLD_DRAWS;
+            self.drawn = drawn;
+            if measured && self.world {
                 let ms = |us: u64| us as f32 / 1000.0;
                 let sample = [now.duration_since(at).as_secs_f32() * 1000.0, ms(totals[0] - before[0]), ms(totals[1] - before[1])];
                 self.sides[usize::from(!kept)].push(sample);
