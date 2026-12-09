@@ -125,6 +125,10 @@ pub(crate) struct Shader {
     pub mesh_vertices: Option<V>,
     /// The handle of the dispatch's first group number (made as compute).
     pub mesh_base: Option<V>,
+    /// Mesh made as compute: the dispatch's byte offsets into the vertex and
+    /// triangle scratch (dwords 1 and 2 of `t1` in [`MESH_SPACE`]), loaded
+    /// in the entry block.
+    pub mesh_offsets: Option<(V, V)>,
     /// A geometry shader taking triangles and emitting triangle strips of
     /// at most this many vertices (`rect`).
     pub gs: Option<u32>,
@@ -228,6 +232,7 @@ impl Shader {
             mesh_scratch: None,
             mesh_vertices: None,
             mesh_base: None,
+            mesh_offsets: None,
             gs: None,
             user_data: 0,
             samplers: 0,

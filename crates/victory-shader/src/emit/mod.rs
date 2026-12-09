@@ -225,7 +225,10 @@
 //!   dispatches larger than its scratch): the group number the program
 //!   sees is its group id plus dword 0 of the raw root SRV `t1` in
 //!   [`MESH_SPACE`]; the scratch addresses count from the dispatch's
-//!   first group. Per-primitive outputs are refused (the title's programs
+//!   first group, plus dwords 1 (vertices) and 2 (triangles) of `t1`, byte
+//!   offsets into `u0` and `u1`: a host may bind both views once to the
+//!   scratch's start and give each dispatch its place there through `t1`
+//!   alone, which an indirect record need not set. Per-primitive outputs are refused (the title's programs
 //!   have none). The compute shader asks for no wave size and needs none:
 //!   mesh code reads no other lane (cross-lane operations are refused but
 //!   quad-local ones, and a 1D group's quads are threads 4n..4n+3 at any

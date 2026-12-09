@@ -102,7 +102,7 @@ fn make() -> windows::core::Result<Scratch> {
     )?;
     let bases = buffer(
         D3D12_HEAP_TYPE_UPLOAD,
-        u64::from(BASES) * 4,
+        u64::from(BASES) * BASE_BYTES,
         D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_GENERIC_READ,
     )?;
@@ -112,7 +112,7 @@ fn make() -> windows::core::Result<Scratch> {
         .ok_or_else(windows::core::Error::empty)?;
     let commands = buffer(
         D3D12_HEAP_TYPE_DEFAULT,
-        u64::from(CURSOR_AT + 16),
+        u64::from(ONLY_AT + RECORDS * ONLY_RECORD),
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COMMON,
     )?;
@@ -121,9 +121,9 @@ fn make() -> windows::core::Result<Scratch> {
     // once before any list reads it.
     unsafe {
         bases.Map(0, None, Some(&mut p))?;
-        let table = std::slice::from_raw_parts_mut(p.cast::<u32>(), BASES as usize);
+        let table = std::slice::from_raw_parts_mut(p.cast::<[u32; 4]>(), BASES as usize);
         for (n, entry) in table.iter_mut().enumerate() {
-            *entry = n as u32;
+            *entry = [n as u32, 0, 0, 0];
         }
         bases.Unmap(0, None);
     }
@@ -152,6 +152,18 @@ pub(crate) const DRAWS_AT: u32 = RECORDS * DISPATCH_RECORD;
 /// converters of one batch ([`run_batch`]) take the scratch one after the
 /// other from there.
 pub(crate) const CURSOR_AT: u32 = DRAWS_AT + RECORDS * DRAW_RECORD;
+/// Bytes of one entry of the group base table and of the commands buffer's
+/// entries: the first group, then the byte offsets of the dispatch's
+/// vertices and triangles in the scratch (`victory_shader::emit`, "Mesh
+/// shaders as compute"; the table's are 0).
+pub(crate) const BASE_BYTES: u64 = 16;
+/// Where the commands buffer's entries sit, one a record slot, which a
+/// compute pass with its views bound to the scratch's start reads.
+pub(crate) const ENTRIES_AT: u32 = CURSOR_AT + 16;
+/// Where the dispatch-only records sit (the group counts alone), one a slot.
+pub(crate) const ONLY_AT: u32 = ENTRIES_AT + RECORDS * BASE_BYTES as u32;
+/// Bytes of one dispatch-only record.
+pub(crate) const ONLY_RECORD: u32 = 12;
 
 /// Turns mesh dispatch records into the compute pass's dispatch records
 /// and the draw pass's draw records. One lane walks the records in order,
@@ -249,6 +261,13 @@ void main() {
         // R32_UINT is DXGI format 42.
         commands.Store4(at + 16, uint4(x * index_bytes, 42, x * primitives * 3, 1));
         commands.Store3(at + 32, uint3(0, 0, 0));
+        // The same call for a compute pass whose views are bound to the
+        // scratch's start: its entry (first group, vertices' and triangles'
+        // offsets) and a record of the group counts alone.
+        uint slots = draws_at / 36;
+        uint entries_at = draws_at + slots * 44 + 16;
+        commands.Store4(entries_at + (first_slot + r) * 16, uint4(0, used, used + x * vertex_bytes, 0));
+        commands.Store3(entries_at + slots * 16 + (first_slot + r) * 12, uint3(x, 1, 1));
     }
     if (past != 0) {
         uint before;
@@ -305,7 +324,7 @@ pub(crate) const BASES_NAME: &str = "mesh group bases";
 pub(crate) const CONVERTER_ADDRESSES: [usize; 2] = [7, 9];
 /// Bytes of the group base table.
 #[cfg(feature = "diagnostics")]
-pub(crate) const BASES_BYTES: u64 = BASES as u64 * 4;
+pub(crate) const BASES_BYTES: u64 = BASES as u64 * BASE_BYTES;
 
 /// The converter's code, as its pipeline is made from it: a capture made
 /// before the pipeline was named knows it by these bytes.
@@ -480,7 +499,7 @@ pub(crate) fn run_direct(
         unsafe {
             l.SetComputeRootUnorderedAccessView(vertices, base);
             l.SetComputeRootUnorderedAccessView(triangles, indices);
-            l.SetComputeRootShaderResourceView(first_group, bases + u64::from(first) * 4);
+            l.SetComputeRootShaderResourceView(first_group, bases + u64::from(first) * BASE_BYTES);
             l.ResourceBarrier(&[crate::host::transition(
                 &scratch.buffer,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -535,6 +554,41 @@ pub(crate) fn run_indirect(
     let one = Indirect { layout, signatures: (dispatches, draws), args: (args, count), records: (stride, max) };
     run_batch(list, scratch, &[one], |_, compute| bind(compute)).remove(0)
 }
+
+/// The command signature of the dispatch-only records ([`ONLY_AT`]): the
+/// group counts alone, so it sets no root argument (on some GPUs an
+/// indirect call whose records set one costs several times a dispatch;
+/// `constprobe`). Unless `VICTORY_OFF=mesh_only`.
+#[cfg(windows)]
+fn dispatch_only() -> Option<&'static ID3D12CommandSignature> {
+    struct Signature(ID3D12CommandSignature);
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Signature {}
+    // SAFETY: as above.
+    unsafe impl Sync for Signature {}
+    static ONLY: std::sync::OnceLock<Option<Signature>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        if !crate::switch::kept("mesh_only") {
+            return None;
+        }
+        let device = &crate::host::host()?.device;
+        let args = [D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() }];
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: ONLY_RECORD, NumArgumentDescs: 1, pArgumentDescs: args.as_ptr(), NodeMask: 0 };
+        let mut out: Option<ID3D12CommandSignature> = None;
+        // SAFETY: the description points at a live argument; no root
+        // argument, so no root signature.
+        unsafe { device.CreateCommandSignature(&desc, None, &mut out) }.ok()?;
+        out.map(Signature)
+    })
+    .as_ref()
+    .map(|s| &s.0)
+}
+
+/// The commands buffer's state while the calls' passes run: their
+/// arguments, and the entries compute passes read ([`ENTRIES_AT`]).
+#[cfg(windows)]
+const COMMANDS_READ: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
 
 /// One indirect mesh call of a batch ([`run_batch`]), as [`run_indirect`]
 /// takes it.
@@ -610,7 +664,7 @@ pub(crate) fn run_batch(
     // SAFETY: an open list and our live buffers.
     unsafe {
         l.ResourceBarrier(&[
-            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMMANDS_READ),
             crate::host::transition(&scratch.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
     }
@@ -625,9 +679,25 @@ pub(crate) fn run_batch(
         let records = slots(c.records.1);
         #[cfg(feature = "diagnostics")]
         list.note_mesh_work(&format!("indirect compute, {records} records"));
-        // SAFETY: an open list with the compute pass bound; our buffers
-        // live for good.
-        unsafe { l.ExecuteIndirect(c.signatures.0, records, &scratch.commands, u64::from(first[i] * DISPATCH_RECORD), None, 0) };
+        match dispatch_only() {
+            // One record: its views bound here, to the scratch's start and
+            // the slot's entry, and a record of the group counts alone.
+            Some(only) if records == 1 => {
+                let [vertices, triangles, first_group] = c.layout.compute;
+                // SAFETY: an open list with the compute pass bound; our
+                // buffers live for good.
+                unsafe {
+                    let (base, commands) = (scratch.buffer.GetGPUVirtualAddress(), scratch.commands.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(vertices, base);
+                    l.SetComputeRootUnorderedAccessView(triangles, base);
+                    l.SetComputeRootShaderResourceView(first_group, commands + u64::from(ENTRIES_AT) + u64::from(first[i]) * BASE_BYTES);
+                    l.ExecuteIndirect(only, 1, &scratch.commands, u64::from(ONLY_AT + first[i] * ONLY_RECORD), None, 0);
+                }
+            }
+            // SAFETY: an open list with the compute pass bound; our buffers
+            // live for good.
+            _ => unsafe { l.ExecuteIndirect(c.signatures.0, records, &scratch.commands, u64::from(first[i] * DISPATCH_RECORD), None, 0) },
+        }
     }
     // SAFETY: as above.
     unsafe { l.ResourceBarrier(&[crate::host::transition(&scratch.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ)]) };
@@ -653,7 +723,7 @@ pub(crate) fn run_batch(
     unsafe {
         l.ResourceBarrier(&[
             crate::host::transition(&scratch.buffer, READ, D3D12_RESOURCE_STATE_COMMON),
-            crate::host::transition(&scratch.commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON),
+            crate::host::transition(&scratch.commands, COMMANDS_READ, D3D12_RESOURCE_STATE_COMMON),
         ]);
     }
     results

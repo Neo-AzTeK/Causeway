@@ -3559,6 +3559,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let k12 = self.s.m.i32(12);
         let at = self.s.m.bin(c, Bin::Mul, slot, k12);
+        let (_, offset) = self.mesh_offsets();
+        let at = self.s.m.bin(c, Bin::Add, at, offset);
         let zero = self.s.m.i32(0);
         let first = self.mesh_slot(mesh.max_vertices, zero);
         let mut args = vec![triangles, at, self.s.m.undef(self.s.t.i32)];
@@ -3575,6 +3577,27 @@ impl<'a> Lower<'a> {
         args.push(self.s.m.i32(4));
         self.s
             .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    /// Mesh made as compute: the dispatch's byte offsets into the scratch
+    /// vertices and triangles, dwords 1 and 2 of `t1` in MESH_SPACE (`emit`,
+    /// "Mesh shaders as compute"), loaded once in the entry block.
+    fn mesh_offsets(&mut self) -> (V, V) {
+        if let Some(o) = self.s.mesh_offsets {
+            return o;
+        }
+        let h = self.s.mesh_base_handle();
+        let e = self.s.entry;
+        let mut word = |at: u32| {
+            let (z, u, mask, al) = (self.s.m.i32(at), self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+            let res_ret = self.s.t.res_ret;
+            let r = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h, z, u, mask, al]);
+            let f = self.s.m.extract(e, r, 0);
+            self.s.m.cast(e, Cast::Bitcast, f, self.s.t.i32)
+        };
+        let o = (word(4), word(8));
+        self.s.mesh_offsets = Some(o);
+        o
     }
 
     /// Mesh made as compute: slot `index` of the group's `per_group` slots,
@@ -10324,6 +10347,8 @@ impl<'a> Lower<'a> {
                 let at = self.s.m.bin(c, Bin::Mul, slot, k);
                 let off = self.s.m.i32(id as u32 * MESH_ELEMENT_BYTES + u32::from(col) * 4);
                 let at = self.s.m.bin(c, Bin::Add, at, off);
+                let (offset, _) = self.mesh_offsets();
+                let at = self.s.m.bin(c, Bin::Add, at, offset);
                 let (vertices, _) = self.s.mesh_scratch_handles();
                 let iu = self.s.m.undef(self.s.t.i32);
                 let args = [vertices, at, iu, x, iu, iu, iu, self.s.m.i8(1), self.s.m.i32(4)];

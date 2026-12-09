@@ -91,7 +91,8 @@ pub(super) fn converter_buffers(frame: &Frame) -> Result<[u32; 2], String> {
             r.id > scratch
                 && r.name.is_empty()
                 && r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0
-                && r.desc.width == crate::mesh::BASES_BYTES
+                // Before its entries took offsets, a dword each.
+                && (r.desc.width == crate::mesh::BASES_BYTES || r.desc.width == u64::from(crate::mesh::BASES) * 4)
                 && matches!(&r.place, wire::Place::Committed { props, .. } if props.kind == D3D12_HEAP_TYPE_UPLOAD.0)
         })
         .map(|r| r.id)
