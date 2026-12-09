@@ -20,6 +20,25 @@ every frame.
   preparations stop at snapshots of memory the running submission writes.
 - Everything copied (`VICTORY_IN_PLACE=0`): faster, loses the interior
   window's glass (`frame-100ms.md`).
+- A lower output resolution: the Series S profile already renders the world
+  at 1280x720 (most targets in a run's log) and upscales; render scale is
+  the row above.
+- Software ray walk on cards without ray hardware: already ours
+  (`emit/lower/bvh.rs`), on by default; `VICTORY_RAY_TRACING=off` is the
+  quality cut (~75 ms on the GTX 1070).
+- Page-table rewrites (two a frame, ~21 ms in diagnostics): hundreds of
+  copy changes a frame cause them (sections opened 11-316 and closed
+  75-167, buffers released 60-80, found 55-85: `title copies changed per
+  frame, by cause`), so only an incremental table would skip them. The
+  sections-shown part (~10 ms) with lookups cut: 8-11 ms, no gain
+  (branch `claude/shown-memo-parked`).
+- The instanced wire-mesh draws (vertex 43cf, pixel 0ce8, 23-100 ms each
+  serially timed): their DXIL has no loops, waterfalls or local arrays;
+  the pixel program's 12 atomics are read marks (one load, then an atomic
+  only for a slot not yet marked), which cost ~0.6 ms on a whole frame
+  (`frame-100ms.md`). Left: coverage and overdraw, which need a capture;
+  a capture of such a frame (~9.7 GB) does not finish writing in a 300 s
+  run: record it with `VICTORY_RECORD_LEAVE_OUT` of what they do not read.
 
 ## Plan, in order (each measured live, interleaved, before the next)
 
