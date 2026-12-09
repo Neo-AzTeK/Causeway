@@ -256,9 +256,14 @@ saving), R6 (BVH base lookup). Open, in order:
 3. **R4 then R1** (CPU side): the index of in-place ranges by page
    (`card-keeps-writes.md`), then copies over the running submission's
    pages done by the GPU, then preparing beside the GPU.
-4. **The mesh barriers** (~13 ms): keep the scratch and records buffers in
-   their read states between batches of one list, one barrier where two
-   are now; measure with `VICTORY_ALTERNATE`.
+4. **The mesh barriers** (~13 ms): done and parked (branch
+   `claude/mesh-states`, `VICTORY_OFF=mesh_states`): batches leave their
+   buffers in read states for the list's next batch. In-run, release:
+   GPU 202.3 in use against 204.2 (`alt-states2`); `alt-states1` lost the
+   device (main does too, about one run in six today). ~2 ms is not worth
+   the doubt: the barriers' cost is the wait at each batch's start (the
+   title's record passes, the previous draws), which only vertex programs
+   (R3) remove.
 
 ## Order
 
