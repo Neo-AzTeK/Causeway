@@ -2211,7 +2211,11 @@ impl Host {
         let skip_empty = crate::switch::on("VICTORY_SKIP_EMPTY_SUBMITS");
         let upload_list = uploads.as_ref().map(|u| u.list() as *const HostList);
         for list in runs {
+            #[cfg(feature = "diagnostics")]
+            let deferred_timer = crate::watch::Timed::new(crate::copystat::C::DeferredUs);
             list.run_deferred(&mut batch);
+            #[cfg(feature = "diagnostics")]
+            drop(deferred_timer);
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let converting_timer = crate::watch::Timed::new(crate::copystat::C::ConvertUs);

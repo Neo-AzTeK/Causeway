@@ -151,6 +151,8 @@ pub(crate) enum C {
     InPlaceWrittenUs,
     MemoryWaitsUs,
     ToVideoUs,
+    /// `run_deferred` whole, of which the steps are parts.
+    DeferredUs,
     /// Of lending: the lists' in-place ranges collected (ranges, time), and
     /// their pages disk loads left without bytes filled (time).
     LendRanges,
@@ -876,10 +878,11 @@ pub(crate) fn log(frames: f64) {
         let named: f64 = parts.iter().map(|(_, v)| v).sum();
         let list: Vec<String> = parts.iter().map(|(n, v)| format!("{n} {:.1}", ms(*v))).collect();
         tracing::info!(
-            "preparing per frame, adding up: {:.1} ms = {}, unattributed {:.1}",
+            "preparing per frame, adding up: {:.1} ms = {}, unattributed {:.1} (lists' deferred work whole {:.1})",
             ms(all),
             list.join(", "),
-            ms(all - named)
+            ms(all - named),
+            ms(c[C::DeferredUs as usize])
         );
     }
     tracing::info!(
