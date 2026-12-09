@@ -504,6 +504,45 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
     Ok(all)
 }
 
+/// The most compute root-constant dwords (offset plus count) set before a
+/// dispatch of each pipeline, by pipeline: what the dispatch's program
+/// reads (the runtime sets a program's whole user data before its
+/// dispatches).
+fn constants_reach(frame: &Frame) -> Result<HashMap<u32, u32>> {
+    let mut lists = Vec::new();
+    for l in &frame.lists {
+        lists.push(Cmd::all(&l.commands.0)?);
+    }
+    Ok(reach_of(lists.iter().map(Vec::as_slice)))
+}
+
+/// [`constants_reach`] over lists of commands: a dispatch takes the reach
+/// of the constants set since the dispatch before it in its list (none set:
+/// it adds nothing).
+fn reach_of<'a>(lists: impl Iterator<Item = &'a [Cmd]>) -> HashMap<u32, u32> {
+    let mut reach = HashMap::new();
+    for cmds in lists {
+        let (mut bound, mut set) = (None, 0u32);
+        for c in cmds {
+            match c {
+                Cmd::Pipeline { pso } => bound = Some(*pso),
+                Cmd::Constants { graphics: false, offset, values, .. } => {
+                    set = set.max(offset + values.len() as u32);
+                }
+                Cmd::Dispatch { .. } | Cmd::Indirect { .. } => {
+                    if let Some(pso) = bound.filter(|_| set > 0) {
+                        let r = reach.entry(pso).or_insert(0);
+                        *r = set.max(*r);
+                    }
+                    set = 0;
+                }
+                _ => {}
+            }
+        }
+    }
+    reach
+}
+
 /// The hash by which the runtime names the title's shader that code blob
 /// `blob` of pipeline `p` is the translation of.
 fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
@@ -1574,14 +1613,33 @@ impl Player {
             Some(dir.join(format!("{hash}{form}.dxil"))).filter(|f| f.exists())
         };
         // The forms a pipeline tries, in order. A capture whose names say
-        // which pipelines are counted ([`COUNTED`]) gives each its own; in
-        // one made before they did, the counted form is tried first: a
-        // pipeline of the other form has the smaller root constants, which
-        // the counted form's larger ones do not fit, and takes the plain one.
+        // which pipelines are counted ([`COUNTED`]) gives each its own. In
+        // one made before they did, a program's counted form reads the
+        // thread totals from user-data dword `at` on (`<hash>.counted.at`
+        // beside it), and its dispatches set the root constants up to past
+        // them: a pipeline whose dispatches set the totals' dwords too is
+        // counted, one that sets fewer is plain (its user data may be padded
+        // past `at`, and the root of either may take both forms). Without
+        // those, both are tried, counted first.
         let says = self.frame.pipelines.iter().any(|p| p.name.ends_with(COUNTED));
+        let reach = match shaders {
+            Some(_) if !says => constants_reach(&self.frame)?,
+            _ => HashMap::new(),
+        };
+        let at = |p: &wire::Pipeline| -> Option<u32> {
+            let blob = p.parts.iter().find_map(|part| match part {
+                wire::Part::Code { blob, .. } => Some(*blob),
+                _ => None,
+            })?;
+            let file = shaders?.join(format!("{}.counted.at", title_hash(p, blob)?));
+            std::fs::read_to_string(file).ok()?.trim().parse().ok()
+        };
         let forms = |p: &wire::Pipeline| -> &[bool] {
             match (says, p.name.ends_with(COUNTED)) {
-                (false, _) => &[true, false],
+                (false, _) => match (at(p), reach.get(&p.id)) {
+                    (Some(at), Some(&set)) => if set >= at + victory_shader::emit::THREAD_TOTALS { &[true] } else { &[false] },
+                    _ => &[true, false],
+                },
                 (true, counted) => if counted { &[true] } else { &[false] },
             }
         };
@@ -4833,6 +4891,30 @@ fn pc_room(budget: u64, free: Option<(u64, u64)>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_reaches_the_constants_set_before_its_own_dispatches() {
+        let constants = |n: u32| Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![0; n as usize] };
+        let dispatch = || Cmd::Dispatch { groups: [1; 3] };
+        let list = vec![
+            Cmd::Pipeline { pso: 1 },
+            constants(12),
+            dispatch(),
+            // A plain program after a counted one: it sets fewer.
+            Cmd::Pipeline { pso: 2 },
+            constants(9),
+            dispatch(),
+            // Nothing set again: the dispatch adds nothing.
+            dispatch(),
+            Cmd::Constants { graphics: true, param: 0, offset: 0, values: vec![0; 40] },
+            Cmd::Pipeline { pso: 3 },
+            dispatch(),
+        ];
+        let reach = reach_of([&list[..]].into_iter());
+        assert_eq!(reach.get(&1), Some(&12));
+        assert_eq!(reach.get(&2), Some(&9));
+        assert_eq!(reach.get(&3), None, "graphics constants are not a compute program's");
+    }
 
     #[test]
     fn copies_in_the_pc_memory_fit_in_what_is_free() {

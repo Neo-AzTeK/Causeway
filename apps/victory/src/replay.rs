@@ -1009,7 +1009,15 @@ fn translate_shaders(
                     if stage == "compute" {
                         let counted = victory_shader::emit::Options { thread_totals: true, ..options };
                         match victory_shader::emit::translate_with(&bytes, counted) {
-                            Ok(t) => drop(std::fs::write(into.join(format!("{hash}.counted.dxil")), &t.dxil)),
+                            Ok(t) => {
+                                drop(std::fs::write(into.join(format!("{hash}.counted.dxil")), &t.dxil));
+                                // Where it reads the totals: `--shaders`
+                                // tells an older capture's counted
+                                // pipelines by it.
+                                if let Some(at) = t.thread_totals {
+                                    drop(std::fs::write(into.join(format!("{hash}.counted.at")), at.to_string()));
+                                }
+                            }
                             Err(e) => println!("{stage} {hash} counted: {e}"),
                         }
                     }
