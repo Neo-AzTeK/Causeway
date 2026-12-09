@@ -166,6 +166,15 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    there at ~31 ms a frame (`stats-wire3`), and alone (`stats-07f4`, the
    probe's wait before it) fell out of the top 15. Rank by serial timing
    or check a candidate with `VICTORY_PROBE_STATS` before working on it.
+   Serial ranking (2026-12-09, `gate-bvh1/serial-rank1`, diagnostics,
+   rays on, 457 ms of timed commands a frame): wire-mesh draw 0ce8 19.8,
+   mesh ef54 14.0 (444 calls), compute b22a 12.7 (26), compute 5124 12.2
+   (251), mesh db87 12.0 (987), indirect be6c 8.8, mesh 6016 7.7 (609),
+   compute f7c4 7.3, 8080 6.7, caa7 6.5, mesh b7a8 6.3, 6937 6.3, cf9e
+   5.1, 4ee6 5.0, cf43 5.0. The top 15 hold ~150 ms; emulated mesh calls
+   ~61 ms of it in thousands of calls of ~10-30 us each, so per-call
+   cost (their compute pass, barrier and draw) is the family to look at
+   next, measured with the probe on one mesh program at a time.
 
 ## The ceiling
 
