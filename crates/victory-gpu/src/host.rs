@@ -1721,6 +1721,14 @@ fn timing() -> bool {
 
 /// `VICTORY_GPU_TIMING_SERIAL=1` (with `VICTORY_GPU_TIMING`): a UAV barrier
 /// before each stamp, so a command is timed alone ([`HostList::note`]).
+/// Characters of a slow command's note logged (`VICTORY_SLOW_NOTE_CHARS`,
+/// default 300): the whole of its bindings needs more.
+#[cfg(feature = "diagnostics")]
+fn slow_note_chars() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_SLOW_NOTE_CHARS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
+}
+
 #[cfg(feature = "diagnostics")]
 fn serial_timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3433,7 +3441,7 @@ impl HostList {
             .map(|(i, t)| {
                 (
                     t as f64 * 1e3 / frequency.max(1) as f64,
-                    notes[i].0.chars().take(300).collect(),
+                    notes[i].0.chars().take(slow_note_chars()).collect(),
                 )
             })
             .collect();
