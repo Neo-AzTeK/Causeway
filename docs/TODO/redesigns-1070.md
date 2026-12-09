@@ -202,6 +202,17 @@ a guess until its measure runs.
 - I1. **16-bit math as 32-bit** (quality setting): the card has no native
   16-bit math; exact 16-bit rounding costs conversions per operation. Keep
   values 32-bit where the program allows, behind a setting.
+  Measured (2026-12-09): probe `VICTORY_PROBE_F16_HOST=1` (branch
+  `claude/f16-host`): the host's conversion alone (2 operations) for the
+  exact narrowing (~25). On the GTX 1070 it is not exact (five f16
+  semantics tests fail): a quality setting at best. Release, six
+  interleaved pairs (`f16-on/off1..6`): GPU medians on 212, 199, 193
+  (mean 201) against off 246, 215, 205, 239, 199, 192 (mean 216); ~15 ms,
+  1.4 standard errors, not proven. Three of the six on runs stopped at the
+  known +0x4e8b4be (main's runs today: about a third). Needs an in-run
+  measure: translation-level switches cannot alternate yet (one pipeline
+  per program); a second pipeline per program, picked per draw, would
+  make every translation probe measurable in one run.
 - I2. **Whole-wave sections** (`emit/wave.rs`): wave64 programs on 32-lane
   hardware pay groupshared round trips for cross-lane work; count them per
   program, keep the costly ones only where the program needs wave64
