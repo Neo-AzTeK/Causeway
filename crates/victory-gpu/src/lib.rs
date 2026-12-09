@@ -81,6 +81,8 @@ pub mod replay;
 pub mod resource;
 pub mod root;
 mod rootsig;
+#[cfg(all(windows, test))]
+mod constprobe;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

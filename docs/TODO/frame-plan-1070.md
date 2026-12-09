@@ -51,8 +51,8 @@ every frame.
   are read as raw views (module notes, "Constant buffers in the heap":
   the title aligns them to 16 bytes, host views need 256). This card has
   no uniform datapath, so each is a per-lane load behind the load of its
-  descriptor; only `cbufferLoadLegacy` uses its constant cache. Next (step
-  6 below): constant buffers through host constant buffer views.
+  descriptor; only `cbufferLoadLegacy` uses its constant cache. Step 6
+  below probed that: not the cause.
 
 ## Plan, in order (each measured live, interleaved, before the next)
 
@@ -144,6 +144,17 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    comparing a draw reading N uniform constants by raw view against by
    constant buffer view (a probe of the lever, not a frame replay); then
    the census, then a live interleaved A/B on the stable scene.
+   Probed (2026-12-09, `constprobe` test, run by hand on the GTX 1070,
+   1280x720 threads, 264 uniform dword loads each, one dependent load a
+   loop): raw view in a descriptor table 1.37 ms, constant buffer view
+   1.59 ms, root raw view 3.09 ms. Table raw views (what translated
+   programs use) are as fast as the constant cache here: not a lever,
+   not built. At that rate the wire-mesh pixel program's 132 loads cost
+   about 1 ms a draw, not 12-15: its stall is elsewhere. Note that the
+   per-command times of non-serial timing take the tail of the work
+   before them (no barrier between), and serial timing (a barrier before
+   each command) gave 26-103 ms for the same draws: neither isolates the
+   draw; a stats-probed draw's own time needs a barrier before it only.
 
 ## The ceiling
 
