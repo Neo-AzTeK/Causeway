@@ -6054,8 +6054,9 @@ impl<'a> Lower<'a> {
     /// Marks host heap slot `index` as read: bit
     /// [`super::VIEW_WRITE_BITS`] + `index` of the bitmap, set only where
     /// still clear; slots past [`super::VIEW_READ_BITS`] mark its last bit.
-    /// Every lane marks, active or not: a slot marked that no lane read only
-    /// keeps its texture longer.
+    /// Lanes mark whether their console lane is on or not (a slot marked
+    /// that no lane read only keeps its texture longer); lanes that read the
+    /// first active lane's slot leave it to that lane.
     fn mark_view_read(&mut self, index: V) {
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let c = self.cur;
@@ -6074,6 +6075,18 @@ impl<'a> Lower<'a> {
         let old = self.raw_dword(bitmap, word);
         let set = self.s.m.bin(c, Bin::And, old, bit);
         let clear = self.s.m.cmp(c, pred::EQ, set, zero);
+        // The slot is mostly the wave's own (a descriptor of scalar
+        // registers): of the lanes that read the first active lane's slot,
+        // that lane alone marks it. Every lane's atomic on the one word made
+        // whole dispatches wait on each other (the load before it may find
+        // the word as it was when the dispatch began).
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let lead = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[n]);
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let other = self.s.m.cmp(c, pred::NE, n, lead);
+        let own = self.s.m.bin(c, Bin::Or, first, other);
+        let clear = self.s.m.bin(c, Bin::And, clear, own);
         let inner = self.begin_guarded(Some(clear));
         let iu = self.s.m.undef(self.s.t.i32);
         // Operation 2 is OR.
