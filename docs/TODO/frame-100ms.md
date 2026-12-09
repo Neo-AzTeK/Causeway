@@ -101,6 +101,24 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       +7 ms: the live frame already has what it reads in video memory, and
       wrec-32's ranking is of its own placement. A scene for ranking must be
       recorded with the current runtime and fit the budget.
+      wrec-44 (that runtime) does not fit: `--compare` runs out of memory
+      re-recording its lists. Live with `VICTORY_GPU_TIMING_SERIAL=1`
+      (a UAV barrier before each stamp, so commands no barrier separates
+      are no longer charged together; diagnostics, DRED on, 240 s,
+      `gate-bvh1/serial-timing1`): b22a 37 ms a frame (28 dispatches of
+      121 groups, ~1.3-2.2 ms each), mesh ef54 14, 5124 14, mesh db87 11,
+      caa7 8, f22a 8, be6c 7. b22a's replay time (~50 us a dispatch) is not
+      its live one: it writes two views (4.5 MB of 16-bit texels and a
+      25 MB buffer) of title memory used in place, the section in system
+      memory (wrec-44 places those buffers on the sections' heaps), so its
+      stores cross the bus. The reverted copy-for-writes rule, again with a
+      cap (`claude/write-copies-capped`, `VICTORY_WRITE_COPIES_MB=256`):
+      b22a 36 ms, unchanged: its range is first made in place by a read,
+      and a view for writes takes that copy (placement is decided when a
+      copy is made). Next: decide at the first use whether shaders write
+      it (the views a list's programs write, known as it binds them), or
+      move a written range off the section between submissions with every
+      view of it remade.
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
