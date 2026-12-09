@@ -52,6 +52,20 @@ GPU part cut by about fifteen and the parts overlapped or cut.
       clears between mesh calls, and the 64-call cap (~26 a frame). The
       batch overheads together are likely ~10 ms; most of the path's
       ~90 ms is its programs' own work.
+- [ ] Live cost by program (2026-12-09, GTX 1070, diagnostics,
+      `VICTORY_GPU_TIMING=1`, rays off; totals inflated by lists run
+      alone, the order holds): replays of wrec-44 put the card over its
+      memory budget (4.2 GB restored a loop, 1409 ms) and run mesh draws
+      the live title drops, so they mislead here. Leading computes: b22a
+      ~33 ms (a 64-lane f16 reduction run as two waves of 32 in groups of
+      256: 17 barriers a run), 8f9e ~35, caa7 ~26, 5552 ~21, aaf7 ~17,
+      5124 ~15, f22a and 3cf3 ~11. Write marks cost a few ms of it: with
+      them off in translation (an experiment, never merged; copy-back then
+      misses writes) aaf7 16.9 -> 14.4, 3cf3 10.9 -> 6.2, b22a 32.5 ->
+      29.6, the rest within noise. Each store reads its view's mark base
+      and phase from the table again: one read per view per block would
+      save part of it. Next: the halves' exchanges in b22a (one barrier
+      per reduction of the same rows could be shared).
 - [ ] The three slowest GPU programs (the BVH copy program sized by a header,
       the builder-shaped indirect, the loop-free texture-writing indirect)
       are worked in `gpu-long-lists`: not here.
