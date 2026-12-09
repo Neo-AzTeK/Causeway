@@ -2850,14 +2850,24 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shad
     });
     let shadow = find(address, len)?;
     if element == 0 || shadow.offset(address).is_multiple_of(element) {
+        if shadow.in_place.is_some() && WRITE_USE.get() {
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            if LINES.fetch_add(1, Relaxed) < 32 {
+                tracing::info!(address = format_args!("{address:#x}"), len, "a view for shaders' writes left in place (probe)");
+            }
+        }
         return Some((shadow, false));
     }
     #[cfg(feature = "diagnostics")]
     VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(shadow) = in_place_on_element(address, len, element) {
+    // For shaders' writes: a copy of its own in video memory where
+    // [`copy_for_writes`] takes it, not the pools' memory in place.
+    let own = copy_for_writes(len.next_multiple_of(256));
+    if !own && let Some(shadow) = in_place_on_element(address, len, element) {
         return Some((shadow, true));
     }
-    exact(address, len).map(|s| (s, true))
+    exact(address, len, own).map(|s| (s, true))
 }
 
 #[cfg(test)]
@@ -3061,7 +3071,9 @@ fn note_write_back(copy: &Shadow, address: u64) {
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(usize, BTreeMap<(u64, u64), std::sync::Weak<Shadow>>)> = Mutex::new((0, BTreeMap::new()));
 
-fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+/// `video`: made for shaders' writes, in video memory where it fits
+/// ([`copy_for_writes`]), not on a block of a view-copy heap.
+fn exact(address: u64, len: u64, video: bool) -> Option<Arc<Shadow>> {
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (prune_at, map) = &mut *guard;
     if let Some(shadow) = map.get(&(address, len)).and_then(std::sync::Weak::upgrade) {
@@ -3076,7 +3088,7 @@ fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let started = std::time::Instant::now();
     // Placed on a block of a view-copy heap: a buffer of its own cost 0.15
     // ms (0.56 in the world), ~58 per world frame (GTX 1070, run pcost-1).
-    let placed = (len <= BLOCK).then(placed_buffer).flatten();
+    let placed = (len <= BLOCK && !video).then(placed_buffer).flatten();
     #[cfg(feature = "diagnostics")]
     crate::copystat::part(crate::copystat::PART_EXACT_PLACE, started.elapsed().as_nanos() as u64);
     let (buffer, data, block) = match placed {
@@ -3098,7 +3110,7 @@ fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // its first refresh.
     #[cfg(feature = "diagnostics")]
     let making = std::time::Instant::now();
-    let shadow = Shadow::new(buffer, data, (address, len), false, block, (false, false));
+    let shadow = Shadow::new(buffer, data, (address, len), false, block, (video, false));
     #[cfg(feature = "diagnostics")]
     crate::copystat::part(crate::copystat::PART_EXACT_NEW, making.elapsed().as_nanos() as u64);
     map.insert((address, len), Arc::downgrade(&shadow));
