@@ -50,7 +50,13 @@ every frame.
    view must still come back at once. First measure: the bytes brought back
    (~110-150 MB a frame, `vramcopy` probe line) split by whether any
    in-place view covers them and whether the CPU touches them before the
-   GPU writes them again.
+   GPU writes them again. That split says little: written copies lie
+   inside section views used in place, so nearly all of them are
+   "covered". The hazard is narrower: heap slots made before from the
+   in-place copy read title memory, so which slots read which bytes
+   decides it. Fetch waits are not the cost (about 20 a frame for 28
+   submissions, already one list per submission): the volume is
+   (120-135 MB a frame, mostly whole marked pages).
 3. **Under the video-memory budget.** A quality setting (off = full
    quality) that drops the top mip of the largest title textures, plus
    copies released when idle; frees ~0.5-1 GB so nothing is lowered and
@@ -60,9 +66,15 @@ every frame.
    the known buckets: heap views made per frame ("heaps synced"), refreshes
    of copies, page-table rewrites. After step 2 fewer snapshots stop an
    early preparation: re-run the overlap branch then.
-5. **The top programs themselves** (serial stamps): mesh ef54 / db87 /
-   6016, compute 5124, indirect be6c, 5552. Each with `replay --extract` +
-   `victory sim` and its own A/B; b22a is done by step 1.
+5. **The top programs themselves**, ranked live by serial stamps (never by
+   replay timings). After step 1 (`gate-bvh1/pic-wc5`, ms a frame): an
+   instanced draw (vertex 43cf, pixel 0ce8; 10 vertices x 54,220
+   instances, up to 51 ms a draw, 2.6 draws) 21.5; mesh ef54 14.9; mesh
+   db87 13.1; indirect be6c 12.4 (one dispatch); b22a 12.2; 5124 11.3;
+   mesh 6016 7.6. The instanced draw reads its instances from a 64 KB
+   copy (cache-sized): its vertex shader's own cost first (translated
+   instruction count, waterfalls). `victory sim` only to check a change
+   keeps the output; the gain from a live A/B.
 
 Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
 
