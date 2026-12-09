@@ -72,7 +72,7 @@ a guess until its measure runs.
 
 ### R3. Emulated mesh programs as vertex programs
 
-- **Status:** dropped by its measure (below).
+- **Status:** demoted by its measure (below): ~15-25 ms, weeks.
 - **Attacked:** the emulated mesh path (~3,400 calls a frame: converter,
   compute pass into scratch, indirect draw). Programs like db87 are a
   vertex fetch and a transform per thread with a fixed triangle pattern.
@@ -89,9 +89,14 @@ a guess until its measure runs.
   path costs ~85 ms, in its draws (or in what later passes do without
   their depth). db87's ~717 draws a frame run no pixel work (pipeline
   statistics): depth only, likely shadow maps. **R3 as designed saves
-  ~nothing; dropped.** Next: `probe_mesh_draw_once` sizes the draws' own
-  cost; if large, the draws' vertex and raster work is the question
-  (vertices fetched from scratch per vertex, culled triangles still sent).
+  ~nothing as a compute saving.** Then (same method): draws twice 260.8
+  against 244.4 (the second is rejected by depth: vertex and raster work
+  ~16 ms); barriers and conversions without compute or draws
+  (`probe_mesh_work`) 154.4 against 203.4 (the work ~49 ms; the barriers
+  ~13 over no mesh). So the ~85 ms is about: barriers ~13, vertex and
+  raster ~16, the drawn geometry's pixel programs ~33 (R2's), the rest in
+  later passes or noise. Vertex programs would save the barriers and part
+  of the vertex work (~15-25 ms) for weeks of work: after R2, R5.
 
 ### R4. Title memory owned by the card, read back on demand
 

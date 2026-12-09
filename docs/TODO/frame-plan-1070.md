@@ -240,6 +240,9 @@ Expected if 1-3 land: ~360-380 ms (2.6-2.8 fps); with 4-5, ~3-3.5 fps.
    Failures: off3, off5, mo-kind-off at `victory-image` +0x4e8b4be (main's
    known crash); on5 lost the device 80 s in (3 of 212 runs here did, one
    on main). Unchecked: a replay of a frame recorded with it.
+   In-run (`VICTORY_ALTERNATE=mesh_only`, release, world frames): GPU
+   227.0 in use against 229.5: ~2.5 ms. The mesh path's split is in
+   `redesigns-1070.md`, R3.
 
 ## The ceiling
 
