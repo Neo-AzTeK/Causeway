@@ -37,8 +37,9 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs (handles as integers),
+    /// and since when.
+    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -111,16 +112,28 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, std::time::Instant::now()));
     S_OK
 }
-pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+/// The title's own signal (a CPU signal of the fence).
+extern "system" fn signal_title(this: This, value: u64) -> HRESULT {
+    signal_by(this, value, waits::By::Title)
+}
+/// The queue's signal, given at once: nothing it follows is left running.
+pub(crate) fn signal(this: This, value: u64) -> HRESULT {
+    signal_by(this, value, waits::By::Queue)
+}
+fn signal_by(this: This, value: u64, by: waits::By) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = by;
+    waiters.retain(|&(wanted, event, _since)| {
         let reached = wanted <= value;
         if reached {
+            #[cfg(feature = "diagnostics")]
+            waits::ended(_since, by);
             set_event(event);
         }
         !reached
@@ -133,10 +146,79 @@ pub(crate) fn hold(this: This) {
     object::add_ref(this);
 }
 
-/// A held-back signal: given now, then the hold let go.
-pub(crate) fn signal_held(this: This, value: u64) {
-    signal(this, value);
+/// A held-back signal: given now, then the hold let go. `gpu_done`: when
+/// the GPU finished the submission it waited for (its copy-back came
+/// between).
+pub(crate) fn signal_held(this: This, value: u64, gpu_done: std::time::Instant) {
+    signal_by(this, value, waits::By::Landed(gpu_done));
     release(this);
+}
+
+/// Diagnostics: how long the title's fence waits (`SetEventOnCompletion`
+/// for a value not reached yet) lasted, by what ended them, per frame.
+pub(crate) mod waits {
+    /// What reached a waited value.
+    #[derive(Clone, Copy)]
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) enum By {
+        /// The title's own signal.
+        Title,
+        /// The queue's, given at once.
+        Queue,
+        /// The queue's, held back until the submission left running had run
+        /// (the GPU done at the instant) and been copied back.
+        Landed(std::time::Instant),
+    }
+
+    /// Per kind (title, queue, landed): waits, their microseconds; then
+    /// the landed waits' microseconds after their GPU was done.
+    #[cfg(feature = "diagnostics")]
+    static SUMS: std::sync::Mutex<([u64; 3], [u64; 3], u64, u64)> = std::sync::Mutex::new(([0; 3], [0; 3], 0, 0));
+
+    /// A wait from `since` ended now, by `by`.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn ended(since: std::time::Instant, by: By) {
+        let now = std::time::Instant::now();
+        let us = now.duration_since(since).as_micros() as u64;
+        let mut s = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        let k = match by {
+            By::Title => 0,
+            By::Queue => 1,
+            By::Landed(done) => {
+                // Past the GPU's end: what the copy-back held the title.
+                s.2 += now.duration_since(done.max(since)).as_micros() as u64;
+                2
+            }
+        };
+        s.0[k] += 1;
+        s.1[k] += us;
+        s.3 = s.3.max(us);
+    }
+
+    /// The line over `frames` frames, then the sums start again.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn log(frames: f64) {
+        if frames <= 0.0 {
+            return;
+        }
+        let (n, us, after, longest) = std::mem::take(&mut *SUMS.lock().unwrap_or_else(|e| e.into_inner()));
+        let ms = |us: u64| us as f64 / 1e3 / frames;
+        let per = |n: u64| n as f64 / frames;
+        tracing::info!(
+            "title fence waits per frame: {:.1} waits, {:.1} ms; ended by a submission landing {:.1} ({:.1} ms, of it {:.1} ms after its GPU was done), \
+             the queue at once {:.1} ({:.1} ms), the title's signal {:.1} ({:.1} ms); longest {:.1} ms",
+            per(n.iter().sum()),
+            ms(us.iter().sum()),
+            per(n[2]),
+            ms(us[2]),
+            ms(after),
+            per(n[1]),
+            ms(us[1]),
+            per(n[0]),
+            ms(us[0]),
+            longest as f64 / 1e3
+        );
+    }
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {
@@ -156,7 +238,7 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = completed as *const (); // 0x40
     f[9] = set_event_on_completion as *const (); // 0x48
-    f[10] = signal as *const (); // 0x50
+    f[10] = signal_title as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
     f[12] = gpu_address as *const (); // 0x60
     Table(f)

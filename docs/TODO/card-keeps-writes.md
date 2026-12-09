@@ -88,10 +88,14 @@ page, a load's bytes).
       750-800 ms (steady lines) against main's 670-800, copy-back 43-50
       against 60-70 ms. Safe on this scene, still no frame gain: stays
       off until the fills below are cheap.
-- [ ] Before it can pay: know at owe time that an in-place copy covers
+- [x] Before it can pay: know at owe time that an in-place copy covers
       the page (an index of in-place ranges by page), or fill in one pass
       per submission (one protection change per run of pages, not per page
       and alias). The most it can give is copy-back's ~20 ms a frame.
+      Built and measured (2026-12-09 night, branch `claude/r4-r1-662b11`,
+      parked; numbers in `redesigns-1070.md`, R4): the index halves the
+      pages owed and cuts in-place fills 540 -> 220 a frame; release,
+      in-run: copy-back -4 ms, preparing +25. No gain.
 - [ ] Copies in video memory: bring back only pages owed that are
       touched, not every marked page each submission (bring-back MB a
       frame down by the share never touched).

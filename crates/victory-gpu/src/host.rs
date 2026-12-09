@@ -97,6 +97,62 @@ unsafe impl Sync for Host {}
 struct Flight {
     busy: bool,
     signals: Vec<(usize, u64)>,
+    /// When the GPU finished the one left running, once it has (its
+    /// completion runs after); kept in diagnostics.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    gpu_done: Option<std::time::Instant>,
+}
+
+/// Diagnostics: the waits for the submission left running
+/// ([`Host::wait_landed`]) per frame, by [`Waiter`]: count, microseconds,
+/// of them microseconds after its GPU was done (its completion:
+/// copy-back).
+#[cfg(feature = "diagnostics")]
+static LANDED_WAITS: Mutex<[[u64; 3]; WAITERS]> = Mutex::new([[0; 3]; WAITERS]);
+
+#[cfg(feature = "diagnostics")]
+const WAITERS: usize = 6;
+
+/// Who waits for the submission left running.
+#[derive(Clone, Copy)]
+pub(crate) enum Waiter {
+    /// The next submission, before it prepares.
+    Submission,
+    /// `Host::settle` for a title list reset, a title list released, a
+    /// present, the title's tile mappings changed.
+    Reset,
+    Release,
+    Present,
+    Mappings,
+    /// Any other `settle` or wait.
+    Other,
+}
+
+/// Diagnostics: the line of [`LANDED_WAITS`] over `frames`, then they
+/// start again.
+#[cfg(feature = "diagnostics")]
+fn log_landed_waits(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let w = std::mem::take(&mut *LANDED_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let part = |w: [u64; 3]| {
+        format!(
+            "{:.1} waits, {:.1} ms (of it {:.1} after its GPU was done)",
+            w[0] as f64 / frames,
+            w[1] as f64 / 1e3 / frames,
+            w[2] as f64 / 1e3 / frames
+        )
+    };
+    tracing::info!(
+        "waits for the submission left running per frame: before preparing a submission {}; list resets {}; list releases {}; presents {}; tile mappings {}; other {}",
+        part(w[0]),
+        part(w[1]),
+        part(w[2]),
+        part(w[3]),
+        part(w[4]),
+        part(w[5])
+    );
 }
 
 /// A submitted submission, what its completion needs and keeps alive
@@ -176,8 +232,10 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// [`SUBMISSION_US`] since the start, never taken.
-static SUBMISSION_TOTAL_US: [std::sync::atomic::AtomicU64; 2] = [
+/// [`SUBMISSION_US`] since the start, never taken, and the copy-back's
+/// microseconds ([`COPY_BACK`]'s first).
+static SUBMISSION_TOTAL_US: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
@@ -2226,7 +2284,7 @@ impl Host {
     /// running (`execute_title`).
     fn submit(&self, runs: &[&HostList], leave: bool) {
         if REMOVAL_SURVIVED.load(Ordering::Relaxed) {
-            self.wait_landed();
+            self.wait_landed_by(Waiter::Other);
             Self::finish_without_gpu(runs);
             return;
         }
@@ -2280,7 +2338,7 @@ impl Host {
                     }
                 }
             }
-            self.wait_landed();
+            self.wait_landed_by(Waiter::Submission);
         }
         #[allow(unused_mut)]
         let mut started = std::time::Instant::now();
@@ -2984,13 +3042,18 @@ impl Host {
             }
             send
         });
-        self.flight.lock().unwrap_or_else(|e| e.into_inner()).busy = true;
+        {
+            let mut flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            flight.busy = true;
+            flight.gpu_done = None;
+        }
         if let Err(back) = completer.send(left) {
             // No completer: completed here.
             // SAFETY: our event, set when the submission is done.
             unsafe { WaitForSingleObject(self.left_event, INFINITE) };
+            let gpu_done = std::time::Instant::now();
             self.complete(back.0);
-            self.lands();
+            self.lands(gpu_done);
         }
     }
 
@@ -2999,16 +3062,22 @@ impl Host {
     fn land(&self, left: Left) {
         // SAFETY: our event, set when the submission is done.
         unsafe { WaitForSingleObject(self.left_event, INFINITE) };
+        let gpu_done = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.flight.lock().unwrap_or_else(|e| e.into_inner()).gpu_done = Some(gpu_done);
+        }
         self.complete(left);
-        self.lands();
+        self.lands(gpu_done);
     }
 
-    /// The submission left running is complete: the fence signals given
-    /// meanwhile, in order, then whoever waits for it goes on.
-    fn lands(&self) {
+    /// The submission left running is complete (its GPU work done at
+    /// `gpu_done`): the fence signals given meanwhile, in order, then
+    /// whoever waits for it goes on.
+    fn lands(&self, gpu_done: std::time::Instant) {
         let mut flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
         for (fence, value) in flight.signals.drain(..) {
-            crate::fence::signal_held(fence as crate::object::This, value);
+            crate::fence::signal_held(fence as crate::object::This, value, gpu_done);
         }
         crate::overlap::running(None);
         flight.busy = false;
@@ -3020,8 +3089,13 @@ impl Host {
     /// one may still run or complete.
     /// Lists held back to merge (`VICTORY_MERGE`) run first.
     pub(crate) fn settle(&self) {
+        self.settle_by(Waiter::Other);
+    }
+
+    /// [`Host::settle`] by `waiter` (counted in diagnostics).
+    pub(crate) fn settle_by(&self, waiter: Waiter) {
         self.flush();
-        self.wait_landed();
+        self.wait_landed_by(waiter);
         // Lists reset since may have held the last copy pinning a pool.
         crate::inplace::retry_releases();
     }
@@ -3079,13 +3153,32 @@ impl Host {
 
     /// `settle` without running held-back lists: inside a submission.
     pub(crate) fn wait_landed(&self) {
+        self.wait_landed_by(Waiter::Other);
+    }
+
+    /// [`Host::wait_landed`] by `waiter` (counted in diagnostics).
+    pub(crate) fn wait_landed_by(&self, waiter: Waiter) {
         if COMPLETING.get() {
             return;
         }
         let mut flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
         let _held = flight.busy.then(crate::pause::hold);
+        #[cfg(feature = "diagnostics")]
+        let waited = flight.busy.then(std::time::Instant::now);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = waiter;
         while flight.busy {
             flight = self.landed.wait(flight).unwrap_or_else(|e| e.into_inner());
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(since) = waited {
+            let now = std::time::Instant::now();
+            let after = flight.gpu_done.map_or(0, |d| now.duration_since(d.max(since)).as_micros() as u64);
+            let mut w = LANDED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            let w = &mut w[waiter as usize];
+            w[0] += 1;
+            w[1] += now.duration_since(since).as_micros() as u64;
+            w[2] += after;
         }
         drop(flight);
         // Nothing runs: a submission prepared early needs no more care.
@@ -3343,6 +3436,7 @@ impl Host {
             }
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        SUBMISSION_TOTAL_US[2].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(
             crate::copystat::C::FaultsBack,
@@ -5183,14 +5277,14 @@ const WORLD_DRAWS: u64 = 500;
 
 /// Each measured frame of an alternating run in the world (from the first
 /// frame of [`WORLD_DRAWS`]), by side: ms of the frame, preparing it,
-/// waiting for the GPU.
+/// waiting for the GPU, copying back.
 #[derive(Default)]
 struct Alternate {
     frame: u64,
     drawn: u64,
     world: bool,
-    last: Option<(std::time::Instant, [u64; 2])>,
-    sides: [Vec<[f32; 3]>; 2],
+    last: Option<(std::time::Instant, [u64; 3])>,
+    sides: [Vec<[f32; 4]>; 2],
 }
 
 impl Alternate {
@@ -5209,7 +5303,12 @@ impl Alternate {
             self.drawn = drawn;
             if measured && self.world {
                 let ms = |us: u64| us as f32 / 1000.0;
-                let sample = [now.duration_since(at).as_secs_f32() * 1000.0, ms(totals[0] - before[0]), ms(totals[1] - before[1])];
+                let sample = [
+                    now.duration_since(at).as_secs_f32() * 1000.0,
+                    ms(totals[0] - before[0]),
+                    ms(totals[1] - before[1]),
+                    ms(totals[2] - before[2]),
+                ];
                 self.sides[usize::from(!kept)].push(sample);
             }
             self.frame += 1;
@@ -5221,12 +5320,21 @@ impl Alternate {
     /// The line of the medians so far, if alternating.
     fn line(&self) -> Option<String> {
         let name = crate::switch::alternated()?;
-        let median = |side: &[[f32; 3]], k: usize| {
+        let median = |side: &[[f32; 4]], k: usize| {
             let mut v: Vec<f32> = side.iter().map(|s| s[k]).collect();
             v.sort_by(f32::total_cmp);
             v.get(v.len() / 2).copied().unwrap_or(0.0)
         };
-        let side = |s: &[[f32; 3]]| format!("{} frames, {:.1} ms/frame ({:.1} preparing, {:.1} on the GPU)", s.len(), median(s, 0), median(s, 1), median(s, 2));
+        let side = |s: &[[f32; 4]]| {
+            format!(
+                "{} frames, {:.1} ms/frame ({:.1} preparing, {:.1} on the GPU, {:.1} copying back)",
+                s.len(),
+                median(s, 0),
+                median(s, 1),
+                median(s, 2),
+                median(s, 3)
+            )
+        };
         Some(format!("alternating {name} (medians of measured frames): in use {}; out of use {}", side(&self.sides[0]), side(&self.sides[1])))
     }
 }
@@ -5390,6 +5498,8 @@ impl Meter {
                 crate::levels::sample();
                 crate::shadow::log_views(copy_frames);
                 crate::vramcopy::log(copy_frames);
+                crate::fence::waits::log(copy_frames);
+                log_landed_waits(copy_frames);
                 crate::shadow::loose_use::log();
                 crate::memory::miss_probe::log();
                 let [refused, compiling, other] =
@@ -5489,7 +5599,7 @@ impl Host {
         };
         // Its copy list and the swap chain are reused: nothing of the last
         // frame still runs (`VICTORY_ASYNC`).
-        self.settle();
+        self.settle_by(Waiter::Present);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {

@@ -870,7 +870,7 @@ extern "system" fn copy_page_mappings(
     // reads the old mappings.
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
-        host.settle();
+        host.settle_by(crate::host::Waiter::Mappings);
     }
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;

@@ -315,7 +315,7 @@ extern "system" fn list_release(this: This) -> u32 {
     // A submission left running names its host list until it is complete.
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
-        host.settle();
+        host.settle_by(crate::host::Waiter::Release);
     }
     object::release_boxed::<List>(this)
 }
@@ -338,7 +338,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // one left running (`VICTORY_ASYNC`) is completed first.
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
-        host.settle();
+        host.settle_by(crate::host::Waiter::Reset);
     }
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };

@@ -57,6 +57,27 @@ a guess until its measure runs.
   page-table rewrites (R5) are ~20 ms of it (2026-12-09 diagnostics: two
   a frame, sections shown 10.6 ms, placing 5-6, copies' views 3); a memo
   of the sections shown was tried and parked (no gain).
+- **(a) measured (2026-12-09 night, diagnostics, lines `title fence waits
+  per frame` and `waits for the submission left running per frame`):**
+  the title never waits on a fence through events (0 waits on a value not
+  reached; 3 fence reads a frame). All its waits are in title list resets
+  (`list.rs` reset settles): 23-31 a frame, 560-770 ms summed over its
+  threads, 170-210 ms of it after the GPU was done (the copy-back); none
+  before preparing (the reset already waited). Of ~80 resets a frame,
+  ~68 are of lists the running submission does not name; letting those
+  go on (`VICTORY_OFF=reset_unnamed`, branch `claude/r4-r1-662b11`,
+  parked) gave 400.1 against 400.1 ms (release, in-run, 159/160 frames,
+  `r4r1/reset-alt1`): the 12-14 resets a frame that still wait are of the
+  very list the running submission names: the title resets a list right
+  after submitting it (legal: only its allocator must wait). So the
+  frame's sum is held by our host list keeping its submission's state.
+  **Next for R1:** a host list whose recorded work and deferred steps move
+  into the submission at submit (allocators rotated per list), so a reset
+  never waits; then the next submission's own wait (`wait_landed` before
+  preparing) is where preparing early (`VICTORY_OVERLAP`) and GPU-side
+  copies can pay. What that is worth: the title's recording beside the
+  GPU at once (frame ~400 = 131 preparing + 194 GPU + 52 copy-back + ~23
+  else, so ~20 ms alone), preparing beside it only with (b)/(c).
 
 ### R2. Translated programs optimized before the driver
 
@@ -133,6 +154,23 @@ a guess until its measure runs.
   page faults it back.
 - **Could save:** ~20-40 ms; unblocks R1(b).
 - **First measure:** `VICTORY_LAZY_BACK` alternated once the index lands.
+- **Measured (2026-12-09 night): step 1 parked, no gain.** Built on
+  branch `claude/r4-r1-662b11`: `lazy_back` alternates in-run, and the
+  index (`inplace::used`: the ranges `watch::fill_lazy_many` was given this
+  frame and the last, merged) keeps pages read in place written back.
+  Where the fills come from (diagnostics, lazy on): of ~630 owed pages
+  filled a frame, ~500-540 by in-place copies (whole copies refreshed
+  through the page table, not only the submission's lent ranges: an index
+  of lent ranges alone caught none), ~66 by reads of part of a page, ~35
+  by the title. With the index: owed 3,900 -> 1,700 a frame, in-place
+  fills 540 -> 220. Release, in-run, 300 s (`r4r1/lazy-alt2`, ~150 frames
+  a side): lazy on 433.9 ms (163.4 preparing, 192.6 GPU, 46.3 copy-back)
+  against off 400.3 (138.9, 189.0, 50.7). Copy-back saves ~4 ms, preparing
+  pays ~25: what is left owed is still read back by our own refreshes.
+  Most of copy-back is not the marked pages of host copies (declared
+  ranges ~14-20 ms, the work after the run ~8-14, copies in video memory
+  never owed), so lazy copy-back cannot reach ~20-40 ms; R1(b) does not
+  need it first.
 
 ### R5. Incremental page table and lasting views
 
@@ -264,9 +302,11 @@ saving), R6 (BVH base lookup). Open, in order:
    `title-hooks.md`'s tooling; expose each as a setting, full quality by
    default; measure one step down with `VICTORY_ALTERNATE` where the value
    can change at run time. The largest lever left for 30 fps on this card.
-3. **R4 then R1** (CPU side): the index of in-place ranges by page
-   (`card-keeps-writes.md`), then copies over the running submission's
-   pages done by the GPU, then preparing beside the GPU.
+3. **R4 then R1** (CPU side): R4's index done and parked (no gain, R4
+   above); R1(a) measured: the title waits in list resets for the list it
+   just submitted (R1 above). Next: host lists that hand their
+   submission's state over at submit, so resets never wait; then
+   preparing beside the GPU.
 4. **The mesh barriers** (~13 ms): done and parked (branch
    `claude/mesh-states`, `VICTORY_OFF=mesh_states`): batches leave their
    buffers in read states for the list's next batch. In-run, release:
