@@ -299,3 +299,33 @@ branch `claude/alternate-translations`). Release, last eight windows: frame
 No gain on the stable scene (still ~0.4 GB over budget either way); larp's
 collapse showed while driving, minutes on, which this scene does not do.
 Parked.
+
+## Measured 2026-12-09 night (release, GTX 1070, last-8 medians unless said)
+
+- **How to read a run:** a log line's "ms/frame" divides a short window by
+  the 2-3 frames in it, so totals land on steps (400.0, 433.3, 466.7):
+  judge by the parts (preparing, GPU, copy-back) or by `VICTORY_ALTERNATE`
+  lines, which time every frame.
+- **R7, the title's own settings** (branch `claude/title-settings`,
+  `VICTORY_TITLE_SETTINGS=<name>=<value>,...`, a hook at the settings
+  apply; places from LarpCity's table, the same title build). The Series S
+  profile's own values are mostly low already (sun shadows 1, local
+  shadows 0, global illumination 1, reflections 0, ray structures 0,
+  volumetrics 4, water 4). Halving object and grass distance: no gain (422,
+  472 against 428, 467). Lowering the quality fields: the cell's interior
+  is gone (world+100), and both halves of the fields crash the title
+  within 30 world frames. Parked.
+- **Ray-only passes skipped with rays off** (VIctory-LITE's 48-hash list in
+  `VICTORY_SKIP_PIPELINES`, now in every build on the same branch): one
+  valid pair, GPU 208 against 218, frame 433 both. Rays off alone: 433,
+  434, no faster than rays on today (the "~75 ms" of earlier notes no
+  longer holds). Not worth a setting alone.
+- **Late frames flipping at once** (branch `claude/late-flips`,
+  `late_flips`): in-run 507.2 against 510.0 ms. The title's 33.3 ms frame
+  clock costs nothing measurable. Parked.
+- **Other forks** (2026-12-09 survey): every fork for cards without mesh
+  shaders reports 2-10 fps, from quality cuts (render scale 0.4, shadow
+  casters, volumetrics, screen-space reflections and bloom skipped, 512 px
+  textures, flat ambient light) or frame generation; merged barrier calls
+  were already measured here (nothing, `frame-100ms.md`).
+
