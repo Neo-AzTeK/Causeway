@@ -8,6 +8,13 @@ stops.
 
 **How sure:** seven holes fixed; what is left is problem 20.
 
+## 2026-12-10
+
+- [ ] The breakpoint kind at another offset, 0x80000003 at +0x4da6315,
+      on main (diagnostics build, `E:/Causeway-tools/gate-r1w/main-baseline`,
+      a gate's baseline from a warm seed copy) after 16 world lines; the
+      branch beside it ran its 300 s. Not seen before at this offset.
+
 ## 2026-12-08
 
 - [ ] The breakpoint (0x80000003 at +0x3bf4) again, five minutes in, on
