@@ -368,4 +368,14 @@ Parked.
   casters, volumetrics, screen-space reflections and bloom skipped, 512 px
   textures, flat ambient light) or frame generation; merged barrier calls
   were already measured here (nothing, `frame-100ms.md`).
+- **A "low" preset of whole passes skipped** (branch `claude/title-settings`:
+  `VICTORY_SKIP_PIPELINES=@<file>`, alternated in-run as `skip_pipelines`).
+  The list is the pass names another fork cuts for 6 GB Pascal cards
+  (mirror, puddles, trail maps, clouds, volumetrics and fog, screen-space
+  reflections, bloom, depth-of-field tiles, projected decals, weathering,
+  every shadow pass), found in the shader pack by `shader-info --effects`:
+  5,741 shader hashes. Two 300 s runs: GPU 206-220 against 210-227 ms
+  (3-7 ms), frame within noise. In the standing scene almost none of the
+  GPU time is in those passes: it is ours (emulated mesh calls, page-table
+  lookups, copies). Parked; no picture check made.
 

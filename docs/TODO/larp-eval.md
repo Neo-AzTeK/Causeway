@@ -62,6 +62,12 @@ porting into Causeway. Its runs and notes stay on the developer's machine.
   run. Its network module refuses every connection that is not loopback,
   so the title's crash reporter cannot upload.
 
+- LarpCity v1.3.0 (`larpcity/larp`, the release package) on the GTX 1070,
+  2026-12-10: stops when it makes its device ("unsupported GPU: it does not
+  support SV_Barycentrics and mesh shaders (SM 6.6)"). No switch passes it
+  (`LARP_ALLOW_NO_RT` is for ray tracing only); its docs list GTX 10, RX
+  5000 and Vega as unsupported.
+
 ## Next
 
 1. Owner decision (2026-12-06): shelve the native Vulkan backend, keep the
