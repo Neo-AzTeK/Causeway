@@ -78,6 +78,20 @@ a guess until its measure runs.
   copies can pay. What that is worth: the title's recording beside the
   GPU at once (frame ~400 = 131 preparing + 194 GPU + 52 copy-back + ~23
   else, so ~20 ms alone), preparing beside it only with (b)/(c).
+- **Lead (claims from commit messages, not checked):** a close relative of
+  our tree (github.com/Chiuauaa/vi-raster, on top of a fork called
+  Vice-Tay) has this design as `VICTORY_LATE_WAIT=2`: submissions stay in
+  the air ("flights"); a CPU step waits only where a flight declared it
+  writes the bytes the step reads (`blocked_by`), and shader writes in
+  place are declared to the flights too (`Deferred::in_place_writes`).
+  Claimed on a GTX 1070 (Linux, diagnostics): CPU 828 -> 374 ms a frame,
+  card idle between submissions ~200 -> 67 ms, 2.6 -> 4.3 fps. Same fork:
+  root constant views over shader-written bytes copied on the card at the
+  draw's place instead of filled on the CPU after a wait (150-180 ms of
+  waits a frame on one root view in their run, `VICTORY_PLACE_CONSTANTS`);
+  a per-pass GPU meter (`VICTORY_PASS_SPANS`). Its code is GPL-3.0 like
+  ours: read it for the flights' write sets and where readers block
+  before designing the host-list hand-over above.
 
 ### R2. Translated programs optimized before the driver
 
